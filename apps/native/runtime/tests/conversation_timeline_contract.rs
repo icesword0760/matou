@@ -169,12 +169,10 @@ fn compaction_and_paging_preserve_pre_compaction_history_and_report_known_gaps()
     timeline.mark_gap(gap);
     let first = timeline.page(0, 2);
     assert_eq!(first.next_offset, Some(2));
-    assert_eq!(
-        first.items[0].kind,
-        TimelineKind::UserText {
-            text: "保留原文件".into()
-        }
-    );
+    assert!(matches!(
+        &first.items[0].kind,
+        TimelineKind::UserText { text, .. } if text == "保留原文件"
+    ));
     assert_eq!(first.items[1].kind, TimelineKind::CompactionBoundary);
     assert!(
         first.gaps.is_empty(),

@@ -5871,6 +5871,9 @@ impl Workspace {
                 None,
             );
             settings.configure_card_sort_mode(self.displayed_card_sort_mode());
+            if let Some(root) = self.data_root.as_deref() {
+                settings.configure_agent_launch_mode(ConversationMode::agent_launch_mode(root));
+            }
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
@@ -6016,6 +6019,24 @@ impl Workspace {
                                 )
                             });
                         this.sync_notification_sound_settings(error, cx);
+                    }
+                }
+                SettingsShellEvent::SetAgentLaunchMode(mode) => {
+                    if !this.is_read_only() && let Some(root) = this.data_root.as_deref() {
+                        if mode.save_agent_launch_mode(root).is_err() {
+                            this.show_error_toast(
+                                this.locale.text(
+                                    "未能保存 Agent 的打开方式，请重试。",
+                                    "Could not save how agents open. Try again.",
+                                ),
+                                cx,
+                            );
+                        } else if let Some((settings, _)) = &this.settings {
+                            settings.update(cx, |settings, cx| {
+                                settings.configure_agent_launch_mode(*mode);
+                                cx.notify();
+                            });
+                        }
                     }
                 }
                 SettingsShellEvent::SetConversationMode { card, mode } => {
@@ -8274,6 +8295,13 @@ impl Workspace {
                     .and_then(|h| h.task.as_ref())
                     .map(|task| &task.id)
                     != hierarchy.task.as_ref().map(|task| &task.id);
+                // Only a newly added tab in this task can accept input before
+                // its first prompt. Restoring or selecting an old tab cannot.
+                let new_tab = scene_changed
+                    && !initializing
+                    && !fresh_ready
+                    && !task_changed
+                    && next_scene.is_some_and(|id| !self.scenes.iter().any(|scene| &scene.id == id));
                 let active_collapsed = hierarchy
                     .workspace
                     .as_ref()
@@ -8393,6 +8421,18 @@ impl Workspace {
                         }
                     }
                     self.refresh_level(cx);
+                }
+                if new_tab
+                    && self.wiring_available()
+                    && !self.wiring.board_open
+                    && self.read_only.is_none()
+                    && self.active_path_valid()
+                    && window.focused(cx).is_none()
+                    && let Some(id) = self.active_level_focus()
+                    && self.graph_node(id).is_some_and(|node| node["currentMode"] == "shell")
+                    && let Some(terminal) = self.terminals.get(id)
+                {
+                    terminal.update(cx, |surface, cx| surface.focus_new_shell(window, cx));
                 }
                 self.sync_terminal_input(window, cx);
                 if scene_changed
@@ -9183,6 +9223,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from_focused_terminal = mode == ConversationMode::Conversation
+            && self.conversation.mode(card) == ConversationMode::Terminal
+            && self.settings.is_none()
+            && self.terminals.get(card).is_some_and(|t| t.read(cx).focus.is_focused(window));
         let requested = self.conversation.update_mode(card, mode);
         if mode == ConversationMode::Conversation {
             self.mount_conversation(card, cx);
@@ -9191,7 +9235,7 @@ impl Workspace {
             self.conversation.switch_status.get(card),
             Some(SwitchStatus::InProgress | SwitchStatus::BackfillFailed)
         );
-        if (requested || finishing)
+        if (requested || finishing || from_focused_terminal)
             && (self.active_level_focus() == Some(card) || self.wiring.is_detached(card))
             && self.dialog.is_none()
         {
@@ -9460,17 +9504,6 @@ impl Workspace {
     }
 
     fn refresh_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        {
-            let live_cards = session_levels::nodes(&self.graph)
-                .iter()
-                .filter(|node| node["archivedAt"].is_null() && !Self::team_member_node(node))
-                .filter_map(|node| node["sessionId"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>();
-            for id in live_cards {
-                self.conversation
-                    .inspect(&self.commands, self.runtime_generation, &id);
-            }
-        }
         let nodes = session_levels::nodes(&self.graph);
         self.pending_provider_restores.retain(|id, pending| {
             session_levels::node(nodes, id).map_or_else(
@@ -9527,6 +9560,14 @@ impl Workspace {
             }
             if Self::team_member_node(node) {
                 continue;
+            }
+            // A shell has no conversation owner. Inspect after it becomes an
+            // agent, including after a failed launch reuses the same card ID.
+            if node["currentMode"] == "shell" {
+                self.conversation.remove(id);
+            } else {
+                self.conversation
+                    .inspect(&self.commands, self.runtime_generation, id);
             }
             self.card_controls
                 .entry(id.to_owned())
@@ -11278,7 +11319,6 @@ impl Workspace {
                 || self.read_only.is_some()
                 || self.environment_unavailable(id)
                 || self.storage_fault_sessions.contains(id)
-                || blocked
                 || restore_hidden
                 || (self.settings.is_some() && !self.wiring.is_detached(id))
                 || self.egress_frozen(id)
@@ -11292,7 +11332,18 @@ impl Workspace {
                     .is_some_and(|request| request.session_id == *id);
             terminal.update(cx, |terminal, cx| {
                 terminal.set_transport_available(!blocked && self.read_only.is_none(), cx);
-                terminal.set_input_disabled(disabled, cx);
+                terminal.set_input_disabled(disabled || blocked, cx);
+                if terminal.starting_shell() {
+                    let still_opening = !disabled
+                        && self.domain_ready
+                        && self.transport_connected
+                        && self.focused.as_ref() == Some(id)
+                        && terminal.focus.is_focused(window)
+                        && matches!(self.recovery.get(id), None | Some(RecoveryState::Ready));
+                    if !still_opening || (!blocked && self.first_frame_content.contains(id)) {
+                        terminal.finish_shell_start(still_opening, cx);
+                    }
+                }
             });
         }
     }
@@ -13354,14 +13405,14 @@ impl Workspace {
             }
         }
     }
-    fn create_canvas(&mut self, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        if !self.active_path_valid() {
+    fn create_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only.is_some() || !self.active_path_valid() || !self.transport_connected {
             return;
         }
         if let Some(task) = self.hierarchy.as_ref().and_then(|h| h.task.as_ref()) {
+            // Release the add button (or the shortcut's source) so the new
+            // terminal can claim focus on its first frame. A later click wins.
+            window.blur();
             self.send(
                 Command::CreateCanvas {
                     task_id: task.id.clone(),
@@ -17004,7 +17055,7 @@ impl Workspace {
                     self.request_scene_close_preview(scene, cx);
                 }
             }
-            ("t", false) => self.create_canvas(cx),
+            ("t", false) => self.create_canvas(window, cx),
             ("]", false) => self.step_session(1, cx),
             ("[", false) => self.step_session(-1, cx),
             ("]" | "}", true) => self.step_scene(1, cx),
@@ -17782,7 +17833,7 @@ impl Workspace {
             self.mutation_button(
                 add_btn,
                 &self.control_focus["add-tab"],
-                |this, _, cx| this.create_canvas(cx),
+                Self::create_canvas,
                 cx,
             )
             .into_any_element()
@@ -29120,6 +29171,163 @@ mod conversation_workspace_tests {
             view
         });
         (host, drain)
+    }
+
+    #[::core::prelude::v1::test]
+    fn new_tab_routes_the_first_command_to_its_shell_without_a_second_click() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = TestAppContext::single();
+        let (host, drain) = open_with_kind(&mut app, root.path(), "previous", "shell");
+        host.update(&mut app, |view, window, _| {
+            view.hierarchy.as_mut().unwrap().task = Some(serde_json::from_value(json!({
+                "id": "task", "workspaceId": "workspace", "title": "Test", "status": "active",
+                "executionContextId": "context", "sortKey": "", "isPinned": false, "pinSortKey": "",
+                "lastOpenedAt": 0, "createdAt": 0, "updatedAt": 0, "version": 1
+            })).unwrap());
+            window.focus(&view.control_focus["add-tab"]);
+        }).unwrap();
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("enter");
+        assert!(drain().iter().any(|cmd| matches!(cmd, Command::CreateCanvas { .. })));
+
+        host.update(&mut app, |view, window, cx| {
+            let mut hierarchy = view.hierarchy.clone().unwrap();
+            hierarchy.scene.as_mut().unwrap().id = "new-tab".into();
+            hierarchy.session.as_mut().unwrap().id = "new-shell".into();
+            let mut graph = view.graph.clone();
+            graph["nodes"][0]["sessionId"] = json!("new-shell");
+            let event = Event::Navigation {
+                scenes: hierarchy.scene.clone().into_iter().collect(),
+                hierarchy,
+                graph,
+                geometry: Vec::new(),
+            };
+            view.apply(BridgeEvent::Runtime { generation: 0, event }, window, cx);
+            view.recovery.insert("new-shell".into(), RecoveryState::Ready);
+            // Skip only the native loading animation. Input still needs a sized frame.
+            view.first_frame_content.insert("new-shell".into());
+        }).unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("p w d enter");
+        assert!(!drain().iter().any(|cmd| matches!(
+            cmd, Command::CreateCanvas { .. } | Command::Input { .. }
+        )), "Enter must neither reopen the tab nor reach an unready shell");
+        host.update(&mut app, |view, window, cx| {
+            let (cols, rows, w, h) = view.terminals["new-shell"].read(cx).target_dimensions().unwrap();
+            let mut terminal = matou_native_terminal::Terminal::new(
+                matou_native_terminal::TerminalOptions::new(cols, rows, w, h),
+            ).unwrap();
+            terminal.feed(b"$ ");
+            let event = Event::Frame {
+                session_id: "new-shell".into(), screen: terminal.screen().unwrap(),
+                selection: None, modes: terminal.input_modes().unwrap(), sequence: 1, scroll_request_id: 0,
+            };
+            view.apply(BridgeEvent::Runtime { generation: 0, event }, window, cx);
+            assert!(view.terminals["new-shell"].read(cx).focus.is_focused(window));
+        }).unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("l s enter");
+        let mut input = Vec::new();
+        for cmd in drain() {
+            match cmd {
+                Command::CreateCanvas { .. } => panic!("Enter opened another tab"),
+                Command::Input { session_id, bytes, .. } => {
+                    assert_eq!(session_id, "new-shell");
+                    input.extend(bytes);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(input, b"pwd\rls\r");
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_launch_switch_leaves_new_cards_as_shells_and_moves_focus_on_promotion() {
+        use matou_native_runtime::protocol::ConversationAction;
+        let root = tempfile::tempdir().unwrap();
+        let mut app = TestAppContext::single();
+        let card = "first";
+        let (host, drain) = open_with_kind(&mut app, root.path(), card, "shell");
+        let toggle = |app: &mut TestAppContext| {
+            host.update(app, |view, window, cx| {
+                view.toggle_settings(window, cx);
+                view.settings
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .update(cx, |settings, cx| {
+                        settings.select_page(SettingsPage::SessionCards, window, cx);
+                        settings.focus_agent_launch_switch(window);
+                    });
+            })
+            .unwrap();
+            let mut visual = VisualTestContext::from_window(host.into(), app);
+            visual.update(|window, cx| window.draw(cx).clear());
+            visual.simulate_keystrokes("enter");
+            host.update(app, |view, window, cx| view.close_settings(window, cx))
+                .unwrap();
+        };
+        toggle(&mut app);
+        assert_eq!(
+            ConversationMode::agent_launch_mode(root.path()),
+            ConversationMode::Conversation
+        );
+        host.update(&mut app, |view, _, cx| {
+            assert!(view.conversation_view(card).is_none());
+            view.create_shell_sibling(cx);
+        })
+        .unwrap();
+        let commands = drain();
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd, Command::CreateShellSibling { source_session_id, .. } if source_session_id == card
+        )));
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, Command::Conversation { .. }))
+        );
+        host.update(&mut app, |view, window, cx| {
+            view.clear_pending_shell_focus();
+            window.focus(&view.terminals[card].read(cx).focus);
+            let mut graph = view.graph.clone();
+            graph["nodes"][0]["currentMode"] = json!("codex");
+            graph["nodes"][0]["terminalActive"] = json!(false);
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Graph(graph),
+                },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(drain().iter().any(|cmd| matches!(
+            cmd, Command::Conversation { card_id, action: ConversationAction::Inspect } if card_id == card
+        )));
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        host.update(&mut app, |view, window, cx| {
+            let surface = view.conversation_view(card).unwrap();
+            assert!(surface.read(cx).focus().is_focused(window));
+        })
+        .unwrap();
+        toggle(&mut app);
+        assert_eq!(
+            ConversationMode::agent_launch_mode(root.path()),
+            ConversationMode::Terminal
+        );
+        host.update(&mut app, |view, _, _| {
+            assert!(view.conversation_view(card).is_some())
+        })
+        .unwrap();
+        assert!(!drain().iter().any(|cmd| matches!(
+            cmd,
+            Command::Conversation {
+                action: ConversationAction::SetMode { .. },
+                ..
+            }
+        )));
     }
 
     #[::core::prelude::v1::test]

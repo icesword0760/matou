@@ -212,8 +212,7 @@ async fn record_split(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
     )
     .unwrap();
 
-    main.update(cx, |view, _, cx| view.create_canvas(cx))
-        .unwrap();
+    main.update(cx, Workspace::create_canvas).unwrap();
     wait_graph(main, cx, |view| {
         (view.active_scene_id().is_some_and(|id| id != scene) && view.active_split_tree().is_none())
             .then_some(())
@@ -275,8 +274,7 @@ async fn restore_split_and_refresh_dag(main: WindowHandle<Workspace>, cx: &mut A
         .unwrap();
     let transform = read_canvas(child, cx, |canvas| canvas.transform);
     // The child stays scoped to its first scene even after the main window switches.
-    main.update(cx, |view, _, cx| view.create_canvas(cx))
-        .unwrap();
+    main.update(cx, Workspace::create_canvas).unwrap();
     let other = wait_graph(main, cx, |view| {
         view.active_scene_id()
             .filter(|id| *id != scene)
@@ -658,8 +656,7 @@ async fn run(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
         "scene=A updated-root-title main-focus=graph child-focus=content nodes=3 edges=2",
     );
 
-    main.update(cx, |view, _, cx| view.create_canvas(cx))
-        .unwrap();
+    main.update(cx, Workspace::create_canvas).unwrap();
     let scene_b = wait_graph(main, cx, |view| {
         let scene = view.active_scene_id()?;
         (scene != scene_a && view.graph["sceneId"] == scene && node_count(&view.graph) == 1)

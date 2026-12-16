@@ -571,6 +571,23 @@ fn terminal_inspect_and_first_provider_launch_are_distinct_from_unverified_resta
     assert_eq!(conversation_failure_kind(&error), "identity_unverified");
     assert!(owner.conversation_cards.is_empty());
 
+    // Only the explicit live shell path gets a first launch. A saved view by
+    // itself must keep failing the verification above.
+    owner.connection.execute(
+        "UPDATE sessions SET cwd=? WHERE id=?",
+        rusqlite::params![root.join("missing").to_str().unwrap(), ID],
+    )?;
+    owner.open_promoted_agent_in_conversation(root, ID)?;
+    let error = owner
+        .apply_conversation_action(root, ID, ConversationAction::Retry)
+        .unwrap_err();
+    assert_eq!(conversation_failure_kind(&error), "cwd_unavailable");
+    owner.retire_sessions(&[ID.to_owned()]);
+    let error = owner
+        .apply_conversation_action(root, ID, ConversationAction::Retry)
+        .unwrap_err();
+    assert_eq!(conversation_failure_kind(&error), "identity_unverified");
+
     // A different card without runs or a binding reaches launch validation.
     // Stop at an unavailable cwd, before any provider process or config read.
     let fresh = tempfile::tempdir()?;

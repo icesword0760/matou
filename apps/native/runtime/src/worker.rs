@@ -38,6 +38,7 @@ pub struct SelectionCopy {
 
 pub struct ShellSubmission {
     pub(crate) launch: InteractiveLaunch,
+    pub(crate) plain: bool,
     pub(crate) before: ShellInput,
     pub(crate) cleared: Receiver<Result<bool>>,
 }
@@ -387,11 +388,21 @@ fn write_shell_input(
     if let Some(submission) = submission {
         session.ensure_writable()?;
         let mut next = shared.lock().unwrap().clone();
-        if let Some(launch) = next.observe(bytes) {
+        if let Some((launch, plain)) = next.observe_submission(bytes) {
+            // Input to a running interactive program (e.g. ssh or cat) belongs
+            // to that program, even when a line looks like an agent command.
+            #[cfg(unix)]
+            if session.has_foreground_job() {
+                let _ = submission.send(None);
+                session.write_with_origin(bytes, origin)?;
+                *shared.lock().unwrap() = next;
+                return Ok(());
+            }
             let before = std::mem::replace(&mut *shared.lock().unwrap(), next);
             let (reply, cleared) = mpsc::channel();
             let _ = submission.send(Some(ShellSubmission {
                 launch,
+                plain,
                 before,
                 cleared,
             }));

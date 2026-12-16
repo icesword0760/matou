@@ -339,9 +339,13 @@ pub struct ForegroundProcessGroup {
 
 #[cfg(unix)]
 impl ForegroundProcessGroup {
+    pub fn is_shell_group(&self) -> bool {
+        self.pgid == self.session
+    }
+
     pub fn hang_up(&self) -> io::Result<()> {
         // The direct Shell receives its own HUP through PtyProcess::terminate.
-        if self.pgid == self.session {
+        if self.is_shell_group() {
             return Ok(());
         }
         self.signal_if_running(

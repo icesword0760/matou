@@ -44,7 +44,10 @@ use crate::{
     environment_runtime::{self, EnvironmentTarget, WorktreeExpectation},
     history_worker::{HistoryReply, HistoryRequest, HistoryWorker},
     host_control::{ControlServer, RescueDelivery, RescuePrompt},
-    owner::{ClaudeForkRebuild, DshLaunch, HandoffSource, LaunchActivity, OwnerEvent, ShellOwner},
+    owner::{
+        ClaudeForkRebuild, ConversationMode, DshLaunch, HandoffSource, LaunchActivity, OwnerEvent,
+        ShellOwner,
+    },
     protocol::{
         ClaudeModelCatalogReply, ClaudeModelCatalogResult, ClaudeModelPreferencesReply,
         ClaudeRoleAssignmentsReply, ConversationUpdate, ProviderSettingsReply, ProviderSettingsResult,
@@ -6044,6 +6047,7 @@ fn run_writable_domain(
                 Ok(decision) => {
                     if let Some(ShellSubmission {
                         launch,
+                        plain,
                         before,
                         cleared,
                     }) = decision
@@ -6052,6 +6056,9 @@ fn run_writable_domain(
                             session_id.clone(),
                             ShellPromotion {
                                 launch,
+                                conversation: plain
+                                    && ConversationMode::agent_launch_mode(&data_root)
+                                        == ConversationMode::Conversation,
                                 phase: ShellPromotionPhase::Clearing {
                                     result: cleared,
                                     before,
@@ -8940,6 +8947,11 @@ fn run_writable_domain(
                     graph_dirty = true;
                     continue;
                 }
+                Ok(ShellPromotionProgress::Conversation) => {
+                    // Never replay queued PTY keystrokes into a conversation.
+                    pending_input.retain(|input| &input.session_id != id);
+                    finished_promotions.push(id.clone());
+                }
                 Ok(ShellPromotionProgress::Detached) => {}
                 Err(error) => {
                     eprintln!("[session.shell-promote-agent:{id}] {error:#}");
@@ -9712,6 +9724,7 @@ const SHELL_PROMOTION_SILENT_STARTUP_WINDOW: Duration = Duration::from_secs(2);
 
 struct ShellPromotion {
     launch: InteractiveLaunch,
+    conversation: bool,
     phase: ShellPromotionPhase,
     promoted: bool,
     inputs: VecDeque<PendingInput>,
@@ -9738,6 +9751,7 @@ enum ShellPromotionPhase {
 enum ShellPromotionProgress {
     Pending,
     Detached,
+    Conversation,
     Attached,
     Ready,
 }
@@ -9774,6 +9788,10 @@ impl ShellPromotion {
                 };
                 owner.promote_shell_to_agent(session_id, self.launch.profile)?;
                 self.promoted = true;
+                if self.conversation {
+                    owner.open_promoted_agent_in_conversation(&options.data_root, session_id)?;
+                    return Ok(ShellPromotionProgress::Conversation);
+                }
                 self.phase = ShellPromotionPhase::Preparing(prepare_launch(
                     owner,
                     options,

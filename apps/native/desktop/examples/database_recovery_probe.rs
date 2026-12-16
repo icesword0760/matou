@@ -223,7 +223,7 @@ mod workspace {
                 Some("数据库处于只读恢复模式")
             );
             let scene = self.active_scene_id().unwrap().to_owned();
-            self.create_canvas(cx);
+            self.create_canvas(window, cx);
             self.split_horizontal(cx);
             self.open_rename(scene, window, cx);
             assert!(self.dialog.is_none());

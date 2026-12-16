@@ -1388,8 +1388,8 @@ impl SettingsPage {
                 "Set the global defaults for new dispatched tasks: executor, model, time limits and retries.",
             ),
             Self::SessionCards => locale.text(
-                "控制会话卡片在画布中的排列方式。",
-                "Control how session cards are ordered on the canvas.",
+                "设置 Agent 的打开方式和卡片在画布中的排列方式。",
+                "Choose how agents open and how cards are ordered on the canvas.",
             ),
             Self::Notifications => locale.text(
                 "管理 AI 会话的系统通知时机与提示声音。",
@@ -1839,11 +1839,11 @@ mod navigation_tests {
         );
         assert_eq!(
             SettingsPage::SessionCards.subtitle(InterfaceLocale::Chinese),
-            "控制会话卡片在画布中的排列方式。"
+            "设置 Agent 的打开方式和卡片在画布中的排列方式。"
         );
         assert_eq!(
             SettingsPage::SessionCards.subtitle(InterfaceLocale::English),
-            "Control how session cards are ordered on the canvas."
+            "Choose how agents open and how cards are ordered on the canvas."
         );
         assert_eq!(
             CARD_SORT_OPTIONS.map(|mode| card_sort_copy(InterfaceLocale::Chinese, mode)),
@@ -2970,6 +2970,7 @@ pub enum SettingsShellEvent {
     ImportNotificationSound,
     DeleteNotificationSound(String),
     SetCardSortMode(CardSortMode),
+    SetAgentLaunchMode(ConversationMode),
     SetConversationMode {
         card: String,
         mode: ConversationMode,
@@ -3075,6 +3076,8 @@ pub struct SettingsShell {
     nav_focus: [FocusHandle; 9],
     card_sort_mode: CardSortMode,
     card_sort_focus: [FocusHandle; 3],
+    agent_launch_mode: ConversationMode,
+    agent_launch_focus: FocusHandle,
     conversation_mode: Option<ConversationModeSetting>,
     conversation_mode_focus: [FocusHandle; 2],
     feedback_copied: bool,
@@ -3157,6 +3160,8 @@ impl SettingsShell {
             nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             card_sort_mode: CardSortMode::default(),
             card_sort_focus: CARD_SORT_OPTIONS.map(|_| cx.focus_handle().tab_stop(true)),
+            agent_launch_mode: ConversationMode::default(),
+            agent_launch_focus: cx.focus_handle().tab_stop(true),
             conversation_mode: None,
             conversation_mode_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             feedback_copied: false,
@@ -6860,10 +6865,11 @@ impl SettingsShell {
             }
             SettingsPage::Dispatch => unreachable!("dispatch renders its own page"),
             SettingsPage::SessionCards => {
-                body = body.child(self.session_cards_content(cx));
+                body = body.child(self.agent_launch_content(cx));
                 if let Some(mode) = self.conversation_mode_content(cx) {
                     body = body.child(mode);
                 }
+                body = body.child(self.session_cards_content(cx));
             }
             SettingsPage::Notifications => body = body.child(self.notifications_content(cx)),
             SettingsPage::Diagnostics => {
@@ -6925,8 +6931,83 @@ impl SettingsShell {
         window.focus(&self.conversation_mode_focus[index]);
     }
 
+    #[cfg(all(test, feature = "conversation-fake"))]
+    pub(crate) fn focus_agent_launch_switch(&self, window: &mut Window) {
+        window.focus(&self.agent_launch_focus);
+    }
+
+    pub(crate) fn configure_agent_launch_mode(&mut self, mode: ConversationMode) {
+        self.agent_launch_mode = mode;
+    }
+
+    fn agent_launch_content(&self, cx: &mut Context<Self>) -> Div {
+        let colors = self.skin.palette.workspace;
+        let enabled = self.agent_launch_mode == ConversationMode::Conversation;
+        let track = self.settings_switch("settings-agent-launch", enabled);
+        let switch = if self.notification_settings_read_only() {
+            track.opacity(0.55)
+        } else {
+            wire_button(
+                track.cursor_pointer(),
+                &self.agent_launch_focus,
+                13.,
+                true,
+                move |_, _, cx| {
+                    let mode = if enabled {
+                        ConversationMode::Terminal
+                    } else {
+                        ConversationMode::Conversation
+                    };
+                    cx.emit(SettingsShellEvent::SetAgentLaunchMode(mode));
+                },
+                cx,
+            )
+        };
+        div()
+            .w_full()
+            .mt(px(24.))
+            .pt(px(18.))
+            .border_t_1()
+            .border_color(rgba(colors.line))
+            .flex()
+            .justify_between()
+            .items_start()
+            .gap(px(18.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(rgba(colors.text))
+                            .child(self.locale.text(
+                                "用会话界面打开 Agent",
+                                "Open agents in conversation view",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgba(colors.muted))
+                            .child(self.locale.text(
+                                "开启后，在终端输入 codex、claude、agy 或 dsh 并回车，即可在原卡片里对话。已有会话保持原样。",
+                                "When enabled, enter codex, claude, agy or dsh in a terminal to chat in the same card. Existing sessions keep their view.",
+                            )),
+                    ),
+            )
+            .child(switch)
+    }
+
     fn conversation_mode_content(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let setting = self.conversation_mode.as_ref()?;
+        let setting = self
+            .conversation_mode
+            .as_ref()
+            .filter(|s| s.supported_provider)?;
         let ConversationModeSetting {
             id,
             title,

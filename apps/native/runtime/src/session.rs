@@ -1135,6 +1135,14 @@ impl Session {
     pub fn process_id(&self) -> u32 {
         self.pid
     }
+    #[cfg(unix)]
+    pub(crate) fn has_foreground_job(&self) -> bool {
+        self.process
+            .as_ref()
+            .and_then(PtyProcess::foreground_process_group)
+            .is_some_and(|group| !group.is_shell_group())
+    }
+
     pub fn unacked_bytes(&self) -> usize {
         self.delivery.credit.unacked_bytes()
     }

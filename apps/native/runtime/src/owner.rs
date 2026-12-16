@@ -688,6 +688,28 @@ pub enum ConversationMode {
     Terminal,
 }
 
+impl ConversationMode {
+    const AGENT_LAUNCH_PREFERENCE: &str = "agent-launch-view.json";
+
+    /// Read only when opening settings or submitting an interactive agent command.
+    /// Changing this preference never changes the owner of an existing card.
+    pub fn agent_launch_mode(root: &Path) -> Self {
+        std::fs::read(root.join(Self::AGENT_LAUNCH_PREFERENCE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_agent_launch_mode(self, root: &Path) -> Result<()> {
+        std::fs::create_dir_all(root)?;
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(&mut file, &self)?;
+        file.as_file().sync_all()?;
+        file.persist(root.join(Self::AGENT_LAUNCH_PREFERENCE))?;
+        Ok(())
+    }
+}
+
 include!("conversation/owner_switch.rs");
 
 #[cfg(all(unix, feature = "conversation-fake"))]
@@ -2516,6 +2538,9 @@ pub(crate) struct HandoffSource {
 
 pub struct ShellOwner {
     conversation_modes: HashSet<String>,
+    // Only a live shell promotion may treat its own shell runs as pre-launch.
+    // Never infer this from the saved view after a restart.
+    pending_conversation_starts: HashSet<String>,
     conversation_cards: HashMap<String, ConversationCard>,
     retired_workers: Vec<(String, conversation::WorkerJoin)>,
     /// Live events survive a conversation-to-terminal handoff so the history
@@ -2632,6 +2657,7 @@ impl ShellOwner {
         let (send, receive) = mpsc::channel();
         let mut owner = Self {
             conversation_modes: HashSet::new(),
+            pending_conversation_starts: HashSet::new(),
             conversation_cards: HashMap::new(),
             retired_workers: Vec::new(),
             conversation_timelines: HashMap::new(),
@@ -2954,9 +2980,10 @@ impl ShellOwner {
                         || record.requires_verified_restore()
                         || (record_override.is_none()
                             && self.connection.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM session_runs WHERE session_id=?1)
+                                "SELECT EXISTS(SELECT 1 FROM session_runs
+                                               WHERE session_id=?1 AND (NOT ?2 OR profile IS NOT 'shell'))
                                      OR EXISTS(SELECT 1 FROM provider_bindings WHERE session_id=?1)",
-                                [card_id],
+                                rusqlite::params![card_id, self.pending_conversation_starts.contains(card_id)],
                                 |row| row.get::<_, bool>(0),
                             )?));
                 if provider == ProviderId::Antigravity
@@ -3128,6 +3155,7 @@ impl ShellOwner {
                 }
                 self.conversation_cards.insert(card_id.to_owned(), card);
             }
+            self.pending_conversation_starts.remove(card_id);
         }
         self.conversation_cards
             .get_mut(card_id)
@@ -5520,6 +5548,7 @@ impl ShellOwner {
             }
             if !self.mode_switches.contains_key(id) {
                 self.conversation_modes.remove(id);
+                self.pending_conversation_starts.remove(id);
                 if let Some(card) = self.conversation_cards.remove(id) {
                     self.retired_workers.push((id.clone(), card.worker.retire()));
                 }
@@ -6305,6 +6334,21 @@ impl ShellOwner {
             now(),
         )?;
         self.pending.push(OwnerEvent::Domain(commit));
+        Ok(())
+    }
+
+    pub(crate) fn open_promoted_agent_in_conversation(
+        &mut self,
+        root: &Path,
+        session_id: &str,
+    ) -> Result<()> {
+        // The original shell has exited. Persist the view before the next graph
+        // can schedule a terminal restart. Inspect will start the provider once.
+        let mut record = ConversationModeRecord::load(root, session_id)?;
+        record.conversation_mode = ConversationMode::Conversation;
+        record.save(root, session_id)?;
+        self.conversation_modes.insert(session_id.to_owned());
+        self.pending_conversation_starts.insert(session_id.to_owned());
         Ok(())
     }
 

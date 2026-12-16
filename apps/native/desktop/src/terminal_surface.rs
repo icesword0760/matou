@@ -40,8 +40,8 @@ use session_history_seam::{
 };
 
 use crate::terminal_input::{
-    Composition, byte_from_utf16, read_terminal_paste, selection_scroll_amount, terminal_key,
-    utf16_from_byte,
+    Composition, byte_from_utf16, encode_paste, read_clipboard_text, read_terminal_paste,
+    selection_scroll_amount, terminal_key, utf16_from_byte,
 };
 use crate::terminal_scrollbar::ScrollbarMetrics;
 
@@ -413,6 +413,18 @@ struct ResizeFrames {
     timer: Option<Task<()>>,
 }
 
+// Keep a paste separate from Return. Only the first shell frame tells us
+// whether to use bracketed paste, and Enter is a distinct submission.
+enum StartupInput {
+    Keys(Vec<u8>),
+    Paste(String),
+}
+
+struct NewShellInput {
+    events: Vec<StartupInput>,
+    _blur: gpui::Subscription,
+}
+
 pub struct TerminalSurface {
     transport_generation: u64,
     transport_suspended: bool,
@@ -447,6 +459,7 @@ pub struct TerminalSurface {
     blink: Option<Task<()>>,
     blink_visible: bool,
     input_disabled: bool,
+    new_shell_input: Option<NewShellInput>,
     scrollbar_bounds: Option<Bounds<Pixels>>,
     scrollbar_position: Option<ScrollbarPosition>,
     scrollbar_drag: Option<ScrollbarDrag>,
@@ -491,6 +504,7 @@ impl TerminalSurface {
             return;
         }
         self.transport_generation = generation;
+        self.new_shell_input = None;
         self.transport_suspended = true;
         self.resize_frames = None;
         self.set_input_disabled(true, cx);
@@ -630,6 +644,7 @@ impl TerminalSurface {
             blink: None,
             blink_visible: true,
             input_disabled: false,
+            new_shell_input: None,
             scrollbar_bounds: None,
             scrollbar_position: None,
             scrollbar_drag: None,
@@ -709,6 +724,43 @@ impl TerminalSurface {
             }
             gpui::ClickEvent::Keyboard(_) => true,
         }
+    }
+
+    pub(crate) fn focus_new_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window);
+        self.new_shell_input = Some(NewShellInput {
+            events: Vec::new(),
+            _blur: cx.on_blur(&self.focus, window, |this, _, cx| {
+                this.new_shell_input = None;
+                this.composition.clear();
+                cx.notify();
+            }),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn starting_shell(&self) -> bool {
+        self.new_shell_input.is_some()
+    }
+
+    pub(crate) fn finish_shell_start(&mut self, ready: bool, cx: &mut Context<Self>) {
+        let Some(input) = self.new_shell_input.take() else { return };
+        if !ready || self.input_disabled || self.transport_suspended {
+            self.composition.clear();
+        } else {
+            for event in input.events {
+                let bytes = match event {
+                    StartupInput::Keys(bytes) => bytes,
+                    StartupInput::Paste(text) => encode_paste(&text, self.modes),
+                };
+                self.send(bytes, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn accepts_keyboard(&self) -> bool {
+        !self.input_disabled || self.starting_shell()
     }
 
     pub fn set_input_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
@@ -1925,6 +1977,10 @@ impl TerminalSurface {
     }
 
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if let Some(input) = &mut self.new_shell_input {
+            input.events.push(StartupInput::Keys(bytes));
+            return;
+        }
         if self.input_disabled || bytes.is_empty() {
             return;
         }
@@ -2064,7 +2120,7 @@ impl TerminalSurface {
             cx.stop_propagation();
             return;
         }
-        if self.input_disabled {
+        if !self.accepts_keyboard() {
             return;
         }
         let paste_mod = if mac {
@@ -2073,7 +2129,11 @@ impl TerminalSurface {
             mods.control && !mods.platform
         };
         if key == "v" && paste_mod && !mods.alt {
-            if let Some(bytes) = read_terminal_paste(cx, self.modes) {
+            if let Some(input) = &mut self.new_shell_input {
+                if let Some(text) = read_clipboard_text(cx) {
+                    input.events.push(StartupInput::Paste(text));
+                }
+            } else if let Some(bytes) = read_terminal_paste(cx, self.modes) {
                 self.send(bytes, cx);
             }
             cx.stop_propagation();
@@ -2851,7 +2911,7 @@ impl TerminalSurface {
                 self.composition_cell = Some((screen.cursor_col, row as usize));
             }
         }
-        if !self.input_disabled {
+        if self.accepts_keyboard() {
             // Keep candidate positioning at the last valid cursor while the
             // render frame is still catching up to the return to live output.
             let input_bounds = self
@@ -3203,7 +3263,7 @@ impl Render for TerminalSurface {
             }))
             .on_key_down(cx.listener(move |this, event, window, cx| {
                 if this.transport_generation == generation
-                    && (!this.transport_suspended || this.session_history.is_some())
+                    && (!this.transport_suspended || this.starting_shell() || this.session_history.is_some())
                 {
                     this.handle_key(event, window, cx);
                 }
@@ -3559,7 +3619,7 @@ impl EntityInputHandler for TerminalSurface {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        (!self.input_disabled && self.composition.is_active())
+        (self.accepts_keyboard() && self.composition.is_active())
             .then(|| 0..self.composition.text.encode_utf16().count())
     }
 
@@ -3576,7 +3636,7 @@ impl EntityInputHandler for TerminalSurface {
         cx: &mut Context<Self>,
     ) {
         self.composition.clear();
-        if self.input_disabled || text.is_empty() {
+        if !self.accepts_keyboard() || text.is_empty() {
             cx.notify();
         } else {
             self.send(text.as_bytes().to_vec(), cx);
@@ -3591,7 +3651,7 @@ impl EntityInputHandler for TerminalSurface {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.input_disabled {
+        if !self.accepts_keyboard() {
             self.composition.clear();
             cx.notify();
             return;

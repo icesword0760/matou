@@ -9,6 +9,93 @@ use matou_native_runtime::{
 use serde_json::json;
 
 #[test]
+fn plain_agent_command_opens_the_existing_shell_card_without_starting_a_cli() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stub = root.path().join("codex");
+    let log = root.path().join("requests.counts");
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+case "$*" in
+  --version) echo 'codex-cli 0.169.1' ;;
+  *app-server) unset CODEX_HOME; exec node "$FIXTURE" app-server ;;
+  *) echo cli >> "$MATOU_CODEX_LOG"; exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700))?;
+    let mut child = RuntimeChild::spawn_configured_with(
+        root.path(),
+        &format!("PROMPT='{PROMPT} '\ncodex() {{ echo SHELL_ARG_$1; }}\n"),
+        Path::new("/bin/zsh"),
+        None,
+        |cmd| {
+            cmd.env("MATOU_CODEX_COMMAND", &stub)
+                .env("MATOU_CODEX_SCENARIO", "normal")
+                .env("MATOU_CODEX_LOG", &log)
+                .env(
+                    "FIXTURE",
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/codex/fake-codex.cjs"),
+                );
+        },
+    )?;
+    child.hello()?;
+    let card = child.session.clone();
+    let db = Connection::open(child.data.join("matou.sqlite"))?;
+    assert_eq!(ConversationMode::agent_launch_mode(&child.data), Terminal);
+    Conversation.save_agent_launch_mode(&child.data)?;
+    child.input("codex --version")?;
+    child.frame(|rows, _, _| rows.iter().any(|row| row == "SHELL_ARG_--version"))?;
+    child.input("/bin/sh -c 'echo READING_STDIN; read line; echo RECEIVED_$line'")?;
+    child.frame(|rows, _, _| rows.iter().any(|row| row == "READING_STDIN"))?;
+    child.input("codex")?;
+    child.frame(|rows, _, _| rows.iter().any(|row| row == "RECEIVED_codex"))?;
+    child.input_bytes(b"cod")?;
+    child.input_bytes(b"ex\r")?;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut inspected = false;
+    let mut in_chat = false;
+    loop {
+        match child.event(deadline, true)? {
+            Event::Graph(graph) if !inspected && graph["nodes"][0]["currentMode"] == "codex" => {
+                assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+                assert_eq!(graph["nodes"][0]["sessionId"], card);
+                assert_eq!(graph["nodes"][0]["terminalActive"], false);
+                inspected = true;
+                child.send(Command::Conversation {
+                    card_id: card.clone(),
+                    action: ConversationAction::Inspect,
+                })?;
+            }
+            Event::Conversation { card_id, update } if card_id == card => match update {
+                ConversationUpdate::Mode(Conversation) => in_chat = true,
+                ConversationUpdate::Envelope(e) if e.event == ConversationEvent::Ready => break,
+                ConversationUpdate::Error { message, .. } => bail!("agent failed: {message}"),
+                _ => {}
+            },
+            Event::Diagnostic(error) => bail!("unexpected diagnostic: {error}"),
+            _ => {}
+        }
+    }
+    assert!(inspected && in_chat);
+    assert_eq!(
+        fs::read_to_string(&log)?
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>(),
+        ["initialize", "initialized", "thread/start"]
+    );
+    let ptys: i64 = db.query_row(
+        "SELECT count(*) FROM session_runs WHERE session_id=? AND pid IS NOT NULL",
+        [&card],
+        |row| row.get(0),
+    )?;
+    assert_eq!(ptys, 1, "only the original shell may have owned a PTY");
+    close(child)
+}
+
+#[test]
 fn new_claude_card_returns_to_terminal_without_a_resume_id() -> Result<()> {
     claude_handoff(false)
 }

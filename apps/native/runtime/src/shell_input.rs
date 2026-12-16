@@ -40,15 +40,24 @@ pub(crate) struct ShellInput {
 
 impl ShellInput {
     pub(crate) fn observe(&mut self, bytes: &[u8]) -> Option<InteractiveLaunch> {
-        #[cfg(any(unix, windows))]
-        let cc_alias = self.cc_alias.clone();
-        self.observe_with_cc(bytes, || {
+        self.observe_submission(bytes).map(|(launch, _)| launch)
+    }
+
+    pub(crate) fn observe_submission(&mut self, bytes: &[u8]) -> Option<(InteractiveLaunch, bool)> {
+        let command = self.submitted_command(bytes)?;
+        let launch = interactive_launch_with_cc(&command, || {
             #[cfg(any(unix, windows))]
-            if let Some(environment) = cc_alias {
+            if let Some(environment) = &self.cc_alias {
                 return *environment.preheat_cc().wait();
             }
             None
-        })
+        })?;
+        // A conversation has no CLI argument passthrough. Explicit TUI and
+        // permission options must keep their original meaning.
+        let plain = launch.mode == "default"
+            && !command.trim().contains(char::is_whitespace)
+            && bytes.iter().position(|b| matches!(b, b'\r' | b'\n')) == Some(bytes.len() - 1);
+        Some((launch, plain))
     }
 
     #[cfg(any(unix, windows))]
@@ -98,11 +107,30 @@ impl ShellInput {
         }
     }
 
+    #[cfg(test)]
     fn observe_with_cc(
         &mut self,
         bytes: &[u8],
         resolve_cc: impl FnOnce() -> Option<InteractiveLaunch>,
     ) -> Option<InteractiveLaunch> {
+        interactive_launch_with_cc(&self.submitted_command(bytes)?, resolve_cc)
+    }
+
+    fn submitted_command(&mut self, bytes: &[u8]) -> Option<String> {
+        // The desktop sends one complete bracketed paste. Track its literal
+        // text, but never treat a pasted newline as pressing Enter.
+        if let Some(paste) = bytes
+            .strip_prefix(b"\x1b[200~")
+            .and_then(|bytes| bytes.strip_suffix(b"\x1b[201~"))
+        {
+            let text = self.decoder.feed(paste);
+            if text.contains(char::is_control) {
+                self.line.push(0); // A multiline paste must stay with the shell.
+            } else {
+                self.line.extend(text.encode_utf16());
+            }
+            return None;
+        }
         let mut submitted = None;
         for character in self.decoder.feed(bytes).chars() {
             match character {
@@ -121,10 +149,7 @@ impl ShellInput {
         // the suffix after the last newline. Only the last command is matched.
         let command = submitted?;
         self.line.clear();
-        String::from_utf16(&command)
-            .ok()
-            .as_deref()
-            .and_then(|command| interactive_launch_with_cc(command, resolve_cc))
+        String::from_utf16(&command).ok()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -668,6 +693,41 @@ mod tests {
                 .map(|launch| launch.mode),
             Some("bypassPermissions")
         );
+    }
+
+    #[test]
+    fn only_plain_interactive_commands_can_use_the_conversation_preference() {
+        for name in ["claude", "codex", "agy", "dsh"] {
+            let mut input = ShellInput::default();
+            assert!(input.observe(name.as_bytes()).is_none());
+            assert!(input.observe_submission(b"\r").unwrap().1, "{name}");
+        }
+        let mut input = ShellInput::default();
+        assert!(input.observe(b"\x1b[200~codex\x1b[201~").is_none());
+        assert!(input.observe_submission(b"\r").unwrap().1);
+        assert!(input.observe(b"\x1b[200~ls\rcodex\r\x1b[201~").is_none());
+        assert!(input.observe_submission(b"\r").is_none());
+        for command in [
+            "codex --version",
+            "codex exec task",
+            "echo codex",
+            "codex | cat",
+            "codex --yolo",
+            "agy --mode plan",
+            "agy --mode auto",
+            "dsh dsh-tui",
+            "claude --dangerously-skip-permissions",
+            "ls\rcodex",
+            "codex\rmore",
+        ] {
+            let mut input = ShellInput::default();
+            assert!(
+                !input
+                    .observe_submission(format!("{command}\r").as_bytes())
+                    .is_some_and(|(_, plain)| plain),
+                "{command}"
+            );
+        }
     }
 
     #[test]
