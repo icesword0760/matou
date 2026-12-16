@@ -8,7 +8,7 @@ pub(super) fn describe(
     id: &str,
     menu: &mut Value,
 ) -> Result<()> {
-    if menu["officialEffortOnly"] == true {
+    if menu["officialEffortOnly"] == true || menu["officialCodex"] == true {
         return Ok(());
     }
     if menu["workStatus"] != "idle" || !menu["revision"].is_u64() {
@@ -93,6 +93,41 @@ pub(in crate::host) fn change(
         "会话或可用档位已变化，请重新选择"
     );
     let agent = menu["agent"].as_str().context("Unknown agent")?;
+    if let Some(lvl) = level.as_deref()
+        && hot::try_set_effort(
+            owner,
+            options,
+            store,
+            session,
+            run,
+            binding_id,
+            revision,
+            &target,
+            role.as_deref(),
+            lvl,
+        )?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    if agent == "codex" && menu["officialCodex"] == true {
+        let level_str = level
+            .as_deref()
+            .context("Official Codex effort requires an explicit tier")?;
+        return official_codex::begin_effort_change(
+            owner,
+            options,
+            store,
+            session,
+            request_id,
+            run,
+            binding_id,
+            revision,
+            target,
+            level_str,
+        )
+        .map(Some);
+    }
     if menu["freshCard"]==true && agent!="claude-code" {
         return fresh::begin(owner,options,store,session,request_id,run,revision,target,Some(level)).map(Some);
     }

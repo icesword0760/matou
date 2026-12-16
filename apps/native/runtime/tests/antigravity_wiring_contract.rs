@@ -3310,6 +3310,7 @@ while read -r line; do :; done
         routes.switch(&host, &session, &menu, &unexpected, 802)?;
         model_result(&host, 802, "blocked")?;
         assert!(!f.cwd.join("resumed").exists());
+        let hot_codex = summary && !allocated && !wrong;
         let review = routes.review(
             &host,
             &session,
@@ -3321,29 +3322,39 @@ while read -r line; do :; done
             unreachable!()
         };
         send(&host, review)?;
-        let outcome = model_result(
-            &host,
-            request_id,
-            if wrong { "restored" } else { "switched" },
-        )?;
-        assert_eq!(outcome["deliveryConfirmed"], false);
-        assert_eq!(
-            outcome["target"],
-            json!(if wrong { &routes.one } else { &routes.two })
-        );
-        assert_eq!(
-            fs::read_to_string(f.cwd.join("resumed"))?,
-            if wrong {
-                "gpt-5.3-codex\ngpt-5.4\n".to_owned()
-            } else {
-                format!("{second_model}\n")
-            }
-        );
-        let _ = Run::post_to(
-            &old,
-            "",
-            json!({"hook_event_name":"SessionStart","sessionId":"late"}),
-        );
+        let expected_state = if hot_codex {
+            "model-set"
+        } else if wrong {
+            "restored"
+        } else {
+            "switched"
+        };
+        let outcome = model_result(&host, request_id, expected_state)?;
+        if hot_codex {
+            // Same-provider Codex card backed by compaction::Router hot-swaps
+            // in place with zero CLI restart while preserving summary routing
+            // for subsequent cold resumes.
+            assert!(!f.cwd.join("resumed").exists());
+        } else {
+            assert_eq!(outcome["deliveryConfirmed"], false);
+            assert_eq!(
+                outcome["target"],
+                json!(if wrong { &routes.one } else { &routes.two })
+            );
+            assert_eq!(
+                fs::read_to_string(f.cwd.join("resumed"))?,
+                if wrong {
+                    "gpt-5.3-codex\ngpt-5.4\n".to_owned()
+                } else {
+                    format!("{second_model}\n")
+                }
+            );
+            let _ = Run::post_to(
+                &old,
+                "",
+                json!({"hook_event_name":"SessionStart","sessionId":"late"}),
+            );
+        }
         send(
             &host,
             Command::InspectAgentModels {
@@ -3353,8 +3364,13 @@ while read -r line; do :; done
         )?;
         let next = model_result(&host, 805, "menu")?;
         assert_eq!(next["bindingId"], menu["bindingId"]);
-        assert_ne!(next["runId"], menu["runId"]);
-        assert_eq!(next["current"], outcome["target"]);
+        if hot_codex {
+            assert_eq!(next["runId"], menu["runId"]);
+            assert_eq!(next["current"], json!(routes.two));
+        } else {
+            assert_ne!(next["runId"], menu["runId"]);
+            assert_eq!(next["current"], outcome["target"]);
+        }
         assert_eq!(next["used"], 256);
         routes.switch(&host, &session, &menu, &routes.two, 806)?;
         model_result(&host, 806, "blocked")?;
@@ -4359,6 +4375,7 @@ echo AGY_FIXTURE_READY"#);
     let gateway = inspect(777)?;
     assert_eq!(gateway["current"], json!(routes.two), "{gateway}");
     assert_eq!(gateway["freshCard"], true);
+    assert_eq!(gateway["currentEffort"], "high", "{gateway}");
     send(
         &host,
         Command::SetSessionEffort {
@@ -4367,22 +4384,33 @@ echo AGY_FIXTURE_READY"#);
             revision: routes.revision,
             target: routes.two.clone(),
             role: None,
-            level: Some("high".into()),
+            level: Some("low".into()),
             run_id: gateway["runId"].as_str().unwrap().into(),
             binding_id: gateway["bindingId"].as_str().unwrap().into(),
         },
     )?;
-    model_result(&host, 778, "switching")?;
-    let third = f.run(3)?;
-    assert_eq!(third.args.windows(2).any(|a| a == ["--effort", "high"]), !chat);
-    assert!(third.args.windows(2).any(|a| a == ["--model", routes.two.model.as_str()]));
-    third.run_native_hook(&third.statusline, "statusline", status.clone())?;
-    model_result(&host, 778, "switched")?;
-    let high = inspect(779)?;
-    assert_eq!(high["currentEffort"], "high");
+    let mut runs = vec![first, next];
+    if chat {
+        // Third-party via_chat cards hot-apply effort with ZERO CLI restart.
+        assert_eq!(gateway["hotEffort"], true, "{gateway}");
+        model_result(&host, 778, "effort-set")?;
+    } else {
+        model_result(&host, 778, "switching")?;
+        let third = f.run(3)?;
+        assert!(third.args.windows(2).any(|a| a == ["--effort", "low"]));
+        assert!(third.args.windows(2).any(|a| a == ["--model", routes.two.model.as_str()]));
+        third.run_native_hook(&third.statusline, "statusline", status.clone())?;
+        model_result(&host, 778, "switched")?;
+        runs.push(third);
+    }
+    let lowered = inspect(779)?;
+    assert_eq!(lowered["currentEffort"], "low");
+    if chat {
+        assert_eq!(lowered["runId"], gateway["runId"]);
+    }
     if automatic {
         send(&host,Command::SetProviderPermissionMode{session_id:session.clone(),mode:"turbo".into()})?;
-        let turbo=f.run(4)?;
+        let turbo=f.run(if chat { 3 } else { 4 })?;
         assert!(turbo.args.windows(2).any(|a|a==["--model",routes.two.model.as_str()]),"permission change lost selected model");
         assert!(turbo.trace.join("window-model").exists());
         let mut idle=status.clone();idle["cycle_mode"]=json!("accept-edits");
@@ -4391,23 +4419,23 @@ echo AGY_FIXTURE_READY"#);
         assert!(receipt["providerPermissionModeResults"][0]["error"].is_null());
         assert_eq!(node(&receipt,&session)["model"],routes.two.model);
         let after=inspect(784)?;
-        assert_eq!(after["current"],high["current"]);
-        assert_eq!(after["currentEffort"],"high");
+        assert_eq!(after["current"],lowered["current"]);
+        assert_eq!(after["currentEffort"],"low");
         assert!(turbo.input_log().is_empty());
         return host.shutdown();
     }
     fs::write(f.cwd.join("changed-login"), "")?;
-    routes.switch(&host, &session, &high, &routes.one, 780)?;
+    routes.switch(&host, &session, &lowered, &routes.one, 780)?;
     model_result(&host, 780, "restoring-original")?;
-    let rollback = f.run(4)?;
+    let rollback = f.run(if chat { 3 } else { 4 })?;
     rollback.run_native_hook(&rollback.statusline, "statusline", status)?;
     model_result(&host, 780, "restored")?;
     let restored = inspect(781)?;
-    assert_eq!(restored["currentEffort"], "high");
+    assert_eq!(restored["currentEffort"], "low");
     fs::remove_file(f.cwd.join("changed-login"))?;
     routes.switch(&host, &session, &restored, &routes.one, 782)?;
     model_result(&host, 782, "switching")?;
-    let back = f.run(5)?;
+    let back = f.run(if chat { 4 } else { 5 })?;
     assert!(
         back.args
             .windows(2)
@@ -4417,7 +4445,9 @@ echo AGY_FIXTURE_READY"#);
     back.run_native_hook(&back.statusline, "statusline", native)?;
     model_result(&host, 782, "switched")?;
     assert_eq!(inspect(783)?["current"], json!(routes.one));
-    for run in [&first, &next, &third, &rollback, &back] {
+    runs.push(rollback);
+    runs.push(back);
+    for run in &runs {
         assert!(run.input_log().is_empty() && run.resume_arg().is_none());
     }
     host.shutdown()
@@ -5819,7 +5849,367 @@ exec /bin/sleep 60
     let menu = model_result(&host, 790, "menu")?;
     assert_eq!(menu["workStatus"], "idle", "{menu}");
     assert_eq!(menu["nativePicker"], true, "{menu}");
+    assert_eq!(menu["hotEffort"], true, "{menu}");
     assert_eq!(menu["current"]["model"], "deepseek-flash", "{menu}");
     assert_eq!(menu["effortOptions"], json!(["none", "low", "high", "max"]), "{menu}");
+    let pro_row = menu["groups"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-v4-pro")
+        .unwrap();
+    assert_eq!(pro_row["hotSwap"], true, "{menu}");
+
+    // Hot-swap effort & model via Gateway with ZERO restart and ZERO PTY input!
+    let run_id = menu["runId"].as_str().unwrap().to_owned();
+    let binding_id = menu["bindingId"].as_str().unwrap().to_owned();
+    let revision = menu["revision"].as_u64().unwrap();
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: 791,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(menu["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, 791, "effort-set")?;
+    let m1 = {
+        send(&host, Command::InspectAgentModels { request_id: 792, session_id: session.clone() })?;
+        model_result(&host, 792, "menu")?
+    };
+    assert_eq!(m1["runId"], run_id);
+    assert_eq!(m1["currentEffort"], "low");
+
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 793,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id: row["id"].as_str().unwrap().into(),
+                model: "deepseek-v4-pro".into(),
+            },
+        },
+    )?;
+    graph(&host, |g| {
+        node(g, &session)["model"] == "deepseek-v4-pro"
+            && g["agentModelResults"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["requestId"] == 793 && r["state"] == "model-set"))
+    })?;
+    let m2 = {
+        send(&host, Command::InspectAgentModels { request_id: 794, session_id: session.clone() })?;
+        model_result(&host, 794, "menu")?
+    };
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "deepseek-v4-pro");
+    assert_eq!(m2["currentEffort"], "high");
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_via_chat_hot_swaps_same_provider_model_and_effort_without_restart() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    let saved = store.upsert(&json!({
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": "fixture-only",
+        "model": "deepseek-flash",
+        "agentCatalogs": {
+            "dsh": {
+                "protocol": "openai-completions",
+                "endpoint": "https://api.deepseek.com/v1",
+                "models": [
+                    {"id": "deepseek-flash", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]},
+                    {"id": "deepseek-v4-pro", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]}
+                ]
+            }
+        }
+    }))?;
+    let provider_id = saved["id"].as_str().unwrap().to_owned();
+    store.save_agent_choice(
+        "antigravity",
+        false,
+        Some(&AgentChoice {
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id: provider_id.clone(),
+                model: "deepseek-flash".into(),
+            },
+            context_window: None,
+            effort: None,
+            compaction_effort: None,
+            compact_at: None,
+            compaction: None,
+        }),
+    )?;
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?;
+    let status = json!({
+        "version": "1.5.32",
+        "product": "antigravity",
+        "cwd": cwd.trim(),
+        "model": {"id": "deepseek-flash"},
+        "context_window": {"context_window_size": 1048576, "used_percentage": 0},
+        "agent_state": "idle",
+        "cycle_mode": "plan"
+    });
+    first.run_native_hook(&first.statusline, "statusline", status)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    let inspect = |rid| -> Result<Value> {
+        send(&host, Command::InspectAgentModels { request_id: rid, session_id: session.clone() })?;
+        model_result(&host, rid, "menu")
+    };
+    let m0 = inspect(810)?;
+    assert_eq!(m0["current"]["model"], "deepseek-flash", "{m0}");
+    assert_eq!(m0["currentEffort"], "high", "{m0}");
+    assert_eq!(m0["hotEffort"], true, "{m0}");
+    let run_id = m0["runId"].as_str().unwrap().to_owned();
+    let binding_id = m0["bindingId"].as_str().unwrap().to_owned();
+    let revision = m0["revision"].as_u64().unwrap();
+    let pro_row = m0["groups"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-v4-pro")
+        .unwrap();
+    assert_eq!(pro_row["hotSwap"], true, "{m0}");
+
+    // 1. Hot-swap effort high -> low without restarting.
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: 811,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(m0["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, 811, "effort-set")?;
+    let m1 = inspect(812)?;
+    assert_eq!(m1["runId"], run_id);
+    assert_eq!(m1["currentEffort"], "low");
+
+    // 2. Hot-swap model deepseek-flash -> deepseek-v4-pro without restarting.
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 813,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id: provider_id.clone(),
+                model: "deepseek-v4-pro".into(),
+            },
+        },
+    )?;
+    graph(&host, |g| {
+        node(g, &session)["model"] == "deepseek-v4-pro"
+            && g["agentModelResults"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["requestId"] == 813 && r["state"] == "model-set"))
+    })?;
+    let m2 = inspect(814)?;
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "deepseek-v4-pro");
+    assert_eq!(m2["currentEffort"], "high");
+
+    // 3. Hot-swap back to deepseek-flash and verify remembered effort "low" restored.
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 815,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id,
+            revision,
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id,
+                model: "deepseek-flash".into(),
+            },
+        },
+    )?;
+    model_result(&host, 815, "model-set")?;
+    let m3 = inspect(816)?;
+    assert_eq!(m3["runId"], run_id);
+    assert_eq!(m3["current"]["model"], "deepseek-flash");
+    assert_eq!(m3["currentEffort"], "low");
+    // Confirm NO second process was spawned at any point!
+    assert!(!f.traces.join("run-2").exists());
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_official_native_models_cache_model_and_effort_switch() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let codex_home = f.shell_home.join(".codex");
+    fs::create_dir_all(&codex_home)?;
+    let config_toml = "model_provider = \"openai\"\nmodel = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"low\"\nmodel_context_window = 872000\n";
+    fs::write(codex_home.join("config.toml"), config_toml)?;
+    fs::write(
+        codex_home.join("models_cache.json"),
+        json!({
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "context_window": 272000,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "max"}]
+                },
+                {
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "visibility": "list",
+                    "priority": 2,
+                    "context_window": 500000,
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]
+                },
+                {
+                    "slug": "gpt-reserve",
+                    "display_name": "GPT-Reserve",
+                    "visibility": "hide",
+                    "priority": 3,
+                    "context_window": 272000,
+                    "supported_reasoning_levels": [{"effort": "medium"}]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    // Stub codex that records argv & env per run, prints banner, and stays open.
+    fs::write(
+        &f.executable,
+        format!(
+            r#"#!/bin/sh
+set -eu
+n=1
+while [ -e "{}/codex-run-$n.argv" ]; do n=$((n + 1)); done
+printf '%s\n' "$@" > "{}/codex-run-$n.argv"
+printf 'OPENAI_BASE_URL=%s\nOPENAI_API_KEY=%s\nMATOU_CODEX_ROUTE_KEY=%s\n' \
+  "${{OPENAI_BASE_URL:-}}" "${{OPENAI_API_KEY:-}}" "${{MATOU_CODEX_ROUTE_KEY:-}}" \
+  > "{}/codex-run-$n.env"
+printf 'Codex CLI (v0.169.1)\n'
+exec /bin/sleep 60
+"#,
+            f.traces.display(),
+            f.traces.display(),
+            f.traces.display()
+        ),
+    )?;
+    let mut host = f.start_with_commands(&["MATOU_CODEX_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, b"codex\r")?;
+    graph(&host, |g| node(g, &session)["currentMode"] == "codex")?;
+
+    let inspect = |rid| -> Result<Value> {
+        send(&host, Command::InspectAgentModels { request_id: rid, session_id: session.clone() })?;
+        model_result(&host, rid, "menu")
+    };
+    let mut seq = 820;
+    let m0 = wait(|| {
+        seq += 1;
+        let m = inspect(seq)?;
+        Ok((m["officialCodex"] == true && m["workStatus"] == "idle").then_some(m))
+    })?;
+    assert_eq!(m0["officialCodex"], true, "{m0}");
+    assert!(m0["reason"].is_null(), "{m0}");
+    assert!(m0.get("hotEffort").is_none() || m0["hotEffort"] != true, "{m0}");
+    assert_eq!(m0["current"]["source"], "codex-native");
+    assert_eq!(m0["current"]["model"], "gpt-6.3-astra");
+    assert_eq!(m0["currentEffort"], "low");
+    let official_models = m0["groups"][0]["models"].as_array().unwrap();
+    assert_eq!(official_models.len(), 2, "hidden gpt-reserve must be filtered");
+    assert_eq!(official_models[0]["id"], "gpt-6.3-astra");
+    assert_eq!(official_models[0]["contextWindow"], 872000);
+    assert_eq!(official_models[1]["id"], "gpt-6.2-sol");
+    assert_eq!(official_models[1]["fits"], true);
+
+    // 1. Official model switch gpt-6.3-astra -> gpt-6.2-sol restarts cleanly with CLI flags only.
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 821,
+            session_id: session.clone(),
+            run_id: m0["runId"].as_str().unwrap().into(),
+            binding_id: m0["bindingId"].as_str().unwrap().into(),
+            revision: m0["revision"].as_u64().unwrap(),
+            target: AgentTarget {
+                source: "codex-native".into(),
+                provider_id: String::new(),
+                model: "gpt-6.2-sol".into(),
+            },
+        },
+    )?;
+    model_result(&host, 821, "switched")?;
+    let argv2 = fs::read_to_string(f.traces.join("codex-run-2.argv"))?;
+    let env2 = fs::read_to_string(f.traces.join("codex-run-2.env"))?;
+    assert!(argv2.contains("--model\ngpt-6.2-sol\n"), "{argv2}");
+    assert!(argv2.contains("model_reasoning_effort=\"low\""), "{argv2}");
+    assert_eq!(
+        env2,
+        "OPENAI_BASE_URL=\nOPENAI_API_KEY=\nMATOU_CODEX_ROUTE_KEY=\n",
+        "Official Codex must NEVER inject proxy URL or API key env vars"
+    );
+
+    // 2. Official effort switch low -> high on gpt-6.2-sol restarts cleanly with CLI flags only.
+    let m1 = inspect(822)?;
+    assert_eq!(m1["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m1["currentEffort"], "low");
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: 823,
+            session_id: session.clone(),
+            run_id: m1["runId"].as_str().unwrap().into(),
+            binding_id: m1["bindingId"].as_str().unwrap().into(),
+            revision: m1["revision"].as_u64().unwrap(),
+            target: serde_json::from_value(m1["current"].clone())?,
+            role: None,
+            level: Some("high".into()),
+        },
+    )?;
+    model_result(&host, 823, "switched")?;
+    let argv3 = fs::read_to_string(f.traces.join("codex-run-3.argv"))?;
+    assert!(argv3.contains("--model\ngpt-6.2-sol\n"), "{argv3}");
+    assert!(argv3.contains("model_reasoning_effort=\"high\""), "{argv3}");
+    let m2 = inspect(824)?;
+    assert_eq!(m2["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m2["currentEffort"], "high");
+
+    // Security red line: ~/.codex/config.toml is NEVER mutated!
+    assert_eq!(fs::read_to_string(codex_home.join("config.toml"))?, config_toml);
     host.shutdown()
 }

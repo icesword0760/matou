@@ -18,7 +18,7 @@ use std::{
     convert::Infallible,
     ffi::OsString,
     net::{Ipv4Addr, TcpListener},
-    sync::Arc,
+    sync::{Arc, RwLock},
     thread,
     time::Duration,
 };
@@ -42,15 +42,23 @@ enum Protocol {
     Gemini,
     Messages,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HotTarget {
+    pub model: String,
+    pub capacity: u64,
+    pub effort: Option<String>,
+    pub thinking_switch: bool,
+}
+
 struct State {
     host: String,
     token: String,
     protocol: Protocol,
     passthrough: bool,
-    thinking_switch: bool,
-    model: String,
-    capacity: u64,
-    effort: Option<String>,
+    /// The model identifier the child CLI was launched with and sends on local requests.
+    launch_model: String,
+    /// Live upstream target rewritten per request on same-provider hot switches.
+    hot: Arc<RwLock<HotTarget>>,
     uri: Uri,
     key: String,
     proxy: ProxyEnvironment,
@@ -59,6 +67,7 @@ struct State {
 pub(crate) struct ChatAdapter {
     pub(crate) base_url: String,
     pub(crate) token: String,
+    hot: Arc<RwLock<HotTarget>>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -123,15 +132,19 @@ impl ChatAdapter {
         let host = listener.local_addr()?.to_string();
         let base_url = format!("http://{host}");
         let token = uuid::Uuid::new_v4().simple().to_string();
+        let hot = Arc::new(RwLock::new(HotTarget {
+            model: route.target.model.clone(),
+            capacity: route.capacity,
+            effort: route.effort.clone(),
+            thinking_switch: route.thinking_switch,
+        }));
         let state = Arc::new(State {
             host,
             token: token.clone(),
             protocol,
             passthrough: agent == "dsh",
-            thinking_switch: route.thinking_switch,
-            model: route.target.model.clone(),
-            capacity: route.capacity,
-            effort: route.effort.clone(),
+            launch_model: route.target.model.clone(),
+            hot: Arc::clone(&hot),
             uri,
             key: route.api_key.clone(),
             proxy,
@@ -154,9 +167,21 @@ impl ChatAdapter {
         Ok(Self {
             base_url,
             token,
+            hot,
             stop: Some(stop),
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn update_target(&self, next: HotTarget) {
+        if let Ok(mut guard) = self.hot.write() {
+            *guard = next;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_target(&self) -> HotTarget {
+        self.hot.read().unwrap().clone()
     }
 }
 async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
@@ -230,30 +255,27 @@ impl State {
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        let hot = self.hot.read().unwrap().clone();
         let path = parts.uri.path();
         if self.protocol == Protocol::Gemini && parts.method == "GET" && path == "/v1beta/models" {
             return Ok(reply(
                 StatusCode::OK,
-                json!({"models":[{"name":format!("models/{}",self.model),"displayName":self.model,"inputTokenLimit":self.capacity,"supportedGenerationMethods":["generateContent"]}]}),
+                json!({"models":[{"name":format!("models/{}",self.launch_model),"displayName":self.launch_model,"inputTokenLimit":hot.capacity,"supportedGenerationMethods":["generateContent"]}]}),
             ));
         }
         if parts.method != "POST" {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
+        let matches_gemini = |op: &str| {
+            path == format!("/v1beta/models/{}:{op}", self.launch_model)
+                || path == format!("/v1beta/models/{}:{op}", hot.model)
+        };
         let stream = match self.protocol {
             Protocol::Responses if self.passthrough && path == "/v1/chat/completions" => None,
             Protocol::Responses if !self.passthrough && path == "/v1/responses" => None,
             Protocol::Messages if path == "/v1/messages" => None,
-            Protocol::Gemini
-                if path == format!("/v1beta/models/{}:streamGenerateContent", self.model) =>
-            {
-                Some(true)
-            }
-            Protocol::Gemini
-                if path == format!("/v1beta/models/{}:generateContent", self.model) =>
-            {
-                Some(false)
-            }
+            Protocol::Gemini if matches_gemini("streamGenerateContent") => Some(true),
+            Protocol::Gemini if matches_gemini("generateContent") => Some(false),
             _ => return Err(StatusCode::NOT_FOUND),
         };
         let raw = timeout(Duration::from_secs(30), Limited::new(body, LIMIT).collect())
@@ -263,12 +285,15 @@ impl State {
             .to_bytes();
         let mut data: Value = serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
         let stream = stream.unwrap_or(data["stream"] == true);
-        // DSH already speaks Chat. Only change the confirmed model's reasoning fields.
+        // DSH already speaks Chat. Rewrite the verified same-provider model and reasoning fields.
         if self.passthrough {
-            if data["model"] != self.model || !data["messages"].is_array() {
+            if (data["model"] != self.launch_model && data["model"] != hot.model)
+                || !data["messages"].is_array()
+            {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            self.apply_effort(&mut data, None);
+            data["model"] = json!(hot.model);
+            Self::apply_effort(&hot, &mut data, None);
             let (res, guard) =
                 timeout(Duration::from_secs(300), self.post(data.to_string().into()))
                     .await
@@ -279,14 +304,14 @@ impl State {
             }
             return Ok(response::relay(res.into_body(), guard, stream));
         }
-        let mut chat = request::convert(self.protocol, &data, &self.model, stream)
+        let mut chat = request::convert(self.protocol, &data, &hot.model, stream)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
         let thinking = if self.protocol == Protocol::Messages {
             data["thinking"]["type"].as_str()
         } else {
             None
         };
-        self.apply_effort(&mut chat.body, thinking);
+        Self::apply_effort(&hot, &mut chat.body, thinking);
         let (res, guard) = timeout(
             Duration::from_secs(300),
             self.post(chat.body.to_string().into()),
@@ -301,7 +326,7 @@ impl State {
                 res.status()
             });
         }
-        let output = response::Output::new(self.protocol, &self.model, chat.names);
+        let output = response::Output::new(self.protocol, &self.launch_model, chat.names);
         if stream {
             Ok(response::stream(res.into_body(), guard, output))
         } else {
@@ -317,22 +342,22 @@ impl State {
             ))
         }
     }
-    fn apply_effort(&self, body: &mut Value, thinking: Option<&str>) {
+    fn apply_effort(hot: &HotTarget, body: &mut Value, thinking: Option<&str>) {
         let Some(map) = body.as_object_mut() else {
             return;
         };
-        if let Some(level) = &self.effort {
+        if let Some(level) = &hot.effort {
             map.remove("reasoning_effort");
             if !matches!(level.as_str(), "none" | "enabled")
-                || !self.thinking_switch && level == "none"
+                || !hot.thinking_switch && level == "none"
             {
                 map.insert("reasoning_effort".into(), json!(level));
             }
         }
-        let mode = match self.effort.as_deref() {
-            Some("none") if self.thinking_switch => Some("disabled"),
+        let mode = match hot.effort.as_deref() {
+            Some("none") if hot.thinking_switch => Some("disabled"),
             Some("enabled") => Some("enabled"),
-            Some(_) if self.thinking_switch => Some("enabled"),
+            Some(_) if hot.thinking_switch => Some("enabled"),
             _ => thinking.filter(|v| matches!(*v, "enabled" | "disabled")),
         };
         if let Some(mode) = mode {

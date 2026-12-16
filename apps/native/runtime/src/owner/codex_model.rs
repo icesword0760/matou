@@ -41,10 +41,15 @@ fn title_matches(display: &str, model: &str) -> bool {
         && if model.len() > 32 {
             display.strip_suffix("...") == model.get(..29)
         } else {
-            // Built-in GPT entries use a display name in the title. The
-            // bound settings row below still requires the exact model slug.
-            display == model || (model.starts_with("gpt-") && display.starts_with("GPT-")
-                && display[4..] == model[4..])
+            // Built-in GPT entries use a display name in the title (e.g. "GPT-6.3-Astra"
+            // or "GPT-6.1 Terra"). The bound settings row below still requires the exact slug.
+            display == model
+                || (model.starts_with("gpt-")
+                    && display.len() == model.len()
+                    && display
+                        .bytes()
+                        .zip(model.bytes())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (a == b' ' && b == b'-')))
         }
 }
 
@@ -61,6 +66,12 @@ impl Live {
     }
     pub(super) fn empty_model(&self,model:&str)->bool {
         self.version==Some(true) && self.title.as_ref().is_some_and(|(_,display)|title_matches(display,model))
+    }
+    pub(super) fn title_matches_or_absent(&self, model: &str) -> bool {
+        match &self.title {
+            Some((_, display)) => title_matches(display, model),
+            None => true,
+        }
     }
     pub(super) fn ingest(&mut self, data: &str) {
         static TITLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -108,7 +119,11 @@ fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(Path
     let live = hook.codex_model.as_ref()?;
     let (prefix, display) = live.title.as_ref()?;
     let meta = &hook.launch_metadata;
-    let model = meta["model"].as_str()?;
+    let model = hook
+        .hot_override
+        .as_ref()
+        .map(|o| o.launch_model.as_str())
+        .or_else(|| meta["model"].as_str())?;
     if live.version != Some(true) || !id.starts_with(prefix) || !title_matches(display, model) {
         return None;
     }
@@ -121,6 +136,8 @@ fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(Path
     let header = codex_fork_header(&file)?;
     let provider = if meta["agentCodexStable"] == true {
         crate::codex_launch::STABLE_PROVIDER.to_owned()
+    } else if crate::host::agent_switch::official_codex::is_native_meta(meta) {
+        header["model_provider"].as_str()?.to_owned()
     } else {
         format!("matou_{}", meta["agentEndpointHash"].as_str()?.get(..16)?)
     };

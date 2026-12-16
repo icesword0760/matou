@@ -10,7 +10,7 @@ pub use agents::{AgentChoice, AgentRoute, AgentTarget, CODEX_EFFORTS, antigravit
 mod format;
 mod models;
 mod efforts;
-pub use efforts::{effort_options, declared_efforts, thinking_types, deepseek_model, canonical_effort};
+pub use efforts::{effort_options, declared_efforts, thinking_types, deepseek_model, canonical_effort, default_concrete_effort};
 pub(crate) use efforts::options as model_effort_options;
 
 use std::{

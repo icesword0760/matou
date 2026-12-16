@@ -117,7 +117,8 @@ impl PermissionOverrides {
             let to=p.source.as_ref().context("目标连接不可用")?;
             anyhow::ensure!(from.endpoint==to.endpoint && from.via_chat==to.via_chat && from.api_key==to.api_key
                 && to.subscription.is_none() && to.official_oauth.is_none() && p.role_assignments().is_empty()
-                && p.literal_context_window(&choice.selector).is_some(), "切换权限时原模型连接已变更");
+                && p.literal_context_window(&choice.selector).is_some()
+                && choice.model_override.as_deref().is_none_or(|m| p.literal_context_window(m).is_some()), "切换权限时原模型连接已变更");
         }
         for (i,(digest,level)) in &self.role_effort {
             anyhow::ensure!(p.role_target(*i).is_some_and(|r|r.effort_receiver_digest()==*digest && level.as_deref().is_none_or(|v| supports_effort(r,v))),"切换权限时原模型分配已变更");
@@ -421,8 +422,35 @@ impl Gateway {
         Some(choice.effort.clone())
     }
 
+    pub(crate) fn direct_override(&self, selector: &str) -> Option<(Option<String>, Option<u64>, Option<String>)> {
+        let choice = self.state.direct_choice.lock().ok()?;
+        let choice = choice.as_ref().filter(|v| v.selector == selector)?;
+        Some((choice.model_override.clone(), choice.context_window, choice.effort.clone()))
+    }
+
     pub(crate) fn set_direct_effort(&self,selector:&str,effort:Option<String>) {
-        *self.state.direct_choice.lock().unwrap()=Some(DirectChoice { selector:selector.into(),effort });
+        let mut guard = self.state.direct_choice.lock().unwrap();
+        let (model_override, context_window) = guard
+            .as_ref()
+            .filter(|v| v.selector == selector)
+            .map(|v| (v.model_override.clone(), v.context_window))
+            .unwrap_or((None, None));
+        *guard = Some(DirectChoice { selector: selector.into(), model_override, context_window, effort });
+    }
+
+    pub(crate) fn set_direct_override(
+        &self,
+        selector: &str,
+        model_override: Option<String>,
+        context_window: Option<u64>,
+        effort: Option<String>,
+    ) {
+        *self.state.direct_choice.lock().unwrap() = Some(DirectChoice {
+            selector: selector.into(),
+            model_override,
+            context_window,
+            effort,
+        });
     }
 
     pub(crate) fn reset_direct(&self) {
@@ -612,6 +640,8 @@ impl ProjectionSlot {
 #[derive(Clone)]
 struct DirectChoice {
     selector: String,
+    model_override: Option<String>,
+    context_window: Option<u64>,
     effort: Option<String>,
 }
 
@@ -1410,12 +1440,15 @@ impl State {
             && !message.as_ref().is_some_and(pure_web_search) {
             self.direct_choice.lock().unwrap().clone().filter(|v|Some(v.selector.as_str())==model)
         } else {None};
-        let target_window = target.and_then(|target| target.context_window).or_else(|| {
-            target
-                .is_none()
-                .then(|| model.and_then(|model| projection.literal_context_window(model)))
-                .flatten()
-        });
+        let target_window = target
+            .and_then(|target| target.context_window)
+            .or_else(|| direct.as_ref().and_then(|choice| choice.context_window))
+            .or_else(|| {
+                target
+                    .is_none()
+                    .then(|| model.and_then(|model| projection.literal_context_window(model)))
+                    .flatten()
+            });
         let mut rewritten = false;
         if let (Some(target), Some(message)) = (target, message.as_mut()) {
             message.insert("model".into(), json!(target.model));
@@ -1484,9 +1517,20 @@ impl State {
                 message.insert("model".into(), json!(model));
                 rewritten = true;
             }
-            if is_message && let Some(choice) = direct {
-                apply_explicit(message, connection.endpoint.as_str(), choice.effort.as_deref());
-                rewritten = true;
+            if let Some(choice) = direct {
+                if let Some(overridden) = choice.model_override.as_deref() {
+                    let rewritten_model = if connection.endpoint.host_str() != Some("api.anthropic.com") {
+                        matou_native_core::model_windows::without_context_suffix(overridden)
+                    } else {
+                        overridden
+                    };
+                    message.insert("model".into(), json!(rewritten_model));
+                    rewritten = true;
+                }
+                if is_message {
+                    apply_explicit(message, connection.endpoint.as_str(), choice.effort.as_deref());
+                    rewritten = true;
+                }
             } else if is_message
                 && let Some(effort) = literal_effort
                 && EFFORTS.contains(&effort)

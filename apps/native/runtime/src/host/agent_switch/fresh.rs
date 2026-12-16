@@ -74,6 +74,17 @@ pub(super) fn describe(
             }
         }
     }
+    if agent == "codex"
+        && let Some(catalog) =
+            official_codex::load_catalog(&owner.launch_environment(), &options.shell_home)
+    {
+        let idle = result["workStatus"] == "idle";
+        let official_group = official_codex::official_group_json(owner, id, &catalog, 0, idle);
+        if let Some(groups) = result["groups"].as_array_mut() {
+            groups.retain(|g| g["source"] != crate::codex_launch::NATIVE);
+            groups.push(official_group);
+        }
+    }
     if agent == "antigravity" {
         let windows = store
             .agy_catalog(&options.shell_home, false)
@@ -249,6 +260,49 @@ pub(super) fn begin(
         }
     } else {
         ensure!(current != target, "Already selected");
+        if agent == "codex" && target.source == crate::codex_launch::NATIVE {
+            let catalog =
+                official_codex::load_catalog(&owner.launch_environment(), &options.shell_home)
+                    .context("未找到 Codex 官方模型目录")?;
+            let entry = catalog
+                .find(&target.model)
+                .context("目标官方 Codex 模型不可用")?;
+            owner.remember_effort(id, "codex", &current, from.effort.as_deref())?;
+            let remembered = owner
+                .card_effort(id, "codex", &target)?
+                .flatten()
+                .filter(|v| entry.supported_efforts.iter().any(|s| s == v));
+            let next_effort = remembered.or_else(|| catalog.default_effort_for(entry));
+            let window = catalog.effective_window(entry);
+            let requested_settings = official_codex::official_settings(
+                &entry.slug,
+                next_effort.as_deref(),
+                Some(window),
+                Some(&mode),
+            );
+            let switch = ModelSwitch {
+                original: current,
+                original_endpoint: from.endpoint_hash(),
+                requested: target,
+                requested_endpoint: official_codex::OFFICIAL_HASH.to_owned(),
+                requested_settings,
+                fresh_original: Some(original),
+                request_id,
+                reverting: false,
+                compact: None,
+                checkpoint: None,
+            };
+            let stop = owner.stop_for_provider_relaunch(id)?;
+            return Ok(PermissionChange {
+                claude_carry: None,
+                fresh_route: None,
+                profile,
+                binding: None,
+                mode,
+                switch: Some(switch),
+                phase: PermissionPhase::Stopping(Some(stop)),
+            });
+        }
         let allocated = assigned(store, &agent, &target)?;
         if agent == "antigravity"
             && current.source == antigravity_launch::OAUTH

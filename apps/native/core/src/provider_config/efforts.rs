@@ -289,3 +289,14 @@ pub fn effort_options(provider: &Value, agent: &str, model: &str) -> Option<Vec<
     };
     options(endpoint, id, metadata, client, chat)
 }
+
+/// Default concrete effort tier when a model supports explicit levels but has no
+/// configured default ("模型默认" is removed from card menus; default to `high`).
+pub fn default_concrete_effort<S: AsRef<str>>(levels: &[S]) -> Option<&'static str> {
+    for candidate in ["high", "medium", "max", "xhigh", "low", "enabled", "none"] {
+        if levels.iter().any(|v| v.as_ref() == candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}

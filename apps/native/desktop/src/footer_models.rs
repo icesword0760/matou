@@ -140,6 +140,34 @@ fn waiting_for_agent(status: &Value) -> bool {
     matches!(status.as_str(), Some("running" | "needs-input" | "checking-input" | "starting"))
 }
 
+fn is_hot_model_row(menu: &Value, group: &Value, model: &Value) -> bool {
+    menu["workStatus"] == "idle"
+        && menu["reason"].is_null()
+        && model["hotSwap"] == true
+        && model["fits"] == true
+        && group["source"] == menu["current"]["source"]
+        && group["providerId"] == menu["current"]["providerId"]
+        && target(group, model) != menu["current"]
+}
+
+fn is_hot_model_choice(menu: &Value, choice: &Value) -> bool {
+    choice.get("sessionEffort").is_none()
+        && choice["manual"] != true
+        && menu["groups"].as_array().is_some_and(|groups| {
+            groups.iter().any(|group| {
+                group["name"] == choice["name"]
+                    && group["endpoint"] == choice["endpoint"]
+                    && group["models"].as_array().is_some_and(|models| {
+                        models.iter().any(|model| {
+                            target(group, model) == choice["target"]
+                                && model["role"] == choice["role"]
+                                && is_hot_model_row(menu, group, model)
+                        })
+                    })
+            })
+        })
+}
+
 fn action(menu: &Value, group: &Value, model: &Value) -> Action {
     if menu["agent"] == "codex"
         && group["source"] == "codex-native"
@@ -157,6 +185,24 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
     }
     if waiting_for_agent(&menu["workStatus"]) {
         return Action::Unavailable;
+    }
+    // Same-provider third-party proxy hot-swap applies immediately without restarting the CLI.
+    if is_hot_model_row(menu, group, model) {
+        return Action::InPlace;
+    }
+    if menu["agent"] == "codex" && group["source"] == "codex-native" && group["official"] == true {
+        if !menu["reason"].is_null()
+            || !model["fits"].is_boolean()
+            || !model["id"].as_str().is_some_and(|v| !v.is_empty())
+            || !menu["revision"].is_u64()
+        {
+            return Action::Unavailable;
+        }
+        return if model["fits"] == true {
+            Action::Restart
+        } else {
+            Action::TooSmall
+        };
     }
     if menu["agent"] == "claude-code" && menu["nativePicker"] == true
         && model["nativeRole"] == true && model["fits"] == true
@@ -199,8 +245,10 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
         }
     }
     if menu["agent"] == "codex" {
+        let fresh_official = menu["officialCodex"] == true && menu["freshCard"] == true;
         if !menu["currentEndpoint"].is_string()
-            || (menu["stableProvider"] != true
+            || (!fresh_official
+                && menu["stableProvider"] != true
                 && (menu["currentEndpoint"] != group["endpoint"]
                     || menu["current"]["source"] != group["source"]
                     || menu["current"]["providerId"] != group["providerId"]))
@@ -279,12 +327,15 @@ fn visible_models(menu: &Value) -> Vec<(usize, usize)> {
             }
         }
     }
-    // Show the active official subscription group first so official Antigravity
-    // cards present native models before third-party providers while keeping
+    // Show the active official group first so official Antigravity and Official
+    // Codex cards present native models before third-party providers while keeping
     // original (group, model) indices intact for confirmation keys.
-    if menu["current"]["source"] == "agy-google-oauth" {
+    if let Some(active_source) = menu["current"]["source"]
+        .as_str()
+        .filter(|s| matches!(*s, "agy-google-oauth" | "codex-native"))
+    {
         rows.sort_by_key(|(i, _)| {
-            if menu["groups"][*i]["source"] == "agy-google-oauth" {
+            if menu["groups"][*i]["source"] == active_source {
                 0u8
             } else {
                 1u8
@@ -303,18 +354,24 @@ fn confirm_label(busy: bool, l: InterfaceLocale) -> &'static str {
 }
 
 fn effort_label(v: &Value, l: InterfaceLocale) -> &str {
-    v.as_str().map(|level|crate::provider_settings::effort_label(level,l))
-        .unwrap_or_else(||l.text("模型默认", "Default"))
+    match v.as_str() {
+        Some("none") => l.text("关闭", "Off"),
+        Some(level) => crate::provider_settings::effort_label(level, l),
+        None => l.text("模型默认", "Default"),
+    }
 }
 
 fn native_effort(menu: &Value, level: &Value) -> bool {
-    menu["nativePicker"] == true
+    menu["hotEffort"] != true
+        && menu["nativePicker"] == true
         && matches!(level.as_str(), Some("low" | "medium" | "high" | "max"))
         && menu["effortOptions"].as_array().is_some_and(|levels| levels.contains(level))
 }
 
 fn confirmation(menu: &Value, choice: &Value, request_id: u64) -> Option<Command> {
-    if menu["nativePicker"] == true && menu["workStatus"] == "idle" {
+    let hot_effort = choice.get("sessionEffort").is_some() && menu["hotEffort"] == true;
+    let hot_model = is_hot_model_choice(menu, choice);
+    if !hot_effort && !hot_model && menu["nativePicker"] == true && menu["workStatus"] == "idle" {
         let target = &choice["target"];
         let level = choice.get("sessionEffort");
         let direct = if let Some(level) = level {
@@ -338,13 +395,12 @@ fn confirmation(menu: &Value, choice: &Value, request_id: u64) -> Option<Command
     }
     if let Some(level) = choice.get("sessionEffort") {
         let options = menu["effortOptions"].as_array()?;
-        let official_only = menu["officialEffortOnly"] == true;
         if menu["workStatus"] != "idle"
             || choice["target"] != menu["current"]
             || choice["role"] != menu["currentRole"]
             || level == &menu["currentEffort"]
-            || (official_only && level.is_null())
-            || (!level.is_null() && !options.contains(level))
+            || level.is_null()
+            || !options.contains(level)
         {
             return None;
         }
@@ -383,7 +439,8 @@ fn confirmation(menu: &Value, choice: &Value, request_id: u64) -> Option<Command
                 models.iter().any(|model| {
                     target(group, model) == choice["target"]
                         && model["role"] == choice["role"]
-                        && matches!(action(menu, group, model), Action::Restart)
+                        && (matches!(action(menu, group, model), Action::Restart)
+                            || is_hot_model_row(menu, group, model))
                 })
             })
     });
@@ -640,7 +697,10 @@ impl Workspace {
             return;
         };
         let return_to_editor = matches!(cmd, Command::SwitchClaudeInPlace { .. })
-            || (matches!(cmd, Command::SetSessionEffort { .. }) && menu["currentRole"].is_string());
+            || (matches!(cmd, Command::SetSessionEffort { .. })
+                && (menu["hotEffort"] == true || menu["currentRole"].is_string()))
+            || (matches!(cmd, Command::ConfirmAgentModelSwitch { .. })
+                && is_hot_model_choice(menu, choice));
         if let Err(e) = self.commands.send_at(self.runtime_generation, cmd) {
             self.footer_popovers.get_mut(&handle).unwrap().error = Some(e.to_string());
         } else {
@@ -763,7 +823,11 @@ impl Workspace {
             return body.child(l.text("正在读取模型…", "Loading models…"));
         };
         let current = if menu["current"]["source"] == "codex-native" {
-            l.text("本机原生", "Native")
+            if menu["officialCodex"] == true {
+                l.text("OpenAI 官方", "OpenAI Official")
+            } else {
+                l.text("本机原生", "Native")
+            }
         } else if menu["current"]["source"] == "agy-google-oauth" {
             l.text("官方订阅", "Official subscription")
         } else {
@@ -786,6 +850,8 @@ impl Workspace {
                         .is_none_or(|n| n["workStatus"] != "idle"));
             let name = if choice["target"]["source"] == "agy-google-oauth" {
                 l.text("官方订阅", "Official subscription")
+            } else if choice["target"]["source"] == "codex-native" {
+                l.text("OpenAI 官方", "OpenAI Official")
             } else {
                 choice["name"].as_str().unwrap_or("—")
             };
@@ -882,7 +948,17 @@ impl Workspace {
                 .child(format!("{current} · {model} → {name} · {next}"))
                 .child(impact)
                 .child(l.text("待审批请求会中止，不会自动同意。已派出的独立任务继续运行。","Pending approvals stop without approval. Independent tasks continue."))
-                .child(format!("{} {name} · {}",l.text("历史接收方","History recipient"),if choice["target"]["source"]=="codex-subscription" {l.text("ChatGPT 官方订阅","ChatGPT subscription")}else{choice["endpoint"].as_str().unwrap_or("—")}))
+                .child(format!(
+                    "{} {name} · {}",
+                    l.text("历史接收方", "History recipient"),
+                    if choice["target"]["source"] == "codex-subscription" {
+                        l.text("ChatGPT 官方订阅", "ChatGPT subscription")
+                    } else if choice["target"]["source"] == "codex-native" {
+                        l.text("OpenAI 官方（本机 Codex 登录）", "OpenAI Official (local Codex login)")
+                    } else {
+                        choice["endpoint"].as_str().unwrap_or("—")
+                    }
+                ))
                 .child(note(l.text("已发送但失败或中断的文字也可能随历史发送。不会代发或重放草稿。","History may include text from failed or interrupted turns. Drafts will not be submitted or replayed.").into()))
                 .child(title(l.text("未发送的输入可能丢失，请提前复制保留。","Unsent input may be lost. Copy it before switching.").into())
                     .debug_selector(||"model-draft-warning".into()));
@@ -1007,6 +1083,8 @@ impl Workspace {
             let m = &group["models"][j];
             let provider = if group["source"] == "agy-google-oauth" {
                 l.text("官方订阅", "Official subscription")
+            } else if group["source"] == "codex-native" && group["official"] == true {
+                l.text("OpenAI 官方", "OpenAI Official")
             } else {
                 group["name"].as_str().unwrap_or(current)
             };
@@ -1102,15 +1180,10 @@ impl Workspace {
         if menu["workStatus"] == "idle"
             && let Some(levels) = menu["effortOptions"].as_array().filter(|v| !v.is_empty())
         {
-            let live = menu["agent"] == "claude-code" && menu["liveModel"] != true;
-            let official_only = menu["officialEffortOnly"] == true;
+            let live = menu["hotEffort"] == true
+                || (menu["agent"] == "claude-code" && menu["liveModel"] != true);
             let mut row = div().flex().flex_wrap().gap(px(4.));
-            let iter: Vec<&Value> = if official_only {
-                levels.iter().collect()
-            } else {
-                std::iter::once(&Value::Null).chain(levels).collect()
-            };
-            for (i, level) in iter.into_iter().enumerate() {
+            for (i, level) in levels.iter().enumerate() {
                 let current = menu["currentEffort"] == *level;
                 let refreshing = p.request.is_some();
                 let live = live || native_effort(menu, level);
@@ -1307,11 +1380,156 @@ mod tests {
             );
             choice["sessionEffort"] = json!("max");
             assert!(confirmation(&m, &choice, 8).is_none());
+            // "模型默认" (Null) is removed across all four agents.
             choice["sessionEffort"] = Value::Null;
-            assert!(confirmation(&m, &choice, 8).is_some());
+            assert!(confirmation(&m, &choice, 8).is_none());
             m["workStatus"] = json!("running");
+            choice["sessionEffort"] = json!("high");
             assert!(confirmation(&m, &choice, 8).is_none());
         }
+    }
+
+    #[test]
+    fn official_codex_shows_official_group_first_and_requires_restart_confirmation() {
+        let m = json!({
+            "sessionId": "card",
+            "bindingId": "fresh:r1",
+            "runId": "r1",
+            "revision": 9,
+            "agent": "codex",
+            "officialCodex": true,
+            "freshCard": true,
+            "workStatus": "idle",
+            "used": 0,
+            "currentEndpoint": "",
+            "current": {"source": "codex-native", "providerId": "", "model": "gpt-6.3-astra"},
+            "effortOptions": ["low", "medium", "high", "xhigh", "max"],
+            "currentEffort": "low",
+            "groups": [
+                {
+                    "source": "claude-code",
+                    "providerId": "deepseek",
+                    "name": "DeepSeek",
+                    "endpoint": "https://api.deepseek.com/v1",
+                    "models": [
+                        {"id": "deepseek-v4-pro", "contextWindow": 1048576, "fits": true}
+                    ]
+                },
+                {
+                    "source": "codex-native",
+                    "providerId": "",
+                    "name": "OpenAI 官方",
+                    "endpoint": "",
+                    "official": true,
+                    "models": [
+                        {"id": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra", "contextWindow": 872000, "fits": true},
+                        {"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "contextWindow": 872000, "fits": true}
+                    ]
+                }
+            ]
+        });
+        assert_eq!(super::visible_models(&m), vec![(1, 0), (1, 1), (0, 0)]);
+        let official = &m["groups"][1];
+        assert_eq!(action(&m, official, &official["models"][0]), Action::Current);
+        assert_eq!(action(&m, official, &official["models"][1]), Action::Restart);
+        let third_party = &m["groups"][0];
+        assert_eq!(action(&m, third_party, &third_party["models"][0]), Action::Restart);
+        let switch_choice = json!({
+            "name": "OpenAI 官方",
+            "endpoint": "",
+            "target": target(official, &official["models"][1])
+        });
+        assert!(matches!(
+            confirmation(&m, &switch_choice, 41),
+            Some(Command::ConfirmAgentModelSwitch { target, .. })
+                if target.source == "codex-native" && target.model == "gpt-6.2-sol"
+        ));
+        let effort_choice = json!({"target": m["current"], "sessionEffort": "high"});
+        assert!(matches!(
+            confirmation(&m, &effort_choice, 42),
+            Some(Command::SetSessionEffort { level: Some(level), .. }) if level == "high"
+        ));
+        let null_effort = json!({"target": m["current"], "sessionEffort": Value::Null});
+        assert!(confirmation(&m, &null_effort, 43).is_none());
+    }
+
+    #[test]
+    fn third_party_hot_swap_and_hot_effort_bypass_native_picker_and_restart_modal() {
+        // Antigravity via_chat third-party card: hot model + hot effort -> Action::InPlace + direct commands
+        let agy = json!({
+            "sessionId": "card",
+            "bindingId": "fresh:r1",
+            "runId": "r1",
+            "revision": 5,
+            "agent": "antigravity",
+            "workStatus": "idle",
+            "used": 100,
+            "hotEffort": true,
+            "current": {"source": "claude-code", "providerId": "ds", "model": "deepseek-flash"},
+            "effortOptions": ["none", "low", "high", "max"],
+            "currentEffort": "high",
+            "groups": [{
+                "source": "claude-code",
+                "providerId": "ds",
+                "name": "DeepSeek",
+                "endpoint": "https://api.deepseek.com/v1",
+                "models": [
+                    {"id": "deepseek-flash", "contextWindow": 1048576, "fits": true},
+                    {"id": "deepseek-v4-pro", "contextWindow": 1048576, "fits": true, "hotSwap": true}
+                ]
+            }]
+        });
+        let g = &agy["groups"][0];
+        assert_eq!(action(&agy, g, &g["models"][1]), Action::InPlace);
+        let model_choice = json!({"name": "DeepSeek", "endpoint": "https://api.deepseek.com/v1", "target": target(g, &g["models"][1])});
+        assert!(matches!(
+            confirmation(&agy, &model_choice, 51),
+            Some(Command::ConfirmAgentModelSwitch { target, .. }) if target.model == "deepseek-v4-pro"
+        ));
+        let effort_choice = json!({"target": agy["current"], "sessionEffort": "low"});
+        assert!(matches!(
+            confirmation(&agy, &effort_choice, 52),
+            Some(Command::SetSessionEffort { level: Some(level), .. }) if level == "low"
+        ));
+
+        // Claude direct third-party with hotSwap + hotEffort uses Gateway commands instead of PTY SwitchClaudeInPlace!
+        let claude = json!({
+            "sessionId": "card",
+            "bindingId": "b1",
+            "runId": "r1",
+            "revision": 5,
+            "agent": "claude-code",
+            "workStatus": "idle",
+            "liveModel": true,
+            "nativePicker": true,
+            "nativeModels": ["deepseek-flash", "deepseek-v4-pro"],
+            "hotEffort": true,
+            "used": 0,
+            "current": {"source": "claude-code", "providerId": "ds", "model": "deepseek-flash"},
+            "effortOptions": ["none", "low", "high", "max"],
+            "currentEffort": "high",
+            "groups": [{
+                "source": "claude-code",
+                "providerId": "ds",
+                "name": "DeepSeek",
+                "endpoint": "https://api.deepseek.com/anthropic",
+                "models": [
+                    {"id": "deepseek-flash", "contextWindow": 1048576, "fits": true},
+                    {"id": "deepseek-v4-pro", "contextWindow": 1048576, "fits": true, "hotSwap": true}
+                ]
+            }]
+        });
+        let cg = &claude["groups"][0];
+        let c_model = json!({"name": "DeepSeek", "endpoint": "https://api.deepseek.com/anthropic", "target": target(cg, &cg["models"][1])});
+        assert!(matches!(
+            confirmation(&claude, &c_model, 53),
+            Some(Command::ConfirmAgentModelSwitch { target, .. }) if target.model == "deepseek-v4-pro"
+        ));
+        let c_effort = json!({"target": claude["current"], "sessionEffort": "max"});
+        assert!(matches!(
+            confirmation(&claude, &c_effort, 54),
+            Some(Command::SetSessionEffort { level: Some(level), .. }) if level == "max"
+        ));
     }
 
     #[test]
@@ -1561,11 +1779,16 @@ mod interaction {
         menu["effortOptions"] = json!(["low", "high", "max"]);
         menu["currentEffort"] = json!("high");
         exercise_review(menu.clone(), "model-0-1", "next", false);
-        exercise_review(menu.clone(), "model-effort-3", "max", false);
+        exercise_review(menu.clone(), "model-effort-2", "max", false);
         menu["nativePicker"] = json!(true);
         menu["nativeModels"] = json!(["first","next"]);
         exercise_review(menu.clone(), "model-0-1", "next", false);
-        exercise_review(menu, "model-effort-3", "max", false);
+        exercise_review(menu.clone(), "model-effort-2", "max", false);
+        // Third-party Gateway hot-swap applies immediately without modal or PTY picker!
+        menu["hotEffort"] = json!(true);
+        menu["groups"][0]["models"][1]["hotSwap"] = json!(true);
+        exercise_review(menu.clone(), "model-0-1", "next", false);
+        exercise_review(menu, "model-effort-2", "max", false);
     }
 
     #[test]
@@ -1606,7 +1829,7 @@ mod interaction {
                     .iter()
                     .position(|v| v == level)
                     .unwrap();
-                (format!("model-effort-{}", i + 1), level)
+                (format!("model-effort-{i}"), level)
             } else {
                 let (i, j) = super::visible_models(m)
                     .into_iter()
@@ -1639,7 +1862,7 @@ mod interaction {
             m["effortOptions"] = json!(["low", "high"]);
             m["currentEffort"] = json!("low");
             exercise_review(m.clone(), "model-0-1", "next", false);
-            exercise_review(m, "model-effort-2", "high", false);
+            exercise_review(m, "model-effort-1", "high", false);
         }
     }
 
@@ -1862,15 +2085,34 @@ mod interaction {
                 });
             }
             let immediate = if option_id.starts_with("model-effort-") {
-                (menu["agent"] == "claude-code" && menu["liveModel"] != true)
+                menu["hotEffort"] == true
+                    || (menu["agent"] == "claude-code" && menu["liveModel"] != true)
                     || super::native_effort(&menu, &json!(expected))
             } else {
-                menu["nativePicker"] == true && menu["nativeModels"].as_array().is_some_and(|models|models.contains(&json!(expected)))
+                menu["groups"].as_array().is_some_and(|groups| {
+                    groups.iter().any(|g| {
+                        g["models"].as_array().is_some_and(|models| {
+                            models.iter().any(|m| {
+                                m["id"] == expected && super::is_hot_model_row(&menu, g, m)
+                            })
+                        })
+                    })
+                }) || (menu["nativePicker"] == true
+                    && menu["nativeModels"]
+                        .as_array()
+                        .is_some_and(|models| models.contains(&json!(expected))))
             };
             if immediate {
                 let sent = drain();
                 if matches!(sent.as_slice(), [Command::SetSessionEffort{level:Some(level),..}] if level == expected) {
-                    assert_eq!(menu["agent"],"claude-code");
+                    assert!(menu["hotEffort"] == true || menu["agent"] == "claude-code");
+                    assert!(cx.debug_bounds("model-confirm").is_none());
+                    if paired { println!("MATOU_CONFIRMED={}", serde_json::to_string(&sent[0]).unwrap()); }
+                    return;
+                }
+                if matches!(sent.as_slice(), [Command::ConfirmAgentModelSwitch { session_id, target, .. }]
+                    if session_id == session && target.model == expected)
+                {
                     assert!(cx.debug_bounds("model-confirm").is_none());
                     if paired { println!("MATOU_CONFIRMED={}", serde_json::to_string(&sent[0]).unwrap()); }
                     return;

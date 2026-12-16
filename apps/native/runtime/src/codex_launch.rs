@@ -146,7 +146,18 @@ pub(crate) fn prepare_for_card(
 
     use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
     let store = ProviderConfigStore::new(data_root, ProviderConfigLocale::En);
-    let route = store.agent_launch("codex", binding)?;
+    let mut route = if binding.is_some_and(|b| b["providerSource"] == NATIVE) {
+        None
+    } else {
+        store.agent_launch("codex", binding)?
+    };
+    if let Some(r) = &mut route
+        && r.via_chat
+        && !r.is_codex_subscription()
+        && r.effort.is_none()
+    {
+        r.effort = store.default_effort_for("codex", &r.target)?;
+    }
     let allocation = if binding.is_none() {
         store.agent_allocation("codex")?
     } else {
@@ -154,8 +165,12 @@ pub(crate) fn prepare_for_card(
     };
     let provider = if let Some(route) = &route {
         json!({"id":route.target.provider_id,"model":route.target.model,"reasoningEffort":route.effort})
-    } else if binding.is_some_and(|b| b["providerConfigId"] == NATIVE) {
-        json!({"id": NATIVE})
+    } else if let Some(b) = binding.filter(|b| b["providerConfigId"] == NATIVE || b["providerSource"] == NATIVE) {
+        json!({
+            "id": NATIVE,
+            "model": b["model"].as_str().unwrap_or_default(),
+            "reasoningEffort": b["agentEffort"].as_str().or_else(|| b["reasoningEffort"].as_str()).unwrap_or_default(),
+        })
     } else if let Some(plan) = &allocation {
         // A native default deliberately has no AgentRoute. It does not mean
         // the legacy active API gateway should supply a key, URL or model.
@@ -202,19 +217,26 @@ pub(crate) fn prepare_for_card(
     if stable && model == "gpt-5.5" {
         argv.extend(["-c".into(), r#"notice.model_migrations={"gpt-5.5"="gpt-6-sol"}"#.into()]);
     }
-    if route.is_some() && title_model(model) && default_title(&cwd, &environment) {
+    if (route.is_some() || provider["id"] == NATIVE) && title_model(model) && default_title(&cwd, &environment) {
         argv.extend(["-c".into(), MODEL_TITLE.into()]);
     }
     if let Some(status_line) = status_line_arg(&cwd, &environment) {
         argv.extend(["-c".into(), status_line]);
     }
+    let native_official = route.is_none() && provider["id"] == NATIVE;
     let reasoning_effort = Some(field("reasoningEffort")).filter(|effort| {
-        !effort.is_empty() && *effort != "follow" && (route.is_some() || EFFORTS.contains(effort))
+        !effort.is_empty()
+            && *effort != "follow"
+            && (route.is_some()
+                || EFFORTS.contains(effort)
+                || (native_official
+                    && crate::host::agent_switch::official_codex::is_supported_effort(effort)))
     });
     // Persist only CLI-visible effort here. The bridge's actual choice lives in
     // agentEffort; permission restarts compare reasoningEffort with CLI events.
     let reasoning_effort = reasoning_effort.filter(|v| {
-        matou_native_core::provider_config::CODEX_EFFORTS.contains(v)
+        (native_official && crate::host::agent_switch::official_codex::is_supported_effort(v))
+            || matou_native_core::provider_config::CODEX_EFFORTS.contains(v)
             || *v == "max"
                 && route.as_ref().map_or_else(
                     || {
@@ -259,6 +281,19 @@ pub(crate) fn prepare_for_card(
     } else {
         None
     };
+    if agent_binding.is_none()
+        && let Some(b) = binding.filter(|b| b["providerSource"] == NATIVE)
+    {
+        agent_binding = Some(json!({
+            "providerSource": NATIVE,
+            "providerConfigId": "",
+            "model": model,
+            "agentEffort": reasoning_effort,
+            "reasoningEffort": reasoning_effort,
+            "agentEndpointHash": crate::host::agent_switch::official_codex::OFFICIAL_HASH,
+            "agentContextWindow": b["agentContextWindow"],
+        }));
+    }
     Ok(CodexLaunch {
         router,
         search,

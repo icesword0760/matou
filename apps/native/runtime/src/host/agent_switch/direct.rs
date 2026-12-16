@@ -37,13 +37,22 @@ pub(super) fn describe(
     {
         return None;
     }
-    let current = native;
-    let effort = gateway.direct_effort(selector).unwrap_or_else(|| {
-        projection.literal_effort(selector)
-            .or_else(|| binding.metadata["effort"].as_str())
-            .filter(|v| *v != "follow")
-            .map(str::to_owned)
-    });
+    let override_state = gateway.direct_override(selector);
+    let current = override_state
+        .as_ref()
+        .and_then(|(m, _, _)| m.as_deref())
+        .unwrap_or(native);
+    let effort = override_state
+        .as_ref()
+        .and_then(|(_, _, e)| e.clone())
+        .or_else(|| gateway.direct_effort(selector).flatten())
+        .or_else(|| {
+            projection
+                .literal_effort(current)
+                .or_else(|| binding.metadata["effort"].as_str())
+                .filter(|v| *v != "follow")
+                .map(str::to_owned)
+        });
     let models = group["models"].as_array_mut()?;
     let metadata = row["modelMetadata"].as_array()?;
     metadata.iter().find(|m| m["id"] == current)?;
@@ -62,7 +71,7 @@ pub(super) fn describe(
         let level = level.filter(|v| matou_native_core::provider_config::effort_options(
             row, "claude-code", model).is_some_and(|levels| levels.contains(&v.as_str())));
         let capacity = m["contextWindow"].as_u64().unwrap_or_default();
-        let fits = capacity >= route.capacity || used.is_some_and(|n| n < capacity);
+        let fits = capacity > 0 && used.is_none_or(|n| n < capacity);
         let display = metadata
             .iter()
             .find(|item| item["id"] == model)
@@ -82,12 +91,23 @@ pub(super) fn describe(
     if !models.iter().any(|m| m["id"] == current) {
         return None;
     }
-    let effort = effort.map(|level| {
-        matou_native_core::provider_config::canonical_effort(&route.endpoint, current, &level)
-            .to_owned()
-    });
+    let effort = effort
+        .or_else(|| {
+            owner
+                .native_claude_effort(id)
+                .filter(|v| levels.contains(v))
+                .map(str::to_owned)
+        })
+        .map(|level| {
+            matou_native_core::provider_config::canonical_effort(&route.endpoint, current, &level)
+                .to_owned()
+        })
+        .or_else(|| {
+            matou_native_core::provider_config::default_concrete_effort(&levels).map(str::to_owned)
+        });
     menu["current"] = json!({"source":"claude-code","providerId":provider,"model":current});
     menu["model"] = json!(current);
+    menu["used"] = json!(used.unwrap_or(0));
     menu["liveModel"] = json!(true);
     menu["nativeEffort"] = json!(owner.native_claude_effort(id));
     if idle

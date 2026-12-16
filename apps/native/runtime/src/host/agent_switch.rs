@@ -3,7 +3,9 @@
 use super::*;
 mod antigravity;
 mod fresh;
+pub(in crate::host) mod hot;
 pub(crate) mod official_agy;
+pub(crate) mod official_codex;
 pub(super) mod effort;
 pub(super) mod direct;
 use matou_native_core::{
@@ -48,6 +50,14 @@ fn card_route(
     {
         to.effort = level;
     }
+    if to.target.source != antigravity_launch::OAUTH
+        && to.effort.is_none()
+        && ((agent == "antigravity" && to.via_chat)
+            || (agent == "codex" && to.via_chat && !to.is_codex_subscription())
+            || (agent == "dsh" && crate::dsh_launch::needs_adapter(&to)))
+    {
+        to.effort = store.default_effort_for(agent, &to.target)?;
+    }
     Ok(to)
 }
 
@@ -78,17 +88,20 @@ fn filter_allocated(menu: &mut Value, a: &Value) {
                 if source == antigravity_launch::OAUTH {
                     return t["source"] == "agy-native";
                 }
+                if source == crate::codex_launch::NATIVE {
+                    return t["source"] == crate::codex_launch::NATIVE;
+                }
                 t["source"] == source && t["providerId"] == provider && t["model"] == m["id"]
             }) else {
                 return false;
             };
-            if source != antigravity_launch::OAUTH {
+            if source != antigravity_launch::OAUTH && source != crate::codex_launch::NATIVE {
                 m["effort"] = row["effort"].clone();
             }
             if let Some(cap) = m["contextWindow"].as_u64() {
                 // For subscription round trips the verified source may be
                 // smaller than the allocated gateway. Keep that stricter cap.
-                let window = if agent == "antigravity" {
+                let window = if agent == "antigravity" || source == crate::codex_launch::NATIVE {
                     cap
                 } else {
                     row["contextWindow"].as_u64().unwrap_or(cap)
@@ -125,6 +138,13 @@ fn filter_allocated(menu: &mut Value, a: &Value) {
                 && groups
                     .iter()
                     .any(|g| g["source"] == antigravity_launch::OAUTH)
+            {
+                continue;
+            }
+            if t["source"] == crate::codex_launch::NATIVE
+                && groups
+                    .iter()
+                    .any(|g| g["source"] == crate::codex_launch::NATIVE && g["official"] == true)
             {
                 continue;
             }
@@ -260,6 +280,22 @@ impl ModelSwitch {
             !compact || session.kind == "antigravity",
             "Unsupported compaction"
         );
+        if session.kind == "codex" {
+            let inspect_menu = inspect(owner, options, store, session_id)?;
+            if inspect_menu["officialCodex"] == true {
+                return official_codex::begin_model_switch(
+                    owner,
+                    options,
+                    store,
+                    session_id,
+                    request_id,
+                    expected_run,
+                    expected_binding,
+                    revision,
+                    target,
+                );
+            }
+        }
         if !compact && expected_binding == format!("fresh:{expected_run}") {
             return fresh::begin(
                 owner,
@@ -563,9 +599,16 @@ pub(super) fn route_for_launch(
             if settings.get("agentEffort").is_some() {
                 current["agentEffort"] = settings["agentEffort"].clone();
             }
-            return store.agent_launch("antigravity", Some(&current));
+            let mut route = store.agent_launch("antigravity", Some(&current))?;
+            if let Some(r) = &mut route
+                && r.via_chat
+                && r.effort.is_none()
+            {
+                r.effort = store.default_effort_for("antigravity", &r.target)?;
+            }
+            return Ok(route);
         }
-        let route = store.preview_agent_choice(
+        let mut route = store.preview_agent_choice(
             "antigravity",
             &matou_native_core::provider_config::AgentChoice {
                 target,
@@ -581,6 +624,9 @@ pub(super) fn route_for_launch(
                 && route.via_chat == (settings["agentViaChat"] == true),
             "Destination changed"
         );
+        if route.via_chat && route.effort.is_none() {
+            route.effort = store.default_effort_for("antigravity", &route.target)?;
+        }
         return Ok(Some(route));
     }
     if metadata["providerSource"] == antigravity_launch::OAUTH {
@@ -595,14 +641,28 @@ pub(super) fn route_for_launch(
         )?));
     }
     if bound_target(metadata)?.is_some() {
-        return store.agent_launch("antigravity", Some(metadata));
+        let mut route = store.agent_launch("antigravity", Some(metadata))?;
+        if let Some(r) = &mut route
+            && r.via_chat
+            && r.effort.is_none()
+        {
+            r.effort = store.default_effort_for("antigravity", &r.target)?;
+        }
+        return Ok(route);
     }
     if metadata["agentCompaction"].is_object() && matches!(mode, AntigravityMode::Resume(_)) {
         let target = agy_original(metadata)?.context("Official primary not confirmed")?;
         return Ok(Some(official_route(target, metadata)?));
     }
     if fresh_default {
-        return store.agent_default("antigravity");
+        let mut route = store.agent_default("antigravity")?;
+        if let Some(r) = &mut route
+            && r.via_chat
+            && r.effort.is_none()
+        {
+            r.effort = store.default_effort_for("antigravity", &r.target)?;
+        }
+        return Ok(route);
     }
     Ok(None)
 }
@@ -712,14 +772,16 @@ pub(super) fn inspect(
     id: &str,
 ) -> Result<Value> {
     let mut result = inspect_catalog(owner, options, store, id)?;
-    let agent = result["agent"].as_str().context("Unknown agent")?;
+    let agent = result["agent"].as_str().context("Unknown agent")?.to_owned();
+    let run = result["runId"].as_str().unwrap_or_default().to_owned();
     if agent != "claude-code"
-        && let Some(a) = store.agent_allocation(agent)?
+        && let Some(a) = store.agent_allocation(&agent)?
     {
         result["allocated"] = json!(true);
         filter_allocated(&mut result, &a);
     }
     effort::describe(owner, store, id, &mut result)?;
+    hot::annotate_menu(owner, store, id, &run, &agent, &mut result);
     Ok(result)
 }
 fn inspect_catalog(
@@ -863,6 +925,21 @@ fn inspect_catalog(
         }
         return Ok(result);
     }
+    if agent == "codex" {
+        let snapshot = store.snapshot()?;
+        if official_codex::inspect_native(
+            owner,
+            options,
+            &snapshot,
+            id,
+            &run,
+            binding.as_ref(),
+            metadata,
+            &mut result,
+        )? {
+            return Ok(result);
+        }
+    }
     if binding.is_none() && matches!(agent, "codex" | "dsh" | "antigravity") {
         fresh::describe(owner, options, store, id, &session.cwd, agent, &run, &mut result)?;
         if result["freshCard"] == true {
@@ -931,10 +1008,9 @@ fn inspect_catalog(
         return Ok(result);
     }
     if agent == "dsh" {
-        if !crate::dsh_launch::silent_resume(&owner.launch_environment()) {
-            result["reason"] = json!("unsupported");
+        let silent = crate::dsh_launch::silent_resume(&owner.launch_environment());
+        if !silent {
             result["autoRecapUnverified"] = json!(true);
-            return Ok(result);
         }
         if let Some(binding) = binding.as_ref()
             && let Ok((route, used)) =
@@ -943,14 +1019,22 @@ fn inspect_catalog(
             result["dshManagedSwitch"] = json!(store.agent_allocation(agent)?.is_some());
             result["used"] = json!(used);
             result["currentEndpoint"] = json!(route.endpoint);
-            for group in result["groups"].as_array_mut().into_iter().flatten() {
-                for model in group["models"].as_array_mut().into_iter().flatten() {
-                    model["fits"] = json!(model["contextWindow"].as_u64().is_some_and(|cap| {
-                        let window = route.context_window.unwrap_or(cap);
-                        window <= cap && dsh_fits(used, window)
-                    }));
+            if silent {
+                for group in result["groups"].as_array_mut().into_iter().flatten() {
+                    for model in group["models"].as_array_mut().into_iter().flatten() {
+                        model["fits"] = json!(model["contextWindow"].as_u64().is_some_and(|cap| {
+                            let window = route.context_window.unwrap_or(cap);
+                            window <= cap && dsh_fits(used, window)
+                        }));
+                    }
                 }
+            } else if !owner.has_hot_proxy(id, &run, "dsh") {
+                result["reason"] = json!("unsupported");
             }
+            return Ok(result);
+        }
+        if !silent {
+            result["reason"] = json!("unsupported");
             return Ok(result);
         }
     }

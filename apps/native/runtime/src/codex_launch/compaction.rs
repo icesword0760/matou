@@ -25,7 +25,7 @@ use std::{
     ffi::OsString,
     net::{Ipv4Addr, TcpListener},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicU8, Ordering},
     },
     thread,
@@ -42,8 +42,16 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 const METADATA: &str = "x-codex-turn-metadata";
 type Reply = Response<UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HotPrimary {
+    model: String,
+    effort: Option<String>,
+}
+
 pub(crate) struct Router {
     _bridges: Vec<crate::chat_adapter::ChatAdapter>,
+    primary_bridge: bool,
+    primary_hot: Option<Arc<RwLock<HotPrimary>>>,
     pub(super) base_url: String,
     pub(super) token: String,
     stop: Option<oneshot::Sender<()>>,
@@ -115,6 +123,7 @@ struct State {
     host: String,
     bearer: String,
     primary: Destination,
+    primary_hot: Option<Arc<RwLock<HotPrimary>>>,
     summary: Option<Destination>,
     proxy: ProxyEnvironment,
 }
@@ -145,6 +154,8 @@ impl Router {
                 base_url: format!("{}/v1", bridge.base_url),
                 token: bridge.token.clone(),
                 _bridges: vec![bridge],
+                primary_bridge: true,
+                primary_hot: None,
                 stop: None,
                 worker: None,
             }));
@@ -179,7 +190,14 @@ impl Router {
                 effort: None,
             })
         };
+        let primary_bridge = !route.is_codex_subscription() && route.via_chat;
         let primary = destination(route)?;
+        let primary_hot = (!route.is_codex_subscription() && !primary_bridge).then(|| {
+            Arc::new(RwLock::new(HotPrimary {
+                model: primary.model.clone(),
+                effort: primary.effort.clone(),
+            }))
+        });
         let summary = summary.map(destination).transpose()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -190,6 +208,7 @@ impl Router {
             host,
             bearer: format!("Bearer {token}"),
             primary,
+            primary_hot: primary_hot.clone(),
             summary,
             proxy: ProxyEnvironment::capture(env, &Default::default()),
         });
@@ -211,11 +230,44 @@ impl Router {
             })?;
         Ok(Some(Self {
             _bridges: bridges,
+            primary_bridge,
+            primary_hot,
             base_url,
             token,
             stop: Some(stop),
             worker: Some(worker),
         }))
+    }
+
+    pub(crate) fn has_hot_primary(&self) -> bool {
+        self.primary_bridge || self.primary_hot.is_some()
+    }
+
+    pub(crate) fn update_primary(
+        &self,
+        model: String,
+        capacity: u64,
+        effort: Option<String>,
+        thinking_switch: bool,
+    ) -> bool {
+        if self.primary_bridge
+            && let Some(bridge) = self._bridges.first()
+        {
+            bridge.update_target(crate::chat_adapter::HotTarget {
+                model,
+                capacity,
+                effort,
+                thinking_switch,
+            });
+            return true;
+        }
+        if let Some(hot) = &self.primary_hot
+            && let Ok(mut guard) = hot.write()
+        {
+            *guard = HotPrimary { model, effort };
+            return true;
+        }
+        false
     }
 }
 
@@ -489,7 +541,13 @@ impl State {
         if subscription && source.model != self.primary.model {
             return None;
         }
-        if !subscription && !compact && source.model == self.primary.model {
+        let hot = (!subscription && !compact)
+            .then(|| self.primary_hot.as_ref().and_then(|h| h.read().ok()).map(|g| g.clone()))
+            .flatten();
+        let hot_changed = hot
+            .as_ref()
+            .is_some_and(|h| h.model != self.primary.model || h.effort != self.primary.effort);
+        if !subscription && !compact && !hot_changed && source.model == self.primary.model {
             return Some((&self.primary, raw));
         }
         let mut body: BTreeMap<String, &RawValue> = serde_json::from_slice(&raw).ok()?;
@@ -510,16 +568,33 @@ impl State {
             }
             summary
         } else {
+            if let Some(ref h) = hot
+                && hot_changed
+            {
+                if source.model != self.primary.model && source.model != h.model {
+                    return None;
+                }
+                body.remove("reasoning");
+                if let Some(level) = &h.effort {
+                    reasoning = to_raw_value(&serde_json::json!({"effort":level})).ok()?;
+                    body.insert("reasoning".into(), &reasoning);
+                }
+            }
             &self.primary
+        };
+        let target_model = if compact || subscription {
+            target.model.as_str()
+        } else {
+            hot.as_ref().map_or(target.model.as_str(), |h| h.model.as_str())
         };
         let model = if matches!(target.receiver, Receiver::Subscription(..)) {
             to_raw_value(&format!(
                 "{}/{}",
                 SubscriptionProvider::ChatGpt.prefix(),
-                target.model
+                target_model
             ))
         } else {
-            to_raw_value(&target.model)
+            to_raw_value(target_model)
         }
         .ok()?;
         body.insert("model".into(), &model);

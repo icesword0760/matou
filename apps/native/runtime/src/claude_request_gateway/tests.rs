@@ -3474,3 +3474,82 @@ fn explicit_thinking_replaces_stale_effort_without_losing_format() {
         }
     }
 }
+
+#[test]
+fn direct_third_party_hot_override_rewrites_messages_and_count_tokens() -> Result<()> {
+    let main = listener()?;
+    let temp = within_workspace()?;
+    let config = json!({
+        "version": 1,
+        "activeProviderIds": {"claude-code": "ds"},
+        "providers": {"claude-code": [
+            {"id": "ds", "endpoint": format!("http://{}/anthropic", main.local_addr()?),
+             "model": "deepseek-flash", "apiKey": "synthetic-ds",
+             "modelMetadata": [
+                 {"id": "deepseek-flash", "contextWindow": 1_048_576, "supportedEfforts": ["low", "high", "max"]},
+                 {"id": "deepseek-v4-pro", "contextWindow": 1_048_576, "supportedEfforts": ["low", "high", "max"]}
+             ]}
+        ]}
+    });
+    std::fs::write(temp.path().join("provider-config.json"), config.to_string())?;
+    let plan = prepare_new_claude_launch(
+        temp.path(),
+        temp.path(),
+        &Value::Null,
+        None,
+        BTreeMap::from([(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        )]),
+        80,
+        24,
+    )?
+    .gateway
+    .context("expected direct gateway")?;
+    let gateway = Gateway::start(Arc::new(plan))?;
+    let (rx, workers) = record(main, 2, "200 OK", "", b"ok");
+    gateway.set_direct_override(
+        "deepseek-flash",
+        Some("deepseek-v4-pro".into()),
+        Some(1_048_576),
+        Some("low".into()),
+    );
+    assert_eq!(
+        gateway.direct_override("deepseek-flash"),
+        Some((Some("deepseek-v4-pro".into()), Some(1_048_576), Some("low".into())))
+    );
+    assert_eq!(
+        exchange(
+            &gateway,
+            MESSAGES,
+            br#"{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}"#,
+            MAIN_REQUEST_HEADERS
+        )?
+        .0,
+        200
+    );
+    let msg_body: Value = serde_json::from_slice(&rx.recv_timeout(TIMEOUT)?.2)?;
+    assert_eq!(msg_body["model"], "deepseek-v4-pro");
+    assert_eq!(msg_body["output_config"]["effort"], "low");
+
+    assert_eq!(
+        exchange(
+            &gateway,
+            "/v1/messages/count_tokens",
+            br#"{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}"#,
+            MAIN_REQUEST_HEADERS
+        )?
+        .0,
+        200
+    );
+    let count_body: Value = serde_json::from_slice(&rx.recv_timeout(TIMEOUT)?.2)?;
+    assert_eq!(count_body["model"], "deepseek-v4-pro");
+
+    // Resetting clears the override cleanly (e.g. when user runs manual /model).
+    gateway.reset_direct();
+    assert_eq!(gateway.direct_override("deepseek-flash"), None);
+    for w in workers {
+        w.join().unwrap()?;
+    }
+    Ok(())
+}

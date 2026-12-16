@@ -3,7 +3,7 @@
 //! No SQLite, PTY, or Ghostty handle is accessed on the GPUI thread. The current
 //! vertical slice hosts the owner in a background thread; standalone runtime
 //! transport and additional windows remain separate migration work.
-mod agent_switch;
+pub(crate) mod agent_switch;
 mod claude_picker;
 mod agy_compact;
 mod project_session_catalog;
@@ -7746,6 +7746,21 @@ fn run_writable_domain(
                             if let Some((role,level)) = effort_change {
                                 return agent_switch::effort::change(owner,&options,&switch_store,&session_id,request,&run,&binding,revision,target,role,level);
                             }
+                            if !compact
+                                && agent_switch::hot::try_switch_model(
+                                    owner,
+                                    &options,
+                                    &switch_store,
+                                    &session_id,
+                                    &run,
+                                    &binding,
+                                    revision,
+                                    &target,
+                                )?
+                                .is_some()
+                            {
+                                return Ok(None);
+                            }
                             if !compact && target.source=="claude-code" && owner.session(&session_id)?.is_some_and(|s|s.kind=="claude-code")
                                 && agent_switch::inspect(owner,&options,&switch_store,&session_id)?["liveModel"]==true {
                                 return agent_switch::direct::change(owner,&options,&switch_store,&session_id,&run,&binding,revision,&target,request,None).map(Some);
@@ -7835,7 +7850,10 @@ fn run_writable_domain(
                                 history_gap: None,
                             })?;
                         }
-                        Ok(None) if model_id.is_some() => model_results.push(json!({"requestId":model_id,"sessionId":session_id,"state":if changing_effort {"effort-set"} else {"model-set"}})),
+                        Ok(None) if model_id.is_some() => {
+                            graph_dirty = true;
+                            model_results.push(json!({"requestId":model_id,"sessionId":session_id,"state":if changing_effort {"effort-set"} else {"model-set"}}));
+                        }
                         Ok(None) => {
                             permission_results.push(permission_result(&session_id, &mode, None))
                         }
@@ -13562,7 +13580,7 @@ fn prepare_launch(
                         let config_dump = dump_dsh_config(&plan, &data_root)?;
                         crate::dsh_launch::check_profile(&config_dump, prior)?;
                         let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
-                        let route = if let Some((target, hash, settings)) = &switch {
+                        let mut route = if let Some((target, hash, settings)) = &switch {
                             ensure!(
                                 empty.is_some() || crate::dsh_launch::silent_resume(&plan.environment),
                                 "DSH automatic recap cannot be excluded"
@@ -13580,6 +13598,12 @@ fn prepare_launch(
                         } else {
                             store.agent_launch("dsh", prior)?
                         };
+                        if let Some(r) = &mut route
+                            && crate::dsh_launch::needs_adapter(r)
+                            && r.effort.is_none()
+                        {
+                            r.effort = store.default_effort_for("dsh", &r.target)?;
+                        }
                         if let Some(route) = route.as_ref().filter(|r| r.compaction.is_some()) {
                             if switch.is_some() {
                                 ensure!(
@@ -13655,23 +13679,33 @@ fn prepare_launch(
             };
             if empty.is_none() && let LaunchIntent::ModelRestart(target, hash, settings) = intent {
                 let binding = binding.as_mut().context("Codex binding required")?;
-                let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
-                let original =
-                    agent_switch::bound_target(&binding.metadata)?.context("No Codex route")?;
-                ensure!(
-                    binding.metadata["agentCodexStable"] == true
-                        || (original.source == target.source
-                            && original.provider_id == target.provider_id),
-                    "Codex provider changed"
-                );
-                agent_switch::apply_main(&mut binding.metadata, settings);
-                let route = store
-                    .agent_launch("codex", Some(&binding.metadata))?
-                    .context("No managed route")?;
-                ensure!(
-                    route.endpoint_hash() == hash && route.target == *target,
-                    "Codex destination changed"
-                );
+                if target.source == codex_launch::NATIVE {
+                    ensure!(
+                        agent_switch::official_codex::is_native_meta(&binding.metadata)
+                            && hash == agent_switch::official_codex::OFFICIAL_HASH,
+                        "Codex official binding changed"
+                    );
+                    agent_switch::apply_main(&mut binding.metadata, settings);
+                    binding.metadata["reasoningEffort"] = settings["agentEffort"].clone();
+                } else {
+                    let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
+                    let original =
+                        agent_switch::bound_target(&binding.metadata)?.context("No Codex route")?;
+                    ensure!(
+                        binding.metadata["agentCodexStable"] == true
+                            || (original.source == target.source
+                                && original.provider_id == target.provider_id),
+                        "Codex provider changed"
+                    );
+                    agent_switch::apply_main(&mut binding.metadata, settings);
+                    let route = store
+                        .agent_launch("codex", Some(&binding.metadata))?
+                        .context("No managed route")?;
+                    ensure!(
+                        route.endpoint_hash() == hash && route.target == *target,
+                        "Codex destination changed"
+                    );
+                }
             }
             let fresh = matches!(intent, LaunchIntent::FreshCodex)
                 || (matches!(intent, LaunchIntent::Environment) && binding.is_none())
@@ -14024,6 +14058,9 @@ fn active_graph(
                     }
                     if codex && let Some(hud) = owner.codex_hud(&session.id) {
                         node["codexHud"] = hud;
+                    }
+                    if let Some(hot_model) = owner.hot_model_label(&session.id) {
+                        node["model"] = json!(hot_model);
                     }
                     node["titleSource"] = json!(session.title_source);
                     node["providerTitle"] = json!(session.provider_title);

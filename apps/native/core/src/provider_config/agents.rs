@@ -668,6 +668,25 @@ impl ProviderConfigStore {
         Ok(effort_options(row,agent,&route.target.model).unwrap_or_default().into_iter().map(str::to_owned).collect())
     }
 
+    /// Resolve the default concrete effort tier (`high` preferred) for a
+    /// third-party route whose configured effort is unset.
+    pub fn default_effort_for(&self, agent: &str, target: &AgentTarget) -> Result<Option<String>> {
+        let state = self.read()?;
+        let source = if target.source == CODEX_SUBSCRIPTION {
+            "claude-code"
+        } else {
+            target.source.as_str()
+        };
+        let Some(row) = state["providers"][source]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == target.provider_id))
+        else {
+            return Ok(None);
+        };
+        let levels = effort_options(row, agent, &target.model).unwrap_or_default();
+        Ok(default_concrete_effort(&levels).map(str::to_owned))
+    }
+
     pub fn agent_default(&self, agent: &str) -> Result<Option<AgentRoute>> {
         self.agent_launch(agent, None)
     }

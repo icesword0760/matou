@@ -390,10 +390,11 @@ pub(crate) fn model_patch(
 }
 
 pub(crate) fn needs_adapter(route: &matou_native_core::provider_config::AgentRoute) -> bool {
-    route
-        .effort
-        .as_deref()
-        .is_some_and(|v| route.thinking_switch || !matches!(v, "low" | "medium" | "high"))
+    route.thinking_switch
+        || route
+            .effort
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "low" | "medium" | "high"))
 }
 
 pub(crate) fn model_patch_at(

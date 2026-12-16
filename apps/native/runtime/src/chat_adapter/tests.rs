@@ -731,3 +731,69 @@ fn agy_session_effort_reaches_chat_even_if_cli_omits_thinking() {
     assert!(res.contains("hello"),"{res}");
     assert_eq!(server.join().unwrap()["reasoning_effort"],"max");
 }
+
+#[test]
+fn hot_target_rewrites_model_and_effort_without_restarting_adapter() {
+    let (mut route, listener) = fixture();
+    route.effort = Some("high".into());
+    route.thinking_switch = true;
+    let adapter = ChatAdapter::start("antigravity", &route, &Default::default()).unwrap();
+    assert_eq!(adapter.current_target().model, "deepseek-chat");
+    assert_eq!(adapter.current_target().effort.as_deref(), Some("high"));
+
+    // Hot-swap model AND effort without restarting the adapter; child CLI still sends launch_model!
+    adapter.update_target(HotTarget {
+        model: "deepseek-v4-pro".into(),
+        capacity: 1_048_576,
+        effort: Some("low".into()),
+        thinking_switch: true,
+    });
+    assert_eq!(adapter.current_target().model, "deepseek-v4-pro");
+    assert_eq!(adapter.current_target().effort.as_deref(), Some("low"));
+
+    let server = mock_model(
+        listener,
+        json!({"choices":[{"message":{"content":"hot-ok"},"finish_reason":"stop"}]}).to_string(),
+        "deepseek-v4-pro".into(),
+    );
+    let res = send(
+        &adapter.base_url,
+        "/v1beta/models/deepseek-chat:generateContent",
+        &format!("Authorization: Bearer {}", adapter.token),
+        json!({"contents":[{"role":"user","parts":[{"text":"MARKER"}]}]}),
+    );
+    assert!(res.contains("hot-ok"), "{res}");
+    let upstream_req = server.join().unwrap();
+    assert_eq!(upstream_req["model"], "deepseek-v4-pro");
+    assert_eq!(upstream_req["reasoning_effort"], "low");
+    assert_eq!(upstream_req["thinking"]["type"], "enabled");
+
+    // Also verify DSH passthrough mode hot-swaps model + effort when child still sends launch_model.
+    let (mut dsh_route, dsh_listener) = fixture();
+    dsh_route.via_chat = false;
+    dsh_route.effort = Some("high".into());
+    dsh_route.thinking_switch = true;
+    let dsh = ChatAdapter::start("dsh", &dsh_route, &Default::default()).unwrap();
+    dsh.update_target(HotTarget {
+        model: "deepseek-v4-pro".into(),
+        capacity: 1_048_576,
+        effort: Some("none".into()),
+        thinking_switch: true,
+    });
+    let dsh_server = mock_model(
+        dsh_listener,
+        json!({"choices":[{"message":{"content":"dsh-hot"},"finish_reason":"stop"}]}).to_string(),
+        "deepseek-v4-pro".into(),
+    );
+    let dsh_res = send(
+        &dsh.base_url,
+        "/v1/chat/completions",
+        &format!("Authorization: Bearer {}", dsh.token),
+        json!({"model":"deepseek-chat","messages":[{"role":"user","content":"MARKER"}]}),
+    );
+    assert!(dsh_res.contains("dsh-hot"), "{dsh_res}");
+    let dsh_req = dsh_server.join().unwrap();
+    assert_eq!(dsh_req["model"], "deepseek-v4-pro");
+    assert_eq!(dsh_req["thinking"]["type"], "disabled");
+    assert!(dsh_req.get("reasoning_effort").is_none());
+}

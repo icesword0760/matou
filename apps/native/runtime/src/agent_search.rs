@@ -169,6 +169,16 @@ impl Router {
         let (local, real) = self.identity.as_ref()?;
         (reported == local).then_some(real)
     }
+    pub(crate) fn has_hot_chat(&self) -> bool {
+        self.chat.is_some()
+    }
+    pub(crate) fn update_chat_target(&self, next: crate::chat_adapter::HotTarget) -> bool {
+        let Some(chat) = &self.chat else {
+            return false;
+        };
+        chat.update_target(next);
+        true
+    }
 }
 pub(crate) fn agy_chat(route: &AgentRoute, env: &mut Env) -> Result<Router> {
     let chat = crate::chat_adapter::ChatAdapter::start("antigravity", route, env)?;
