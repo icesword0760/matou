@@ -446,3 +446,85 @@ fn transcript_subcommand_extracts_clean_owner_dialogue_and_supports_last_and_all
     let missing = fixture.command().args(["transcript", FAILED]).output().unwrap();
     assert_eq!(missing.status.code(), Some(1));
 }
+
+#[test]
+fn delivery_surfaces_worker_decisions_and_blind_verification_before_self_report() {
+    let fixture = Fixture::legacy();
+
+    let guide = fixture.invoke(&["guide"], 0);
+    assert!(guide.contains("先派只读调研摸清事实"), "{guide}");
+    let brief = fixture.invoke(&["guide", "brief"], 0);
+    assert!(brief.contains("本单目标应只定为摸底验证"), "{brief}");
+    let kickoff = fixture.invoke(&["guide", "kickoff"], 0);
+    assert!(kickoff.contains("与完成编码同属合格交付"), "{kickoff}");
+
+    // Without decisions.md: reminder precedes self-report, no decisions header noise.
+    let watch_plain = fixture.invoke(&["watch", COMPLETED], 0);
+    assert!(!watch_plain.contains("协作者记录的内部取舍"), "{watch_plain}");
+    let reminder_idx = watch_plain
+        .find("💡 验收提醒：先对照用户原意与基准核查真实产物")
+        .expect("pending review reminder");
+    let reply_idx = watch_plain.find("--- Codex 回复 ---").expect("codex reply");
+    assert!(reminder_idx < reply_idx, "{watch_plain}");
+
+    let status_plain = fixture.invoke(&["status", COMPLETED], 0);
+    let (json_plain, _) = status_plain.split_once("\n--- last message ---\n").unwrap();
+    let parsed_plain: Value = serde_json::from_str(json_plain).unwrap();
+    assert!(parsed_plain.get("decisions").is_none(), "{parsed_plain}");
+
+    // With artifactsDir/decisions.md: surfaced in both status JSON and watch before self-report.
+    let artifacts = fixture.base.join("artifacts-completed");
+    fs::create_dir_all(&artifacts).unwrap();
+    fs::write(
+        artifacts.join("decisions.md"),
+        "- 缓存键改用规范化绝对路径，不影响外部行为。\n",
+    )
+    .unwrap();
+    fixture.update_state(COMPLETED, |state| {
+        state["artifactsDir"] = json!(artifacts);
+    });
+
+    let watch_with_decisions = fixture.invoke(&["watch", COMPLETED], 0);
+    let dec_idx = watch_with_decisions
+        .find("--- 协作者记录的内部取舍（")
+        .expect("decisions header");
+    let rem_idx = watch_with_decisions
+        .find("💡 验收提醒：先对照用户原意与基准核查真实产物")
+        .expect("reminder");
+    let rep_idx = watch_with_decisions
+        .find("--- Codex 回复 ---")
+        .expect("reply");
+    assert!(
+        watch_with_decisions.contains("缓存键改用规范化绝对路径"),
+        "{watch_with_decisions}"
+    );
+    assert!(
+        dec_idx < rem_idx && rem_idx < rep_idx,
+        "{watch_with_decisions}"
+    );
+
+    let status_with_decisions = fixture.invoke(&["status", COMPLETED], 0);
+    let (json_dec, _) = status_with_decisions
+        .split_once("\n--- last message ---\n")
+        .unwrap();
+    let parsed_dec: Value = serde_json::from_str(json_dec).unwrap();
+    assert_eq!(
+        parsed_dec["decisions"],
+        "- 缓存键改用规范化绝对路径，不影响外部行为。"
+    );
+
+    // Once reviewed, pending-review reminder and decisions block do not clutter completed view.
+    let reviews_dir = artifacts.join("reviews");
+    fs::create_dir_all(&reviews_dir).unwrap();
+    write_json(
+        &reviews_dir.join("turn-2.json"),
+        &json!({ "round": 2, "verdict": "accept", "text": "实物核验通过" }),
+    );
+    let watch_reviewed = fixture.invoke(&["watch", COMPLETED], 0);
+    assert!(watch_reviewed.contains("实物核验通过"), "{watch_reviewed}");
+    assert!(!watch_reviewed.contains("💡 验收提醒"), "{watch_reviewed}");
+    assert!(
+        !watch_reviewed.contains("协作者记录的内部取舍"),
+        "{watch_reviewed}"
+    );
+}

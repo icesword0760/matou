@@ -10,7 +10,7 @@ description: Use whenever work is handed to another coding agent — the user sa
 ## 按任务进度查看
 
 - **分工与灵活复核**：按当前角色配置（`mt-foreman roles`）。没有配置时以 Codex 为主，界面设计可交给 DSH，用户点名时才用 Antigravity。高风险改动或视觉还原需要第二双眼睛时，主会话可根据角色职责、额度和成本，自主决定亲自核对或另派独立只读复核任务。派活粒度、命令参数、其他技能衔接和异常处理见 `mt-foreman guide reference`，并行前读 `mt-foreman guide parallel`。
-- **对齐原始意图再派活**：派活前读 `mt-foreman guide kickoff` 和 `mt-foreman guide brief`。把用户原话与核心目标写清，不把深层协议/后端攻坚与 UI 视觉还原塞进同一轮；调研/审查等轻量任务保持简明，不必硬凑长文。用户发过截图或存在参考图时，用 `--image <文件>`（可重复）直接附在 `start`/`send` 上。确认范围与独占资源，保留已有未提交改动，禁止 stash 或 reset 清场。
+- **对齐原始意图再派活**：派活前读 `mt-foreman guide kickoff` 和 `mt-foreman guide brief`。把用户原话与核心目标写清，不把深层协议/后端攻坚与 UI 视觉还原塞进同一轮；核心可行性或根因未明、可能牵动方案取舍时，先派只读调研摸清事实，方案定死后再派实现，不把「探路 + 产品取舍 + 改代码」捆成一单。调研/审查等轻量任务保持简明，不必硬凑长文。用户发过截图或存在参考图时，用 `--image <文件>`（可重复）直接附在 `start`/`send` 上。确认范围与独占资源，保留已有未提交改动，禁止 stash 或 reset 清场。
 - **启动与防失联跟踪**：用 `mt-foreman start 任务名 --cd "工作目录" [--image 图1 --image 图2]` 启动，从标准输入或 `--brief` 传入交代书。码头会自动关联主会话记录，协作者随时可运行 `mt-foreman transcript 任务名` 直接查用户原话。忘记任务名先用 `mt-foreman status` / `mt-foreman owned` 查找。有 Monitor 时用它跟踪（timeout_ms 设为 1800000）；退出码 8 时用 `mt-foreman watch 任务名` 接续，不要重派。若 `watch` 因超时或 `/compact` 断开，监工会在阻塞提问或任务结束时自动唤醒主会话。
 - **协作材料**：跟着任务走，归档在各自 `artifactsDir`（`notes/`、`drafts/`、`mockups/`、`evidence/`、`temp/`），除非用户指定，仅正式交付物进入项目版本库。
 - **平等讨论与处理提问**：收到 `ask`（退出码 7）时，把协作者当成提出风险或更优思路的同事认真回应——先读完整问题、对照用户原始意图逐项给出决定和理由，用 `mt-foreman answer 任务名 编号` 回复后再 `watch`。遇到实质分歧或协作者标明「请升级给用户」时，如实向用户陈述选项与影响。非阻塞问题不会中断 `watch`，补充信息可用 `note`。
