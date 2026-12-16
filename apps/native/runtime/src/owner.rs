@@ -124,6 +124,10 @@ struct AntigravityObservation {
     verify_source: bool,
     live_route: Option<(String, String, u64)>,
     empty_route: Option<(String, String, u64)>,
+    /// Always recorded when an untouched official card reports a valid native statusline,
+    /// even if the cold-start OAuth login probe timed out. Promoted to `empty_route` as
+    /// soon as OAuth identity is confirmed on demand.
+    observed_native: Option<(String, String, u64)>,
     setup_output: Option<String>,
     setup_approval: Option<crate::provider_resume::AgySetupApproval>,
     initializing: bool,
@@ -345,6 +349,7 @@ struct RunHook {
     claude_empty_status: bool,
     claude_pending_start: Option<Observation>,
     claude_pending_status: Option<Observation>,
+    claude_early_status: Option<(Scope, Observation, Instant)>,
     pending_claude_model: Option<ClaudeModelSelection>,
     idle_while_running_since: Option<Instant>,
     pending_claude_input: Option<Instant>,
@@ -5321,7 +5326,11 @@ impl ShellOwner {
                         .or(agy.oauth_candidate.as_deref())?
                         .to_owned();
                     meta["agentOAuthIdentity"] = json!(digest);
-                    meta["agentOfficial"] = json!({"model":model,"contextWindow":window});
+                    let mut official = json!({"model":model,"contextWindow":window});
+                    if let Some(label) = antigravity_launch::official_display_name(&meta) {
+                        official["displayName"] = json!(label);
+                    }
+                    meta["agentOfficial"] = official;
                     meta["providerSource"] = json!(antigravity_launch::OAUTH);
                     meta["providerConfigId"] = json!("");
                     meta["agentEndpointHash"] = json!(hash);
@@ -5330,6 +5339,76 @@ impl ShellOwner {
             _ => return None,
         }
         Some(meta)
+    }
+
+    pub(crate) fn agy_oauth_identity(&self, session: &str) -> Option<String> {
+        let hook = self.shells.get(session)?.hook.as_ref()?;
+        let agy = hook.antigravity.as_ref()?;
+        hook.launch_metadata["agentOAuthIdentity"]
+            .as_str()
+            .or(agy.oauth_candidate.as_deref())
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn agy_has_unconfirmed_official(&self, session: &str) -> bool {
+        let Some(hook) = self.shells.get(session).and_then(|s| s.hook.as_ref()) else {
+            return false;
+        };
+        let Some(agy) = hook.antigravity.as_ref() else {
+            return false;
+        };
+        let has_id = hook.launch_metadata["agentOAuthIdentity"].is_string()
+            || agy.oauth_candidate.is_some();
+        if has_id {
+            return false;
+        }
+        let official_hash = antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL);
+        agy.observed_native
+            .as_ref()
+            .is_some_and(|(_, hash, _)| hash == &official_hash)
+            || agy
+                .live_route
+                .as_ref()
+                .is_some_and(|(_, hash, _)| hash == &official_hash)
+    }
+
+    pub(crate) fn confirm_agy_oauth(&mut self, session: &str, digest: &str) -> bool {
+        let Some(hook) = self.shells.get_mut(session).and_then(|s| s.hook.as_mut()) else {
+            return false;
+        };
+        let Some(agy) = hook.antigravity.as_mut() else {
+            return false;
+        };
+        let had = hook.launch_metadata["agentOAuthIdentity"].as_str() == Some(digest)
+            && agy.empty_route.is_some();
+        agy.oauth_candidate = Some(digest.to_owned());
+        if hook.launch_metadata["agentOAuthIdentity"].is_null() {
+            hook.launch_metadata["agentOAuthIdentity"] = json!(digest);
+        }
+        if agy.empty_route.is_none()
+            && agy.run.untouched()
+            && hook.last_submission.is_none()
+            && hook.launch_metadata["providerSource"].is_null()
+            && let Some(observed) = agy.observed_native.clone()
+        {
+            agy.empty_route = Some(observed);
+        }
+        !had
+    }
+
+    pub(crate) fn agy_live_official(&self, session: &str, run: &str) -> Option<(String, u64)> {
+        let shell = self.shells.get(session)?;
+        if shell.run_id != run || shell.retiring || shell.ended {
+            return None;
+        }
+        let agy = shell.hook.as_ref()?.antigravity.as_ref()?;
+        let official_hash = antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL);
+        let (model, hash, window) = agy
+            .live_route
+            .as_ref()
+            .or(agy.empty_route.as_ref())
+            .or(agy.observed_native.as_ref())?;
+        (hash == &official_hash && *window > 0).then(|| (model.clone(), *window))
     }
 
     pub(crate) fn agy_transport(
@@ -5341,11 +5420,14 @@ impl ShellOwner {
         hash: &str,
     ) -> Option<u64> {
         let shell = self.shells.get(session)?;
-        let agy = shell.hook.as_ref()?.antigravity.as_ref()?;
+        let hook = shell.hook.as_ref()?;
+        let agy = hook.antigravity.as_ref()?;
         let (actual, endpoint, window) = agy.live_route.as_ref()?;
+        let model_ok = actual == model
+            || antigravity_launch::matches_official_model(&hook.launch_metadata, model, actual);
         (shell.run_id == run
             && agy.run.conversation_id() == Some(id)
-            && actual == model
+            && model_ok
             && endpoint == hash)
             .then_some(*window)
     }
@@ -5419,6 +5501,7 @@ impl ShellOwner {
             "agentSharedWindow",
             "agentWindows",
             "agentOfficial",
+            "expectedModelDisplay",
             "agentOAuthIdentity",
             "agentAutoCompaction",
             "agentSummaryCapacity",
@@ -5433,6 +5516,14 @@ impl ShellOwner {
                 metadata[key] = v.clone();
             }
         }
+        let target_official_window = antigravity_launch::official_binding(&metadata)
+            .map(|(_, window)| window)
+            .or_else(|| {
+                binding
+                    .as_ref()
+                    .and_then(|b| antigravity_launch::official_binding(&b.metadata))
+                    .map(|(_, window)| window)
+            });
         self.launch_run(
             SessionOptions {
                 session_id: session_id.to_owned(),
@@ -5461,9 +5552,7 @@ impl ShellOwner {
                 mode: plan.mode,
                 verify_source: plan.verify_source,
                 oauth_candidate: plan.preferences["oauthCandidate"].as_str().map(str::to_owned),
-                official_window: binding.as_ref()
-                    .and_then(|b| antigravity_launch::official_binding(&b.metadata))
-                    .map(|(_, window)| window),
+                official_window: target_official_window,
                 permission,
                 binding: binding.map(|binding| binding.id),
             }),
@@ -6008,6 +6097,7 @@ impl ShellOwner {
                         verify_source,
                         live_route: None,
                         empty_route: None,
+                        observed_native: None,
                         setup_approval: None,
                         setup_output: (matches!(mode, AntigravityMode::Fresh)
                             && launch_metadata["expectedModel"].is_string()).then(String::new),
@@ -6247,6 +6337,7 @@ impl ShellOwner {
                 claude_empty_status: false,
                 claude_pending_start: None,
                 claude_pending_status: None,
+                claude_early_status: None,
                 pending_claude_model: None,
                 idle_while_running_since: None,
                 pending_claude_input: None,
@@ -7165,24 +7256,47 @@ impl ShellOwner {
                 && hook.last_submission.is_none()
                 && let Some((model, hash, window)) = &live
             {
+                let official_hash = antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL);
                 // A live model label is not permission to transfer history.
-                // Keep the label visible even if the local login probe timed out.
-                let visible_native = hash == &antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL)
+                // Keep both HUD and observed_native so on-demand OAuth verification can
+                // heal a cold-boot probe timeout without ever restarting the card.
+                let visible_native = hash == &official_hash
                     && hook.launch_metadata["providerSource"].is_null()
                     && safe_hook_text(model,&hook.secrets).is_some();
+                let expected_official_match = hook.launch_metadata["providerSource"]
+                    == antigravity_launch::OAUTH
+                    && hook.launch_metadata["expectedModel"].as_str().is_some_and(|expected| {
+                        antigravity_launch::matches_official_model(&hook.launch_metadata, expected, model)
+                    })
+                    && antigravity_launch::official_binding(&hook.launch_metadata)
+                        .is_some_and(|(bound_model, bound_window)| {
+                            antigravity_launch::matches_official_model(
+                                &hook.launch_metadata,
+                                bound_model,
+                                model,
+                            ) && bound_window == *window
+                        });
                 let official = (hook.launch_metadata["agentOAuthIdentity"].is_string()
                     || agy.oauth_candidate.is_some())
-                    && (hook.launch_metadata["providerSource"].is_null()
-                        || (hook.launch_metadata["providerSource"] == antigravity_launch::OAUTH
-                            && hook.launch_metadata["expectedModel"] == *model
-                            && antigravity_launch::official_binding(&hook.launch_metadata)
-                                == Some((model.as_str(), *window))))
-                    && hash == &antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL);
+                    && (hook.launch_metadata["providerSource"].is_null() || expected_official_match)
+                    && hash == &official_hash;
                 let routed = hook.launch_metadata["expectedModel"] == *model
                     && hook.launch_metadata["agentEndpointHash"] == *hash
                     && hook.launch_metadata["agentSharedWindow"] == *window;
                 if official || routed || visible_native {
-                    if official || routed { agy.empty_route = live.clone(); }
+                    if visible_native {
+                        agy.observed_native = live.clone();
+                    }
+                    if official || routed {
+                        let canonical_live = if expected_official_match
+                            && let Some(expected) = hook.launch_metadata["expectedModel"].as_str()
+                        {
+                            Some((expected.to_owned(), hash.clone(), *window))
+                        } else {
+                            live.clone()
+                        };
+                        agy.empty_route = canonical_live;
+                    }
                     hook.hud.ingest_provider(data, time as f64);
                     if let Err(err) = self.set_work_status(&scope.session_id, events, |s| {
                         (s == "starting").then_some("idle")
@@ -7272,7 +7386,7 @@ impl ShellOwner {
             let Some(id) = ids.next() else {
                 return;
             };
-            if reported != expected
+            if !antigravity_launch::matches_official_model(&hook.launch_metadata, expected, reported)
                 || ids.any(|other| other != id)
                 || (agy.verify_source
                     && !live.as_ref().is_some_and(|(_, hash, window)| {
@@ -7324,7 +7438,17 @@ impl ShellOwner {
             AntigravityOutcome::Observed(update) => update,
         };
         if source == antigravity_events::Source::Statusline {
-            agy.live_route = live;
+            agy.live_route = live.map(|(reported, hash, window)| {
+                let normalized = if hook.launch_metadata["providerSource"] == antigravity_launch::OAUTH
+                    && let Some(expected) = hook.launch_metadata["expectedModel"].as_str()
+                    && antigravity_launch::matches_official_model(&hook.launch_metadata, expected, &reported)
+                {
+                    expected.to_owned()
+                } else {
+                    reported
+                };
+                (normalized, hash, window)
+            });
         }
         agy.auto.observe(
             &update,
@@ -7354,7 +7478,15 @@ impl ShellOwner {
                 .model
                 .and_then(|model| safe_hook_text(model, &hook.secrets))
             {
-                observed.insert("model".into(), json!(model));
+                let stored_model = if hook.launch_metadata["providerSource"] == antigravity_launch::OAUTH
+                    && let Some(expected) = hook.launch_metadata["expectedModel"].as_str()
+                    && antigravity_launch::matches_official_model(&hook.launch_metadata, expected, model)
+                {
+                    expected
+                } else {
+                    model
+                };
+                observed.insert("model".into(), json!(stored_model));
             }
             if let Some(permission) = identity.permission {
                 observed.insert("permissionMode".into(), json!(permission.as_str()));
@@ -7371,6 +7503,7 @@ impl ShellOwner {
                 "agentSharedWindow",
                 "agentWindows",
                 "agentOfficial",
+                "expectedModelDisplay",
                 "agentOAuthIdentity",
                 "agentAutoCompaction",
                 "agentCompaction",
@@ -8255,12 +8388,40 @@ impl ShellOwner {
                 observation = hook.claude_pending_start.take().unwrap();
             }
         }
-        if observation.event == "PostModelSwitch" && shell.provider_startup_pending {
-            hook.pending_startup_observations
-                .push((scope, observation, received_at));
+        if (observation.event == "PostModelSwitch"
+            || (observation.statusline && hook.profile == LaunchProfile::ClaudeCode))
+            && shell.provider_startup_pending
+        {
+            if hook.pending_startup_observations.len() < HOOK_QUEUE_CAPACITY {
+                hook.pending_startup_observations
+                    .push((scope, observation, received_at));
+            }
             return;
         }
         if observation.statusline || observation.event == "PostModelSwitch" {
+            // Claude Code 2.1.x frequently emits its initial statusLine ~200ms
+            // before SessionStart on normal startup/cold resume. Keep the latest
+            // main-session statusLine so SessionStart can immediately replay it
+            // instead of leaving the card stuck in "starting" without picker state.
+            if observation.statusline
+                && hook.profile == LaunchProfile::ClaudeCode
+                && !shell.provider_startup_pending
+                && hook.last_observation.is_none()
+                && !hook.claude_switch
+                && scope
+                    .expected_id
+                    .as_ref()
+                    .is_none_or(|expected| observation.identity.as_ref() == Some(expected))
+                && observation.hud_payload.as_ref().is_some_and(|payload| {
+                    payload["isSidechain"] != true
+                        && payload["is_sidechain"] != true
+                        && !payload["agent_id"].is_string()
+                        && !payload["agent_transcript_path"].is_string()
+                })
+            {
+                hook.claude_early_status = Some((scope, observation, received_at));
+                return;
+            }
             if !shell.provider_startup_pending
                 && hook
                     .last_observation
@@ -8812,6 +8973,22 @@ impl ShellOwner {
                 &scope.session_id,
                 format!("persist permission respawn work status: {error:#}"),
             );
+        }
+        if confirms && hook_event == "SessionStart" {
+            let early = self
+                .shells
+                .get_mut(&scope.session_id)
+                .and_then(|shell| shell.hook.as_mut())
+                .and_then(|hook| {
+                    let confirmed_id = hook.last_observation.as_ref()?.identity.as_deref()?;
+                    let pending = hook.claude_early_status.take()?;
+                    (pending.0.run_id == scope.run_id
+                        && pending.1.identity.as_deref() == Some(confirmed_id))
+                    .then_some(pending)
+                });
+            if let Some((status_scope, status_obs, status_at)) = early {
+                self.apply_hook_at(status_scope, status_obs, status_at, events);
+            }
         }
     }
 

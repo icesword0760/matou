@@ -1,15 +1,25 @@
 //! An unbound card can only restart from its live, untouched launch.
 //! No resume command, synthetic provider identity or input is involved.
 use super::*;
+use crate::host::agent_switch::official_agy::{self, CatalogLookup};
 
 pub(super) fn describe(
-    owner: &ShellOwner,
+    owner: &mut ShellOwner,
+    options: &LaunchOptions,
     store: &ProviderConfigStore,
     id: &str,
+    session_cwd: &str,
     agent: &str,
     run: &str,
     result: &mut Value,
 ) -> Result<()> {
+    // Heal an official Antigravity empty card whose cold-boot OAuth check timed out.
+    if agent == "antigravity"
+        && owner.empty_launch(id, run).is_none()
+        && owner.agy_has_unconfirmed_official(id)
+    {
+        let _ = official_agy::ensure_live_oauth_identity(owner, options, Path::new(session_cwd), id);
+    }
     let Some(meta) = owner.empty_launch(id, run) else {
         return Ok(());
     };
@@ -64,10 +74,41 @@ pub(super) fn describe(
             }
         }
     }
-    if agent == "antigravity"
-        && let Some((model, window)) = antigravity_launch::official_binding(&meta)
-    {
-        result["groups"].as_array_mut().context("No catalog")?.push(json!({"source":antigravity_launch::OAUTH,"providerId":"","name":antigravity_launch::OFFICIAL,"endpoint":antigravity_launch::OFFICIAL,"models":[{"id":model,"contextWindow":window,"fits":true}]}));
+    if agent == "antigravity" {
+        let windows = store
+            .agy_catalog(&options.shell_home, false)
+            .unwrap_or_default();
+        let official_pair = antigravity_launch::official_binding(&meta);
+        let is_official = current.source == antigravity_launch::OAUTH;
+        let (catalog, catalog_loading) = if let Some(digest) = meta["agentOAuthIdentity"].as_str()
+            && let Ok(plan) = official_agy::status_plan(owner, options, Path::new(session_cwd))
+        {
+            match official_agy::lookup_or_refresh_catalog(&plan, &options.shell_home, digest) {
+                CatalogLookup::Ready(cat) => (Some(cat), false),
+                CatalogLookup::Loading => (None, true),
+                CatalogLookup::Unavailable => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        if is_official && let Some(cat) = catalog.as_deref() {
+            let canonical = cat.canonical_slug(&current.model);
+            result["current"] = json!(antigravity_launch::official_target(canonical));
+            result["model"] = json!(cat.display_for(&current.model));
+        }
+        official_agy::populate_official_group(
+            owner,
+            id,
+            result,
+            catalog.as_deref(),
+            catalog_loading,
+            is_official.then_some(current.model.as_str()),
+            official_pair.map(|(m, w)| (m, Some(w))),
+            true,
+            false,
+            0,
+            &windows,
+        );
     }
     Ok(())
 }
@@ -102,7 +143,9 @@ pub(super) fn begin(
     target: AgentTarget,
     effort: Option<Option<String>>,
 ) -> Result<PermissionChange> {
-    let agent = owner.session(id)?.context("Missing card")?.kind;
+    let session = owner.session(id)?.context("Missing card")?;
+    let agent = session.kind;
+    let session_cwd = session.cwd;
     let profile = match agent.as_str() {
         "codex" => LaunchProfile::Codex,
         "dsh" => LaunchProfile::Dsh,
@@ -114,10 +157,16 @@ pub(super) fn begin(
             && store.snapshot()?["revision"] == revision,
         "Card changed"
     );
+    if agent == "antigravity"
+        && owner.empty_launch(id, run).is_none()
+        && owner.agy_has_unconfirmed_official(id)
+    {
+        let _ = official_agy::ensure_live_oauth_identity(owner, options, Path::new(&session_cwd), id);
+    }
     let mut original = owner
         .empty_launch(id, run)
         .context("Card no longer empty")?;
-    let current = bound_target(&original)?.context("No active route")?;
+    let mut current = bound_target(&original)?.context("No active route")?;
     let from = resolve(store, &agent, &original, &current)?;
     let mode = if agent == "dsh" {
         String::new()
@@ -128,48 +177,157 @@ pub(super) fn begin(
             .to_owned()
     };
     original["freshPermission"] = json!(mode);
+
+    let active_catalog = if agent == "antigravity"
+        && let Some(digest) = original["agentOAuthIdentity"].as_str()
+        && let Ok(plan) = official_agy::status_plan(owner, options, Path::new(&session_cwd))
+        && let CatalogLookup::Ready(cat) =
+            official_agy::lookup_or_refresh_catalog(&plan, &options.shell_home, digest)
+    {
+        Some(cat)
+    } else {
+        None
+    };
+
+    // Canonicalize official `original` so rollback uses the exact slug + display label.
+    if agent == "antigravity"
+        && current.source == antigravity_launch::OAUTH
+        && let Some(cat) = active_catalog.as_deref()
+        && let Some(entry) = cat.find(&current.model)
+    {
+        current.model = entry.slug.clone();
+        original["model"] = json!(entry.slug);
+        original["expectedModelDisplay"] = json!(entry.display_name);
+        let win = antigravity_launch::official_binding(&original)
+            .map(|(_, w)| w)
+            .unwrap_or(entry.context_window);
+        original["agentOfficial"] = json!({
+            "model": entry.slug,
+            "displayName": entry.display_name,
+            "contextWindow": win,
+        });
+    }
+
     let mut settings = original.clone();
+    let mut target = target;
+
     if let Some(level) = effort {
-        ensure!(
-            current == target && current.source != antigravity_launch::OAUTH,
-            "Model changed"
-        );
-        settings["agentEffort"] = json!(level);
+        if agent == "antigravity" && current.source == antigravity_launch::OAUTH {
+            let level = level.context("Official model requires an explicit effort tier")?;
+            let cat = active_catalog
+                .as_deref()
+                .context("Official model catalog unavailable")?;
+            let next_entry = cat
+                .effort_slug(&current.model, &level)
+                .context("Effort tier unavailable for this official model")?;
+            ensure!(current.model != next_entry.slug, "Already selected");
+            let family_target = AgentTarget {
+                source: antigravity_launch::OAUTH.into(),
+                provider_id: String::new(),
+                model: next_entry.family_id.clone(),
+            };
+            owner.remember_effort(id, "antigravity", &family_target, Some(&level))?;
+            target = antigravity_launch::official_target(&next_entry.slug);
+            settings["providerSource"] = json!(antigravity_launch::OAUTH);
+            settings["providerConfigId"] = json!("");
+            settings["model"] = json!(next_entry.slug);
+            settings["agentEndpointHash"] =
+                json!(antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL));
+            settings["agentEffort"] = Value::Null;
+            settings["expectedModelDisplay"] = json!(next_entry.display_name);
+            settings["agentOfficial"] = json!({
+                "model": next_entry.slug,
+                "displayName": next_entry.display_name,
+                "contextWindow": next_entry.context_window,
+            });
+        } else {
+            ensure!(
+                current == target && current.source != antigravity_launch::OAUTH,
+                "Model changed"
+            );
+            settings["agentEffort"] = json!(level);
+        }
     } else {
         ensure!(current != target, "Already selected");
         let allocated = assigned(store, &agent, &target)?;
-        let to = if agent == "antigravity" && target.source == antigravity_launch::OAUTH {
-            official_route(target.clone(), &original)?
-        } else {
-            let (_, to) = store.switch_routes(&agent, revision, &target, &target)?;
-            if agent == "codex" {
-                let stable = original["agentCodexStable"] == true && allocated.is_some();
-                ensure!(
-                    codex_pair(&from, &target, stable) && (stable || from.endpoint == to.endpoint),
-                    "Unsupported Codex pair"
-                );
-                if to.is_codex_subscription() {
+        if agent == "antigravity"
+            && current.source == antigravity_launch::OAUTH
+            && let Some(cat) = active_catalog.as_deref()
+            && let Some(entry) = cat.find(&current.model)
+            && let Some(level) = &entry.effort
+        {
+            let family_target = AgentTarget {
+                source: antigravity_launch::OAUTH.into(),
+                provider_id: String::new(),
+                model: entry.family_id.clone(),
+            };
+            owner.remember_effort(id, "antigravity", &family_target, Some(level))?;
+        }
+        let (to, official_display) =
+            if agent == "antigravity" && target.source == antigravity_launch::OAUTH {
+                let (route, display) = official_agy::resolve_official_target(
+                    active_catalog.as_deref(),
+                    &original,
+                    &target,
+                    None,
+                )?;
+                if let Some(cat) = active_catalog.as_deref()
+                    && let Some(entry) = cat.find(&route.target.model)
+                    && let Some(level) = &entry.effort
+                {
+                    let family_target = AgentTarget {
+                        source: antigravity_launch::OAUTH.into(),
+                        provider_id: String::new(),
+                        model: entry.family_id.clone(),
+                    };
+                    owner.remember_effort(id, "antigravity", &family_target, Some(level))?;
+                }
+                (route, display)
+            } else {
+                let (_, to) = store.switch_routes(&agent, revision, &target, &target)?;
+                if agent == "codex" {
+                    let stable = original["agentCodexStable"] == true && allocated.is_some();
                     ensure!(
-                        stable
-                            && owner
-                                .codex_subscription_access()
-                                .is_some_and(|a| a.allowed())
-                            && store.codex_subscription_route(&target)?.endpoint_hash()
-                                == to.endpoint_hash(),
-                        "Subscription unavailable"
+                        codex_pair(&from, &target, stable)
+                            && (stable || from.endpoint == to.endpoint),
+                        "Unsupported Codex pair"
+                    );
+                    if to.is_codex_subscription() {
+                        ensure!(
+                            stable
+                                && owner
+                                    .codex_subscription_access()
+                                    .is_some_and(|a| a.allowed())
+                                && store.codex_subscription_route(&target)?.endpoint_hash()
+                                    == to.endpoint_hash(),
+                            "Subscription unavailable"
+                        );
+                    }
+                }
+                if agent == "dsh" {
+                    ensure!(
+                        dsh_pair(&from, &to, allocated.is_some()),
+                        "Unsupported DSH pair"
                     );
                 }
-            }
-            if agent == "dsh" {
-                ensure!(
-                    dsh_pair(&from, &to, allocated.is_some()),
-                    "Unsupported DSH pair"
-                );
-            }
-            allocated.unwrap_or(to)
-        };
+                (allocated.unwrap_or(to), None)
+            };
         let to = card_route(owner, store, id, &agent, &from, to)?;
         apply_main(&mut settings, &to.binding());
+        if agent == "antigravity" && target.source == antigravity_launch::OAUTH {
+            let mut official_meta = json!({
+                "model": to.target.model,
+                "contextWindow": to.capacity,
+            });
+            if let Some(label) = &official_display {
+                official_meta["displayName"] = json!(label);
+                settings["expectedModelDisplay"] = json!(label);
+            } else {
+                settings.as_object_mut().map(|m| m.remove("expectedModelDisplay"));
+            }
+            settings["agentOfficial"] = official_meta;
+            settings["agentEffort"] = Value::Null;
+        }
     }
     let next = resolve(store, &agent, &settings, &target)?;
     if agent == "antigravity" {

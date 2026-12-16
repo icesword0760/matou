@@ -186,7 +186,7 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
     {
         let pair = matches!(
             (menu["current"]["source"].as_str(), group["source"].as_str()),
-            (Some("agy-google-oauth"), Some("codex" | "claude-code"))
+            (Some("agy-google-oauth"), Some("agy-google-oauth" | "codex" | "claude-code"))
                 | (Some("codex" | "claude-code"), Some("agy-google-oauth"))
         );
         if !pair
@@ -279,6 +279,18 @@ fn visible_models(menu: &Value) -> Vec<(usize, usize)> {
             }
         }
     }
+    // Show the active official subscription group first so official Antigravity
+    // cards present native models before third-party providers while keeping
+    // original (group, model) indices intact for confirmation keys.
+    if menu["current"]["source"] == "agy-google-oauth" {
+        rows.sort_by_key(|(i, _)| {
+            if menu["groups"][*i]["source"] == "agy-google-oauth" {
+                0u8
+            } else {
+                1u8
+            }
+        });
+    }
     rows
 }
 
@@ -326,10 +338,12 @@ fn confirmation(menu: &Value, choice: &Value, request_id: u64) -> Option<Command
     }
     if let Some(level) = choice.get("sessionEffort") {
         let options = menu["effortOptions"].as_array()?;
+        let official_only = menu["officialEffortOnly"] == true;
         if menu["workStatus"] != "idle"
             || choice["target"] != menu["current"]
             || choice["role"] != menu["currentRole"]
             || level == &menu["currentEffort"]
+            || (official_only && level.is_null())
             || (!level.is_null() && !options.contains(level))
         {
             return None;
@@ -546,6 +560,23 @@ impl Workspace {
                 }
                 continue;
             }
+            if row["state"] == "catalog-updated" {
+                let mut should_refresh = false;
+                for p in self.footer_popovers.values_mut().filter(|p| {
+                    p.menu == FooterMenu::Model
+                        && p.request.is_none()
+                        && p.result
+                            .as_ref()
+                            .is_some_and(|m| m["officialCatalogLoading"] == true)
+                }) {
+                    p.model_refresh_due = false;
+                    should_refresh = true;
+                }
+                if should_refresh {
+                    self.request_models(window, cx);
+                }
+                continue;
+            }
             if row["state"] == "menu" {
                 for p in self.footer_popovers.values_mut().filter(|p| {
                     p.menu == FooterMenu::Model && p.session == id && p.request == Some(request)
@@ -758,7 +789,10 @@ impl Workspace {
             } else {
                 choice["name"].as_str().unwrap_or("—")
             };
-            let next = choice["target"]["model"].as_str().unwrap_or("—");
+            let next = choice["displayName"]
+                .as_str()
+                .or_else(|| choice["target"]["model"].as_str())
+                .unwrap_or("—");
             let next = choice["role"]
                 .as_str()
                 .map_or_else(|| next.to_owned(), |role| format!("{next} · {role}"));
@@ -957,6 +991,12 @@ impl Workspace {
                 .into(),
             ));
         }
+        if menu["officialCatalogLoading"] == true && menu["reason"].is_null() {
+            body = body.child(note(
+                l.text("正在同步官方模型列表…", "Loading official models…")
+                    .into(),
+            ));
+        }
         let mut list = div()
             .id("agent-model-options")
             .max_h((viewport.height - px(245.)).clamp(px(60.), px(330.)))
@@ -965,7 +1005,11 @@ impl Workspace {
         for (i, j) in visible {
             let group = &menu["groups"][i];
             let m = &group["models"][j];
-            let provider = group["name"].as_str().unwrap_or(current);
+            let provider = if group["source"] == "agy-google-oauth" {
+                l.text("官方订阅", "Official subscription")
+            } else {
+                group["name"].as_str().unwrap_or(current)
+            };
             if heading != Some(provider) {
                 list = list.child(div().mt(px(5.)).mb(px(3.)).child(note(provider.into())));
                 heading = Some(provider);
@@ -1007,7 +1051,10 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
                 .child(note(detail));
             if p.request.is_none() && matches!(state, Action::InPlace | Action::Restart) {
-                let choice = json!({"role":m["role"],"name":group["name"],"endpoint":group["endpoint"],"target":target(group,m)});
+                let mut choice = json!({"role":m["role"],"name":group["name"],"endpoint":group["endpoint"],"target":target(group,m)});
+                if let Some(display) = m["officialDisplay"].as_str().or_else(|| m["displayName"].as_str()) {
+                    choice["displayName"] = json!(display);
+                }
                 list = list.child(
                     self.model_button(
                         format!("model-{i}-{j}"),
@@ -1056,8 +1103,14 @@ impl Workspace {
             && let Some(levels) = menu["effortOptions"].as_array().filter(|v| !v.is_empty())
         {
             let live = menu["agent"] == "claude-code" && menu["liveModel"] != true;
+            let official_only = menu["officialEffortOnly"] == true;
             let mut row = div().flex().flex_wrap().gap(px(4.));
-            for (i, level) in std::iter::once(&Value::Null).chain(levels).enumerate() {
+            let iter: Vec<&Value> = if official_only {
+                levels.iter().collect()
+            } else {
+                std::iter::once(&Value::Null).chain(levels).collect()
+            };
+            for (i, level) in iter.into_iter().enumerate() {
                 let current = menu["currentEffort"] == *level;
                 let refreshing = p.request.is_some();
                 let live = live || native_effort(menu, level);
@@ -1143,6 +1196,82 @@ mod tests {
 "groups":[{"source":"codex","providerId":"a","name":"A","endpoint":"http://localhost",
 "models":[{"id":"first","contextWindow":200},{"id":"next","contextWindow":500},{"id":"small","contextWindow":100}]}]})
     }
+    #[test]
+    fn official_antigravity_shows_official_group_first_and_supports_official_model_and_effort_switches() {
+        let m = json!({
+            "sessionId": "card",
+            "bindingId": "fresh:r1",
+            "runId": "r1",
+            "revision": 7,
+            "agent": "antigravity",
+            "workStatus": "idle",
+            "used": 0,
+            "current": {"source": "agy-google-oauth", "providerId": "", "model": "gemini-4-neon-high"},
+            "effortOptions": ["low", "medium", "high", "xhigh"],
+            "currentEffort": "high",
+            "officialEffortOnly": true,
+            "officialEffortTargets": {
+                "low": "gemini-4-neon-low",
+                "medium": "gemini-4-neon-medium",
+                "high": "gemini-4-neon-high",
+                "xhigh": "gemini-4-neon-xhigh"
+            },
+            "groups": [
+                {
+                    "source": "claude-code",
+                    "providerId": "deepseek",
+                    "name": "DeepSeek",
+                    "endpoint": "https://api.deepseek.com",
+                    "models": [
+                        {"id": "deepseek-flash", "contextWindow": 1048576, "fits": true}
+                    ]
+                },
+                {
+                    "source": "agy-google-oauth",
+                    "providerId": "",
+                    "name": "Google OAuth",
+                    "endpoint": "Google OAuth",
+                    "models": [
+                        {"id": "gemini-4-neon-high", "displayName": "Gemini 4 Neon", "contextWindow": 1048576, "fits": true},
+                        {"id": "gemini-4-carbon-high", "displayName": "Gemini 4 Carbon", "contextWindow": 1048576, "fits": true},
+                        {"id": "claude-opus-5-5-high", "displayName": "Claude Opus 5.5", "contextWindow": 1000000, "fits": true}
+                    ]
+                }
+            ]
+        });
+        let rows = super::visible_models(&m);
+        // Official group (index 1) is visually sorted ahead of third-party DeepSeek (index 0)
+        // while keeping original indices intact.
+        assert_eq!(rows, vec![(1, 0), (1, 1), (1, 2), (0, 0)]);
+        let oauth = &m["groups"][1];
+        assert_eq!(action(&m, oauth, &oauth["models"][0]), Action::Current);
+        assert_eq!(action(&m, oauth, &oauth["models"][1]), Action::Restart);
+        assert_eq!(action(&m, oauth, &oauth["models"][2]), Action::Restart);
+        let deepseek = &m["groups"][0];
+        assert_eq!(action(&m, deepseek, &deepseek["models"][0]), Action::Restart);
+
+        // Official model switch confirms cleanly.
+        let model_choice = json!({
+            "name": "Google OAuth",
+            "endpoint": "Google OAuth",
+            "target": target(oauth, &oauth["models"][2])
+        });
+        assert!(matches!(
+            confirmation(&m, &model_choice, 31),
+            Some(Command::ConfirmAgentModelSwitch { target, .. })
+                if target.source == "agy-google-oauth" && target.model == "claude-opus-5-5-high"
+        ));
+
+        // Official effort switch confirms explicit tiers and rejects Null (`模型默认`).
+        let low_choice = json!({"target": m["current"], "sessionEffort": "low"});
+        assert!(matches!(
+            confirmation(&m, &low_choice, 32),
+            Some(Command::SetSessionEffort { level: Some(level), .. }) if level == "low"
+        ));
+        let null_choice = json!({"target": m["current"], "sessionEffort": Value::Null});
+        assert!(confirmation(&m, &null_choice, 33).is_none());
+    }
+
     #[test]
     fn repeated_tiers_prefer_the_active_row_and_literal_switches_have_no_role() {
         let mut m = menu();

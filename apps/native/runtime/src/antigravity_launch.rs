@@ -929,6 +929,24 @@ pub(crate) fn official_binding(metadata: &Value) -> Option<(&str, u64)> {
         .then_some((model, window))
 }
 
+pub(crate) fn official_display_name(metadata: &Value) -> Option<&str> {
+    metadata["agentOfficial"]["displayName"]
+        .as_str()
+        .or_else(|| metadata["expectedModelDisplay"].as_str())
+        .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+}
+
+/// Match an `agy` statusLine model string against the launched official target.
+/// `agy 1.5.32` accepts a CLI slug (`gemini-4-carbon-high`) on `--model` while
+/// reporting its display label (`Gemini 4 Carbon (High)`) in statusLine JSON.
+pub(crate) fn matches_official_model(metadata: &Value, expected: &str, reported: &str) -> bool {
+    if reported == expected {
+        return true;
+    }
+    metadata["providerSource"] == OAUTH
+        && official_display_name(metadata).is_some_and(|label| label == reported)
+}
+
 pub(crate) fn official_target(model: &str) -> matou_native_core::provider_config::AgentTarget {
     matou_native_core::provider_config::AgentTarget {
         source: OAUTH.into(),
@@ -1057,9 +1075,44 @@ impl LaunchPlan {
         self.verify_transport()
     }
 
+    pub(crate) fn clone_for_status_probe(&self) -> Self {
+        Self {
+            search: None,
+            executable: self.executable.clone(),
+            argv: Vec::new(),
+            cwd: self.cwd.clone(),
+            environment: self.environment.clone(),
+            mode: LaunchMode::Fresh,
+            verify_source: false,
+            preferences: Value::Null,
+            profile: self.profile.clone(),
+            route: None,
+        }
+    }
+
     // Only short, local CLI status queries. Bound output, never reflect it in
     // diagnostics and never wait indefinitely on an unavailable keychain.
     fn local_status(&self, args: &[&str], official: bool) -> Result<String> {
+        // The same binary and profile are used from inspection and launch.
+        // A cold version check can exceed three seconds under concurrent load.
+        let timeout = if args == ["--version"] {
+            Duration::from_secs(6)
+        } else if self.profile.is_some() {
+            Duration::from_secs(3)
+        } else {
+            // Cold local OAuth status regularly approaches one second on macOS.
+            Duration::from_millis(1500)
+        };
+        self.local_status_with_timeout(args, official, timeout, 4096)
+    }
+
+    fn local_status_with_timeout(
+        &self,
+        args: &[&str],
+        official: bool,
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<String> {
         use std::process::Command;
         let mut cmd = Command::new(&self.executable);
         cmd.current_dir(&self.cwd)
@@ -1073,28 +1126,25 @@ impl LaunchPlan {
                 cmd.env_remove(key);
             }
         }
-        // The same binary and profile are used from inspection and launch.
-        // A cold version check can exceed three seconds under concurrent load.
-        let timeout = if args == ["--version"] {
-            Duration::from_secs(6)
-        } else if self.profile.is_some() {
-            Duration::from_secs(3)
-        } else {
-            // Cold local OAuth status regularly approaches one second on macOS.
-            Duration::from_millis(1500)
-        };
         let operation = if args == ["--version"] {
             "version check"
+        } else if args == ["models"] {
+            "models check"
         } else {
             "login check"
         };
         cmd.args(args);
-        let output = bounded_output(cmd, operation, timeout, 4096)?;
+        let output = bounded_output(cmd, operation, timeout, limit)?;
         Ok(std::str::from_utf8(&output)
             .context("Invalid agy status output")?
             .trim()
             .to_string())
     }
+
+    pub(crate) fn official_models_output(&self) -> Result<String> {
+        self.local_status_with_timeout(&["models"], true, Duration::from_secs(8), 64 * 1024)
+    }
+
     // Match the version and exact status contract used by transport checks.
     // Never persist the account name or pass it to a gateway or the CLI.
     pub(crate) fn oauth_identity(&self) -> Option<String> {
@@ -1107,11 +1157,26 @@ impl LaunchPlan {
             .then(|| endpoint_hash(&format!("agy-google-oauth\0{name}")))
     }
 
+    /// Cold-start / on-demand recovery variant with an explicit login budget so
+    /// multi-card startup contention does not silently drop OAuth identity.
+    pub(crate) fn oauth_identity_with_budget(&self, login_timeout: Duration) -> Option<String> {
+        if !verified_version(&self.local_status(&["--version"], true).ok()?) {
+            return None;
+        }
+        let status = self
+            .local_status_with_timeout(&["login", "--status"], true, login_timeout, 4096)
+            .ok()?;
+        let name = status.strip_prefix("Signed in as ")?.strip_suffix(" (Google OAuth).")?;
+        (!name.is_empty() && name.trim() == name && !name.chars().any(char::is_control))
+            .then(|| endpoint_hash(&format!("agy-google-oauth\0{name}")))
+    }
+
     #[cfg(test)]
     pub(crate) fn oauth_available(&self) -> bool {
         self.oauth_identity().is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn check_oauth_identity(&self, metadata: &Value) -> Result<()> {
         let digest = self.oauth_identity().context("Google OAuth unavailable")?;
         ensure!(metadata["agentOAuthIdentity"] == digest, "Google OAuth identity unconfirmed");
@@ -1134,7 +1199,7 @@ impl LaunchPlan {
         if !requires_identity && self.environment.keys().any(|key| override_key(key)) {
             // Inherited settings may be ignored by the CLI. Carry only a
             // candidate until the independent statusline attests OAuth.
-            if local_profile && let Some(digest) = self.oauth_identity() {
+            if local_profile && let Some(digest) = self.oauth_identity_with_budget(Duration::from_secs(3)) {
                 self.preferences["oauthCandidate"] = json!(digest);
             }
             return Ok(());
@@ -1142,7 +1207,7 @@ impl LaunchPlan {
         let digest = if local_profile && !self.environment.keys().any(|key| override_key(key)) {
             if self.profile.is_some() || self.verify_source {
                 self.preferences["agentOAuthIdentity"].as_str().map(str::to_owned)
-            } else { self.oauth_identity() }
+            } else { self.oauth_identity_with_budget(Duration::from_secs(3)) }
         } else { None };
         if requires_identity {
             ensure!(digest.is_some() && pinned.and_then(Value::as_str) == digest.as_deref(),

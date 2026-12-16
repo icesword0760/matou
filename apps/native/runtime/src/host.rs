@@ -5286,6 +5286,8 @@ fn run_writable_domain(
     let mut permission_changes = HashMap::<String, PermissionChange>::new();
     let mut permission_results = Vec::new();
     let mut model_results = Vec::new();
+    let mut agy_catalog_rev = agent_switch::official_agy::catalog_revision();
+    let mut agy_catalog_warmed: HashSet<String> = HashSet::new();
     // An unconfirmed checkpoint may already have changed the conversation.
     // Do not try again on subsequent turns until a manual checkpoint succeeds.
     let mut agy_auto_failed = HashSet::<String>::new();
@@ -10318,6 +10320,30 @@ fn run_writable_domain(
         {
             model_results.push(offer);
         }
+        if let Some(id) = focused_session.as_ref()
+            && sessions.contains(id)
+            && !agy_catalog_warmed.contains(id)
+            && let Some(digest) = owner.agy_oauth_identity(id)
+            && let Ok(Some(session)) = owner.session(id)
+            && session.kind == "antigravity"
+            && let Ok(plan) = agent_switch::official_agy::status_plan(
+                owner,
+                &options,
+                Path::new(&session.cwd),
+            )
+        {
+            agy_catalog_warmed.insert(id.clone());
+            let _ = agent_switch::official_agy::lookup_or_refresh_catalog(
+                &plan,
+                &options.shell_home,
+                &digest,
+            );
+        }
+        let next_agy_catalog_rev = agent_switch::official_agy::catalog_revision();
+        if next_agy_catalog_rev != agy_catalog_rev {
+            agy_catalog_rev = next_agy_catalog_rev;
+            model_results.push(json!({"requestId": 0, "sessionId": "*", "state": "catalog-updated"}));
+        }
         if (graph_dirty
             || !provider_identity_events.is_empty()
             || !model_results.is_empty()
@@ -13361,6 +13387,11 @@ fn prepare_launch(
                 let result = (|| {
                     let cwd = Path::new(&session.cwd);
                     let store=ProviderConfigStore::new(&root,ProviderConfigLocale::En);
+                    let switch_official = switch.as_ref().and_then(|(target, _, settings)| {
+                        (target.source == antigravity_launch::OAUTH
+                            && antigravity_launch::official_binding(settings).is_some())
+                        .then(|| settings.clone())
+                    });
                     let route=agent_switch::route_for_launch(&store,&metadata,&mode,switch,fresh_default)?;
                     let summary=store.agy_summary(if fresh_default {None}else{Some(&metadata)})?;
                     ensure!(ProviderConfigStore::AGY_MANAGED || (summary.is_none()
@@ -13429,10 +13460,34 @@ fn prepare_launch(
                             if summary.via_chat { launch.preferences["agentCompactionViaChat"] = json!(true); }
                             launch.preferences["agentCompactionEffort"] = json!(summary.effort);
                         }
-                        if metadata["freshPermission"].is_string() && antigravity_launch::official_binding(&metadata).is_some() {
-                            launch.preferences["agentOfficial"]=metadata["agentOfficial"].clone();
-                            if metadata["providerSource"]!=antigravity_launch::OAUTH {
-                                launch.preferences["agentOAuthIdentity"]=metadata["agentOAuthIdentity"].clone();
+                        if let Some(official_meta) = &switch_official {
+                            launch.preferences["agentOfficial"] = official_meta["agentOfficial"].clone();
+                            if official_meta["expectedModelDisplay"].is_string() {
+                                launch.preferences["expectedModelDisplay"] =
+                                    official_meta["expectedModelDisplay"].clone();
+                            }
+                        } else if metadata["freshPermission"].is_string()
+                            && antigravity_launch::official_binding(&metadata).is_some()
+                        {
+                            launch.preferences["agentOfficial"] = metadata["agentOfficial"].clone();
+                            if metadata["expectedModelDisplay"].is_string() {
+                                launch.preferences["expectedModelDisplay"] =
+                                    metadata["expectedModelDisplay"].clone();
+                            }
+                            if metadata["providerSource"] != antigravity_launch::OAUTH {
+                                launch.preferences["agentOAuthIdentity"] =
+                                    metadata["agentOAuthIdentity"].clone();
+                            }
+                        } else if launch
+                            .route
+                            .as_ref()
+                            .is_some_and(|(t, _, _)| t.source == antigravity_launch::OAUTH)
+                            && antigravity_launch::official_binding(&metadata).is_some()
+                        {
+                            launch.preferences["agentOfficial"] = metadata["agentOfficial"].clone();
+                            if metadata["expectedModelDisplay"].is_string() {
+                                launch.preferences["expectedModelDisplay"] =
+                                    metadata["expectedModelDisplay"].clone();
                             }
                         }
                         if launch
@@ -13440,7 +13495,7 @@ fn prepare_launch(
                             .as_ref()
                             .is_some_and(|(t, _, _)| t.source != antigravity_launch::OAUTH)
                             && antigravity_launch::official_binding(&metadata).is_none()
-                            && let Some(digest) = launch.oauth_identity()
+                            && let Some(digest) = launch.oauth_identity_with_budget(Duration::from_secs(3))
                             && let Some(pair) = agent_switch::verified_official(&root, &shell_home, &digest)?
                             && !windows.contains_key(pair["model"].as_str().unwrap_or_default())
                         {

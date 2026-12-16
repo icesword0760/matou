@@ -8,6 +8,9 @@ pub(super) fn describe(
     id: &str,
     menu: &mut Value,
 ) -> Result<()> {
+    if menu["officialEffortOnly"] == true {
+        return Ok(());
+    }
     if menu["workStatus"] != "idle" || !menu["revision"].is_u64() {
         return Ok(());
     }
@@ -92,6 +95,31 @@ pub(in crate::host) fn change(
     let agent = menu["agent"].as_str().context("Unknown agent")?;
     if menu["freshCard"]==true && agent!="claude-code" {
         return fresh::begin(owner,options,store,session,request_id,run,revision,target,Some(level)).map(Some);
+    }
+    if agent == "antigravity"
+        && target.source == antigravity_launch::OAUTH
+        && menu["officialEffortOnly"] == true
+    {
+        let level_str = level.as_deref().context("Official effort requires an explicit tier")?;
+        let next_slug = menu["officialEffortTargets"][level_str]
+            .as_str()
+            .context("Official effort tier unavailable")?;
+        let next_target = antigravity_launch::official_target(next_slug);
+        let session_cwd = owner.session(session)?.context("Missing card")?.cwd;
+        return antigravity::begin(
+            owner,
+            options,
+            store,
+            session,
+            &session_cwd,
+            request_id,
+            run,
+            binding_id,
+            revision,
+            next_target,
+            false,
+        )
+        .map(Some);
     }
     let binding = owner
         .environment_provider_binding(session, agent)?

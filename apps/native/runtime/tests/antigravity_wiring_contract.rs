@@ -5501,3 +5501,325 @@ while read -r line; do touch unexpected; done
     assert!(!f.cwd.join("unexpected").exists());
     host.shutdown()
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_official_cold_boot_timeout_self_heals_on_menu_inspect() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let routes = subscription_catalog(&f, 19011, "Gemini 4 Neon (High)", "deepseek-flash", 50000, true)?;
+    // Fail the very first `login --status` (simulating cold-boot contention timeout),
+    // then succeed on subsequent on-demand recovery checks.
+    fs::write(f.cwd.join("fail-first-login"), "")?;
+    let script = fs::read_to_string(&f.executable)?.replace(
+        "elif [ -f logout ]; then echo 'Not signed in.'",
+        "elif [ -f fail-first-login ]; then rm -f fail-first-login; exit 1\n   elif [ -f logout ]; then echo 'Not signed in.'",
+    );
+    fs::write(&f.executable, script)?;
+
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?;
+    let status = json!({
+        "version": "1.5.32",
+        "product": "antigravity",
+        "cwd": cwd.trim(),
+        "model": {"id": "Gemini 4 Neon (High)"},
+        "context_window": {"context_window_size": 1048576, "used_percentage": 0},
+        "agent_state": "idle",
+        "cycle_mode": "auto"
+    });
+    first.run_native_hook(&first.statusline, "statusline", status)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    // Before our fix, missing cold-boot OAuth identity permanently locked this card to reason="unverified".
+    send(
+        &host,
+        Command::InspectAgentModels {
+            session_id: session.clone(),
+            request_id: 901,
+        },
+    )?;
+    let menu = model_result(&host, 901, "menu")?;
+    assert!(menu["reason"].is_null(), "card stayed locked after cold-boot miss: {menu}");
+    assert_eq!(menu["freshCard"], true);
+    assert_eq!(menu["current"]["source"], "agy-google-oauth");
+    assert_eq!(menu["current"]["model"], "Gemini 4 Neon (High)");
+    assert!(
+        menu["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["source"] == routes.two.source && g["models"][0]["fits"] == true),
+        "third-party target should be selectable after self-healing: {menu}"
+    );
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_official_to_official_model_and_effort_roundtrip_with_display_labels() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let _routes = subscription_catalog(&f, 19012, "Gemini 4 Neon (High)", "deepseek-flash", 50000, true)?;
+    let script = fs::read_to_string(&f.executable)?
+        .replace("echo 1.5.31", "echo 1.5.32")
+        .replace(
+            "esac",
+            " models)\n   printf 'Fetching available models...\\n'\n   printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n   printf 'gemini-4-neon-low\\tGemini 4 Neon (Low)\\n'\n   printf 'gemini-4-carbon-high\\tGemini 4 Carbon (High)\\n'\n   printf 'claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'\n   printf 'claude-opus-5-5-low\\tClaude Opus 5.5 (Low)\\n'\n   exit 0;;\nesac",
+        );
+    fs::write(&f.executable, script)?;
+
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?.trim().to_owned();
+    let emit_status = |run: &Run, model_label: &str, window: u64, conv: Option<&str>| -> Result<()> {
+        let mut payload = json!({
+            "version": "1.5.32",
+            "product": "antigravity",
+            "cwd": cwd,
+            "model": {"id": model_label},
+            "context_window": {"context_window_size": window, "used_percentage": 0},
+            "agent_state": "idle",
+            "cycle_mode": "auto"
+        });
+        if let Some(id) = conv {
+            payload["session_id"] = json!(id);
+            payload["conversation_id"] = json!(id);
+            payload["context_window"]["total_input_tokens"] = json!(1000);
+        }
+        run.run_native_hook(&run.statusline, "statusline", payload)
+            .map(|_| ())
+    };
+    emit_status(&first, "Gemini 4 Neon (High)", 1_048_576, None)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    // Wait for the non-blocking background `agy models` fetch to populate the official catalog.
+    let mut req = 910u64;
+    let menu = wait(|| {
+        req += 1;
+        send(
+            &host,
+            Command::InspectAgentModels {
+                session_id: session.clone(),
+                request_id: req,
+            },
+        )?;
+        let m = model_result(&host, req, "menu")?;
+        Ok((m["officialEffortOnly"] == true && m["officialCatalogLoading"] != true).then_some(m))
+    })?;
+    assert_eq!(menu["current"]["source"], "agy-google-oauth");
+    assert_eq!(menu["current"]["model"], "gemini-4-neon-high");
+    assert_eq!(menu["currentEffort"], "high");
+    assert_eq!(menu["effortOptions"], json!(["low", "high"]));
+    assert_eq!(menu["officialEffortTargets"]["low"], "gemini-4-neon-low");
+
+    // 1. Official effort change on fresh card: high -> low (`gemini-4-neon-low`).
+    req += 1;
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: menu["runId"].as_str().unwrap().into(),
+            binding_id: menu["bindingId"].as_str().unwrap().into(),
+            revision: menu["revision"].as_u64().unwrap(),
+            target: serde_json::from_value(menu["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, req, "switching")?;
+    let run2 = f.run(2)?;
+    assert!(
+        run2.args.windows(2).any(|a| a == ["--model", "gemini-4-neon-low"]),
+        "expected CLI slug --model gemini-4-neon-low, got {:?}",
+        run2.args
+    );
+    // Real agy 1.5.32 reports display label in statusLine even when launched with CLI slug.
+    emit_status(&run2, "Gemini 4 Neon (Low)", 1_048_576, None)?;
+    model_result(&host, req, "switched")?;
+
+    // 2. Official family switch: Gemini 4 Neon (Low) -> Claude Opus 5.5 (High, 1_000_000 window).
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let menu2 = model_result(&host, req, "menu")?;
+    assert_eq!(menu2["current"]["model"], "gemini-4-neon-low");
+    assert_eq!(menu2["currentEffort"], "low");
+
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: menu2["runId"].as_str().unwrap().into(),
+            binding_id: menu2["bindingId"].as_str().unwrap().into(),
+            revision: menu2["revision"].as_u64().unwrap(),
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "claude-opus-5-5-high".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "switching")?;
+    let run3 = f.run(3)?;
+    assert!(
+        run3.args.windows(2).any(|a| a == ["--model", "claude-opus-5-5-high"]),
+        "expected --model claude-opus-5-5-high, got {:?}",
+        run3.args
+    );
+    emit_status(&run3, "Claude Opus 5.5 (High)", 1_000_000, None)?;
+    model_result(&host, req, "switched")?;
+
+    // 3. Inspect on Claude Opus 5.5: Gemini 4 Neon row must remember `low` (`gemini-4-neon-low`)!
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let menu3 = model_result(&host, req, "menu")?;
+    assert_eq!(menu3["current"]["model"], "claude-opus-5-5-high");
+    assert_eq!(menu3["currentEffort"], "high");
+    let oauth_group = menu3["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["source"] == "agy-google-oauth")
+        .unwrap();
+    let neon_row = oauth_group["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["officialFamily"] == "gemini-4-neon")
+        .unwrap();
+    assert_eq!(
+        neon_row["id"], "gemini-4-neon-low",
+        "switching back to Neon should remember per-card `low` effort: {neon_row}"
+    );
+
+    // 4. Turn card into a bound conversation and verify bound official -> official switch.
+    let conv_id = SOURCE;
+    f.write_history("Official switch")?;
+    emit_status(&run3, "Claude Opus 5.5 (High)", 1_000_000, Some(conv_id))?;
+    graph(&host, |g| node(g, &session)["historyProviderSessionId"] == conv_id)?;
+
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let bound_menu = model_result(&host, req, "menu")?;
+    assert!(bound_menu["freshCard"].is_null());
+    assert_eq!(bound_menu["current"]["model"], "claude-opus-5-5-high");
+
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: bound_menu["runId"].as_str().unwrap().into(),
+            binding_id: bound_menu["bindingId"].as_str().unwrap().into(),
+            revision: bound_menu["revision"].as_u64().unwrap(),
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "gemini-4-carbon-high".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "switching")?;
+    let run4 = f.run(4)?;
+    assert_eq!(run4.resume_arg().as_deref(), Some(conv_id));
+    assert!(
+        run4.args.windows(2).any(|a| a == ["--model", "gemini-4-carbon-high"]),
+        "expected bound resume with --model gemini-4-carbon-high, got {:?}",
+        run4.args
+    );
+    emit_status(&run4, "Gemini 4 Carbon (High)", 1_048_576, Some(conv_id))?;
+    model_result(&host, req, "switched")?;
+
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let final_menu = model_result(&host, req, "menu")?;
+    assert_eq!(final_menu["current"]["model"], "gemini-4-carbon-high");
+    assert_eq!(final_menu["model"], "Gemini 4 Carbon (High)");
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_early_statusline_before_session_start_transitions_to_idle_and_enables_picker() -> Result<()> {
+    const ID: &str = "b2c3d4e5-2222-4333-8444-555566667777";
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    let row = store.upsert(&json!({
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": "fixture-only",
+        "model": "deepseek-flash",
+        "modelMapping": {
+            "opus": "deepseek-flash",
+            "sonnet": "deepseek-flash",
+            "haiku": "deepseek-flash",
+            "fable": "deepseek-flash"
+        },
+        "modelMetadata": [
+            {"id": "deepseek-flash", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]},
+            {"id": "deepseek-v4-pro", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]}
+        ]
+    }))?;
+    store.set_active("claude-code", row["id"].as_str().unwrap())?;
+    let path = f.traces.join(format!("{ID}.jsonl"));
+    // Real Claude Code 2.1.x frequently emits its ONLY startup statusLine ~200ms
+    // BEFORE SessionStart when no local refreshInterval is configured.
+    fs::write(
+        &f.executable,
+        format!(
+            r#"#!/bin/sh
+set -eu
+/usr/bin/curl --disable --silent --fail --noproxy '*' --max-time 2 \
+  --request POST --header 'content-type: application/json' \
+  --data "{{\"session_id\":\"{ID}\",\"version\":\"2.1.348\",\"effort\":{{\"level\":\"high\"}},\"cwd\":\"$PWD\",\"transcript_path\":\"{}\",\"model\":{{\"id\":\"deepseek-flash\"}},\"context_window\":{{\"context_window_size\":1048576,\"current_usage\":null}}}}" \
+  "${{MATOU_PROVIDER_HOOK_URL}}?kind=statusline" >/dev/null
+/bin/sleep 0.15
+printf '{{"hook_event_name":"SessionStart","source":"startup","session_id":"{ID}","permission_mode":"bypassPermissions","cwd":"%s","transcript_path":"{}"}}' "$PWD" | '{}' --hook claude-session-start >/dev/null
+exec /bin/sleep 60
+"#,
+            path.display(),
+            path.display(),
+            env!("CARGO_BIN_EXE_matou-native-runtime")
+        ),
+    )?;
+    let mut host = f.start_with_commands(&["MATOU_CLAUDE_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, b"claude --dangerously-skip-permissions\r")?;
+    graph(&host, |g| {
+        node(g, &session)["workStatus"] == "idle"
+            && g["providerIdentityEvents"]
+                .as_array()
+                .is_some_and(|events| {
+                    events
+                        .iter()
+                        .any(|e| e["providerSessionId"] == ID && e["result"] == "confirmed")
+                })
+    })?;
+    send(
+        &host,
+        Command::InspectAgentModels {
+            request_id: 790,
+            session_id: session.clone(),
+        },
+    )?;
+    let menu = model_result(&host, 790, "menu")?;
+    assert_eq!(menu["workStatus"], "idle", "{menu}");
+    assert_eq!(menu["nativePicker"], true, "{menu}");
+    assert_eq!(menu["current"]["model"], "deepseek-flash", "{menu}");
+    assert_eq!(menu["effortOptions"], json!(["none", "low", "high", "max"]), "{menu}");
+    host.shutdown()
+}
