@@ -285,7 +285,6 @@ fn placement(height: f32, waiting: bool) -> Placement {
 impl Composer {
     pub(super) fn clear_reply(&mut self) { self.reply = None; }
     fn lose_owner(&mut self) {
-        self.continuation.loading_edit = None;
         #[cfg(target_os = "macos")]
         self.continuation.cancel_voice();
         self.close_panel();

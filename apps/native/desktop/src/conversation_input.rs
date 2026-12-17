@@ -51,6 +51,14 @@ enum Reconnect {
     UnknownDraftOwner,
 }
 
+// The clicked question is available before the runtime has saved its
+// continuation. Keep edits local until the matching draft is acknowledged.
+struct HistoryEdit {
+    original: String,
+    previous: RenameInput,
+    confirmed: bool,
+}
+
 pub(super) struct ConversationInput {
     pub(super) draft: Entity<RenameInput>,
     pub(super) focus: FocusHandle,
@@ -60,6 +68,7 @@ pub(super) struct ConversationInput {
     stopping: bool,
     pub(crate) authority: Option<ConversationDraft>,
     pending_edit: Option<PendingEdit>,
+    history_edit: Option<Box<HistoryEdit>>,
     echoes_id: bool,
     conflict: bool,
     reported_composing: Option<bool>,
@@ -84,6 +93,7 @@ impl ConversationInput {
             stopping: false,
             authority: None,
             pending_edit: None,
+            history_edit: None,
             echoes_id: false,
             conflict: false,
             reported_composing: Some(false),
@@ -95,6 +105,72 @@ impl ConversationInput {
         }
     }
 
+    fn draft_editor(
+        text: String,
+        focus: FocusHandle,
+        skin: &ResolvedSkin,
+        previous: Option<&Entity<RenameInput>>,
+        cx: &mut Context<RenameInput>,
+    ) -> RenameInput {
+        let mut editor = RenameInput::instructions(text, focus, cx);
+        editor.position_composer(previous.map(|old| old.read(cx)));
+        editor.journal = Some(Default::default());
+        editor.set_inline_document_layout(px(4.));
+        editor.set_document_typography(px(14.), px(24.));
+        editor.set_composer_skin(skin);
+        editor
+    }
+
+    pub(crate) fn loading_history_edit(&self) -> bool {
+        self.history_edit.is_some()
+    }
+
+    pub(crate) fn begin_history_edit(
+        &mut self,
+        original: String,
+        engine: EngineState,
+        skin: &ResolvedSkin,
+        cx: &mut App,
+    ) -> bool {
+        if self.authority.is_none() || !self.available(engine, true, cx) {
+            return false;
+        }
+        // Keep the mounted entity: key and IME events already queued for it
+        // must edit the new question even before the next frame is drawn.
+        let previous = self.draft.update(cx, |editor, cx| {
+            let fresh = Self::draft_editor(original.clone(), self.focus.clone(), skin, None, cx);
+            cx.notify();
+            std::mem::replace(editor, fresh)
+        });
+        self.history_edit = Some(Box::new(HistoryEdit {
+            original,
+            previous,
+            confirmed: false,
+        }));
+        true
+    }
+
+    pub(crate) fn confirm_history_edit(&mut self) {
+        if let Some(edit) = &mut self.history_edit {
+            edit.confirmed = true;
+        }
+    }
+
+    pub(crate) fn abort_history_edit(&mut self, cx: &mut App) {
+        let Some(edit) = self.history_edit.take() else { return };
+        let local = self.draft.read(cx);
+        if local.text == edit.original && !local.composing() {
+            self.draft.update(cx, |editor, cx| {
+                *editor = edit.previous;
+                cx.notify();
+            });
+        } else {
+            // Keep both the user's new text and the last confirmed draft.
+            // Only the user can choose which one to keep after a failed cut.
+            self.conflict = true;
+        }
+    }
+
     fn editor(
         text: String,
         focus: FocusHandle,
@@ -102,15 +178,7 @@ impl ConversationInput {
         previous: Option<&Entity<RenameInput>>,
         cx: &mut Context<ConversationView>,
     ) -> Entity<RenameInput> {
-        let draft = cx.new(|cx| {
-            let mut editor = RenameInput::instructions(text, focus, cx);
-            editor.position_composer(previous.map(|old| old.read(cx)));
-            editor.journal = Some(Default::default());
-            editor.set_inline_document_layout(px(4.));
-            editor.set_document_typography(px(14.), px(24.));
-            editor.set_composer_skin(skin);
-            editor
-        });
+        let draft = cx.new(|cx| Self::draft_editor(text, focus, skin, previous, cx));
         cx.observe(&draft, |view, editor, cx| {
             if view.input.draft == editor {
                 view.composer_edited(cx);
@@ -122,7 +190,8 @@ impl ConversationInput {
         draft
     }
 
-    pub(super) fn disconnected(&mut self, cx: &App) {
+    pub(super) fn disconnected(&mut self, cx: &mut App) {
+        self.abort_history_edit(cx);
         self.disconnected_generation = self.authority.as_ref().map(|d| d.generation.clone());
         // An empty card can establish its first identity. Existing input with
         // no observed source cannot be attributed to the next session.
@@ -164,6 +233,28 @@ impl ConversationInput {
         skin: &ResolvedSkin,
         cx: &mut Context<ConversationView>,
     ) {
+        if edited.is_none()
+            && let Some(edit) = &self.history_edit
+        {
+            if let Some(current) = &self.authority
+                && current.generation == draft.generation
+            {
+                if draft.version <= current.version {
+                    return;
+                }
+                if edit.confirmed
+                    && current.version.checked_add(1) == Some(draft.version)
+                    && edit.original == draft.text
+                {
+                    // The mounted editor already has this base, plus any
+                    // typing, paste or composition since accepting the preview.
+                    self.history_edit = None;
+                    self.authority = Some(draft);
+                    return;
+                }
+            }
+            self.abort_history_edit(cx);
+        }
         let local = self.draft.read(cx);
         let dirty = local.journal.as_ref().is_some_and(|j| j.overflow || !j.pending.is_empty());
         if let Some(current) = &self.authority {
@@ -279,6 +370,7 @@ impl ConversationInput {
 
     fn available(&self, engine: EngineState, allow_empty: bool, cx: &App) -> bool {
         self.pending.is_none()
+            && self.history_edit.is_none()
             && self.pending_edit.is_none()
             && self.reconnect == Reconnect::Clear
             && !self.awaiting_snapshot
@@ -347,7 +439,12 @@ pub(super) fn sync_editor(view: &mut ConversationView, cx: &mut Context<Conversa
     let (Some(send), Some(authority)) = (&view.send_action, &mut input.authority) else {
         return;
     };
-    if input.reconnect != Reconnect::Clear || input.awaiting_snapshot || input.pending_edit.is_some() || input.conflict {
+    if input.reconnect != Reconnect::Clear
+        || input.awaiting_snapshot
+        || input.history_edit.is_some()
+        || input.pending_edit.is_some()
+        || input.conflict
+    {
         return;
     }
     let editor = input.draft.read(cx);

@@ -4043,42 +4043,65 @@ fn dictation_inserts_only_reviewed_text_on_the_original_card() {
     });
 }
 
+fn start_history_edit(h: &mut Harness) {
+    use matou_native_runtime::conversation::continuation::{Preview, Purpose, Update};
+    h.update(|v, _, cx| {
+        v.receive_continuation(
+            Update::Preview(Preview {
+                ticket: "edit-first".into(),
+                purpose: Purpose::Edit,
+                source: "test".into(),
+                count: 0,
+                last: String::new(),
+                edit: "original".into(),
+                native: false,
+                partial: false,
+                attachments: false,
+                files: vec![],
+                files_unavailable: None,
+                worktree: None,
+            }),
+            cx,
+        );
+    });
+    h.click("context-accept");
+    h.update(|v, _, _| assert!(!v.composer_can_send()));
+}
+
 #[::core::prelude::v1::test]
 fn rewind_preserves_select_all_between_confirm_and_draft_receipt() {
-    use matou_native_runtime::conversation::continuation::{Preview, Purpose, Update};
-    for (replace, received, expected) in [
-        (true, "original", "changed"),
-        (false, "original", "originalchanged"),
-        (true, "different", "differentchanged"),
+    use matou_native_runtime::conversation::continuation::{Purpose, Update};
+    let paste = |h: &mut Harness| {
+        h.visual.update(|w, cx| {
+            w.draw(cx).clear();
+            cx.write_to_clipboard(ClipboardItem::new_string("changed".into()));
+        });
+        h.visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+    };
+    for (replace, early, received, expected) in [
+        (true, false, "original", "changed"),
+        (false, false, "original", "originalchanged"),
+        (true, false, "different", "differentchanged"),
+        (true, true, "original", "changed"),
+        (false, true, "original", "originalchanged"),
     ] {
         let mut h = Harness::new("");
-        h.update(|v, _, cx| {
-            v.receive_continuation(
-                Update::Preview(Preview {
-                    ticket: "edit-first".into(),
-                    purpose: Purpose::Edit,
-                    source: "test".into(),
-                    count: 0,
-                    last: String::new(),
-                    edit: "original".into(),
-                    native: false,
-                    partial: false,
-                    attachments: false,
-                    files: vec![],
-                    files_unavailable: None,
-                    worktree: None,
-                }),
-                cx,
-            );
-        });
-        h.click("context-accept");
-        h.update(|v, _, _| assert!(!v.composer_can_send()));
+        start_history_edit(&mut h);
         if replace {
             h.visual.simulate_keystrokes(if cfg!(target_os = "macos") {
                 "cmd-a"
             } else {
                 "ctrl-a"
             });
+        }
+        if early {
+            paste(&mut h);
+            // Before the reply, never write the new text onto the previous draft.
+            assert!(h.actions.lock().unwrap().is_empty());
         }
         h.update(|v, _, cx| {
             v.receive_continuation(
@@ -4099,18 +4122,49 @@ fn rewind_preserves_select_all_between_confirm_and_draft_receipt() {
                 cx,
             );
         });
-        h.visual.update(|w, cx| {
-            w.draw(cx).clear();
-            cx.write_to_clipboard(ClipboardItem::new_string("changed".into()));
-        });
-        h.visual.simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-v"
-        } else {
-            "ctrl-v"
-        });
+        if !early {
+            paste(&mut h);
+        }
         h.update(|v, _, cx| {
             assert_eq!(v.input.draft.read(cx).text, expected);
         });
+        assert!(matches!(
+            h.actions.lock().unwrap().as_slice(),
+            [ConversationAction::EditDraft { generation, version: 2, text, .. }]
+                if generation == "g" && text == expected
+        ));
         h.ack();
+        h.update(|v, _, _| assert_eq!(v.input.authority.as_ref().unwrap().text, expected));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn rejected_history_edit_keeps_any_new_typing_and_never_sends_it() {
+    use matou_native_runtime::conversation::continuation::Update;
+    for interrupted in [false, true] {
+        for typed in [false, true] {
+            let mut h = Harness::new("unsent");
+            start_history_edit(&mut h);
+            h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "original"));
+            if typed {
+                h.visual.simulate_input("8");
+            }
+            h.update(|v, _, cx| {
+                if interrupted {
+                    v.input.disconnected(cx);
+                } else {
+                    v.receive_continuation(Update::Error("Expired".into()), cx);
+                }
+                assert_eq!(v.input.authority.as_ref().unwrap().text, "unsent");
+                assert_eq!(
+                    v.input.draft.read(cx).text,
+                    if typed { "original8" } else { "unsent" }
+                );
+                if typed {
+                    crate::conversation_input::send(v, cx);
+                }
+            });
+            assert!(h.actions.lock().unwrap().is_empty());
+        }
     }
 }

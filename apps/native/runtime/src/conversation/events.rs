@@ -17,7 +17,7 @@ impl ProviderId {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct EventMeta {
     pub provider: ProviderId,
     pub card_id: String,
@@ -210,6 +210,16 @@ pub struct Question {
 
 fn required_by_default() -> bool {
     true
+}
+
+impl Question {
+    pub fn distinct_header(&self) -> Option<&String> {
+        let prompt = self.prompt.trim().trim_end_matches(['?', '？']).trim_end();
+        self.header.as_ref().filter(|label| {
+            let category = label.trim().trim_end_matches(['?', '？']).trim_end();
+            !category.is_empty() && category != prompt
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

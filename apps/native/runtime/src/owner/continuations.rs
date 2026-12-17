@@ -91,6 +91,7 @@ struct Replace {
 pub(super) struct State {
     book: Book,
     pub(super) images: HashSet<(u64, String)>,
+    pub(super) answers: conversation::continuation::Submissions,
     files: Option<Plan>,
     offer: Option<Offer>,
     replacing: Option<Replace>,
@@ -264,6 +265,7 @@ impl ShellOwner {
                 card.replay_first_generation
                     .unwrap_or(card.worker_generation),
                 card.worker_generation,
+                &card.continuation.answers,
             );
             // The unfinished turn may have streamed text. A side question
             // starts from the last *completed* answer, never from that text.
@@ -987,7 +989,7 @@ impl Aside {
     fn snapshot(&self) -> Update {
         let window = self
             .timeline
-            .continuation_window(0, self.card.worker_generation);
+            .continuation_window(0, self.card.worker_generation, &self.card.continuation.answers);
         Update::Aside {
             rows: window.visible(),
             busy: self.busy() && self.error.is_none(),
@@ -1085,7 +1087,7 @@ impl ShellOwner {
                 cut.checkpoint = None;
                 let rows = aside
                     .timeline
-                    .continuation_window(0, aside.card.worker_generation)
+                    .continuation_window(0, aside.card.worker_generation, &aside.card.continuation.answers)
                     .visible();
                 ensure!(
                     rows.last().is_some_and(|line| !line.user),

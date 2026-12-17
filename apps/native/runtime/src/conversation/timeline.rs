@@ -662,6 +662,15 @@ impl Timeline {
         first_generation: u64,
         generation: u64,
     ) -> (Vec<HistoryRow>, Option<HistoryGapKind>) {
+        self.collect_rows(first_generation, generation, None)
+    }
+
+    fn collect_rows(
+        &self,
+        first_generation: u64,
+        generation: u64,
+        submissions: Option<&super::continuation::Submissions>,
+    ) -> (Vec<HistoryRow>, Option<HistoryGapKind>) {
         let mut rows = Vec::new();
         let mut gap = None;
         let mut bytes = 0;
@@ -678,6 +687,20 @@ impl Timeline {
                 TimelineKind::UserText { text, unanswered, .. } => stored_prompt(text, *unanswered),
                 TimelineKind::AssistantText { text, .. } => {
                     (HistoryItemKind::Assistant, Value::String(text.clone()))
+                }
+                TimelineKind::Question { state: RequestState::Acknowledged, request_id } => {
+                    let Some(request) = self.requests.get(&item.id) else { continue };
+                    let RequestKind::Question { questions } = &request.kind else { continue };
+                    let Some((id, answers)) = submissions.and_then(|s| s.get(&request.meta)) else {
+                        continue;
+                    };
+                    if id != request_id {
+                        continue;
+                    }
+                    let Some(pairs) = super::history::AnsweredQuestion::from_response(questions, answers) else {
+                        continue;
+                    };
+                    (HistoryItemKind::User, serde_json::json!({"questionReply": pairs}))
                 }
                 TimelineKind::Tool { name, detail, status: Some(_), .. } => {
                     let Some(content) = detail
@@ -713,8 +736,13 @@ impl Timeline {
         (rows, gap)
     }
 
-    pub(crate) fn continuation_window(&self, first: u64, generation: u64) -> super::continuation::Window {
-        let (rows, gap) = self.replay_rows(first, generation);
+    pub(crate) fn continuation_window(
+        &self,
+        first: u64,
+        generation: u64,
+        submissions: &super::continuation::Submissions,
+    ) -> super::continuation::Window {
+        let (rows, gap) = self.collect_rows(first, generation, Some(submissions));
         let mut window = super::continuation::Window { rows, partial: gap.is_some(), ..Default::default() };
         for item in self.items.iter().rev().take_while(|item| item.id.generation >= first) {
             if item.id.generation <= generation && let Some(native) = self.checkpoints.get(&item.id) {
@@ -936,6 +964,74 @@ mod tests {
         assert_eq!(rows[0].payload, serde_json::json!({"content": "again", "noRecordedReply": true}));
         assert_eq!(rows[1].payload, "again");
         assert_eq!(rows[2].payload, "OK");
+    }
+
+    #[test]
+    fn continuation_quotes_only_the_acknowledged_choice_from_the_same_request() {
+        use super::super::{Question, QuestionAnswer, QuestionOption, continuation::{Purpose, Submissions}};
+
+        let mut timeline = Timeline::default();
+        let request = envelope(3, ConversationEvent::QuestionRequested {
+            request_id: "form".into(),
+            tool_id: None,
+            cancel_supported: true,
+            questions: vec![Question {
+                id: "item".into(),
+                header: None,
+                prompt: "哪一项？".into(),
+                options: ["忽略", "海边"].into_iter().enumerate().map(|(i, label)| QuestionOption {
+                    id: format!("native-{i}"),
+                    label: label.into(),
+                    description: Some("不要交接说明".into()),
+                }).collect(),
+                multiple: true,
+                required: true,
+                allow_free_text: true,
+            }],
+        });
+        let meta = request.meta.clone();
+        timeline.apply(request);
+        let answers = vec![QuestionAnswer {
+            question_id: "item".into(),
+            selected_option_ids: vec!["native-1".into()],
+            free_text: Some("日落".into()),
+        }];
+        let submissions = Submissions::from([(meta.clone(), ("form".into(), answers.clone()))]);
+        let resolve = |outcome| envelope(3, ConversationEvent::RequestResolved {
+            request_id: "form".into(),
+            outcome,
+        });
+        let rows = |timeline: &Timeline, answers: &Submissions| {
+            timeline.continuation_window(1, 1, answers).visible()
+        };
+        assert!(rows(&timeline, &submissions).is_empty());
+        timeline.apply(resolve(RequestOutcome::DeliveryUnknown));
+        assert!(rows(&timeline, &submissions).is_empty());
+        timeline.apply(resolve(RequestOutcome::Answered));
+        let mut other = meta.clone();
+        other.session_id = "another".into();
+        let wrong = Submissions::from([
+            (other, ("form".into(), answers.clone())),
+            (meta, ("other".into(), answers)),
+        ]);
+        assert!(rows(&timeline, &wrong).is_empty());
+        timeline.apply(envelope(4, ConversationEvent::MessageDone {
+            turn_id: "turn".into(),
+            item_id: "done".into(),
+            role: MessageRole::Assistant,
+            text: "已登记".into(),
+        }));
+        let window = timeline.continuation_window(1, 1, &submissions);
+        let cut = |purpose, id| window.cut(
+            purpose, Some(id), ProviderId::Dsh, "card", "thread", "test", std::path::Path::new("/"),
+        );
+        assert!(cut(Purpose::Edit, "live:1:3").is_err());
+        let branch = cut(Purpose::Branch, "live:1:4").unwrap();
+        assert_eq!(branch.rows.len(), 2);
+        assert!(branch.rows[0].user && !branch.rows[1].user);
+        let prompt = branch.handoff();
+        assert!(prompt.contains("哪一项？") && prompt.contains("海边, 日落"));
+        assert!(!prompt.contains("忽略") && !prompt.contains("native-") && !prompt.contains("说明"));
     }
 
     #[test]

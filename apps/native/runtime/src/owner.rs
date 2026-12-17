@@ -1838,6 +1838,15 @@ impl ConversationCard {
                 break;
             };
             match event {
+                ConversationWorkerEvent::QuestionSubmission(meta, request_id, answers) => {
+                    if self.spec.card_id == meta.card_id
+                        && self.spec.provider == meta.provider
+                        && self.identity.as_ref() == Some(&meta.session_id)
+                        && self.worker_generation == meta.generation
+                    {
+                        self.continuation.answers.insert(meta, (request_id, answers));
+                    }
+                }
                 ConversationWorkerEvent::SentImages(meta, images) => {
                     if self.composer.subscribed() && self.spec.card_id == meta.card_id
                         && self.spec.provider == meta.provider && self.identity.as_ref() == Some(&meta.session_id)

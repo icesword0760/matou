@@ -45,6 +45,8 @@ pub enum WorkerCommand {
 pub enum WorkerEvent {
     Facts(super::restore::RestoreFacts, Option<std::path::PathBuf>),
     SentImages(EventMeta, crate::protocol::SentImages),
+    /// Only used to pair a verified response with its question in a text continuation.
+    QuestionSubmission(EventMeta, String, Vec<QuestionAnswer>),
     Envelope(EventEnvelope),
     State(EngineState),
     Receipt(SendReceipt),
@@ -886,7 +888,18 @@ impl ConversationWorker {
                 request_id,
                 answers,
             } => {
-                let result = self.controller.answer_question(&meta, &request_id, answers);
+                let result = self.controller.answer_question(&meta, &request_id, answers.clone());
+                // A transport can acknowledge later (DSH does this with a matching
+                // tool result). The timeline still has to see the acknowledgement.
+                if result.is_ok()
+                    || matches!(&result, Err(ControllerError::Adapter(e)) if e.code == "delivery_unknown")
+                {
+                    self.publish(WorkerEvent::QuestionSubmission(
+                        meta.clone(),
+                        request_id.clone(),
+                        answers,
+                    ));
+                }
                 self.publish_answer(meta, request_id, &result, RequestOutcome::Answered, true);
                 result
             }

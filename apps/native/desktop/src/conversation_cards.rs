@@ -67,21 +67,11 @@ impl QuestionReply {
         }).collect::<Vec<_>>().join("\n\n")
     }
 
-    fn new(questions: &[Question], answers: &[QuestionAnswer]) -> Self {
-        let pairs = questions.iter().zip(answers).map(|(question, answer)| {
-            let mut values: Vec<_> = answer.selected_option_ids.iter().filter_map(|id| {
-                question.options.iter().find(|option| &option.id == id).map(|option| option.label.as_str())
-            }).collect();
-            values.extend(answer.free_text.as_deref());
-            AnsweredQuestion {
-                header: distinct_header(question).cloned(),
-                prompt: question.prompt.clone(),
-                answer: (!values.is_empty()).then(|| values.join(", ")),
-            }
-        }).collect();
+    fn new(questions: &[Question], answers: &[QuestionAnswer]) -> Option<Self> {
+        let pairs = AnsweredQuestion::from_response(questions, answers)?;
         let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_millis() as u64;
-        Self { pairs, timestamp_ms: Some(millis) }
+        Some(Self { pairs, timestamp_ms: Some(millis) })
     }
 }
 
@@ -527,7 +517,7 @@ pub(super) fn act(
         }
         let reply = match (&request.kind, &command) {
             (RequestKind::Question { questions }, WorkerCommand::AnswerQuestion { answers, .. }) =>
-                Some(QuestionReply::new(questions, answers)),
+                QuestionReply::new(questions, answers),
             _ => None,
         };
         if view.send_command.as_ref().is_some_and(|send| send(command)) {
@@ -604,14 +594,6 @@ fn choice_key(
         let command = RequestAction::Select { question: question.id.clone(), option: option.id.clone() };
         act(view, id, command, window, cx);
     }
-}
-
-fn distinct_header(question: &Question) -> Option<&String> {
-    let prompt = question.prompt.trim().trim_end_matches(['?', '？']).trim_end();
-    question.header.as_ref().filter(|label| {
-        let category = label.trim().trim_end_matches(['?', '？']).trim_end();
-        !category.is_empty() && category != prompt
-    })
 }
 
 pub(super) fn render_question(
@@ -704,7 +686,7 @@ pub(super) fn render_question(
         .pt(px(if short { 6. } else if narrow { 10. } else { 20. }))
         .pl(px(if narrow { 18. } else { 24. })).pr(px(if narrow { 12. } else { 16. }))
         .child(div().flex_1().min_w_0()
-            .when(!short && !minimized, |block| block.when_some(distinct_header(question), |block, label| {
+            .when(!short && !minimized, |block| block.when_some(question.distinct_header(), |block, label| {
                 block.child(div().debug_selector(|| "conversation-question-category".into())
                     .truncate().text_size(px(11.)).line_height(px(16.))
                     .text_color(rgba(style.tertiary)).child(label.replace(['\n', '\r'], " ")))

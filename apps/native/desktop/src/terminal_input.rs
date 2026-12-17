@@ -17,7 +17,9 @@ pub(crate) fn selection_scroll_amount(y: f32, height: f32) -> i32 {
 /// synthesized UTF-8 representation starts with U+FEFF. AppKit's standard
 /// string reader returns the text without that prefix.
 pub(crate) fn read_clipboard_text(cx: &gpui::App) -> Option<String> {
-    #[cfg(target_os = "macos")]
+    // GPUI tests own an isolated clipboard. Never paste the Mac user's
+    // clipboard into a test editor. AppKit tests use a named pasteboard.
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         use cocoa::{appkit::NSPasteboard, base::nil};
 

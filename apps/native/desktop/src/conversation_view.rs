@@ -577,6 +577,9 @@ impl ConversationView {
             self.retrying = false;
         }
         if self.engine != state {
+            if !matches!(state, EngineState::Ready { .. }) {
+                self.input.abort_history_edit(cx);
+            }
             self.composer.engine_changed(state);
         }
         self.engine = state;
@@ -611,7 +614,7 @@ impl ConversationView {
 
     pub(super) fn handle_worker_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
         match event {
-            WorkerEvent::Facts(..) | WorkerEvent::SentImages(..) => {}
+            WorkerEvent::Facts(..) | WorkerEvent::SentImages(..) | WorkerEvent::QuestionSubmission(..) => {}
             WorkerEvent::Envelope(envelope) => self.apply(envelope, cx),
             WorkerEvent::State(state) => self.set_engine(state, cx),
             WorkerEvent::Receipt(receipt) => {
@@ -726,7 +729,6 @@ impl ConversationView {
                 if self.input.authority.as_ref().is_some_and(|current| previous.as_ref() != Some(&current.generation)) {
                     self.restore_draft_view(cx);
                 }
-                self.apply_edit_selection(cx);
                 conversation_input::sync_editor(self, cx);
                 self.sync_composer_draft(cx);
             }

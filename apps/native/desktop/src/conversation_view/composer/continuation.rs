@@ -22,7 +22,6 @@ pub(crate) struct State {
     removing: Option<String>,
     restore_files: bool,
     isolate: bool,
-    pub(super) loading_edit: Option<IncomingEdit>,
     preview: Option<Preview>,
     pending: Option<(Purpose, String, bool)>,
     archives: Vec<Archive>,
@@ -44,28 +43,8 @@ impl State {
     }
 }
 
-// The history owner saves the old draft before returning the editable
-// question. A user can press Select All while that reply is in flight.
-pub(super) struct IncomingEdit {
-    text: String,
-    select_all: bool,
-}
-
-impl State {
-    pub(super) fn note_edit_key(&mut self, key: &Keystroke) {
-        if let Some(edit) = &mut self.loading_edit {
-            let m = key.modifiers;
-            let shortcut = if cfg!(target_os = "macos") {
-                m.platform
-            } else {
-                m.control
-            };
-            edit.select_all = shortcut && key.key == "a" && !m.shift && !m.alt;
-        }
-    }
-}
-
 struct Aside {
+    scroll: gpui::ScrollHandle,
     requests: Entity<ConversationView>,
     busy: bool,
     rows: Vec<Line>,
@@ -331,7 +310,7 @@ impl ConversationView {
 
     fn continuity(&mut self, action: Action, cx: &mut Context<Self>) {
         let Some(scope) = self.composer.catalog.as_ref().map(|c| c.scope) else {
-            self.composer.continuation.loading_edit = None;
+            self.input.abort_history_edit(cx);
             return;
         };
         self.composer.continuation.note = None;
@@ -339,30 +318,9 @@ impl ConversationView {
             self.strip_locale,
             ComposerRequest::Continuation { scope, action },
         ) {
-            self.composer.continuation.loading_edit = None;
+            self.input.abort_history_edit(cx);
         }
         cx.notify();
-    }
-
-    pub(in crate::conversation_view) fn apply_edit_selection(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.composer.continuation;
-        if !matches!(state.pending, Some((Purpose::Edit, ..))) {
-            return;
-        }
-        if let Some(edit) = state.loading_edit.take()
-            && edit.select_all
-            && self
-                .input
-                .authority
-                .as_ref()
-                .is_some_and(|draft| draft.text == edit.text)
-            && self.input.draft.read(cx).text == edit.text
-            && !self.input.composing(cx)
-        {
-            self.input
-                .draft
-                .update(cx, |editor, cx| editor.select_all(cx));
-        }
     }
 
     fn point(&mut self, purpose: Purpose, row: Option<String>, cx: &mut Context<Self>) {
@@ -485,7 +443,7 @@ impl ConversationView {
                 s.preview = Some(preview);
             }
             Update::Reconnected => {
-                s.loading_edit = None;
+                self.input.abort_history_edit(cx);
                 s.opening = false;
                 s.focus = true;
                 self.reset_history();
@@ -539,12 +497,15 @@ impl ConversationView {
                 files,
             } => {
                 s.preview = None;
+                if purpose == Purpose::Edit {
+                    self.input.confirm_history_edit();
+                }
                 s.pending = Some((purpose, last, files));
                 s.focus = true;
                 self.composer.close();
             }
             Update::Cancelled => {
-                s.loading_edit = None;
+                self.input.abort_history_edit(cx);
                 s.preview = None;
                 s.pending = None;
                 s.focus = true;
@@ -577,6 +538,13 @@ impl ConversationView {
                         > aside.rows.iter().filter(|r| r.user).count()
                     {
                         aside.editor.update(cx, |e, cx| e.clear(cx));
+                    }
+                    // Show the new reply when following the side chat. Leave
+                    // scrolled history (including the main card) untouched.
+                    if (rows.len() > aside.rows.len() || (aside.busy && !busy))
+                        && aside.scroll.max_offset().height + aside.scroll.offset().y <= px(1.)
+                    {
+                        aside.scroll.scroll_to_bottom();
                     }
                     aside.rows = rows;
                     aside.error = error;
@@ -631,6 +599,7 @@ impl ConversationView {
                         nested
                     });
                     s.aside = Some(Aside {
+                        scroll: gpui::ScrollHandle::new(),
                         busy,
                         rows,
                         editor,
@@ -647,7 +616,7 @@ impl ConversationView {
                 s.focus = true;
             }
             Update::Error(error) => {
-                s.loading_edit = None;
+                self.input.abort_history_edit(cx);
                 s.opening = false;
                 s.preview = None;
                 s.note = Some(error);
@@ -898,11 +867,22 @@ impl ConversationView {
                                         return;
                                     };
                                     if offer.purpose == Purpose::Edit {
+                                        if !v
+                                            .input
+                                            .begin_history_edit(offer.edit, v.engine, &v.skin, cx)
+                                        {
+                                            v.composer.continuation.note = Some(
+                                                v.strip_locale
+                                                    .text(
+                                                        "草稿正在更新，请稍后重新选择。",
+                                                        "The draft is changing. Please try again.",
+                                                    )
+                                                    .into(),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
                                         w.focus(&v.input.focus);
-                                        v.composer.continuation.loading_edit = Some(IncomingEdit {
-                                            text: offer.edit,
-                                            select_all: false,
-                                        });
                                     }
                                     if branch {
                                         if let Some(open) = v.agent_card_action.clone() {
@@ -1431,6 +1411,7 @@ impl ConversationView {
             }
             Sheet::Aside => {
                 let aside = s.aside.as_ref()?;
+                body = body.track_scroll(&aside.scroll);
                 main = main.child(
                     div()
                         .text_color(rgba(st.secondary))

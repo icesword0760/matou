@@ -184,6 +184,11 @@ pub(crate) struct Cut {
     pub attachments: bool,
 }
 
+/// Worker-local submissions. A matching, acknowledged timeline request is
+/// required before these values can become visible conversation history.
+pub(crate) type Submissions =
+    HashMap<super::EventMeta, (String, Vec<super::QuestionAnswer>)>;
+
 #[derive(Default)]
 pub(crate) struct Window {
     pub rows: Vec<HistoryRow>,
@@ -198,13 +203,21 @@ fn line(row: &HistoryRow) -> Option<Line> {
         Kind::Assistant => false,
         _ => return None,
     };
-    let text = row
-        .payload
-        .as_str()
-        .or_else(|| row.payload["content"].as_str())?;
-    (!text.trim().is_empty()).then(|| Line {
+    let text = if user && let Some(reply) = row.payload.get("questionReply") {
+        // Live answers and the native history readers produce this same
+        // visible-only shape. Never parse a tool's output or copy a grant.
+        let pairs: Vec<super::history::AnsweredQuestion> =
+            serde_json::from_value(reply.clone()).ok()?;
+        pairs.into_iter().filter_map(|pair| {
+            let answer = pair.answer.filter(|s| !s.trim().is_empty())?;
+            Some(format!("{}\n我的回答是「{}」", pair.prompt, answer))
+        }).collect::<Vec<_>>().join("\n\n")
+    } else {
+        row.payload.as_str().or_else(|| row.payload["content"].as_str())?.to_owned()
+    };
+    (!text.trim().is_empty()).then_some(Line {
         user,
-        text: text.into(),
+        text,
         time: row.timestamp_ms,
     })
 }
@@ -259,7 +272,7 @@ impl Window {
             Purpose::Edit => {
                 let prompt = rows
                     .get(index)
-                    .filter(|r| r.kind == Kind::User)
+                    .filter(|r| r.kind == Kind::User && r.payload.get("questionReply").is_none())
                     .ok_or_else(|| anyhow::anyhow!("只能编辑自己的消息。"))?;
                 result.edit = line(prompt).map(|l| l.text).unwrap_or_default();
                 result.attachments = self.attachments.contains(&prompt.id);

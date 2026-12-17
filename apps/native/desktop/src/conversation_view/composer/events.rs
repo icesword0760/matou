@@ -248,7 +248,7 @@ impl ConversationView {
         !self.composer.material_wait && self.input_available(allow_pause)
     }
     fn input_available(&self, allow_pause: bool) -> bool {
-        if self.composer.continuation.loading_edit.is_some()
+        if self.input.loading_history_edit()
             || self.composer.preparing_files.is_some()
             || self.composer.material_pending.is_some()
             || self.unresolved_draft().is_some()
@@ -1550,9 +1550,6 @@ impl ConversationView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.composer.continuation.loading_edit.is_some() && !self.input.composing(cx) {
-            self.composer.continuation.note_edit_key(&e.keystroke);
-        }
         if self.composer.menu.is_none() {
             if self.composer.vim == crate::rename_input::composer_vim::Mode::Off
                 || self.input.composing(cx)

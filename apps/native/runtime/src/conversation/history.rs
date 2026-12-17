@@ -35,6 +35,34 @@ pub struct AnsweredQuestion {
     pub answer: Option<String>,
 }
 
+impl AnsweredQuestion {
+    /// Project only the visible prompt and accepted human input. An option's
+    /// native ID and its description are not part of the user's reply.
+    pub fn from_response(
+        questions: &[super::Question],
+        answers: &[super::QuestionAnswer],
+    ) -> Option<Vec<Self>> {
+        if questions.len() != answers.len() || questions.is_empty() {
+            return None;
+        }
+        questions.iter().map(|question| {
+            let answer = answers.iter().find(|a| a.question_id == question.id)?;
+            let mut values = answer.selected_option_ids.iter().map(|id| {
+                question.options.iter().find(|o| &o.id == id).map(|o| o.label.as_str())
+            }).collect::<Option<Vec<_>>>()?;
+            values.extend(answer.free_text.as_deref().filter(|s| !s.trim().is_empty()));
+            if values.is_empty() && question.required {
+                return None;
+            }
+            Some(Self {
+                header: question.distinct_header().cloned(),
+                prompt: question.prompt.clone(),
+                answer: (!values.is_empty()).then(|| values.join(", ")),
+            })
+        }).collect()
+    }
+}
+
 /// The transcript formats use ISO dates or Unix milliseconds. Reject
 /// placeholders and seconds instead of accidentally displaying a 1970 date.
 pub(crate) fn journal_time_ms(value: &Value) -> Option<u64> {

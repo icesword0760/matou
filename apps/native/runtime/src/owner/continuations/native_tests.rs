@@ -570,11 +570,19 @@ fn native_history_roundtrip() -> Result<()> {
         let a = &o.asides[ID];
         !a.busy()
             && a.timeline
-                .continuation_window(0, a.card.worker_generation)
+                .continuation_window(0, a.card.worker_generation, &a.card.continuation.answers)
                 .visible()
                 .last()
                 .is_some_and(|row| row.text.trim() == "Ack 7")
     })?;
+    if std::env::var_os("MATOU_TEST_SIDE_QUESTION").is_some() {
+        let a = &owner.asides[ID];
+        let rows = a.timeline
+            .continuation_window(0, a.card.worker_generation, &a.card.continuation.answers)
+            .visible();
+        let chosen: Vec<_> = rows.iter().filter(|row| row.user && row.text.contains("Teal")).collect();
+        ensure!(chosen.len() == 1 && !chosen[0].text.contains("Coral"), "missing or ambiguous user choice");
+    }
     ensure!(
         owner.asides[ID].card.identity != owner.conversation_cards[ID].identity,
         "same thread"
