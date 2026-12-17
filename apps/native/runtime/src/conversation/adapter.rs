@@ -46,6 +46,7 @@ impl ShutdownSignal {
 
 pub trait Adapter: Send {
     /// Read a verified local skill as text without invoking it.
+    fn mcp_inventory(&mut self)->Option<Vec<crate::protocol::McpServer>> {None}
     fn skill_text(&mut self, _name:&str, _ticket:&str) -> Option<String> {None}
     fn reload_skills(&mut self) -> bool {false}
 
@@ -111,6 +112,9 @@ pub trait Adapter: Send {
         false
     }
     fn supports_steer(&self) -> bool {
+        false
+    }
+    fn feedback_ready(&self) -> bool {
         false
     }
     fn review_ready(&self) -> bool {

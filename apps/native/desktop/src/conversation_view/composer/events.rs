@@ -141,7 +141,7 @@ impl Composer {
                     "file" | "project-file" | "compact" | "compact-task" => 0,
                     "dsh-goal" | "codex-goal" | "native-goal" | "permission" => 1,
                     "session-plan" | "acp-plan" | "model" => 2,
-                    "dsh-feedback" | "dsh-archive" | "local-export" => 3,
+                    "dsh-feedback" | "codex-feedback" | "dsh-archive" | "local-export" => 3,
                     _ => 4,
                 }
             } else { 0 };
@@ -878,7 +878,7 @@ impl ConversationView {
             cx.notify();
             return;
         }
-        if e.id == "dsh-feedback" && token.is_none() {
+        if matches!(e.id.as_str(),"dsh-feedback"|"codex-feedback") && token.is_none() {
             if let Some(op) = self.setting_op(key) { self.open_feedback(op, cx); }
             return;
         }
@@ -1128,7 +1128,10 @@ impl ConversationView {
                 };
                 if op.binding.key.is_goal() {
                     self.open_goal(op, cx);
-                } else if op.binding.key.id == "dsh-feedback" {
+                } else if matches!(
+                    op.binding.key.id.as_str(),
+                    "dsh-feedback" | "codex-feedback"
+                ) {
                     self.open_feedback(op, cx);
                 } else if op.binding.key.id == "codex-review" {
                     self.open_review(op, cx);
@@ -1503,7 +1506,11 @@ impl ConversationView {
             return;
         }
         let op = self.composer.submitted.take().unwrap();
-        if applied && op.binding.key.id == "dsh-feedback"
+        if applied
+            && matches!(
+                op.binding.key.id.as_str(),
+                "dsh-feedback" | "codex-feedback"
+            )
             && let Some(form) = &mut self.composer.feedback_form
             && form.op.op_id == op_id
         {
@@ -1738,6 +1745,23 @@ impl ConversationView {
                     cx.notify();
                 }
             }
+            ComposerUpdate::McpInventory {
+                scope,
+                request_id,
+                entries,
+            } => {
+                if self
+                    .composer
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.scope == scope)
+                    && self.composer.inspector.reading == Some(request_id)
+                {
+                    self.composer.inspector.reading = None;
+                    self.composer.inspector.inventory = Some(entries);
+                    cx.notify();
+                }
+            }
             ComposerUpdate::SkillText{scope,request_id,body}=>self.skill_read(scope, request_id,body,cx),
             ComposerUpdate::Continuation(state) => self.receive_continuation(state, cx),
             ComposerUpdate::Archive { scope, request_id, staged } => {
@@ -1815,6 +1839,7 @@ impl ConversationView {
                 codex_plan_change,
                 codex_profiles,
                 review_scope,
+                codex_feedback,
                 codex_goal,
                 references,
                 files,
@@ -2175,6 +2200,7 @@ impl ConversationView {
                             permission_detail,
                             codex_planning: codex_plan == Some(true),
                             codex_goal,
+                            codex_feedback,
                             can_stop: interrupt,
                             blocked: (turn.is_some() && !steer).then(|| {
                                 locale
@@ -2412,13 +2438,15 @@ impl ConversationView {
                     ),
                     OperationOutcome::CompactionInterrupted => locale.text("已停止压缩，草稿已保留", "Compaction stopped. Draft kept."),
                     OperationOutcome::NoHistory => locale.text("暂无可压缩的新内容，草稿已保留", "No new content to compact. Draft kept."),
+                    OperationOutcome::Applied if original.binding.key.id=="codex-feedback" =>
+                        locale.text("Codex 已确认收到本次反馈","Codex confirmed this feedback."),
                     OperationOutcome::Applied if original.binding.key.id == "dsh-feedback" =>
                         if original.binding.key.version.starts_with("local:") {
                             locale.text("反馈已记录在本地", "Feedback recorded locally.")
                         } else {
                             locale.text("DSH 已记录反馈，未确认送达", "DSH recorded feedback. Delivery unconfirmed.")
                         },
-                    OperationOutcome::Unknown if original.binding.key.id == "dsh-feedback" =>
+                    OperationOutcome::Unknown if matches!(original.binding.key.id.as_str(),"dsh-feedback"|"codex-feedback") =>
                         locale.text("反馈结果未确认，草稿已保留。请勿重复提交", "Feedback unconfirmed. Draft kept. Do not resubmit."),
                     OperationOutcome::Applied if original.binding.key.id == "compact" && original.binding.follow_up =>
                         locale.text("已压缩，后续任务已送达", "Compacted. Follow-up delivered."),

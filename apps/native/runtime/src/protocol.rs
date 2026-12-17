@@ -329,6 +329,7 @@ pub struct DraftSlot {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerAction {
+    McpInventory {scope:u64, request_id:u64},
     SyncTitle {scope:u64, ticket:String, title:String},
     ReadChange {scope:u64, request_id:u64, range:ChangeRange},
     SkillText {scope:u64, request_id:u64, skill:Option<(String,String)>},
@@ -351,6 +352,25 @@ pub enum ComposerAction {
         expected_turn: String,
     },
 }
+/// A deliberately small projection. Never expose server commands, headers or credentials.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum McpState {
+    Configured,
+    Connecting,
+    Connected,
+    SignIn,
+    Failed,
+    Disabled,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServer {
+    pub name: String,
+    pub state: McpState,
+    pub tools: Option<usize>,
+}
+
 /// Only the active repository, recent commits, and this worker's own
 /// completed turns are addressable. No caller-supplied revision expressions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -564,7 +584,7 @@ impl Binding {
     /// Only the explicit command can prefill the independent note editor.
     /// The + action must neither read nor consume an existing conversation draft.
     pub fn feedback_text<'a>(&self, draft: &'a str) -> Option<&'a str> {
-        if self.key.id != "dsh-feedback" || self.follow_up {
+        if !matches!(self.key.id.as_str(), "dsh-feedback" | "codex-feedback") || self.follow_up {
             return None;
         }
         let Some(range) = &self.token else {
@@ -754,6 +774,7 @@ pub struct SentImages {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerUpdate {
+    McpInventory {scope:u64, request_id:u64, entries:Option<Vec<McpServer>>},
     TitleSynced {scope:u64,confirmed:bool},
     Change {scope:u64, request_id:u64, result:Option<ChangeReport>},
     SkillText {scope:u64, request_id:u64, body:Option<String>},
@@ -787,6 +808,8 @@ pub enum ComposerUpdate {
         codex_profiles: Vec<CodexProfile>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review_scope: Option<ReviewAccess>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_feedback: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codex_goal: Option<GoalView>,
         compact: bool,

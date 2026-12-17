@@ -77,7 +77,7 @@ impl Composer {
         let Some(c) = self.catalog.as_mut() else {
             return;
         };
-        c.entries.retain(|e| !matches!(e.id.as_str(), "agent-panel" | "discovered" | "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "native-goal" | "dsh-goal" | "dsh-feedback" | "dsh-archive")
+        c.entries.retain(|e| !matches!(e.id.as_str(), "agent-panel" | "discovered" | "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "native-goal" | "dsh-goal" | "dsh-feedback" | "codex-feedback" | "dsh-archive")
             && !e.source.starts_with("acp-compact:") && !matches!(e.id.as_str(), "acp-plan" | "acp-usage" | "claude-plugins")
             && !(e.id == "session-plan" && c.provider == ProviderId::Dsh));
         let Some((seq, Discovery::Ready(items))) = &self.discovery else {

@@ -183,6 +183,7 @@ struct LateMaterial {
 
 #[derive(Default)]
 pub(super) struct Session {
+    inventory:Option<(u64,mpsc::Receiver<Option<Vec<crate::protocol::McpServer>>>)>,
     title_sync:Option<mpsc::Receiver<OperationOutcome>>,
     review:Option<(u64,mpsc::Receiver<Option<crate::protocol::ChangeReport>>)>,
     skill_text:Option<(u64, mpsc::Receiver<Option<String>>)>,
@@ -425,6 +426,7 @@ impl ConversationCard {
         self.composer.permission = self.visible_permission(&live);
         let codex_approval_change = self.spec.provider == ProviderId::Codex
             && self.composer.permission.is_some() && self.permission_source(&live).is_some();
+        let codex_feedback=if live.feedback_ready && (self.submitted||self.resume_expected.is_some()){self.review_scope(&live).map(str::to_owned)}else{None};
         let review_scope = self.review_scope(&live).map(|scope| if live.review_ready {
             crate::protocol::ReviewAccess::Ready(scope.to_owned())
         } else {
@@ -462,6 +464,7 @@ impl ConversationCard {
                 Vec::new()
             },
             review_scope,
+            codex_feedback,
             codex_goal,
             references: materials && self.materials.has_references(
                 &self.spec.card_id,
@@ -785,7 +788,9 @@ impl ConversationCard {
         if self.composer.permission_locked() || self.composer.uncertain.iter().any(|old| old.blocks_retry(op)) {
             return false;
         }
-        if op.feedback.is_some() && k.id != "dsh-feedback" { return false; }
+        if op.feedback.is_some() && !matches!(k.id.as_str(), "dsh-feedback" | "codex-feedback") {
+            return false;
+        }
         if k.is_goal() {
             let pause = op.pauses_goal();
             return self.composer.subscribed && !self.composing && !material && !b.follow_up
@@ -802,6 +807,30 @@ impl ConversationCard {
                 && k.scope == self.composer.scope && k.revision == self.composer.revision
                 && op.generation == self.draft.generation && op.version == self.draft.version
                 && self.valid_compaction(op);
+        }
+        if k.id == "codex-feedback" {
+            let live = self.worker.models.lock().unwrap().clone();
+            return self.spec.provider == ProviderId::Codex
+                && !material
+                && !self.composing
+                && self.composer.subscribed
+                && self.composer_ready(false)
+                && self.validate_delivery().is_ok()
+                && op.expected_turn.is_none()
+                && k.scope == self.composer.scope
+                && k.revision == self.composer.revision
+                && op.generation == self.draft.generation
+                && op.version == self.draft.version
+                && self.composer.uncertain.is_empty()
+                && self.append_offsets.is_empty()
+                && self.history.uncertain.is_empty()
+                && k.source == "feedback/upload"
+                && self.composer.menus.reported("feedback")
+                && (self.submitted || self.resume_expected.is_some())
+                && live.feedback_ready
+                && self.review_scope(&live) == Some(k.version.as_str())
+                && op.binding.feedback_text(text).is_some()
+                && op.feedback.as_ref().is_some_and(|note| note.valid());
         }
         if k.id == "dsh-feedback" {
             return !material && !self.composing && self.composer.subscribed
@@ -999,6 +1028,35 @@ impl ConversationCard {
     }
 
     pub(super) fn composer_request(&mut self, request: ComposerAction) -> Vec<ConversationUpdate> {
+        if let ComposerAction::McpInventory { scope, request_id } = request {
+            if scope != 0
+                && request_id != 0
+                && self.hud_ready()
+                && self.composer.subscribed
+                && self.composer.scope == scope
+                && self.composer.inventory.is_none()
+                && matches!(
+                    self.state,
+                    EngineState::Ready {
+                        idle: true,
+                        waiting: false,
+                        ..
+                    }
+                )
+                && matches!(self.spec.provider, ProviderId::Claude | ProviderId::Codex)
+            {
+                self.composer.inventory = Some((
+                    request_id,
+                    self.worker.mcp_inventory(self.worker_generation),
+                ));
+                return vec![];
+            }
+            return vec![Composer(ComposerUpdate::McpInventory {
+                scope,
+                request_id,
+                entries: None,
+            })];
+        }
         if let ComposerAction::SyncTitle {
             scope,
             ticket,
@@ -1484,7 +1542,7 @@ impl ConversationCard {
             || !self.validates(&op)
         {
             // Even a transient wait invalidates this specific user confirmation.
-            if (op.changes_policy() || matches!(op.binding.key.id.as_str(), "dsh-feedback" | "claude-plugins")
+            if (op.changes_policy() || matches!(op.binding.key.id.as_str(), "dsh-feedback" | "codex-feedback" | "claude-plugins")
                 || op.binding.key.source == "mcp") && self.composer.bound.as_ref() == Some(&op) {
                 self.composer.bound = None;
             }
@@ -1518,6 +1576,9 @@ impl ConversationCard {
         let action = if let Some(decision) = &op.goal {
             let Some((ticket, objective)) = self.goal_target(&op) else { return rejected() };
             conversation::CheckedOperation::session_goal(meta, id, ticket.into(), decision.choice(), objective.into())
+        } else if op.binding.key.id=="codex-feedback" {
+            let Some(note)=op.feedback.as_ref() else{return rejected();};
+            conversation::CheckedOperation::codex_feedback(meta,id,op.binding.key.version.clone(),note.clone())
         } else if op.binding.key.id == "dsh-feedback" {
             let Some(preview) = self.feedback_target(&op) else { return rejected() };
             let Some(note) = op.feedback.as_ref() else { return rejected() };
@@ -1706,6 +1767,15 @@ impl ConversationCard {
 
     pub(super) fn poll_composer_with_store(&mut self, updates: &mut Vec<ConversationUpdate>, store: Option<(&Connection, &str)>) {
         self.poll_late_material(updates);
+        if let Some((id,reply))=&self.composer.inventory{
+            let request_id=*id;
+            if let Some(entries)=match reply.try_recv(){
+                Ok(v)=>Some(v),Err(mpsc::TryRecvError::Empty)=>None,Err(_)=>Some(None),
+            }{
+                self.composer.inventory=None;
+                updates.push(Composer(ComposerUpdate::McpInventory{scope:self.composer.scope,request_id,entries}));
+            }
+        }
         if let Some(reply)=&self.composer.title_sync {
             let confirmed=match reply.try_recv(){
                 Ok(outcome)=>Some(outcome==OperationOutcome::Applied),
@@ -1963,7 +2033,7 @@ impl ConversationCard {
             || outcome == OperationOutcome::CompactedTaskUnknown && op.binding.token.is_some()
             || matches!(outcome, OperationOutcome::Usage(_)) && op.binding.key.id == "acp-usage"
                 && op.binding.token.is_some()
-            || outcome == OperationOutcome::Applied && (matches!(op.binding.key.id.as_str(), "compact" | "session-plan" | "dsh-feedback" | "claude-plugins")
+            || outcome == OperationOutcome::Applied && (matches!(op.binding.key.id.as_str(), "compact" | "session-plan" | "dsh-feedback" | "codex-feedback" | "claude-plugins")
                 || op.binding.key.is_goal()) && op.consumes_draft())
             && self.draft.generation == op.generation
             && self.draft.version == op.version;

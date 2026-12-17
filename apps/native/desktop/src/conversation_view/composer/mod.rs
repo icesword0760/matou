@@ -93,6 +93,7 @@ pub struct ControlState {
     pub permission: Option<String>,
     pub permission_detail: Option<String>,
     pub codex_planning: bool,
+    pub codex_feedback: Option<String>,
     pub codex_goal: Option<matou_native_runtime::protocol::GoalView>,
 }
 #[derive(Clone)]
@@ -123,6 +124,7 @@ pub enum Material {
 }
 #[derive(Clone, Debug)]
 pub enum ComposerRequest {
+    McpInventory {scope:u64, request_id:u64},
     ReadChange {scope:u64,request_id:u64,range:matou_native_runtime::protocol::ChangeRange},
     SkillText {scope:u64,request_id:u64, skill:Option<(String,String)>},
     Drafts { scope:u64, generation:String, version:u64, action:matou_native_runtime::protocol::DraftAction },
@@ -180,6 +182,7 @@ struct NextSetting {
 pub(crate) struct Composer {
     pub(crate) continuation: continuation::State,
     inspector:inspector::Details,
+    activity_filter:activity::Filter,
     files:files::Panel,
     claude_turn: Option<String>,
     next_setting: Option<NextSetting>,

@@ -210,6 +210,22 @@ impl ConversationView {
         }
     }
 
+    pub(super) fn reveal_activity(
+        &mut self,
+        item: &TimelineItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.timeline.process_group_for(item) else {
+            return;
+        };
+        let id = group.id;
+        let running = group.status == ProcessGroupStatus::Running;
+        if self.live_rows.groups.get(&id).is_some_and(|g| !g.open) {
+            self.toggle_process_group(id, running, window, cx);
+        }
+    }
+
     fn toggle_process_group(
         &mut self,
         id: ProcessGroupId,

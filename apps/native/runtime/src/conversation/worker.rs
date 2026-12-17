@@ -58,6 +58,7 @@ struct PathProbe {
 }
 
 enum WorkerRequest {
+    McpInventory(u64,Sender<Option<Vec<crate::protocol::McpServer>>>),
     SkillText(u64,Option<(String,String)>,Sender<Option<String>>),
     ProbePaths(PathProbe),
     RestoreAcp(EventMeta, Box<super::restore::RestoreFacts>, Sender<Option<super::restore::RestoreFacts>>),
@@ -88,6 +89,7 @@ enum WorkerRequest {
 pub(crate) struct MenuSnapshot {
     pub compact: bool,
     pub steer: bool,
+    pub feedback_ready: bool,
     pub review_ready: bool,
     pub codex_plan_change: bool,
     pub codex_profiles: Vec<crate::protocol::CodexProfile>,
@@ -161,6 +163,16 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    pub(crate) fn mcp_inventory(
+        &self,
+        generation: u64,
+    ) -> Receiver<Option<Vec<crate::protocol::McpServer>>> {
+        let (send, rx) = mpsc::channel();
+        let _ = self
+            .commands
+            .send(WorkerRequest::McpInventory(generation, send));
+        rx
+    }
     pub(crate) fn skill_text(&self,generation:u64,skill:Option<(String,String)>)->Receiver<Option<String>> {
         let (send,receive)=mpsc::channel();
         let _=self.commands.send(WorkerRequest::SkillText(generation,skill,send));
@@ -578,6 +590,12 @@ impl ConversationWorker {
 
     fn dispatch_request(&mut self, request: WorkerRequest) {
         match request {
+            WorkerRequest::McpInventory(generation, reply) => {
+                let entries = if generation == self.controller.generation() {
+                    self.controller.mcp_inventory()
+                }else{None};
+                let _=reply.send(entries);
+            }
             WorkerRequest::SkillText(generation,skill,reply)=>{
                 let text=if generation==self.controller.generation() {
                     self.controller.skill_text(skill)
@@ -707,7 +725,7 @@ impl ConversationWorker {
                     {
                         Unknown
                     }
-                    Ok(ack) if ack.accepted() && matches!(op.action(), ClaudeReloadPlugins) => Applied,
+                    Ok(ack) if ack.accepted() && matches!(op.action(), ClaudeReloadPlugins | CodexFeedback(_)) => Applied,
                     Ok(ack) if ack.accepted() && matches!(op.action(), AntigravityUsage { .. }) => {
                         self.readback = Some(Readback {
                             op, reply, deadline: Instant::now() + Duration::from_secs(5),
@@ -1203,6 +1221,7 @@ impl ConversationWorker {
         *self.models.lock().unwrap() = MenuSnapshot {
             compact: self.controller.supports_compact(),
             steer: self.controller.supports_steer(),
+            feedback_ready: self.controller.feedback_ready(),
             review_ready: self.controller.review_ready(),
             codex_plan_change: self.controller.codex_plan_change(),
             codex_profiles: self.controller.codex_profiles().to_vec(),

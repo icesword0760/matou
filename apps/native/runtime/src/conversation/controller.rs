@@ -171,6 +171,20 @@ impl SessionController {
         Ok(())
     }
 
+    pub(super) fn mcp_inventory(&mut self) -> Option<Vec<crate::protocol::McpServer>> {
+        if !matches!(
+            self.state(),
+            EngineState::Ready {
+                idle: true,
+                waiting: false,
+                ..
+            }
+        ) {
+            return None;
+        }
+        self.adapter.as_mut()?.mcp_inventory()
+    }
+
     pub(super) fn skill_text(&mut self, skill:Option<(String,String)>)->Option<String> {
         if !matches!(self.state(),EngineState::Ready{idle:true,waiting:false,..}) {return None;}
         let adapter=self.adapter.as_mut()?;
@@ -255,6 +269,9 @@ impl SessionController {
     }
     pub(super) fn supports_steer(&self) -> bool {
         self.adapter.as_ref().is_some_and(|a| a.supports_steer())
+    }
+    pub(super) fn feedback_ready(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|a| a.feedback_ready())
     }
     pub(super) fn review_ready(&self) -> bool {
         self.adapter.as_ref().is_some_and(|a| a.review_ready())

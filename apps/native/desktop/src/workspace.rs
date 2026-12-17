@@ -9514,7 +9514,13 @@ impl Workspace {
             return;
         }
         match action {
-            AgentCardAction::Details=>{
+            AgentCardAction::Details|AgentCardAction::AccountScope=>{
+                let accounts=matches!(action,AgentCardAction::AccountScope);
+                let related=if accounts{
+                    session_levels::nodes(&self.graph).iter()
+                        .filter(|peer|peer["currentMode"]==node["currentMode"] && peer["archivedAt"].is_null())
+                        .filter_map(|peer|peer["title"].as_str().map(str::to_owned)).collect()
+                } else {Vec::new()};
                 let title=node["title"].as_str().unwrap_or_default().to_owned();
                 let live=self.live_agent_hud(id).unwrap_or(&Value::Null);
                 let mut windows=codex_hud::usage_windows(live,"allUsageWindows");
@@ -9523,7 +9529,7 @@ impl Workspace {
                 let workspace=self.hierarchy.as_ref().and_then(|h|h.workspace.as_ref())
                     .map(|w|w.root_directory.clone());
                 if let Some(view)=self.conversation.visible_view(id) {
-                    view.update(cx,|v,cx|v.session_details(title,workspace,limits,cx));
+                    view.update(cx,|v,cx|v.session_details(title,workspace,limits,accounts,related,cx));
                 }
             }
             AgentCardAction::Handoff=>{
@@ -9534,7 +9540,7 @@ impl Workspace {
                 }
             }
             AgentCardAction::AgentSettings | AgentCardAction::Preferences | AgentCardAction::Language
-                | AgentCardAction::Appearance | AgentCardAction::Diagnostics=>{
+                | AgentCardAction::Appearance | AgentCardAction::Diagnostics | AgentCardAction::MatouFeedback=>{
                 let kind=node["currentMode"].as_str().unwrap_or_default().to_owned();
                 if self.settings.is_none(){self.toggle_settings(window,cx);}
                 if let Some((settings,_))=&self.settings {
@@ -9542,6 +9548,7 @@ impl Workspace {
                         self.configure_card_setting(settings,id,cx);
                         let page=match action{
                             AgentCardAction::AgentSettings=>return settings.select_agent_tab(&kind,window,cx),
+                            AgentCardAction::MatouFeedback=>SettingsPage::Feedback,
                             AgentCardAction::Diagnostics=>SettingsPage::Diagnostics,
                             AgentCardAction::Appearance=>SettingsPage::Appearance,
                             AgentCardAction::Language=>SettingsPage::Language,

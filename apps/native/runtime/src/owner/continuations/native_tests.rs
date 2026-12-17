@@ -149,6 +149,32 @@ fn native_history_roundtrip() -> Result<()> {
         ..Default::default()
     }
     .save(&root, ID)?;
+    if std::env::var_os("MATOU_TEST_MCP_INVENTORY").is_some() {
+        connect(&mut owner, &root, ID)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let card = &owner.conversation_cards[ID];
+            let result = card
+                .worker
+                .mcp_inventory(card.worker_generation)
+                .recv_timeout(Duration::from_secs(12))?;
+            if result.as_ref().is_some_and(|list| {
+                list.iter().any(|entry| {
+                    entry.name == "card-local"
+                        && entry.state == crate::protocol::McpState::Connected
+                        && entry.tools == Some(1)
+                })
+            }) {
+                eprintln!("confirmed one live server, one tool, no messages");
+                break;
+            }
+            ensure!(Instant::now() < deadline, "unverified server: {result:?}");
+            std::thread::sleep(Duration::from_millis(300));
+            owner.poll_conversations();
+        }
+        owner.shutdown_conversations(true)?;
+        return Ok(());
+    }
     if std::env::var_os("MATOU_TEST_IMPORT").is_some() {
         return text_import(&mut owner, &root, &kind);
     }

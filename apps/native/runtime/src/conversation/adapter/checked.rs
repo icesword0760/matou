@@ -42,6 +42,7 @@ pub(crate) enum CheckedAction {
     },
     DshCompact,
     DshArchive { offset: u64, folder: String },
+    CodexFeedback(crate::protocol::FeedbackNote),
     DshFeedback { preview: crate::protocol::FeedbackPreview, note: crate::protocol::FeedbackNote },
     SessionPlan { active: bool },
     DshPlanTask { task: String },
@@ -109,6 +110,7 @@ impl CheckedAction {
             Self::DshArchive { folder, .. } => provider == ProviderId::Dsh
                 && folder.strip_prefix("matou-export-")
                     .is_some_and(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_alphanumeric())),
+            Self::CodexFeedback(note) => provider==ProviderId::Codex && note.valid(),
             Self::DshFeedback { preview, note } => provider == ProviderId::Dsh
                 && note.valid() && preview.include_history == note.include_history,
             Self::SessionGoal { choice, objective } if matches!(provider, ProviderId::Claude | ProviderId::Antigravity) => {
@@ -361,6 +363,9 @@ impl CheckedOperation {
         Self { op_id: id, meta, source, action: CheckedAction::DshArchive { offset, folder }, material: None }
     }
 
+    pub(crate) fn codex_feedback(meta:EventMeta,id:String,source:String,note:crate::protocol::FeedbackNote)->Self{
+        Self{op_id:id,meta,source,action:CheckedAction::CodexFeedback(note),material:None}
+    }
     pub(crate) fn dsh_feedback(meta: EventMeta, id: String, source: String,
         preview: crate::protocol::FeedbackPreview, note: crate::protocol::FeedbackNote) -> Self {
         Self { op_id: id, meta, source, action: CheckedAction::DshFeedback { preview, note }, material: None }

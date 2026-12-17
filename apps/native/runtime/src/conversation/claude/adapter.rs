@@ -995,6 +995,14 @@ fn claude_permission(frame: &Value, field: &str) -> Option<crate::protocol::Perm
 }
 
 impl Adapter for ClaudeAdapter {
+    fn mcp_inventory(&mut self)->Option<Vec<crate::protocol::McpServer>>{
+        if self.process.is_none() || !self.idle(){return None;}
+        let id=request_id();
+        self.write(&ClaudeOutbound::ControlRequest{request_id:id.clone(),request:json!({"subtype":"mcp_status"})}).ok()?;
+        let (reply,_)=self.wait_for_control_response(&id,self.control_timeout,None).ok()?;
+        if reply["subtype"]!="success"{return None;}
+        Some(reply["response"]["mcpServers"].as_array()?.iter().filter_map(super::super::mcp_inventory::claude).collect())
+    }
     fn skill_text(&mut self,name:&str,ticket:&str)->Option<String> {
         self.preview_skill(name,ticket)
     }

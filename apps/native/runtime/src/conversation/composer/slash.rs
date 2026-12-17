@@ -99,6 +99,12 @@ impl Menus {
         self.last = None;
     }
 
+    pub(crate) fn reported(&self, name: &str) -> bool {
+        self.reading.is_none()
+            && matches!(&self.last,Some((_,CommandMenu::Ready(rows)))
+            if rows.iter().filter(|item| item.name==name).count()==1)
+    }
+
     pub(crate) fn request(&mut self) -> CommandMenu {
         if self.reading.is_some() {
             return CommandMenu::Reading;

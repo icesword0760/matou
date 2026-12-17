@@ -1,5 +1,6 @@
 mod adapter;
 pub mod continuation;
+mod mcp_inventory;
 pub(crate) mod checkpoints;
 pub mod restore;
 pub mod antigravity;

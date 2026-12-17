@@ -349,9 +349,10 @@ impl ConversationView {
         self.open_project_root(None,cx);
     }
 
-    pub(crate) fn session_details(&mut self,title:String,workspace:Option<String>,limits:Vec<String>,cx:&mut Context<Self>){
+    pub(crate) fn session_details(&mut self,title:String,workspace:Option<String>,limits:Vec<String>,accounts:bool,related:Vec<String>,cx:&mut Context<Self>){
         self.composer.close();
-        self.composer.inspector=super::inspector::Details{title,workspace,limits};
+        self.composer.inspector=super::inspector::Details{title,workspace,limits,accounts,related,..Default::default()};
+        self.composer.activity_filter=Default::default();
         self.composer.continuation.sheet=Some(Sheet::Details);
         cx.notify();
     }
@@ -375,6 +376,8 @@ impl ConversationView {
                 self.open_project_browser(cx),
             "status" | "usage-limits" | "credits" | "statusline" | "session" | "stats" | "limits"
                 if self.agent_card_action.is_some() =>self.composer.continuation.deferred=Some(AgentCardAction::Details),
+            "login" | "logout" | "auth" | "account" if self.agent_card_action.is_some() =>
+                self.composer.continuation.deferred=Some(AgentCardAction::AccountScope),
             "config" | "settings" | "provider" | "setup" | "providers" if self.agent_card_action.is_some() =>
                 self.composer.continuation.deferred=Some(AgentCardAction::AgentSettings),
             "diagnostics" | "doctor" | "warnings" if self.agent_card_action.is_some()=>
@@ -1032,6 +1035,7 @@ impl ConversationView {
         let title = match sheet {
             Sheet::Skill(_, title, _) => title.as_str(),
             Sheet::Files => l.text("项目文件","Project files"),
+            Sheet::Details if self.composer.inspector.accounts => l.text("账号与使用范围","Account scope"),
             Sheet::Details => l.text("会话详情","Session details"),
             Sheet::Drafts => l.text("草稿与队列", "Drafts and queue"),
             Sheet::Rewind => l.text("选择要编辑的问题", "Edit an earlier prompt"),
@@ -1451,7 +1455,7 @@ impl ConversationView {
                                             .primary()
                                             .small()
                                             .label(if busy {
-                                                l.text("停止", "Stop")
+                                                l.text("停止旁聊", "Stop aside")
                                             } else {
                                                 l.text("发送", "Send")
                                             })

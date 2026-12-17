@@ -104,7 +104,7 @@ struct Activity {
     detail: Option<String>,
 }
 
-fn classify<'a>(name: &str, detail: &'a ToolDetail) -> (Category, Option<&'a str>) {
+pub(super) fn classify<'a>(name: &str, detail: &'a ToolDetail) -> (Category, Option<&'a str>) {
     let input = &detail.input;
     classify_tool(
         detail.provider,

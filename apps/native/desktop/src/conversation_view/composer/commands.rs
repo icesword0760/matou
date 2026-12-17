@@ -62,6 +62,9 @@ impl Commands {
     pub(super) fn rank(&self, name: &str) -> usize {
         self.by_name.get(name).map_or(usize::MAX, |(i, _)| *i)
     }
+    pub(super) fn can_open_panel(&self, name: &str) -> bool {
+        self.rows.get(self.rank(name)).is_some_and(|row| row.panel)
+    }
     pub(super) fn has_session_action(
         &self,
         provider: ProviderId,
@@ -78,6 +81,7 @@ impl Commands {
                     name,
                     "status" | "usage-limits" | "credits" | "statusline" | "session" | "stats" | "limits"
                         | "config" | "settings" | "provider" | "providers" | "setup"
+                        | "login" | "logout" | "auth" | "account"
                         | "diagnostics" | "doctor" | "warnings"
                         | "help"
                         | "context"
@@ -206,6 +210,7 @@ impl Composer {
         if !self.commands.ready() {
             return;
         }
+        c.entries.retain(|e| e.id != "codex-feedback");
         // A typed provider action (including an explicitly disabled one)
         // takes precedence over its display metadata. Never turn an
         // ambiguous skill into a generic command.
@@ -281,6 +286,29 @@ impl Composer {
             if occupied.contains(&item.name) {
                 continue;
             }
+            if c.provider == ProviderId::Codex
+                && item.name == "feedback"
+                && !self.commands.reading
+                && let Some(scope) = &c.control.codex_feedback
+            {
+                c.entries.push(Entry {
+                    id: "codex-feedback".into(),
+                    native: item.name.clone(),
+                    version: scope.clone(),
+                    source: "feedback/upload".into(),
+                    label: locale
+                        .text("向 Codex 反馈问题", "Report a Codex issue")
+                        .into(),
+                    detail: locale
+                        .text("先核对内容和日志范围", "Review before sending")
+                        .into(),
+                    aliases: vec![],
+                    kind: Kind::Command(Args::Optional),
+                    disabled: None,
+                    exact_only: false,
+                });
+                continue;
+            }
             let label = match item.name.as_str() {
                 "help" => locale.text("指令帮助", "Help"),
                 "skills" => locale.text("技能与插件", "Skills"),
@@ -290,8 +318,10 @@ impl Composer {
                 "usage-limits" | "credits" | "limits" => locale.text("账号额度","Account limits"),
                 "provider" | "providers" | "setup" => locale.text("服务商与模型","Providers and models"),
                 "diagnostics" | "warnings" | "doctor" => locale.text("连接诊断","Diagnostics"),
+                "login" | "auth" | "account"=>locale.text("账号与登录范围","Account and sign-in scope"),
+                "logout"=>locale.text("退出账号的影响","Sign-out scope"),
                 "usage" | "cost" => locale.text("用量", "Usage"),
-                "theme" => locale.text("主题", "Theme"),
+                "theme" => locale.text("终端主题", "Terminal theme"),
                 "changelog" => locale.text("更新日志", "Changelog"),
                 "memories" => locale.text("记忆设置", "Memory settings"),
                 "keybindings" | "keymap" => locale.text("快捷键", "Keyboard shortcuts"),
@@ -341,9 +371,9 @@ impl Composer {
                 };
             let disabled = (!available).then(|| {
                 match item.name.as_str() {
-                    "login" | "logout" | "auth" => locale.text(
-                        "当前会话不能更换账号",
-                        "Cannot change accounts in this session",
+                    "feedback" if c.provider == ProviderId::Codex => locale.text(
+                        "仅支持已开始对话且空闲的标准 Codex 连接",
+                        "Requires an idle thread on a direct Codex connection",
                     ),
                     "update" | "migrate" => {
                         locale.text("运行中无法更新或重启", "Unavailable during the session")
@@ -429,6 +459,7 @@ impl ConversationView {
     }
 
     pub(super) fn open_agent_panel(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.composer.activity_filter = Default::default();
         let Some(entry) = self.composer.lookup(&key) else {
             return;
         };
@@ -681,6 +712,25 @@ impl ConversationView {
             let mut body = border.max_h(px(height)).child(bar);
             match state {
                 PanelState::Ready(page) => {
+                    let note=match entry.map(|e|e.native.as_str()){
+                        Some("theme"|"keymap"|"keybindings"|"tui"|"statusline")=>Some(locale.text(
+                            "原客户端的终端偏好，不改变码头外观和快捷键。","CLI settings. Matou appearance and shortcuts stay unchanged.")),
+                        Some("plugin"|"plugins"|"mcp"|"hooks")=>Some(locale.text(
+                            "由当前 Agent 管理。变更后请核对本卡连接，必要时重连。","Managed by this agent. Verify connections after changes and reconnect if needed.")),
+                        Some("autocompact"|"output-style"|"settings"|"config")=>Some(locale.text(
+                            "当前 Agent 的配置，可能同时影响使用相同配置的会话。","Agent settings may affect other sessions sharing this configuration.")),
+                        _=>None,
+                    };
+                    if let Some(label) = note {
+                        rows = rows.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(rgba(st.secondary))
+                                .child(label),
+                        );
+                    }
                     if page.capture {
                         rows = rows.child(
                             div()

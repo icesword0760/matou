@@ -16,7 +16,7 @@ const CATEGORIES: [(Category, &str, &str); 7] = [
 pub(super) struct Form {
     pub(super) op: Submit,
     pub(super) editor: Entity<RenameInput>,
-    preview: FeedbackPreview,
+    preview: Option<FeedbackPreview>,
     category: Option<Category>,
     consent: bool,
     autofocus: bool,
@@ -32,7 +32,13 @@ pub(super) struct Form {
 impl Form {
     fn note(&self, cx: &App) -> Option<FeedbackNote> {
         let editor = self.editor.read(cx);
-        if editor.composing() || self.consent != self.preview.include_history { return None; }
+        if editor.composing()
+            || self
+                .preview
+                .is_some_and(|p| self.consent != p.include_history)
+        {
+            return None;
+        }
         let note = FeedbackNote {
             text: editor.text.trim().to_owned(),
             category: self.category,
@@ -44,7 +50,9 @@ impl Form {
         let mut order = vec![&self.close_focus];
         order.extend(&self.buttons);
         order.push(&self.editor.read(cx).focus);
-        if self.preview.include_history { order.push(&self.consent_focus); }
+        if self.preview.is_none_or(|p| p.include_history) {
+            order.push(&self.consent_focus);
+        }
         order.push(&self.submit_focus);
         order
     }
@@ -60,12 +68,26 @@ impl ConversationView {
             cx.notify();
             return;
         }
-        let Some((_, Discovery::Ready(items))) = &self.composer.discovery else { return };
         let key = &op.binding.key;
-        let Some(preview) = items.iter().find_map(|item| match item.source {
-            CommandSource::DshFeedback(p) if p.version() == key.version => Some(p),
-            _ => None,
-        }) else { return };
+        let preview = if key.id == "codex-feedback" {
+            if self.composer.lookup(key).is_none()
+                || self
+                    .composer
+                    .catalog
+                    .as_ref()
+                    .is_none_or(|c| c.provider != ProviderId::Codex)
+            {
+                return;
+            }
+            None
+        }else{
+            let Some((_, Discovery::Ready(items))) = &self.composer.discovery else {return};
+            let Some(p)=items.iter().find_map(|item|match item.source{
+                CommandSource::DshFeedback(p) if p.version()==key.version=>Some(p),
+                _=>None,
+            }) else{return};
+            Some(p)
+        };
         let Some(text) = op.binding.feedback_text(&self.input.draft.read(cx).text).map(str::to_owned) else { return };
         let editor = cx.new(|cx| {
             let mut editor = RenameInput::instructions(text, cx.focus_handle(), cx);
@@ -139,7 +161,10 @@ impl ConversationView {
     }
 
     fn toggle_history_consent(&mut self, cx: &mut Context<Self>) {
-        if !self.feedback_busy() && let Some(form) = &mut self.composer.feedback_form && form.preview.include_history {
+        if !self.feedback_busy()
+            && let Some(form) = &mut self.composer.feedback_form
+            && form.preview.is_none_or(|p| p.include_history)
+        {
             form.consent = !form.consent;
             cx.notify();
         }
@@ -188,15 +213,22 @@ impl ConversationView {
         let current = self.feedback_current(form, cx);
         let editor = form.editor.read(cx);
         let enabled = !busy && current && form.note(cx).is_some();
-        let shares = form.preview.include_history;
+        let codex = form.op.binding.key.id == "codex-feedback";
+        let shares = form.preview.is_none_or(|p| p.include_history);
         let tight = short && shares;
-        let scope = if shares {
+        let scope = if codex && form.consent {
+            locale.text("向 OpenAI 发送反馈、会话标识、诊断信息和日志。日志可能包含完整对话、路径、工具结果及敏感信息。","Send OpenAI the report, thread ID, diagnostics and logs. Logs can contain the conversation, paths, tool results and sensitive data.")
+        } else if codex {
+            locale.text("向 OpenAI 发送反馈、会话标识和 Codex 诊断信息。默认不附日志。","Send OpenAI this report, thread ID and Codex diagnostics. Logs are off by default.")
+        } else if shares {
             locale.text("DSH 将向反馈服务上传反馈和当前会话的完整历史，可能包含路径、工具内容和图片。",
                 "DSH will upload feedback and this session’s full history, which may include paths, tool data and images.")
         } else {
             locale.text("仅在本地 DSH 会话中记录反馈，不上传。", "Save only in this local DSH session. No upload.")
         };
         let label = if busy { locale.text("正在记录…", "Recording…") }
+            else if codex && form.consent {locale.text("发送反馈和日志","Send with logs")}
+            else if codex {locale.text("发送给 OpenAI","Send to OpenAI")}
             else if shares { locale.text("提交反馈", "Submit feedback") }
             else { locale.text("保存在本地", "Save locally") };
         let error = if busy { None } else if let Some(text) = self.composer.feedback.as_deref() {
@@ -242,7 +274,7 @@ impl ConversationView {
             .rounded(px(28.)).shadow(st.soft_shadow())
             .child(div().flex_none().flex().items_center().justify_between().mb(px(if tight { 4. } else if short { 8. } else { 18. }))
                 .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
-                    .child(locale.text("提交反馈", "Submit feedback")))
+                    .child(if codex{locale.text("向 Codex 反馈问题","Report a Codex issue")}else{locale.text("提交反馈", "Submit feedback")}))
                 .child(div().id("feedback-close").track_focus(&form.close_focus)
                     .size(px(28.)).rounded_full().cursor_pointer().flex().items_center().justify_center()
                     .text_size(px(20.)).text_color(rgba(st.secondary)).hover(|s| s.bg(rgba(st.hover)))
@@ -258,7 +290,7 @@ impl ConversationView {
                     .child(div().size(px(16.)).flex_none().flex().items_center().justify_center().rounded(px(4.))
                         .border_1().border_color(rgba(if form.consent || form.consent_focus.is_focused(w) { st.send_bg } else { st.secondary }))
                         .when(form.consent, |b| b.bg(rgba(st.send_bg)).text_color(rgba(st.send_fg)).child("✓")))
-                    .child(locale.text("同意附带完整会话历史", "Include the full session history"))
+                    .child(if codex{locale.text("同意附带本会话日志","Include session logs")}else{locale.text("同意附带完整会话历史", "Include the full session history")})
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_history_consent(cx)))))
                 .when_some(error, |el, text| el.child(div().mt(px(6.)).text_color(rgba(st.warning)).child(text.to_owned()))))
             .child(submit);

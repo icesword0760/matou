@@ -1278,6 +1278,7 @@ fn verified_unset_effort_is_display_only_and_old_effort_expires() {
                 codex_plan_change: false,
                 codex_profiles: vec![],
                 review_scope: None,
+                codex_feedback: None,
                 codex_goal: None,
                 provider: ProviderId::Codex,
                 scope: 7,
@@ -1518,6 +1519,7 @@ fn catalog_wire(
             codex_plan_change: false,
             codex_profiles: vec![],
             review_scope: None,
+            codex_feedback: None,
             codex_goal: None,
             scope,
             revision,
@@ -2080,6 +2082,7 @@ fn setting_menu(provider: ProviderId, revision: u64, running: bool, model: &str,
         codex_plan_change: false,
         codex_profiles: vec![],
         review_scope: None,
+        codex_feedback: None,
         codex_goal: None,
         provider,
         scope: 7,
@@ -3907,4 +3910,83 @@ fn agent_panel_uses_the_live_selection_and_drops_events_after_escape() {
             .iter()
             .any(|r| matches!(r, ComposerRequest::Submit(_)))
     );
+}
+
+#[::core::prelude::v1::test]
+fn codex_feedback_requires_a_live_command_and_logs_are_opt_in() {
+    use matou_native_runtime::protocol::{CommandItem, CommandMenu, ComposerUpdate};
+    for (keys, expected) in [
+        ("escape", None),
+        ("tab tab enter", Some(false)),
+        ("tab space tab enter", Some(true)),
+    ] {
+        let mut h = Harness::for_provider("/feedback display issue", ProviderId::Codex);
+        h.update(|v, _, cx| {
+            let mut catalog = codex_menu(2, false, "a", "low");
+            let ComposerUpdate::Catalog {
+                scope,
+                codex_feedback,
+                ..
+            } = &mut catalog
+            else {
+                unreachable!()
+            };
+            *codex_feedback = Some("codex-approval:1:2".into());
+            let scope = *scope;
+            v.receive_composer(catalog, cx);
+            assert!(
+                !v.composer
+                    .catalog
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .any(|e| e.id == "codex-feedback")
+            );
+            v.receive_composer(
+                ComposerUpdate::Commands {
+                    scope,
+                    sequence: 1,
+                    menu: CommandMenu::Ready(vec![CommandItem {
+                        name: "feedback".into(),
+                        description: "Report an issue".into(),
+                        panel: false,
+                    }]),
+                },
+                cx,
+            );
+            assert!(
+                v.composer
+                    .catalog
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .any(|e| e.id == "codex-feedback")
+            );
+        });
+        h.visual.simulate_keystrokes("escape enter");
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.update(|v, _, cx| {
+            let form = v
+                .composer
+                .feedback_form
+                .as_ref()
+                .expect("feedback opened in card");
+            assert_eq!(form.editor.read(cx).text, "display issue");
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.visual.simulate_keystrokes(keys);
+        assert!(h.actions.lock().unwrap().is_empty());
+        let requests = h.requests.lock().unwrap();
+        if let Some(logs) = expected {
+            let [ComposerRequest::Submit(op)] = requests.as_slice() else {
+                panic!("expected one confirmed submission")
+            };
+            assert_eq!(op.binding.key.id, "codex-feedback");
+            assert_eq!(op.feedback.as_ref().unwrap().include_history, logs);
+        } else {
+            assert!(requests.is_empty());
+        }
+    }
 }

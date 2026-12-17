@@ -49,7 +49,7 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
             "dsh-goal" | "codex-goal" | "native-goal" => "icons/target.svg",
             "session-plan" | "acp-plan" => "icons/plan.svg",
             "acp-usage" => "icons/graph-ring.svg",
-            "dsh-feedback" => "icons/send.svg",
+            "dsh-feedback" | "codex-feedback" => "icons/send.svg",
             "compact" | "compact-task" => "icons/compact.svg",
             "codex-review" => "icons/search.svg",
             "agent-panel" | "card-action" => match entry.native.as_str() {

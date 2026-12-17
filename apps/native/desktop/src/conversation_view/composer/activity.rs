@@ -1,8 +1,70 @@
-//! Session panels read only the active card. Jump to a stable timeline item
-//! rather than a row number that can move when older history is loaded.
+//! One live activity view for the card, independent of the project board.
+//! Only a matching live request can open a reply or an approval.
 use super::*;
 use crate::conversation_style::ConversationStyle;
-use crate::conversation_view::{TimelineKind, ToolStatus};
+use crate::conversation_view::{RequestState, TimelineKind, ToolStatus, process_group};
+use gpui_component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Filter {
+    #[default]
+    All,
+    Running,
+    Attention,
+    Finished,
+    Agents,
+}
+
+fn category(kind: &TimelineKind) -> Filter {
+    use Filter::*;
+    match kind {
+        TimelineKind::Tool { status, .. } | TimelineKind::BackgroundTask { status, .. } => {
+            match status {
+                Some(ToolStatus::Succeeded) => Finished,
+                Some(ToolStatus::Cancelled | ToolStatus::Failed) => Attention,
+                None => Running,
+            }
+        }
+        TimelineKind::Question { state, .. } | TimelineKind::Approval { state, .. } => {
+            match state {
+                RequestState::Responding => Running,
+                RequestState::Acknowledged => Finished,
+                _ => Attention,
+            }
+        }
+        TimelineKind::AssistantText {
+            streaming: true, ..
+        } => Running,
+        TimelineKind::AssistantText { .. } | TimelineKind::CompactionBoundary => Finished,
+        TimelineKind::UserText { .. } => All,
+    }
+}
+
+fn subtask(kind: &TimelineKind) -> bool {
+    let TimelineKind::Tool { name, detail, .. } = kind else {
+        return false;
+    };
+    process_group::classify(name, detail).0 == process_group::Category::Subagents
+        || detail
+            .activity
+            .as_ref()
+            .and_then(|a| a.kind.as_deref())
+            .is_some_and(|k| matches!(k, "agent" | "subtask" | "delegate" | "spawn"))
+}
+
+fn request_status(state: &RequestState, t: InterfaceLocale) -> &'static str {
+    match state {
+        RequestState::Pending => t.text("待处理", "Pending"),
+        RequestState::Responding => t.text("正在提交", "Submitting"),
+        RequestState::DeliveryUnknown => t.text("送达未确认", "Unconfirmed"),
+        RequestState::Acknowledged => t.text("已处理", "Resolved"),
+        RequestState::Cancelled => t.text("已取消", "Cancelled"),
+        RequestState::Expired => t.text("已过期", "Expired"),
+    }
+}
 
 impl ConversationView {
     pub(super) fn session_activity(
@@ -15,8 +77,56 @@ impl ConversationView {
         let style = ConversationStyle::resolve(&self.skin);
         let trace = name == "trace";
         let agents = matches!(name, "agents" | "subagents" | "list-agents");
+        let filter = self.composer.activity_filter;
+        let mut choices = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.));
+        for (i, (value, label)) in [
+            (Filter::All, t.text("全部", "All")),
+            (Filter::Running, t.text("进行中", "Running")),
+            (Filter::Attention, t.text("需关注", "Attention")),
+            (Filter::Finished, t.text("已完成", "Done")),
+            (Filter::Agents, t.text("子任务", "Subtasks")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if agents && value == Filter::Agents {
+                continue;
+            }
+            choices = choices.child(
+                Button::new(("activity-filter", i))
+                    .ghost()
+                    .small()
+                    .label(label)
+                    .when(filter == value, |b| {
+                        b.bg(rgba(style.hover)).text_color(rgba(style.text))
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.composer.activity_filter = value;
+                        cx.notify();
+                    })),
+            );
+        }
+        rows = rows.child(choices);
+        if agents || filter == Filter::Agents {
+            rows=rows.child(div().flex_none().text_size(px(12.)).text_color(rgba(style.secondary)).child(t.text(
+              "仅显示本卡报告的子任务。点击查看调用记录。派活和分支由各自的卡片管理。",
+              "Subtasks reported here are read-only. Open a row to inspect it. Manage assignments and branches on their cards.")));
+        }
         let mut count = 0usize;
         for item in self.timeline.items().iter().rev() {
+            let state = category(&item.kind);
+            if !matches!(filter, Filter::All | Filter::Agents) && filter != state {
+                continue;
+            }
+            let is_subtask = subtask(&item.kind);
+            if (agents || filter == Filter::Agents) && !is_subtask {
+                continue;
+            }
             let status = |s: &Option<ToolStatus>| match s {
                 Some(ToolStatus::Succeeded) => t.text("已完成", "Completed"),
                 Some(ToolStatus::Cancelled) => t.text("已取消", "Cancelled"),
@@ -24,7 +134,7 @@ impl ConversationView {
                 None => t.text("进行中", "Running"),
             };
             let (label, detail) = match &item.kind {
-                TimelineKind::BackgroundTask { status: s, task_id } if !agents => (
+                TimelineKind::BackgroundTask { status: s, task_id } => (
                     format!(
                         "{} · {}",
                         t.text("后台任务", "Background task"),
@@ -38,35 +148,43 @@ impl ConversationView {
                     detail,
                     ..
                 } => {
-                    let kind = detail
-                        .activity
-                        .as_ref()
-                        .and_then(|a| a.kind.as_deref())
-                        .unwrap_or(tool)
-                        .to_ascii_lowercase();
-                    if !trace
-                        && !["agent", "subtask", "spawn", "delegate"]
-                            .iter()
-                            .any(|n| kind.contains(n))
-                    {
+                    if !trace && !is_subtask {
                         continue;
                     }
-                    (tool.chars().take(80).collect(), status(s))
+                    let label = if is_subtask {
+                        let name = detail
+                            .activity
+                            .as_ref()
+                            .and_then(|a| a.name.as_deref())
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or(tool);
+                        format!("{} · {}", t.text("原生子任务", "Subtask"), name)
+                    } else {
+                        tool.clone()
+                    };
+                    (label.chars().take(80).collect(), status(s))
                 }
                 TimelineKind::UserText { text, .. } if trace => {
                     (text.chars().take(72).collect(), t.text("提问", "Question"))
                 }
-                TimelineKind::AssistantText { text, .. } if trace => {
-                    (text.chars().take(72).collect(), t.text("回复", "Reply"))
-                }
-                TimelineKind::Approval { .. } if trace => {
-                    (t.text("请求审批", "Approval request").to_owned(), "")
-                }
-                TimelineKind::Question { .. } if trace => {
-                    (t.text("请求回答", "Input request").to_owned(), "")
-                }
+                TimelineKind::AssistantText { text, streaming } if trace => (
+                    text.chars().take(72).collect(),
+                    if *streaming {
+                        t.text("回复中", "Streaming")
+                    } else {
+                        t.text("回复", "Reply")
+                    },
+                ),
+                TimelineKind::Approval { state, .. } if trace => (
+                    t.text("请求审批", "Approval request").into(),
+                    request_status(state, t),
+                ),
+                TimelineKind::Question { state, .. } if trace => (
+                    t.text("请求回答", "Input request").into(),
+                    request_status(state, t),
+                ),
                 TimelineKind::CompactionBoundary if trace => {
-                    (t.text("上下文已压缩", "Context compacted").to_owned(), "")
+                    (t.text("上下文已压缩", "Context compacted").into(), "")
                 }
                 _ => continue,
             };
@@ -90,33 +208,48 @@ impl ConversationView {
                     div()
                         .flex_none()
                         .text_size(px(12.))
-                        .text_color(rgba(style.secondary))
+                        .text_color(rgba(if state == Filter::Attention {
+                            style.warning
+                        } else {
+                            style.secondary
+                        }))
                         .child(detail),
                 );
-            rows = rows.child(row.when_some(target, |el, target| {
-                el.cursor_pointer()
-                    .hover(|s| s.bg(rgba(style.hover)))
-                    .on_click(cx.listener(move |view, _, w, cx| {
-                        if let Some(index) = view.anchor_index(&target) {
-                            view.close_sheet();
-                            view.composer.close();
-                            view.list.scroll_to(ListOffset {
-                                item_ix: index,
-                                offset_in_item: px(0.),
-                            });
-                            view.set_follow_tail(false);
-                            w.focus(&view.input.focus);
-                            cx.notify();
-                        }
-                    }))
-            }));
+            rows = rows.child(
+                row.when(target.is_some() || self.request_is_pending(&id), |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(rgba(style.hover)))
+                        .on_click(cx.listener(move |view, _, w, cx| {
+                            if view.request_is_pending(&id) {
+                                view.close_sheet();
+                                view.composer.close();
+                                view.open_request(id.clone(), cx);
+                            } else if let Some(index) =
+                                target.as_ref().and_then(|a| view.anchor_index(a))
+                            {
+                                view.close_sheet();
+                                view.composer.close();
+                                view.reveal_activity(&id, w, cx);
+                                view.list.scroll_to(ListOffset {
+                                    item_ix: index,
+                                    offset_in_item: px(0.),
+                                });
+                                view.set_follow_tail(false);
+                                w.focus(&view.input.focus);
+                                cx.notify();
+                            }
+                        }))
+                }),
+            );
             count += 1;
             if count >= 150 {
                 break;
             }
         }
         if count == 0 {
-            let note = if trace {
+            let note = if filter != Filter::All {
+                t.text("当前筛选下暂无记录", "No matching activity")
+            } else if trace {
                 t.text("本次连接还没有事件", "No events since connecting")
             } else if agents {
                 t.text(
@@ -132,5 +265,26 @@ impl ConversationView {
             rows = rows.child(div().flex_none().child(note));
         }
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RequestState,TimelineKind,ToolStatus,category,Filter};
+    #[test]
+    fn unsettled_activity_stays_distinct_from_finished_work() {
+        let question = |state| TimelineKind::Question {
+            request_id: "q".into(),
+            state,
+        };
+        let task = |status| TimelineKind::BackgroundTask {
+            task_id: "t".into(),
+            status,
+        };
+        assert!(category(&question(RequestState::Pending)) == Filter::Attention);
+        assert!(category(&question(RequestState::Acknowledged)) == Filter::Finished);
+        assert!(category(&task(None)) == Filter::Running);
+        assert!(category(&task(Some(ToolStatus::Failed))) == Filter::Attention);
+        assert!(category(&task(Some(ToolStatus::Succeeded))) == Filter::Finished);
     }
 }

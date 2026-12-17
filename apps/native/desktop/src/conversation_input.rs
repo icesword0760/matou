@@ -701,7 +701,7 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
         .tooltip(if view.input.stopping {
             locale.text("正在停止", "Stopping")
         } else {
-            locale.text("停止", "Stop")
+            locale.text("停止当前轮", "Stop this turn")
         })
         .child(div().size(px(10.)).rounded(px(3.)).bg(rgba(style.send_fg)))
         .disabled(!stop_enabled)

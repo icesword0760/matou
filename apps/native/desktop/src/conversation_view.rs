@@ -127,6 +127,8 @@ fn flow_gap(previous: Option<FlowKind>, next: FlowKind) -> f32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentCardAction {
     Details,
+    AccountScope,
+    MatouFeedback,
     AgentSettings,
     Diagnostics,
     Preferences,

@@ -5,15 +5,19 @@ use crate::{
     conversation_view::AgentCardAction,
 };
 use gpui_component::{
-    Sizable,
+    Disableable, Sizable,
     button::{Button, ButtonVariants},
 };
 
 #[derive(Default)]
 pub(super) struct Details {
+    pub reading: Option<u64>,
+    pub inventory: Option<Option<Vec<matou_native_runtime::protocol::McpServer>>>,
     pub title: String,
     pub workspace: Option<String>,
     pub limits: Vec<String>,
+    pub accounts: bool,
+    pub related: Vec<String>,
 }
 
 impl ConversationView {
@@ -84,6 +88,24 @@ impl ConversationView {
                 l.text("当前卡片", "Current card"),
                 detail.title.clone(),
             ));
+        if detail.accounts {
+            let agent = match catalog.map(|c| c.provider) {
+                Some(ProviderId::Claude) => "Claude Code",
+                Some(ProviderId::Codex) => "Codex",
+                Some(ProviderId::Antigravity) => "Antigravity",
+                Some(ProviderId::Dsh) => "DSH",
+                None => "Agent",
+            };
+            body=body.child(info(l.text("本画布使用同一 Agent 的卡片","Cards using the same agent on this canvas"),
+                if detail.related.len()==1 {
+                    format!("{} · {}",agent,l.text("仅当前卡片","This card only"))
+                }else {
+                    format!("{} · {} · {}",agent,detail.related.len(),detail.related.join("、"))
+                }))
+                .child(div().text_size(px(12.)).text_color(rgba(s.secondary)).child(l.text(
+                "这些卡片可能使用不同账号。解除码头的服务商绑定不会退出原客户端。厂商登录可能影响共用配置的其它项目，打开本页不会改变登录状态。",
+                "These cards may use different accounts. Removing a Matou provider does not sign out the CLI. Native sign-in can affect other projects sharing its profile. No account has changed.")));
+        }
         if let Some(value) = model {
             body = body.child(info(
                 l.text("模型与推理", "Model and effort"),
@@ -125,6 +147,13 @@ impl ConversationView {
                         l.text("账号与服务商", "Providers"),
                         AgentSettings,
                     ))
+                    .when(!detail.accounts, |bar| {
+                        bar.child(action(
+                            "details-scope",
+                            l.text("账号范围", "Account scope"),
+                            AccountScope,
+                        ))
+                    })
                     .child(action(
                         "details-diagnose",
                         l.text("连接诊断", "Diagnostics"),
@@ -142,7 +171,120 @@ impl ConversationView {
                             })),
                     ),
             )
-            .child(section(l.text("目录", "Directories")));
+            .child(actions().child(action(
+                "details-matou-feedback",
+                l.text("反馈给码头", "Feedback to Matou"),
+                MatouFeedback,
+            )));
+        if let Some(c) = catalog {
+            let mut tools = actions();
+            let inspect = matches!(c.provider, ProviderId::Claude | ProviderId::Codex);
+            let mut available = false;
+            if inspect {
+                available = true;
+                let idle = matches!(
+                    self.engine,
+                    EngineState::Ready {
+                        idle: true,
+                        waiting: false,
+                        ..
+                    }
+                );
+                let label = if !idle {
+                    l.text("空闲后可检查", "Check when idle")
+                } else if detail.reading.is_some() {
+                    l.text("正在检查…", "Checking…")
+                } else {
+                    l.text("检查连接", "Check connections")
+                };
+                let scope = c.scope;
+                tools = tools.child(
+                    Button::new("inspect-mcp")
+                        .ghost()
+                        .small()
+                        .label(label)
+                        .disabled(!idle || detail.reading.is_some())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let request_id = super::events::sequence();
+                            if v.composer.dispatch(
+                                v.strip_locale,
+                                ComposerRequest::McpInventory { scope, request_id },
+                            ) {
+                                v.composer.inspector.reading = Some(request_id);
+                                v.composer.inspector.inventory = None;
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            for (index, e) in c.entries.iter().enumerate() {
+                if e.disabled.is_some()
+                    || e.id != "agent-panel"
+                    || !self.composer.commands.can_open_panel(&e.native)
+                {
+                    continue;
+                }
+                let title = match e.native.as_str() {
+                    "plugin" | "plugins" => l.text("管理插件", "Plugins"),
+                    "mcp" => l.text("MCP 设置", "MCP settings"),
+                    "hooks" => l.text("钩子", "Hooks"),
+                    _ => continue,
+                };
+                available = true;
+                let key = self.composer.key(index);
+                tools = tools.child(
+                    Button::new(("external-settings", index))
+                        .ghost()
+                        .small()
+                        .label(title)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.close_sheet();
+                            v.open_agent_panel(key.clone(), cx);
+                        })),
+                );
+            }
+            if available {
+                body = body
+                    .child(section(l.text("本卡外接工具", "Session tools")))
+                    .child(tools);
+            }
+            if let Some(inventory) = &detail.inventory {
+                use matou_native_runtime::protocol::McpState::*;
+                if let Some(servers) = inventory.as_ref().filter(|s| !s.is_empty()) {
+                    for peer in servers {
+                        let label = match peer.state {
+                            Configured => l.text("已配置，未连接", "Configured, not connected"),
+                            Connecting => l.text("正在连接", "Connecting"),
+                            Connected => l.text("已连接", "Connected"),
+                            SignIn => l.text("需要认证", "Sign-in required"),
+                            Failed => l.text("连接或读取失败", "Unavailable"),
+                            Disabled => l.text("未启用", "Disabled"),
+                            Unknown => l.text("未确认连接", "Connection unverified"),
+                        };
+                        let mut line = format!("{} · {label}", peer.name);
+                        if let Some(n) = peer.tools {
+                            line.push_str(&format!(" · {n} {}", l.text("项工具", "tools")));
+                        }
+                        body = body.child(div().flex_none().text_size(px(13.)).child(line));
+                    }
+                } else {
+                    body = body.child(div().flex_none().text_size(px(12.)).child(
+                        if inventory.is_none() {
+                            l.text(
+                                "未能读取当前会话的连接状态。",
+                                "Connection status unavailable.",
+                            )
+                        } else {
+                            l.text(
+                                "当前会话没有报告外接服务。",
+                                "No servers reported for this session.",
+                            )
+                        },
+                    ));
+                }
+            }
+        }
+        body = body.child(section(l.text("目录", "Directories")));
         for (i, title, path) in [
             (
                 0usize,

@@ -19,6 +19,7 @@ pub trait RuntimeSender {
         use matou_native_runtime::protocol::ComposerAction;
         let action = match request {
             ComposerRequest::ReadChange {scope,request_id,range}=>ComposerAction::ReadChange{scope,request_id,range},
+            ComposerRequest::McpInventory{scope,request_id}=>ComposerAction::McpInventory{scope,request_id},
             ComposerRequest::SkillText {scope,request_id,skill} => ComposerAction::SkillText {scope,request_id,skill},
             ComposerRequest::Drafts { scope,generation,version, action } => ComposerAction::Drafts {scope,generation,version,action},
             ComposerRequest::Continuation { scope, action } => ComposerAction::Continuation { scope, action },

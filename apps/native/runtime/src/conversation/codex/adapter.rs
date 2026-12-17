@@ -1123,7 +1123,74 @@ impl CodexAdapter {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn feedback_uses_only_confirmed_session_and_selected_materials() {
+    let mut note = crate::protocol::FeedbackNote {
+        text: "example".to_owned(),
+        category: None,
+        include_history: false,
+    };
+    let params = feedback_params("threadA", &note);
+    assert_eq!(params["includeLogs"], false);
+    assert_eq!(params["threadId"], "threadA");
+    assert_eq!(params["extraLogFiles"], json!([]));
+    note.include_history = true;
+    assert_eq!(feedback_params("threadA", &note)["includeLogs"], true);
+    assert!(!feedback_confirmed(
+        "threadA",
+        &json!({"threadId":"threadB"})
+    ));
+    assert!(!feedback_confirmed("threadA", &json!({})));
+    assert!(feedback_confirmed(
+        "threadA",
+        &json!({"threadId":"threadA"})
+    ));
+}
+
+fn feedback_params(thread: &str, note: &crate::protocol::FeedbackNote) -> Value {
+    let category = note
+        .category
+        .and_then(|v| serde_json::to_value(v).ok())
+        .unwrap_or_else(|| json!("other"));
+    json!({"classification":"bug","reason":note.text,"threadId":thread,"includeLogs":note.include_history,
+        "extraLogFiles":[],"tags":{"category":category}})
+}
+
+fn feedback_confirmed(thread: &str, reply: &Value) -> bool {
+    !thread.is_empty() && reply["threadId"] == thread && reply.get("error").is_none()
+}
+
 impl Adapter for CodexAdapter {
+    fn mcp_inventory(&mut self) -> Option<Vec<crate::protocol::McpServer>> {
+        let thread = self.thread().ok()?.to_owned();
+        let deadline = Instant::now() + self.control_timeout;
+        let mut cursor: Option<String> = None;
+        let mut entries = Vec::new();
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let page=self.rpc("mcpServerStatus/list",json!({"threadId":thread,"detail":"toolsAndAuthOnly","limit":100,"cursor":cursor}),
+                remaining,"mcp_status_timeout").ok()?;
+            if self.thread().ok()? != thread {
+                return None;
+            }
+            let batch = page["data"].as_array()?;
+            entries.extend(batch.iter().filter_map(super::super::mcp_inventory::codex));
+            if page["nextCursor"].is_null() {
+                break;
+            }
+            let next = page["nextCursor"].as_str()?.to_owned();
+            if next.is_empty()
+                || cursor.as_ref() == Some(&next)
+                || batch.is_empty()
+                || entries.len() > 2048
+            {
+                return None;
+            }
+            cursor = Some(next);
+        }
+        Some(entries)
+    }
     fn skill_text(&mut self, name:&str, ticket:&str) -> Option<String> {
         if !self.drain_available().ok()? || self.verifier.account != Some(self.settings.account_revision) {return None;}
         let mut matches=self.skills.iter().filter(|s|s.command.name==name && s.locked_version.as_deref()==Some(ticket));
@@ -1259,6 +1326,14 @@ impl Adapter for CodexAdapter {
     fn supports_steer(&self) -> bool {
         !self.stream.reviewing()
     }
+    fn feedback_ready(&self) -> bool {
+        self.settings.provider.as_deref() == Some("openai")
+            && self.controls_available()
+            && self.terminal_error.is_none()
+            && !self.start_unconfirmed
+            && !self.stream.reviewing()
+            && self.rollout.is_some()
+    }
     fn review_ready(&self) -> bool {
         self.sandbox_ready && self.managed.is_some()
     }
@@ -1314,6 +1389,35 @@ impl Adapter for CodexAdapter {
                 self.interrupt_turn(&live.session_id, turn)?;
             }
             return Ok(op.ack(true, Some(turn.clone())));
+        }
+        if let CheckedAction::CodexFeedback(note) = op.action() {
+            if !self.feedback_ready()
+                || self.stream.root.is_some()
+                || self.skill_lease.is_some()
+                || self.rollout.as_ref().is_none_or(|path| !path.is_file())
+            {
+                return Err(unsupported());
+            }
+            op.check_target(
+                &live,
+                &self.material_scope(),
+                &CheckedAction::CodexFeedback(note.clone()),
+            )?;
+            let payload = feedback_params(&live.session_id, note);
+            let reply = self.rpc(
+                "feedback/upload",
+                payload,
+                self.control_timeout,
+                DELIVERY_UNKNOWN,
+            )?;
+            if !feedback_confirmed(&live.session_id, &reply) {
+                return Err(failure(
+                    DELIVERY_UNKNOWN,
+                    "Feedback receipt did not match the active thread",
+                    false,
+                ));
+            }
+            return Ok(op.ack(true, Some(live.session_id)));
         }
         if let CheckedAction::SessionGoal { choice, objective } = op.action() {
             return self.change_goal(op, &live, *choice, objective);
