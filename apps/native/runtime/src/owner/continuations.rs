@@ -2,6 +2,7 @@
 //! submits. Never truncate a provider journal or transfer another card's grants.
 use super::*;
 pub(crate) mod checkout;
+mod import;
 #[cfg(all(test, feature = "conversation-fake"))]
 mod native_tests;
 use crate::conversation::checkpoints::{Lease, Plan};
@@ -168,6 +169,7 @@ impl State {
         let mut updates = Vec::new();
         if let Some(cut) = &self.book.origin {
             updates.push(update(Update::Opened {
+                imported: cut.source_card.is_empty(),
                 purpose: cut.purpose,
                 text_only: cut.checkpoint.is_none() && !cut.rows.is_empty(),
                 source: cut.source.clone(),

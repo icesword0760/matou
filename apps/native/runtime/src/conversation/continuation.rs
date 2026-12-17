@@ -61,6 +61,40 @@ pub struct Line {
     pub time: Option<u64>,
 }
 
+/// Only visible strings selected in the local loader. An import can never
+/// request a native writer, attach a file, or change an execution policy.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TextHistory {
+    pub provider: String,
+    pub original: String,
+    pub title: String,
+    pub cwd: String,
+    pub rows: Vec<Line>,
+}
+
+impl TextHistory {
+    /// Use the same redacted name in the review step and the created card.
+    /// Some catalogs only have a timestamp and an opaque session ID.
+    pub fn display_title(&self) -> String {
+        let input = if self.title.trim().is_empty() || self.title.contains(&self.original) {
+            self.rows
+                .iter()
+                .find(|line| line.user)
+                .map_or("", |line| line.text.as_str())
+        } else {
+            &self.title
+        };
+        crate::handoff::git_context::redact(input, &[])
+            .split_whitespace()
+            .take(20)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(20)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Isolated {
     pub ticket: String,
@@ -106,6 +140,8 @@ pub enum Update {
     Reconnected,
     Opened {
         purpose: Purpose,
+        #[serde(default)]
+        imported: bool,
         text_only: bool,
         source: String,
         reset: bool,

@@ -1268,6 +1268,8 @@ pub enum Command {
         resume: Option<(String, String)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_history: Option<Box<crate::conversation::continuation::TextHistory>>,
     },
     CreateShellSibling {
         scene_id: String,
@@ -6882,7 +6884,7 @@ fn run_writable_domain(
                         if job.is_some() && !matches!(&command, Command::CreateAgentSibling{scene_id:requested,..} if Some(requested)==scene_id.as_ref()){
                             anyhow::bail!("画布已切换，请在原卡重新确认。");
                         }
-                        navigate(owner,window_id,command,job)
+                        navigate(owner,window_id,command,job,&data_root)
                     })
                 };
                 match result {
@@ -9247,6 +9249,7 @@ fn run_writable_domain(
                 CatalogReply::Project { list, mut result } => {
                     if list {
                         annotate_project_catalog_owners(owner, &catalog_loads, &mut result);
+                        owner.mark_text_imports(&mut result);
                         catalog_lists.push(result);
                     } else {
                         catalog_details.push(result);
@@ -9278,12 +9281,14 @@ fn run_writable_domain(
                         }
                         Ok(catalog)
                     });
-                    catalog_lists.push(match result {
+                    let mut list = match result {
                         Ok(catalog) => json!({
                             "cwd": cwd, "projectRoot": catalog.project_root, "sessions": catalog.entries
                         }),
                         Err(error) => json!({"cwd": cwd, "error": error}),
-                    });
+                    };
+                    owner.mark_text_imports(&mut list);
+                    catalog_lists.push(list);
                     continue;
                 }
                 CatalogReply::CodexList {
@@ -14953,6 +14958,7 @@ fn navigate(
     window_id: &str,
     command: Command,
     checkout: Option<crate::owner::PreparedBranch>,
+    data_root: &Path,
 ) -> Result<(HierarchyResult, Vec<String>, Option<NavigationAction>)> {
     let time = now();
     let mut ids = canvas_ids();
@@ -14961,7 +14967,12 @@ fn navigate(
     }
     let messages = canvas_messages();
     let agent_sibling = match &command {
-        Command::CreateAgentSibling { resume, branch, .. } => Some((resume.clone(), branch.clone())),
+        Command::CreateAgentSibling {
+            resume,
+            branch,
+            text_history,
+            ..
+        } => Some((resume.clone(), branch.clone(), text_history.clone())),
         _ => None,
     };
     match command {
@@ -15175,7 +15186,13 @@ fn navigate(
                 navigation: None,
                 now: time,
             };
-            if let Some((resume, branch)) = agent_sibling {
+            if let Some((None, None, Some(text))) = &agent_sibling {
+                ensure!(
+                    owner.unified_agent_view() && !owner.agent_view_busy() && checkout.is_none(),
+                    "请在会话界面中导入。"
+                );
+                owner.import_conversation_text(data_root, input, &ids, &messages, text)?;
+            } else if let Some((resume, branch, None)) = agent_sibling {
                 ensure!(
                     owner.unified_agent_view()
                         && !owner.agent_view_busy()
@@ -15196,6 +15213,7 @@ fn navigate(
                     checkout,
                 )?;
             } else {
+                ensure!(agent_sibling.is_none(), "不能同时导入并恢复会话。");
                 owner.create_shell_sibling(
                     &metadata(
                         "hierarchy.create-shell-sibling",
@@ -16780,6 +16798,7 @@ mod tests {
                     parent_session_id: None,
                 },
                 None,
+                Path::new("."),
             )?;
             (
                 scene,

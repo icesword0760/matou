@@ -5058,7 +5058,7 @@ impl ShellOwner {
              JOIN sessions AS session ON session.id = event.session_id
              WHERE session.id = ? AND session.status = 'created' AND session.archived_at IS NULL
                AND event.event_type = 'session.created'
-               AND command.command_type IN ('structure.create.session', 'hierarchy.rescue-session', 'hierarchy.create-agent-sibling')
+               AND command.command_type IN ('structure.create.session', 'hierarchy.rescue-session', 'hierarchy.create-agent-sibling', 'hierarchy.import-session-text')
                AND NOT EXISTS (SELECT 1 FROM session_runs WHERE session_id = session.id))",
             [session_id], |row| row.get(0),
         )?)
@@ -5797,8 +5797,15 @@ impl ShellOwner {
         } else if let Some((_, native_id)) = resume {
             // A live session already owns its writer. Return to that card,
             // including across canvases, without launching another process.
-            let owners =
+            let mut owners =
                 sessions::catalog_binding_owners(&self.connection, provider, &[native_id])?;
+            if owners.is_empty()
+                && let Some((id, title)) = self
+                    .imported_cards(provider, &session.cwd)?
+                    .remove(native_id)
+            {
+                owners.push((native_id.clone(), id, title));
+            }
             ensure!(
                 owners.len() <= 1,
                 "这条历史关联了多张卡片，请先检查原会话。"

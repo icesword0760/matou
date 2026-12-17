@@ -116,6 +116,8 @@ use quota_recovery::QuotaRecovery;
 mod workspace_wiring;
 use workspace_wiring::WorkspaceWiring;
 
+#[path = "workspace_import.rs"]
+mod workspace_import;
 #[path = "session_loader_text.rs"]
 mod session_loader_text;
 use session_loader_text::{CachedEventText, EventHighlight, EventTextCache};
@@ -1368,6 +1370,7 @@ struct LoaderOwner {
 }
 
 struct LoaderSession {
+    imported: Option<LoaderOwner>,
     id: String,
     title: String,
     cwd: Option<String>,
@@ -1382,6 +1385,15 @@ impl LoaderSession {
     fn from_graph(value: &Value) -> Option<Self> {
         let loaded_by = &value["loadedBy"];
         Some(Self {
+            imported: value["importedCard"]["sessionId"]
+                .as_str()
+                .map(|id| LoaderOwner {
+                    session_id: id.to_owned(),
+                    title: value["importedCard"]["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .into(),
+                }),
             id: value["providerSessionId"].as_str()?.into(),
             title: value["title"].as_str()?.into(),
             cwd: value["cwd"].as_str().map(str::to_owned),
@@ -1575,6 +1587,7 @@ struct DeferredPreview {
 }
 
 struct SessionLoader {
+    imports: workspace_import::Imports,
     history: bool,
     conversation: bool,
     provider: &'static str,
@@ -9575,6 +9588,7 @@ impl Workspace {
             return;
         };
         let command = Command::CreateAgentSibling {
+            text_history: None,
             scene_id: scene.to_owned(),
             source_session_id: id.to_owned(),
             parent_session_id: self.level_parent().map(str::to_owned),
@@ -12266,7 +12280,7 @@ impl Workspace {
                     bounds.right() + px(6.),
                     bounds.top() + bounds.size.height / 2.,
                 ),
-                (0..5).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+                (0..6).map(|_| cx.focus_handle().tab_stop(true)).collect(),
             ));
         }
         self.task_menu = None;
@@ -15208,6 +15222,7 @@ impl Workspace {
                 ConversationMode::agent_launch_mode(root) == ConversationMode::Conversation
             }));
         self.dialog = Some(TabDialog::SessionLoader(SessionLoader {
+            imports: Default::default(),
             history,
             conversation,
             provider,
@@ -15778,6 +15793,15 @@ impl Workspace {
     }
 
     fn submit_session_loader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(TabDialog::SessionLoader(state)) = &self.dialog {
+            if state.imports.reviewing {
+                return;
+            }
+            if state.imports.batch {
+                self.review_import(window, cx);
+                return;
+            }
+        }
         let Some(TabDialog::SessionLoader(state)) = &self.dialog else {
             return;
         };
@@ -17425,6 +17449,17 @@ impl Workspace {
         } else {
             stroke
         };
+        if matches!(&self.dialog,Some(TabDialog::SessionLoader(s)) if s.imports.reviewing){
+            match stroke.key.as_str(){
+                "escape"=>self.revise_import(window,cx),
+                "enter" if self.dialog_controls[2].is_focused(window)=>self.finish_import(window,cx),
+                "enter"=>self.revise_import(window,cx),
+                "tab"=>window.focus(if self.dialog_controls[2].is_focused(window){&self.dialog_controls[10]}else{&self.dialog_controls[2]}),
+                _=>{}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some(prompt) = self.conversation_switch_confirmation.as_ref() {
             match stroke.key.as_str() {
                 "escape" => self.resolve_conversation_switch(false, window, cx),
@@ -17634,8 +17669,16 @@ impl Workspace {
                         controls.push(&self.dialog_controls[1]);
                     }
                     controls.push(&state.content_input.read(cx).focus);
+                    if state.importable() || state.selected_session().is_some_and(|s|state.in_batch(s)
+                        || state.imports.batch && state.imports.selected.is_empty() && (s.loaded_by.is_some() ||s.imported.is_some())){
+                        controls.push(&self.dialog_controls[11]);
+                    }
                     controls.push(&self.dialog_controls[10]);
-                    if self.session_loader_can_submit(state) {
+                    if if state.imports.batch {
+                        !state.imports.selected.is_empty()
+                    } else {
+                        self.session_loader_can_submit(state)
+                    } {
                         controls.push(&self.dialog_controls[2]);
                     }
                     controls
@@ -19766,6 +19809,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if state.imports.reviewing {
+            return self.import_review(state, window, cx);
+        }
         let theme = tabs_ui::DialogColors::from(self.skin().as_ref());
         let dark = theme.dark;
         let tone = move |color: fn(tabs_ui::CustomDialogColors) -> u32, dark, light| {
@@ -19810,7 +19856,16 @@ impl Workspace {
         } else {
             running
         };
-        let can_submit = self.session_loader_can_submit(state);
+        let can_submit = if state.imports.batch {
+            !state.imports.selected.is_empty()
+        } else {
+            self.session_loader_can_submit(state)
+        };
+        let already_selected = selected.is_some_and(|s| state.in_batch(s));
+        let can_pick = already_selected || state.importable();
+        let can_return = state.imports.batch
+            && state.imports.selected.is_empty()
+            && selected.is_some_and(|s| s.loaded_by.is_some() || s.imported.is_some());
         let mut focus_ring: Hsla = rgb(0x5b9de9).into();
         focus_ring.a = 0.13;
         if let Some(colors) = theme.custom {
@@ -20070,7 +20125,11 @@ impl Workspace {
                     loader_permission_label(&session.permission_mode, self.locale)
                 )
             });
-            let loaded = session.loaded_by.as_ref().map(|owner| {
+            let loaded=if state.imports.batch && state.in_batch(session){
+                Some(self.locale.text("✓ 已选择","✓ Selected").to_owned())
+            }else if state.conversation && session.loaded_by.is_none() && session.imported.is_some(){
+                Some(self.locale.text("已导入","Imported").to_owned())
+            }else{session.loaded_by.as_ref().map(|owner| {
                 if owner.session_id == state.session_id {
                     self.locale
                         .text("已载入当前卡片", "Loaded in this card")
@@ -20085,7 +20144,7 @@ impl Workspace {
                         InterfaceLocale::English => format!("Loaded in \"{}\"", owner.title),
                     }
                 }
-            });
+            })};
             rows.push(
                 div()
                     .id(SharedString::from(format!(
@@ -20638,12 +20697,20 @@ impl Workspace {
             .children((!state.history).then_some(list))
             .child(preview);
 
-        let primary_label = if self.pending_loader_loads.contains_key(&state.session_id) {
+        let primary_label = if state.imports.batch {
+            format!(
+                "{} ({})",
+                self.locale.text("核对导入", "Review"),
+                state.imports.selected.len()
+            )
+        } else if self.pending_loader_loads.contains_key(&state.session_id) {
             self.locale
                 .text(SESSION_LOADER_LOADING, "Loading…")
                 .to_owned()
         } else if state.conversation {
-            if selected.is_some_and(|s|s.loaded_by.is_some()) {
+            if selected.is_some_and(|s| s.imported.is_some() && s.loaded_by.is_none()) {
+                self.locale.text("回到文字副本", "Go to text copy")
+            } else if selected.is_some_and(|s| s.loaded_by.is_some()) {
                 self.locale.text("回到原卡片", "Go to open card")
             } else {
                 self.locale.text("在新卡片中恢复", "Resume in a new card")
@@ -20743,7 +20810,11 @@ impl Workspace {
                         )
                     })
                     .when(state.conversation && state.error.is_none(), |left| {
-                        let label = if selected.is_some_and(|s|s.loaded_by.is_some()) {
+                        let label = if state.imports.batch {
+                            state.import_notice(self.locale)
+                        }else if selected.is_some_and(|s|s.imported.is_some() && s.loaded_by.is_none()){
+                            self.locale.text("已有文字副本，原始记录未改动。","The original is unchanged. A copy is open.")
+                        }else if selected.is_some_and(|s|s.loaded_by.is_some()) {
                             self.locale.text("直接回到已打开的会话，不会中断任务。","Return to the open session without interrupting it.")
                         } else {
                             self.locale.text("保留当前卡片。仅恢复同目录中已核实设置的会话。","Keep this card. Resume a verified session from the same directory.")
@@ -20770,6 +20841,22 @@ impl Workspace {
                         )
                     }),
             )
+            .when(state.conversation && (state.imports.batch || can_pick),|footer|{
+                let label=if can_return{self.locale.text("前往卡片","Go to card")}
+                else if !state.imports.batch{
+                    self.locale.text("以文字继续…","Use text…")
+                }else if already_selected {self.locale.text("取消选择","Unselect")}
+                else {self.locale.text("选中此条","Select")};
+                let pick=div().id("session-import-select").text_size(px(13.)).px(px(8.)).h(px(32.)).rounded(px(8.))
+                    .flex().items_center().flex_none().text_color(tone(|s|s.input.focus_border,0x8dbbfa,0x347bc8)).child(label);
+                if can_return {
+                    footer.child(self.button(pick.cursor_pointer(),&self.dialog_controls[11],Self::return_to_import,cx))
+                }else if can_pick {
+                    footer.child(self.button(pick.cursor_pointer(),&self.dialog_controls[11],Self::choose_for_import,cx))
+                }else{
+                    footer.child(pick.opacity(0.5))
+                }
+            })
             .when(!state.history, |footer| footer.child(self.button(
                 div().id("session-loader-cancel")
             .debug_selector(|| "session-loader-cancel".into()).h(px(32.)).px(px(14.)).flex().items_center()
@@ -20929,6 +21016,8 @@ impl Workspace {
                             .child(
                                 ui_text(if state.history {
                                     self.locale.text("会话历史", "Session history")
+                                } else if state.imports.batch {
+                                    self.locale.text("导入本机会话", "Import conversations")
                                 } else if state.provider == "antigravity" {
                                     self.locale
                                         .text("载入 Antigravity 会话", "Load Antigravity session")
@@ -21671,7 +21760,9 @@ impl Workspace {
             let pinned = workspace.is_pinned;
             let root_directory = workspace.root_directory.clone();
             let name = workspace.name.clone();
-            let count = 3 + usize::from(show_relink) + usize::from(show_remove);
+            let can_import = self.workspace_import_source(id).is_some();
+            let count =
+                3 + usize::from(can_import) + usize::from(show_relink) + usize::from(show_remove);
             let height = 14. + count as f32 * 34.5 + if show_remove { 5. } else { 0. };
             let top = position.y - px(height / 2.);
             let text_item = |item_id: &'static str, label: &'static str| {
@@ -21786,6 +21877,22 @@ impl Workspace {
                     },
                     cx,
                 ));
+            if can_import {
+                let workspace = id.clone();
+                menu = menu.child(
+                    self.mutation_button(
+                        text_item(
+                            "workspace-menu-import",
+                            self.locale
+                                .text("导入本机会话…", "Import local conversations…"),
+                        ),
+                        &controls[next_focus + 3],
+                        move |this, w, cx| this.open_workspace_import(&workspace, w, cx),
+                        cx,
+                    ),
+                );
+                next_focus += 1;
+            }
             if show_remove {
                 menu = menu.child(
                     self.mutation_button(

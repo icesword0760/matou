@@ -149,6 +149,9 @@ fn native_history_roundtrip() -> Result<()> {
         ..Default::default()
     }
     .save(&root, ID)?;
+    if std::env::var_os("MATOU_TEST_IMPORT").is_some() {
+        return text_import(&mut owner, &root, &kind);
+    }
     let isolated = std::env::var_os("MATOU_TEST_WORKTREE").is_some();
     if isolated {
         let cwd = root.join("workspace");
@@ -542,6 +545,7 @@ fn native_history_roundtrip() -> Result<()> {
             .clone();
         let mut queue = checkout::BranchQueue::default();
         let request = crate::host::Command::CreateAgentSibling {
+            text_history: None,
             scene_id: "scene".into(),
             source_session_id: ID.into(),
             parent_session_id: None,
@@ -1057,5 +1061,92 @@ fn native_goal(owner: &mut ShellOwner, root: &Path, claude: bool) -> Result<()> 
         })?;
         eprintln!("confirmed stopped running prompt");
     }
+    Ok(())
+}
+
+fn text_import(owner: &mut ShellOwner, root: &Path, provider: &str) -> Result<()> {
+    use crate::conversation::continuation::TextHistory;
+    let cwd = owner.session(ID)?.unwrap().cwd;
+    let src = Uuid::new_v4().to_string();
+    let make = || Uuid::new_v4().to_string();
+    let mut history = TextHistory {
+        provider: provider.into(),
+        original: src.clone(),
+        title: "导入测试".into(),
+        cwd: root.to_string_lossy().into_owned(),
+        rows: vec![
+            Line {
+                user: true,
+                text: "quartzK91".into(),
+                time: None,
+            },
+            Line {
+                user: false,
+                text: "Ack 1".into(),
+                time: None,
+            },
+        ],
+    };
+    let create = |o: &mut ShellOwner, h: &TextHistory| -> Result<String> {
+        let ids = canvas::CanvasIds {
+            scene_id: make(),
+            root_node_id: make(),
+            secondary_node_id: make(),
+            session_id: make(),
+            mount_id: make(),
+            relation_id: make(),
+        };
+        let messages = canvas::CanvasMessages {
+            new_canvas: "New",
+            duplicate_scene_name: "Duplicate",
+            workspace_path_invalid: "Invalid",
+            detached_session_must_return: "Detached",
+        };
+        let input = canvas::CreateShellSiblingInput {
+            window_id: "window".into(),
+            scene_id: "scene".into(),
+            source_session_id: ID.into(),
+            parent_session_id: None,
+            execution_context_id: None,
+            title: None,
+            navigation: None,
+            now: now(),
+        };
+        o.import_conversation_text(root, input, &ids, &messages, h)?;
+        Ok(ids.session_id)
+    };
+    ensure!(create(owner, &history).is_err(), "mismatched directory");
+    history.cwd = cwd;
+    let target = create(owner, &history)?;
+    let duplicate = create(owner, &history)?;
+    ensure!(
+        owner.session(&duplicate)?.is_none(),
+        "a second writer was created"
+    );
+    let mut catalog =
+        json!({"provider":provider,"cwd":history.cwd,"sessions":[{"providerSessionId":src}]});
+    owner.mark_text_imports(&mut catalog);
+    ensure!(
+        catalog["sessions"][0]["importedCard"]["sessionId"] == target,
+        "import not linked"
+    );
+    ensure!(
+        sessions::catalog_binding_owners(&owner.connection, provider, &[&src])?.is_empty(),
+        "original identity was acquired"
+    );
+    owner.open_promoted_agent_in_conversation(root, &target, "default")?;
+    connect(owner, root, &target)?;
+    let c = &owner.conversation_cards[&target];
+    ensure!(
+        c.identity.as_deref() != Some(src.as_str()) && c.draft.text.is_empty() && !c.submitted,
+        "native ownership or prior submit leaked"
+    );
+    send(owner, root, &target, "cedarN37", "Ack 3")?;
+    reopen(owner, root, &target)?;
+    send(owner, root, &target, "oliveR17", "Ack 4")?;
+    owner.shutdown_conversations(true)?;
+    eprintln!(
+        "confirmed imported text, wrong cwd blocked, repeated import focused original, unique identity and one delivery after restart"
+    );
     Ok(())
 }

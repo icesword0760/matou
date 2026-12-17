@@ -427,6 +427,7 @@ impl ConversationView {
                 self.composer.close();
             }
             Update::Opened {
+                imported,
                 purpose,
                 text_only,
                 source,
@@ -436,11 +437,12 @@ impl ConversationView {
                 s.pending = None;
                 s.preview = None;
                 s.origin = match purpose {
+                    _ if imported => Some(l.text("导入的历史", "Imported history").into()),
                     Purpose::Clear => Some(l.text("新的一段", "New segment").into()),
                     Purpose::Edit => Some(l.text("从历史消息续聊", "Edited conversation").into()),
                     _ => Some(format!("{} · {source}", l.text("分支", "Branch"))),
                 };
-                if text_only {
+                if text_only && !imported {
                     s.origin
                         .as_mut()
                         .unwrap()
