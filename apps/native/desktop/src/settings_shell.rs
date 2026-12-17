@@ -2977,6 +2977,7 @@ fn provider_editor_logo(work: &ProviderDraft, skin: &ResolvedSkin) -> Div {
 // ---------------------------------------------------------------------------
 
 pub enum SettingsShellEvent {
+    ConversationPreferences(crate::conversation_preferences::Change),
     Close,
     SaveLocale(LocalePreference),
     SaveTheme(ThemePreference),
@@ -3049,6 +3050,7 @@ pub struct SettingsShell {
     card_sort_focus: [FocusHandle; 3],
     agent_launch_mode: ConversationMode,
     agent_launch_focus: FocusHandle,
+    pub(crate) conversation_prefs: crate::conversation_preferences::Editor,
     pub(crate) settings_source_card: Option<String>,
     pub(crate) agent_view_changing: bool,
     pub(crate) agent_view_error: Option<String>,
@@ -3137,6 +3139,7 @@ impl SettingsShell {
             card_sort_focus: CARD_SORT_OPTIONS.map(|_| cx.focus_handle().tab_stop(true)),
             agent_launch_mode: ConversationMode::default(),
             agent_launch_focus: cx.focus_handle().tab_stop(true),
+            conversation_prefs: Default::default(),
             settings_source_card: None,
             agent_view_changing: false,
             agent_view_error: None,
@@ -6909,6 +6912,10 @@ impl SettingsShell {
                 body = body.child(self.agent_launch_content(cx));
                 if let Some(notice) = self.agent_view_notice(cx) {
                     body = body.child(notice);
+                }
+                if self.data_root.is_some() && matou_native_runtime::protocol::Features::local().composer_v1 {
+                    body=body.child(self.conversation_prefs.render(&self.skin,self.locale,
+                        self.notification_settings_read_only(),cx));
                 }
                 body = body.child(self.session_cards_content(cx));
             }

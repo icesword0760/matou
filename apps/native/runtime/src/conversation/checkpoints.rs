@@ -355,6 +355,52 @@ impl Tracker {
             j.history.clear();
         }
     }
+    pub(crate) fn turns(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .history
+            .iter()
+            .rev()
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// Diff the exact images of one turn; never substitute today's working
+    /// directory. Re-read the directory separately to mark a changed result.
+    pub(crate) fn patch(&self, turn: &str) -> Result<(Vec<u8>, bool)> {
+        let (lease, before, after) = {
+            let j = self.0.lock().unwrap();
+            let entry = j.history.iter().find(|t| t.id == turn).context(MISSING)?;
+            (
+                j.lease.clone().context(MISSING)?,
+                entry.before.clone(),
+                entry.after.clone(),
+            )
+        };
+        let mut bytes = Vec::new();
+        for path in before.delta(&after)? {
+            let left = before
+                .files
+                .get(&path)
+                .map_or(&[][..], |f| f.data.as_slice());
+            let right = after
+                .files
+                .get(&path)
+                .map_or(&[][..], |f| f.data.as_slice());
+            let mut patch = git2::Patch::from_buffers(left, Some(&path), right, Some(&path), None)?;
+            let patch = patch.to_buf()?;
+            bytes.extend_from_slice(&patch);
+            if bytes.len() > 128 * 1024 {
+                break;
+            }
+        }
+        let stale = !Image::capture(&lease)
+            .and_then(|image| image.delta(&after))
+            .is_ok_and(|v| v.is_empty());
+        Ok((bytes, stale))
+    }
+
     pub(crate) fn preview(&self, lease: Lease, turn: &str) -> Result<Plan> {
         let j = self.0.lock().unwrap();
         ensure!(j.lease.as_ref() == Some(&lease), STALE);

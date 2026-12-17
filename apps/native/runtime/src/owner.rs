@@ -772,6 +772,10 @@ pub mod switch_fixture;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct ConversationModeRecord {
+    /// A locally staged handoff belongs to a newly created destination, not
+    /// a missing native binding. Only the committed creation event admits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_seed: Option<String>,
     #[serde(default, skip_serializing_if = "continuations::Book::empty")]
     continuations: continuations::Book,
     #[serde(default)]
@@ -2852,6 +2856,7 @@ impl HandoffPreviews {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum HandoffPhase {
+    Drafted,
     Previewed,
     CardCreated,
     Delivering,
@@ -3724,6 +3729,15 @@ impl ShellOwner {
                     && record_override.is_none() && !permission_pending;
                 let managed_root = (self.composer_v1 && self.restore_verification_v1 && (!needs_restore || cold_codex))
                     .then_some(root);
+                if let Some(brief)=record.handoff_seed.take(){
+                    ensure!(record.draft.is_none() && !needs_restore && fresh_control
+                        && binding.is_none() && record.identity.is_none()
+                        && self.connection.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM domain_events e JOIN command_deduplication c ON c.command_id=e.command_id
+                              WHERE e.session_id=? AND e.event_type='session.created' AND c.command_type='hierarchy.rescue-session')",
+                            [card_id],|r|r.get::<_,bool>(0))?,UNVERIFIED_RESTORE_MESSAGE);
+                    record.draft=Some(ConversationDraft{text:brief,..Default::default()});
+                }
                 let mut card = ConversationCard::real(stored, &record, plan, binding.as_ref(), managed_root)?;
                 card.continuation.set_root(root);
                 card.outbox=outbox::Outbox::load(root,card_id);
@@ -4627,6 +4641,14 @@ impl ShellOwner {
                     Ok(domain_events) => {
                         events.extend(domain_events);
                         card.worker.checkpoints.enable(self.exclusive_directory(&card_id,&card.spec.cwd).ok());
+                        if let Some(root)=card.continuation.root_for_handoff()
+                            && let Ok(mut record)=ConversationModeRecord::load(root,&card_id)
+                            && record.handoff_seed.take().is_some() {
+                            record.draft=Some(card.draft.clone());
+                            if record.save(root,&card_id).is_err(){
+                                updates.push(ConversationUpdate::Error{code:"HANDOFF_DRAFT".into(),message:"本机未能保存交接草稿。".into()});
+                            }
+                        }
                         let replacing = card.continuation.launching;
                         match card.continuation_ready() {
                             Ok(mut extra) => {
@@ -5393,6 +5415,9 @@ impl ShellOwner {
             self.handoff_in_main_window(session_id)?,
             "Handoff is available in the main window"
         );
+        if self.conversation_modes.contains(session_id) {
+            return Ok(HandoffCapabilities::for_path(None));
+        }
         let path = self
             .shells
             .get(session_id)
@@ -5516,6 +5541,23 @@ impl ShellOwner {
         &self,
         key: HandoffPreviewKey,
     ) -> Option<HandoffSnapshot> {
+        if self.conversation_modes.contains(&key.session_id) {
+            let card=self.conversation_cards.get(&key.session_id)?;
+            let hud=card.hud.as_ref()?;
+            if !card.hud_ready() || !card.binding_recorded || !self.handoff_in_main_window(&key.session_id).ok()? {
+                return None;
+            }
+            let session=self.session(&key.session_id).ok().flatten()?;
+            let busy=!matches!(card.state,EngineState::Ready{idle:true,..});
+            let mut guard=hud.guard.clone();
+            let window=self.continuity_window(card,busy);
+            guard.include_visible_turns(window.visible());
+            return Some(HandoffSnapshot{
+                key, title:session.provider_title.unwrap_or(session.title),cwd:session.cwd,
+                context_guard:guard, secrets:hud.secrets.clone(),provider_session_id:card.identity.clone(),
+                transcript_path:None,source_busy:busy,capabilities:HandoffCapabilities::for_path(None),
+            });
+        }
         let session_id = &key.session_id;
         let shell = self.shells.get(session_id)?;
         let hook = shell.hook.as_ref()?;
@@ -5817,6 +5859,39 @@ impl ShellOwner {
             .get(session_id)
             .and_then(|shell| shell.hook.as_ref())
             .is_some_and(|hook| hook.codex_handoff.is_some())
+    }
+
+    /// The UI handoff stops at an editable draft. Persist it before making
+    /// the card visible. Never route this action through PTY startup or
+    /// transfer an approval policy to another provider.
+    pub(crate) fn create_handoff_draft(
+        &mut self, command:&CommandMetadata, input:&canvas::CreateShellSiblingInput,
+        ids:&canvas::CanvasIds, messages:&canvas::CanvasMessages<'_>, brief:&HandoffBrief,
+    )->Result<Value>{
+        let id=&input.source_session_id;
+        let source=self.conversation_cards.get(id).context("原会话已关闭。")?;
+        let root=source.continuation.branch_root()?;
+        ensure!(source.hud_ready() && source.binding_recorded && !source.continuation.replacing()
+            && !self.agent_view_busy() && !self.mode_switches.contains_key(id)
+            && brief.source_session_id==*id && brief.provider_session_id==source.identity
+            && brief.cwd.as_deref().map(Path::new)==Some(source.spec.cwd.as_path())
+            && !brief.markdown.trim().is_empty(),"交接来源已变化，请重新预览。");
+        let kind=parse_handoff_profile(&brief.target_kind)?;
+        let current=self.session(id)?.filter(|row|row.archived_at.is_none()).context("原会话已移除。")?;
+        ensure!(Path::new(&current.cwd)==source.spec.cwd,"目录已变化，请重新预览。");
+        let profile=canvas::SessionSiblingProfile{kind,cwd:Some(&current.cwd),initial_options:None};
+        let record=ConversationModeRecord{
+            conversation_mode:ConversationMode::Conversation,
+            handoff_seed:Some(brief.markdown.clone()),
+            ..Default::default()
+        };
+        record.save(&root,&ids.session_id)?;
+        let created=canvas::create_session_sibling(&mut self.connection,command,input,ids,messages,input.now,&profile);
+        if created.is_err(){let _=std::fs::remove_file(conversation_mode_path(&root,&ids.session_id));}
+        let created=created?;
+        self.conversation_modes.insert(ids.session_id.clone());
+        self.pending_conversation_starts.insert(ids.session_id.clone());
+        Ok(created)
     }
 
     pub(crate) fn create_rescue_sibling(

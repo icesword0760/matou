@@ -147,36 +147,41 @@ fn preview(cwd: &Path) -> Result<(GitPatch, GitPatch), GitChanges> {
             "--",
             ".",
         ]);
-        let (code, mut bytes) = run(&mut git, deadline)?;
-        let mut partial = bytes.len() > LIMIT;
+        let (code, bytes) = run(&mut git, deadline)?;
+        let partial = bytes.len() > LIMIT;
         if !partial && code != Some(0) {
             return Err(GitChanges::Unavailable);
         }
-        bytes.truncate(LIMIT);
-        let mut text = String::new();
-        for (index, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-            if index >= 2000 {
+        Ok(display_patch(bytes))
+    };
+    Ok((patch(false)?, patch(true)?))
+}
+
+fn display_patch(mut bytes: Vec<u8>) -> GitPatch {
+    let mut partial = bytes.len() > LIMIT;
+    bytes.truncate(LIMIT);
+    let mut text = String::new();
+    for (index, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+        if index >= 2000 {
+            partial = true;
+            break;
+        }
+        for (i, c) in line.chars().enumerate() {
+            if i >= 1024 {
+                text.push('…');
                 partial = true;
                 break;
             }
-            for (i, c) in line.chars().enumerate() {
-                if i >= 1024 {
-                    text.push('…');
-                    partial = true;
-                    break;
-                }
-                match c {
-                    '\t' => text.push_str("    "),
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => text.push('�'),
-                    _ if c.is_control() => text.push('�'),
-                    _ => text.push(c),
-                }
+            match c {
+                '\t' => text.push_str("    "),
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => text.push('�'),
+                _ if c.is_control() => text.push('�'),
+                _ => text.push(c),
             }
-            text.push('\n');
         }
-        Ok(GitPatch { text, partial })
-    };
-    Ok((patch(false)?, patch(true)?))
+        text.push('\n');
+    }
+    GitPatch { text, partial }
 }
 
 #[cfg(test)]
@@ -246,4 +251,142 @@ mod tests {
         assert!(!root.join("invoked").exists());
         assert_eq!(result, Err(GitChanges::Unavailable));
     }
+}
+
+use crate::protocol::{ChangeRange, ChangeReport};
+
+pub(super) fn start_report(
+    cwd: PathBuf,
+    range: ChangeRange,
+    tracker: crate::conversation::checkpoints::Tracker,
+) -> Option<mpsc::Receiver<Option<ChangeReport>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("card-change-range".into())
+        .spawn(move || {
+            let _ = tx.send(report(&cwd, range, &tracker));
+        })
+        .ok()?;
+    Some(rx)
+}
+
+fn report(
+    cwd: &Path,
+    range: ChangeRange,
+    tracker: &crate::conversation::checkpoints::Tracker,
+) -> Option<ChangeReport> {
+    use sha2::{Digest, Sha256};
+    let mut commits = Vec::new();
+    let mut base = None;
+    let mut version = String::new();
+    let mut stale = false;
+    let turns = tracker.turns();
+    let patch = match &range {
+        ChangeRange::Unstaged | ChangeRange::Staged => {
+            let (working, index) = preview(cwd).ok()?;
+            Some(if range == ChangeRange::Staged {
+                index
+            } else {
+                working
+            })
+        }
+        ChangeRange::Turn(id) => {
+            let (bytes, changed) = tracker.patch(id).ok()?;
+            stale = changed;
+            Some(display_patch(bytes))
+        }
+        ChangeRange::Workspace | ChangeRange::Commit(_) | ChangeRange::Branch => {
+            let mut revisions = None;
+            let repo = git2::Repository::discover(cwd).ok()?;
+            if let Ok(head) = repo.head().and_then(|r| r.peel_to_commit()) {
+                let main = [
+                    "refs/remotes/origin/HEAD",
+                    "refs/heads/main",
+                    "refs/heads/master",
+                ]
+                .into_iter()
+                .find_map(|name| {
+                    let reference = repo.find_reference(name).ok()?.resolve().ok()?;
+                    let commit = reference.peel_to_commit().ok()?;
+                    if commit.id() == head.id() {
+                        return None;
+                    }
+                    let fork = repo.merge_base(commit.id(), head.id()).ok()?;
+                    if fork == head.id() {
+                        return None;
+                    }
+                    Some((reference.shorthand()?.to_string(), fork))
+                });
+                if let Some((name, from)) = main {
+                    base = Some(name);
+                    if range == ChangeRange::Branch {
+                        revisions = Some((from, head.id()));
+                    }
+                }
+                let mut cursor = Some(head);
+                while let Some(commit) = cursor.take() {
+                    if let Ok(parent) = commit.parent(0) {
+                        if matches!(&range,ChangeRange::Commit(id) if *id==commit.id().to_string())
+                        {
+                            revisions = Some((parent.id(), commit.id()));
+                        }
+                        let label = commit
+                            .summary()
+                            .unwrap_or_default()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(96)
+                            .collect();
+                        commits.push((commit.id().to_string(), label));
+                        if commits.len() >= 24 {
+                            break;
+                        }
+                        cursor = Some(parent);
+                    }
+                }
+            }
+            if range == ChangeRange::Workspace {
+                None
+            } else {
+                // Only locally resolved object IDs may reach git. Never accept
+                // arbitrary revision expressions, paths or external diff drivers.
+                let (left, right) = revisions?;
+                version = format!("{}..{}", &left.to_string()[..10], &right.to_string()[..10]);
+                let mut git = command(cwd).ok()?;
+                git.args([
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--ignore-submodules=all",
+                    "--relative",
+                    "--unified=3",
+                    &left.to_string(),
+                    &right.to_string(),
+                    "--",
+                    ".",
+                ]);
+                let (code, bytes) = run(&mut git, Instant::now() + TIMEOUT).ok()?;
+                if code != Some(0) && bytes.len() <= LIMIT {
+                    return None;
+                }
+                Some(display_patch(bytes))
+            }
+        }
+    };
+    if version.is_empty()
+        && let Some(patch) = &patch
+    {
+        version = format!("{:x}", Sha256::digest(patch.text.as_bytes()))[..12].to_string();
+    }
+    Some(ChangeReport {
+        range,
+        patch,
+        version,
+        base,
+        commits,
+        turns,
+        stale,
+    })
 }

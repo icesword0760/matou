@@ -126,6 +126,13 @@ fn flow_gap(previous: Option<FlowKind>, next: FlowKind) -> f32 {
 /// workspace owns validation, confirmation and the identity of the card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentCardAction {
+    Details,
+    AgentSettings,
+    Diagnostics,
+    Preferences,
+    Appearance,
+    Language,
+    Handoff,
     Branch(String),
     Rename,
     Resume,
@@ -136,6 +143,9 @@ pub enum AgentCardAction {
 }
 
 pub struct ConversationView {
+    pub(crate) preferences: crate::conversation_preferences::Preferences,
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) project_folders: Vec<(String,std::path::PathBuf)>,
     requests_only: bool,
     pub agent_directory: Option<String>,
     pub agent_card_action: Option<std::rc::Rc<dyn Fn(AgentCardAction, &mut Window, &mut App)>>,
@@ -203,6 +213,9 @@ impl ConversationView {
             });
         });
         Self {
+            preferences: Default::default(),
+            workspace_id:None,
+            project_folders:vec![],
             requests_only:false,
             input: ConversationInput::new(&skin, cx),
             engine: EngineState::Stopped,

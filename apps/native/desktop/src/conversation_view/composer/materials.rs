@@ -558,7 +558,7 @@ impl Composer {
     fn images_enabled(&self) -> bool {
         self.allows_files(false)
     }
-    fn allows_files(&self, references: bool) -> bool {
+    pub(super) fn allows_files(&self, references: bool) -> bool {
         self.catalog.as_ref().is_some_and(|c| c.status == Status::Ready && (!references || c.references)
             && c.entries.iter().any(|e| e.kind == Kind::File && e.disabled.is_none()
                 && (e.id == "project-file") == references))

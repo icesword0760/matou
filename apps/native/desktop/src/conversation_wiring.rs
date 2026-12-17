@@ -18,6 +18,7 @@ pub trait RuntimeSender {
         use crate::conversation_view::composer::Material;
         use matou_native_runtime::protocol::ComposerAction;
         let action = match request {
+            ComposerRequest::ReadChange {scope,request_id,range}=>ComposerAction::ReadChange{scope,request_id,range},
             ComposerRequest::SkillText {scope,request_id,skill} => ComposerAction::SkillText {scope,request_id,skill},
             ComposerRequest::Drafts { scope,generation,version, action } => ComposerAction::Drafts {scope,generation,version,action},
             ComposerRequest::Continuation { scope, action } => ComposerAction::Continuation { scope, action },
@@ -177,6 +178,15 @@ impl ConversationWiring {
         self.history_cards.remove(card);
         if self.mode(card) == ConversationMode::Terminal {
             self.views.remove(card);
+        }
+    }
+
+    pub(crate) fn apply_preferences(&self,store:&crate::conversation_preferences::Store,cx:&mut App) {
+        for view in self.views.values() {
+            view.update(cx,|v,cx| {
+                v.preferences=store.effective(v.workspace_id.as_deref());
+                cx.notify();
+            })
         }
     }
 

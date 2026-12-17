@@ -108,7 +108,7 @@ fn send(owner: &mut ShellOwner, root: &Path, id: &str, text: &str, answer: &str)
                 .last()
                 .is_some_and(|l| !l.user && l.text.trim() == answer)
     })?;
-    eprintln!("confirmed {text} -> {answer}");
+    eprintln!("confirmed provider response {answer}");
     Ok(())
 }
 
@@ -235,6 +235,43 @@ fn native_history_roundtrip() -> Result<()> {
     }
     connect(&mut owner, &root, ID)?;
     send(&mut owner, &root, ID, "quartzK91", "Ack 1")?;
+    if std::env::var_os("MATOU_TEST_HANDOFF_DRAFT").is_some() {
+        use crate::host::{Command, HandoffSubmission, RescueStart,start_handoff_submission};
+        use crate::handoff::HandoffContentMode;
+        let target=if kind=="codex" {"antigravity"}else{"codex"};
+        owner.conversation_cards.get_mut(ID).unwrap().set_draft("private unsent draft".into());
+        let key=HandoffPreviewKey::new(ID,Some(target),Some("handoff-review"),HandoffContentMode::Brief,&root);
+        let snapshot=owner.prepare_session_handoff(key.clone()).context("missing handoff snapshot")?;
+        let brief=build_handoff_from_snapshot(snapshot);
+        ensure!(brief.markdown.contains("quartzK91") && !brief.markdown.contains("private unsent draft"),
+            "the brief should only include visible prompts");
+        let brief=owner.handoff_previews.insert(key,brief,Instant::now());
+        let command=Command::SubmitHandoffPreview{request_id:42,session_id:ID.into(),target_kind:Some(target.into()),
+            supplement:Some("handoff-review".into()),content_mode:HandoffContentMode::Brief,resume_native:false,
+            brief_id:brief.brief_id.clone(),operation_id:Some(Uuid::new_v4().to_string()),origin_canvas_id:Some("scene".into())};
+        let request=HandoffSubmission::from_command(&command,&root).unwrap();
+        let issue=|owner:&mut ShellOwner|->Result<String>{
+            let RescueStart::Reply(result)=start_handoff_submission(owner,&request,"gen","window",Some("scene"))? else{
+                anyhow::bail!("must not start a PTY")
+            };
+            ensure!(result["phase"]=="drafted","unexpected state {:?}",result["phase"]);
+            Ok(result["sessionId"].as_str().unwrap().to_owned())
+        };
+        let recipient=issue(&mut owner)?;
+        assert_eq!(issue(&mut owner)?,recipient);
+        assert!(owner.runs(&recipient)?.is_empty());
+        connect(&mut owner,&root,&recipient)?;
+        let receiving=owner.conversation_cards.get(&recipient).unwrap();
+        assert_eq!(receiving.draft.text,brief.markdown);
+        assert_ne!(receiving.spec.provider,owner.conversation_cards[ID].spec.provider);
+        ensure!(receiving.pending.is_none()&&!receiving.submitted);
+        let text=format!("{}\ncedarN37",receiving.draft.text);
+        send(&mut owner,&root,&recipient,&text,"Ack 3")?;
+        assert_eq!(owner.conversation_cards[ID].draft.text,"private unsent draft");
+        owner.shutdown_conversations(true)?;
+        eprintln!("confirmed handoff from {kind} to {target}");
+        return Ok(());
+    }
     let old = owner.conversation_cards[ID].identity.clone();
     owner
         .conversation_cards

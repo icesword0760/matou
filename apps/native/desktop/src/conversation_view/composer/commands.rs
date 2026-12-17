@@ -71,11 +71,14 @@ impl Commands {
         self.by_name.contains_key(name)
             && (self.rows[self.rank(name)].panel
                 || name=="reload-skills" && provider==ProviderId::Claude
+                || matches!(name,"open"|"ide"|"projects"|"workspace"|"artifact")
                 || matches!(name,"clear"|"side"|"btw"|"rewind"|"restart"|"reload")
                 || card_action(name, locale).is_some()
                 || matches!(
                     name,
-                    "status"
+                    "status" | "usage-limits" | "credits" | "statusline" | "session" | "stats" | "limits"
+                        | "config" | "settings" | "provider" | "providers" | "setup"
+                        | "diagnostics" | "doctor" | "warnings"
                         | "help"
                         | "context"
                         | "usage"
@@ -281,7 +284,11 @@ impl Composer {
                 "help" => locale.text("指令帮助", "Help"),
                 "skills" => locale.text("技能与插件", "Skills"),
                 "context" => locale.text("上下文", "Context"),
-                "status" => locale.text("会话状态", "Status"),
+                "status" | "session" | "stats" => locale.text("会话状态", "Status"),
+                "statusline" => locale.text("底栏显示","Status bar"),
+                "usage-limits" | "credits" | "limits" => locale.text("账号额度","Account limits"),
+                "provider" | "providers" | "setup" => locale.text("服务商与模型","Providers and models"),
+                "diagnostics" | "warnings" | "doctor" => locale.text("连接诊断","Diagnostics"),
                 "usage" | "cost" => locale.text("用量", "Usage"),
                 "theme" => locale.text("主题", "Theme"),
                 "changelog" => locale.text("更新日志", "Changelog"),
@@ -308,6 +315,9 @@ impl Composer {
                 "restart" | "reload" => locale.text("重新连接会话","Reconnect"),
                 "rewind" => locale.text("从历史消息编辑", "Edit earlier message"),
                 "fork" | "branch" => locale.text("创建分支", "Fork"),
+                "open" | "artifact" => locale.text("预览项目文件","View project files"),
+                "ide" => locale.text("在编辑器中打开","Open in editor"),
+                "workspace" | "projects" => locale.text("项目目录","Project folders"),
                 "worktree" => locale.text("新工作树", "New worktree"),
                 "pwd" => locale.text("工作目录", "Directory"),
                 "archive" => locale.text("归档会话", "Archive session"),

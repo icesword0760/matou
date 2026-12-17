@@ -369,6 +369,11 @@ impl ConversationView {
             };
             (summary, detail, summary_width)
         };
+        // Never suppress a failure, an interrupted operation or a pending
+        // request. The disclosure keeps its original children and focus.
+        let reduced=self.preferences.compact_tools && status==Completed && !state.open && reason.is_none();
+        let summary=if reduced { locale.text("已完成 · 查看过程","Completed · Show steps").to_owned() } else {summary};
+        let detail=if reduced {None}else{detail};
         let tip = detail.and_then(|display| {
             let full = full_reason.or(reason).unwrap_or(display);
             (full.trim() != display || text_width(&format!("{summary} · {display}")) > width)

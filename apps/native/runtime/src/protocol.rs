@@ -329,6 +329,7 @@ pub struct DraftSlot {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerAction {
+    ReadChange {scope:u64, request_id:u64, range:ChangeRange},
     SkillText {scope:u64, request_id:u64, skill:Option<(String,String)>},
     Drafts { scope:u64, generation:String, version:u64, action:DraftAction },
     Continuation { scope: u64, action: crate::conversation::continuation::Action },
@@ -349,6 +350,29 @@ pub enum ComposerAction {
         expected_turn: String,
     },
 }
+/// Only the active repository, recent commits, and this worker's own
+/// completed turns are addressable. No caller-supplied revision expressions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChangeRange {
+    Unstaged,
+    Staged,
+    Workspace,
+    Branch,
+    Commit(String),
+    Turn(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeReport {
+    pub range:ChangeRange,
+    pub patch:Option<GitPatch>,
+    pub version:String,
+    pub base:Option<String>,
+    pub commits:Vec<(String,String)>,
+    pub turns:Vec<String>,
+    pub stale:bool,
+}
+
 /// A bounded, read-only preview of this card's tracked files. No provider
 /// turn, draft data or client-supplied path participates in this request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -727,6 +751,7 @@ pub struct SentImages {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerUpdate {
+    Change {scope:u64, request_id:u64, result:Option<ChangeReport>},
     SkillText {scope:u64, request_id:u64, body:Option<String>},
     Drafts { rows:Vec<DraftSlot>, notice:Option<String>, changed:bool },
     Continuation(crate::conversation::continuation::Update),

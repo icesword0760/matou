@@ -14698,6 +14698,11 @@ pub(crate) fn start_handoff_submission(
         operation.phase == HandoffPhase::Delivering
             || clock.duration_since(operation.created_at) < Duration::from_secs(600)
     });
+    let conversation=owner.has_switched_to_conversation(source);
+    if conversation {
+        ensure!(!request.resume_native && request.operation_id.is_some() && request.origin_canvas_id.is_some(),
+            "请在会话卡预览交接单并确认接收方。");
+    }
     if let Some(target) = request.native_target()
         && (target == "claude-code"
             || owner
@@ -14840,6 +14845,29 @@ pub(crate) fn start_handoff_submission(
         Some(Err(_)) => unreachable!("invalid previews return for confirmation"),
     };
     record(owner, HandoffPhase::Previewed, None);
+    if conversation {
+        // A completed operation may be re-opened, never re-staged over
+        // the user's edits. A preview from a different session is stale.
+        let created=if let Some((created,_))=existing_card {
+            created
+        } else {
+            let input=CreateShellSiblingInput {
+                window_id:window_id.into(),
+                scene_id:request.origin_canvas_id.context("缺少来源画布。")?.to_owned(),
+                source_session_id:source.clone(),parent_session_id:None,execution_context_id:None,
+                title:None,navigation:Some("preserve".into()),now:now(),
+            };
+            owner.create_handoff_draft(&command,&input,&canvas_ids(),&canvas_messages(),&brief)?["created"].clone()
+        };
+        let session=created["session"]["id"].as_str().context("Missing handoff card")?;
+        record(owner,HandoffPhase::Drafted,Some(session.into()));
+        let mut result=rescue_card_result(&created,session);
+        result["phase"]=json!(HandoffPhase::Drafted);
+        result["operationId"]=json!(request.operation_id);
+        result["briefId"]=json!(request.brief_id);
+        result["delivery"]=json!("drafted");
+        return Ok(RescueStart::Reply(result));
+    }
     let created = if let Some((created, _)) = existing_card {
         created
     } else {

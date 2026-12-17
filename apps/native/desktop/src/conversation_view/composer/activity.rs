@@ -98,6 +98,7 @@ impl ConversationView {
                     .hover(|s| s.bg(rgba(style.hover)))
                     .on_click(cx.listener(move |view, _, w, cx| {
                         if let Some(index) = view.anchor_index(&target) {
+                            view.close_sheet();
                             view.composer.close();
                             view.list.scroll_to(ListOffset {
                                 item_ix: index,

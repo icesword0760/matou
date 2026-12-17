@@ -183,6 +183,7 @@ struct LateMaterial {
 
 #[derive(Default)]
 pub(super) struct Session {
+    review:Option<(u64,mpsc::Receiver<Option<crate::protocol::ChangeReport>>)>,
     skill_text:Option<(u64, mpsc::Receiver<Option<String>>)>,
     subscribed: bool,
     pub(super) last_edit: u64,
@@ -263,6 +264,7 @@ impl Session {
             )
     }
     pub(super) fn revoke(&mut self) {
+        self.review=None;
         self.skill_text=None;
         self.cleared = None;
         self.last_edit = 0;
@@ -1015,6 +1017,15 @@ impl ConversationCard {
             }
             return vec![Composer(ComposerUpdate::Archive { scope: key.scope, request_id, staged: false })];
         }
+        if let ComposerAction::ReadChange {scope,request_id,range}=request {
+            if scope==self.composer.scope && scope!=0 && self.composer.subscribed && request_id!=0
+                && self.hud_ready() && self.composer.review.is_none()
+                && let Some(read)=changes::start_report(self.spec.cwd.clone(),range,self.worker.checkpoints.clone()){
+                self.composer.review=Some((request_id,read));
+                return vec![];
+            }
+            return vec![Composer(ComposerUpdate::Change{scope,request_id,result:None})];
+        }
         if let ComposerAction::ViewDiff { scope, revision, request_id } = request {
             let c = &self.composer;
             if c.subscribed && scope != 0 && scope == c.scope && revision == c.revision
@@ -1698,6 +1709,17 @@ impl ConversationCard {
                     scope: self.composer.scope, request_id: *request_id, staged,
                 }));
                 self.composer.archive = None;
+            }
+        }
+        if let Some((request_id,rx))=&self.composer.review {
+            let id=*request_id;
+            if let Some(result)=match rx.try_recv(){
+                Ok(v)=>Some(v),
+                Err(mpsc::TryRecvError::Disconnected)=>Some(None),
+                _=>None,
+            } {
+                self.composer.review=None;
+                updates.push(Composer(ComposerUpdate::Change{scope:self.composer.scope,request_id:id,result}));
             }
         }
         if let Some((request_id, rx)) = &self.composer.diff {

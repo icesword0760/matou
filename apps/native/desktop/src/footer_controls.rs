@@ -102,6 +102,7 @@ impl HandoffSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HandoffPhase {
+    Drafted,
     Previewed,
     Submitting,
     Delivering,

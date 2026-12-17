@@ -12,6 +12,8 @@ pub(crate) use events::permission_labels;
 mod discovery;
 mod activity;
 mod continuation;
+mod inspector;
+mod files;
 mod commands;
 mod goal;
 mod feedback;
@@ -121,6 +123,7 @@ pub enum Material {
 }
 #[derive(Clone, Debug)]
 pub enum ComposerRequest {
+    ReadChange {scope:u64,request_id:u64,range:matou_native_runtime::protocol::ChangeRange},
     SkillText {scope:u64,request_id:u64, skill:Option<(String,String)>},
     Drafts { scope:u64, generation:String, version:u64, action:matou_native_runtime::protocol::DraftAction },
     Continuation { scope: u64, action: matou_native_runtime::conversation::continuation::Action },
@@ -176,6 +179,8 @@ struct NextSetting {
 #[derive(Default)]
 pub(crate) struct Composer {
     pub(crate) continuation: continuation::State,
+    inspector:inspector::Details,
+    files:files::Panel,
     claude_turn: Option<String>,
     next_setting: Option<NextSetting>,
     applying_setting: Option<(u64, String)>,
@@ -185,6 +190,7 @@ pub(crate) struct Composer {
     pub(crate) card: Option<String>,
     vim: crate::rename_input::composer_vim::Mode,
     reply: Option<copy::Reply>,
+    review: diff::Review,
     diff: Option<diff::Preview>,
     archive: Option<archive::Pending>,
     #[cfg(test)]
@@ -331,6 +337,7 @@ impl Composer {
     pub(crate) fn close(&mut self) {
         self.close_panel();
         self.menu = None;
+        self.review=Default::default();
         self.diff = None;
         self.blur = None;
         self.search = None;

@@ -14,7 +14,7 @@ pub(super) struct ConversationHud {
     pub(super) codex: Option<codex_events::Run>,
     pub(super) rollout: Option<PathBuf>,
     gateway: Option<Arc<Gateway>>,
-    secrets: Vec<String>,
+    pub(super) secrets: Vec<String>,
     context: Option<(u64, u64)>,
     tools: HashMap<String, String>,
     completed: std::collections::BTreeMap<String, u64>,

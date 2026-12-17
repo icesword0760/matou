@@ -1733,6 +1733,7 @@ impl ConversationView {
             ComposerUpdate::Archive { scope, request_id, staged } => {
                 self.complete_archive(scope, request_id, staged, cx);
             }
+            ComposerUpdate::Change{scope,request_id,result}=>self.review_result(scope,request_id,result,cx),
             ComposerUpdate::Diff { scope, request_id, changes } => {
                 if self.composer.menu == Some(Menu::Diff(request_id))
                     && self.composer.catalog.as_ref().is_some_and(|c| c.scope == scope)

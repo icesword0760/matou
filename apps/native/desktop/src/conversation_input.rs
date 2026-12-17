@@ -634,7 +634,7 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
         InputState::Stopped if view.input.stopping => locale.text("正在停止…", "Stopping…"),
         InputState::Stopped => "",
         _ => view.composer_menu_hint().unwrap_or_else(|| {
-            locale.text("Enter 发送 · Shift+Enter 换行", "Enter to send · Shift+Enter for a new line")
+            view.preferences.hint(locale)
         }),
     };
     let send_style = ButtonCustomVariant::new(cx)
@@ -809,7 +809,9 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                                     cx.stop_propagation();
                                     return;
                                 }
-                                if event.keystroke.modifiers.shift {
+                                let mods=event.keystroke.modifiers;
+                                let primary=if cfg!(target_os="macos"){mods.platform}else{mods.control};
+                                if mods.shift || (view.preferences.modified_enter && !primary) {
                                     return;
                                 }
                                 // Keep a disabled send from falling through to the document editor's newline.

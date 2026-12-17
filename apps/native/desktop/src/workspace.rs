@@ -4418,6 +4418,7 @@ pub struct Workspace {
     card_sort_mode: CardSortMode,
     card_sort_request_id: u64,
     pending_card_sort: Option<(u64, CardSortMode)>,
+    conversation_prefs: crate::conversation_preferences::Store,
     agent_view_changing: bool,
     // Keep the optimistic order through focus-only refreshes until Runtime publishes a graph.
     pending_card_order: bool,
@@ -5575,6 +5576,7 @@ impl Workspace {
                 current_interface_locale(locale_preference)
             }),
             locale_preference,
+            conversation_prefs: crate::conversation_preferences::Store::load(data_root.as_deref()),
             data_root,
             agent_readiness: None,
             terminal_font_size,
@@ -5900,6 +5902,10 @@ impl Workspace {
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.set_claude_account_label(self.settings_account_name());
+            settings.conversation_prefs.store=self.conversation_prefs.clone();
+            settings.conversation_prefs.project=self.hierarchy.as_ref()
+                .and_then(|h|h.workspace.as_ref())
+                .map(|ws|(ws.id.clone(),ws.name.clone()));
             settings.configure_data_root(self.data_root.clone());
             if let Some(id) = self.active_level_focus() {
                 self.configure_card_setting(&mut settings, id, cx);
@@ -6050,6 +6056,22 @@ impl Workspace {
                                 )
                             });
                         this.sync_notification_sound_settings(error, cx);
+                    }
+                }
+                SettingsShellEvent::ConversationPreferences(change)=>{
+                    if !this.is_read_only() {
+                        match crate::conversation_preferences::Store::update(this.data_root.as_deref(), change) {
+                            Ok(store)=>{
+                                this.conversation_prefs=store;
+                                this.conversation.apply_preferences(&this.conversation_prefs,cx);
+                                settings.update(cx,|shell,cx|{
+                                    shell.conversation_prefs.store=this.conversation_prefs.clone();
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }
+                            Err(_)=>this.show_error_toast(this.locale.text("无法保存会话偏好，请检查本机存储。","Cannot save conversation preferences."),cx),
+                        }
                     }
                 }
                 SettingsShellEvent::SetAgentLaunchMode(mode) => {
@@ -9389,6 +9411,10 @@ impl Workspace {
                 });
             });
             let target = id.to_owned();
+            view.project_folders=self.workspaces.iter().filter(|w|!w.root_directory.is_empty())
+                .map(|w|(w.name.clone(),w.root_directory.clone().into())).collect();
+            view.workspace_id=self.hierarchy.as_ref().and_then(|h|h.workspace.as_ref()).map(|ws|ws.id.clone());
+            view.preferences=self.conversation_prefs.effective(view.workspace_id.as_deref());
             view.agent_directory = self.graph_node(id)
                 .and_then(|node|node["cwd"].as_str()).map(str::to_owned);
             let (host,card)=(parent.clone(),target.clone());
@@ -9449,6 +9475,43 @@ impl Workspace {
             return;
         }
         match action {
+            AgentCardAction::Details=>{
+                let title=node["title"].as_str().unwrap_or_default().to_owned();
+                let live=self.live_agent_hud(id).unwrap_or(&Value::Null);
+                let mut windows=codex_hud::usage_windows(live,"allUsageWindows");
+                if windows.is_empty(){windows=codex_hud::usage_windows(live,"usageWindows");}
+                let limits=windows.into_iter().map(|record|record.summary()).collect();
+                let workspace=self.hierarchy.as_ref().and_then(|h|h.workspace.as_ref())
+                    .map(|w|w.root_directory.clone());
+                if let Some(view)=self.conversation.visible_view(id) {
+                    view.update(cx,|v,cx|v.session_details(title,workspace,limits,cx));
+                }
+            }
+            AgentCardAction::Handoff=>{
+                if self.footer_session(window)==Some(id) {
+                    self.toggle_footer_popover(FooterMenu::Handoff,window,cx);
+                } else {
+                    self.show_error_toast(self.locale.text("请在原卡的底栏打开交接。","Use Handoff in the original card."),cx);
+                }
+            }
+            AgentCardAction::AgentSettings | AgentCardAction::Preferences | AgentCardAction::Language
+                | AgentCardAction::Appearance | AgentCardAction::Diagnostics=>{
+                let kind=node["currentMode"].as_str().unwrap_or_default().to_owned();
+                if self.settings.is_none(){self.toggle_settings(window,cx);}
+                if let Some((settings,_))=&self.settings {
+                    settings.update(cx,|settings,cx|{
+                        self.configure_card_setting(settings,id,cx);
+                        let page=match action{
+                            AgentCardAction::AgentSettings=>return settings.select_agent_tab(&kind,window,cx),
+                            AgentCardAction::Diagnostics=>SettingsPage::Diagnostics,
+                            AgentCardAction::Appearance=>SettingsPage::Appearance,
+                            AgentCardAction::Language=>SettingsPage::Language,
+                            _=>SettingsPage::SessionCards,
+                        };
+                        settings.select_page(page,window,cx);
+                    });
+                }
+            }
             AgentCardAction::Rename => self.open_session_rename(id.to_owned(), window, cx),
             AgentCardAction::Resume => self.open_session_loader(id, window, cx),
             AgentCardAction::Fork => self.open_fork(id, ForkPlacement::Peer, window, cx),
@@ -22646,6 +22709,14 @@ impl Workspace {
             if let Some(quota) = quota {
                 primary.subscription_quota = live["subscriptionRemaining"].is_object();
                 primary.set(FooterSlot::Quota, quota);
+            }
+            if let Some(view)=conversation {
+                let prefs=view.read(cx).preferences;
+                for (slot,show) in [(FooterSlot::Model,prefs.model),(FooterSlot::Context,prefs.context),
+                    (FooterSlot::Agents,prefs.agents),(FooterSlot::Quota,prefs.quota)] {
+                    if !show {primary.items[slot as usize]=None;}
+                }
+                if !prefs.quota {primary.subscription_quota=false;}
             }
             primary.open_menu = footer_menu
                 .filter(|popup| matches!(popup.menu, FooterMenu::Model | FooterMenu::Quota | FooterMenu::Handoff))

@@ -188,6 +188,7 @@ pub struct SessionHandoffState {
     context_percent: Option<f64>,
     modified_files: VecDeque<String>,
     recent_tools: VecDeque<ToolTraceEntry>,
+    visible_text: Option<Vec<crate::conversation::continuation::Line>>,
     observed_last_tool: Option<ToolActivity>,
 }
 
@@ -200,8 +201,13 @@ impl SessionHandoffState {
             context_percent: None,
             modified_files: VecDeque::new(),
             recent_tools: VecDeque::new(),
+            visible_text:None,
             observed_last_tool: None,
         }
+    }
+
+    pub(crate) fn include_visible_turns(&mut self,rows:Vec<crate::conversation::continuation::Line>){
+        self.visible_text=Some(rows);
     }
 
     pub fn provider_id(&self) -> &'static str {
@@ -376,7 +382,9 @@ impl SessionHandoffState {
             .filter(|text| !text.trim().is_empty())
             .map(&mut redact);
         let log_ids: Vec<_> = log_ids.iter().map(|id| redact(id)).collect();
-        let mut conversation = extract::extract(
+        let mut conversation = if let Some(rows)=&self.visible_text {
+            extract::visible_turns(rows, secrets, locale==InterfaceLocale::English)
+        } else {extract::extract(
             &source_kind,
             provider_session_id.as_deref(),
             options
@@ -385,7 +393,7 @@ impl SessionHandoffState {
             secrets,
             locale == InterfaceLocale::English,
             options.source_busy,
-        );
+        )};
         if capabilities.full_transcript && conversation.snapshot.is_none() {
             capabilities.full_transcript = false;
             capabilities.full_transcript_reason = Some("transcript-unreadable");

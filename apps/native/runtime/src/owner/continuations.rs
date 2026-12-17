@@ -117,6 +117,7 @@ impl State {
     pub(super) fn set_root(&mut self, root: &Path) {
         self.root = Some(root.into());
     }
+    pub(super) fn root_for_handoff(&self)->Option<&Path> {self.root.as_deref()}
     pub(super) fn branch_root(&self) -> Result<PathBuf> {
         self.root.clone().context("无法核对分支目录。")
     }
@@ -248,7 +249,7 @@ impl ShellOwner {
         Ok(Lease { id: key, directory })
     }
 
-    fn continuity_window(&self, card: &ConversationCard, busy: bool) -> Window {
+    pub(super) fn continuity_window(&self, card: &ConversationCard, busy: bool) -> Window {
         let mut frozen = card
             .replay_source
             .as_ref()

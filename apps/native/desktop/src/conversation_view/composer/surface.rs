@@ -57,6 +57,8 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
                 "keybindings" | "keymap" => "icons/keyboard.svg",
                 "new" => "icons/plus.svg",
                 "clear" => "icons/history.svg",
+                "files" | "open" | "projects" | "workspace" | "artifact" | "ide" => "icons/folder.svg",
+                "details" => "icons/graph-ring.svg",
                 "drafts" => "icons/document.svg",
                 "side" | "btw" => "icons/layers.svg",
                 "rename" => "icons/pencil.svg",

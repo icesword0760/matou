@@ -6,6 +6,7 @@ pub mod card_context_menu;
 pub mod carousel_motion;
 mod conversation_cards;
 mod conversation_input;
+pub mod conversation_preferences;
 mod conversation_skin;
 mod conversation_style;
 pub mod card_status_strip;

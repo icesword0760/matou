@@ -130,6 +130,39 @@ enum Event {
     Boundary { offset: u64 },
 }
 
+/// An admitted conversation has a verified, read-only projection. Keep
+/// provider tools, private reasoning, answers in progress, and the unsent
+/// draft out of a handoff. Display positions are not transcript pointers.
+pub(crate) fn visible_turns(rows:&[crate::conversation::continuation::Line], secrets:&[String], english:bool)->Conversation {
+    let mut conversation=Conversation::default();
+    let mut pending=None;
+    let mut offset=0;
+    for row in rows {
+        let clean=super::canonical_text(&row.text);
+        let text=git_context::redact(&clean,secrets);
+        conversation.redaction_count+=super::redaction_delta(&clean,&text);
+        let position=TurnPosition {record_id:None, byte_offset:offset, line:None,
+            role:if row.user {"user"}else{"assistant"}.into(), preview:text.chars().take(120).collect()};
+        offset+=text.len() as u64;
+        let message=TurnText{position,text,image_note:"",end:offset};
+        if row.user {
+            pending=Some(message);
+        } else if let Some(user)=pending.take() {
+            conversation.turn_count+=1;
+            let turn=TurnSpan{index:conversation.turn_count,user,assistant:Some(message.clone()),end:offset};
+            conversation.stop=Some(StopPoint::Assistant{turn:turn.index,message});
+            if conversation.first.is_none(){conversation.first=Some(turn);}
+            else{conversation.recent.push_back(turn);}
+        }
+    }
+    conversation.coverage_notes.push(if english {
+        "Only visible completed exchanges in this segment, without attachments or tool results. The target starts with its own permissions."
+    }else{
+        "仅含本段可见的已完成问答，不含附件、工具结果和未发草稿。目标使用自己的权限。"
+    }.into());
+    conversation
+}
+
 pub(crate) fn extract(
     provider: &str,
     provider_session_id: Option<&str>,

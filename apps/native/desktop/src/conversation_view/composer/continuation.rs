@@ -42,6 +42,8 @@ struct Aside {
 }
 
 enum Sheet {
+    Files,
+    Details,
     Skill(Key, String, String),
     Drafts,
     Rewind,
@@ -66,6 +68,16 @@ pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
             "clear",
             l.text("清空上下文", "Clear context"),
             l.text("留在本卡", "Stay on this card"),
+        ),
+        (
+            "files",
+            l.text("项目文件","Project files"),
+            l.text("预览或引用","Preview or attach"),
+        ),
+        (
+            "details",
+            l.text("会话详情", "Session details"),
+            l.text("用量、活动与重连", "Usage and reconnect"),
         ),
         (
             "new",
@@ -312,6 +324,14 @@ impl ConversationView {
             self.manage_drafts(DraftAction::List, cx);
             return;
         }
+        if name=="files" {
+            self.open_project_browser(cx);
+            return;
+        }
+        if name=="details" {
+            if let Some(open)=self.agent_card_action.clone(){open(AgentCardAction::Details,w,cx);}
+            return;
+        }
         if name == "new" {
             if let Some(open) = self.agent_card_action.clone() {
                 open(AgentCardAction::New, w, cx);
@@ -320,6 +340,23 @@ impl ConversationView {
             self.direct_history_command(name, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn open_project_browser(&mut self,cx:&mut Context<Self>) {
+        self.composer.close();
+        self.composer.continuation.sheet=Some(Sheet::Files);
+        self.open_project_root(None,cx);
+    }
+
+    pub(crate) fn session_details(&mut self,title:String,workspace:Option<String>,limits:Vec<String>,cx:&mut Context<Self>){
+        self.composer.close();
+        self.composer.inspector=super::inspector::Details{title,workspace,limits};
+        self.composer.continuation.sheet=Some(Sheet::Details);
+        cx.notify();
+    }
+    pub(super) fn close_sheet(&mut self) {
+        self.composer.continuation.sheet=None;
+        self.composer.continuation.focus=true;
     }
 
     pub(super) fn direct_history_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
@@ -333,6 +370,14 @@ impl ConversationView {
             {
                 self.request_skill_text(None, false, cx);
             }
+            "open" | "ide" | "projects" | "workspace" | "artifact" if self.agent_directory.is_some()=>
+                self.open_project_browser(cx),
+            "status" | "usage-limits" | "credits" | "statusline" | "session" | "stats" | "limits"
+                if self.agent_card_action.is_some() =>self.composer.continuation.deferred=Some(AgentCardAction::Details),
+            "config" | "settings" | "provider" | "setup" | "providers" if self.agent_card_action.is_some() =>
+                self.composer.continuation.deferred=Some(AgentCardAction::AgentSettings),
+            "diagnostics" | "doctor" | "warnings" if self.agent_card_action.is_some()=>
+                self.composer.continuation.deferred=Some(AgentCardAction::Diagnostics),
             "restart" | "reload" => self.point(Purpose::Reconnect, None, cx),
             "clear" => self.point(Purpose::Clear, None, cx),
             "fork" | "branch" => self.point(Purpose::Branch, None, cx),
@@ -948,6 +993,8 @@ impl ConversationView {
             }));
         let title = match sheet {
             Sheet::Skill(_, title, _) => title.as_str(),
+            Sheet::Files => l.text("项目文件","Project files"),
+            Sheet::Details => l.text("会话详情","Session details"),
             Sheet::Drafts => l.text("草稿与队列", "Drafts and queue"),
             Sheet::Rewind => l.text("选择要编辑的问题", "Edit an earlier prompt"),
             Sheet::Aside => l.text("临时旁聊", "Side chat"),
@@ -1038,6 +1085,12 @@ impl ConversationView {
                     w,
                     cx,
                 ));
+            }
+            Sheet::Files => {
+                return Some(main.child(self.project_files(w,cx)).into_any_element());
+            }
+            Sheet::Details => {
+                return Some(main.child(self.details_body(cx)).into_any_element());
             }
             Sheet::Drafts => {
                 let has_draft = !self.input.draft.read(cx).text.trim().is_empty()

@@ -852,6 +852,7 @@ impl Workspace {
         }
 
 
+        let conversation=self.conversation.visible_view(source_session).is_some();
         let same_agent = source_kind == target_kind;
         let phase = operation.map(|operation| operation.phase);
         let retry = matches!(
@@ -870,6 +871,11 @@ impl Workspace {
             Some(HandoffPhase::Uncertain) => {
                 locale.text("可能已送达", "Possibly delivered").to_owned()
             }
+            Some(HandoffPhase::Drafted)=>locale.text("已放入目标草稿","Draft prepared").to_owned(),
+            _ if conversation =>match locale {
+                InterfaceLocale::Chinese=>format!("放入新 {target_label} 卡的草稿"),
+                InterfaceLocale::English=>format!("Draft on new {target_label} card"),
+            },
             _ if retry => locale.text("重试", "Retry").to_owned(),
             _ if native_resume => locale.text("续原会话", "Resume conversation").to_owned(),
             _ if same_agent => match locale {
@@ -949,6 +955,8 @@ impl Workspace {
             .debug_selector(|| "handoff-copy".into());
 
         let status = match phase {
+            Some(HandoffPhase::Drafted)=>Some(locale.text("已准备交接单。打开目标卡核对并手动发送。","Open the target card to review and send the draft.")),
+            None if conversation=>Some(locale.text("新卡使用自己的权限。确认只创建草稿，发送后可能产生费用。","A new card uses its own permissions. Only sending may incur usage.")),
             Some(HandoffPhase::CardCreated | HandoffPhase::NotSent) if native_resume => Some(locale.text(
                 "目标卡已创建，首轮未发送。",
                 "Target card created. The first message was not sent.",
@@ -976,7 +984,7 @@ impl Workspace {
             .filter(|op| {
                 matches!(
                     op.phase,
-                    HandoffPhase::CardCreated | HandoffPhase::NotSent | HandoffPhase::Uncertain
+                    HandoffPhase::Drafted | HandoffPhase::CardCreated | HandoffPhase::NotSent | HandoffPhase::Uncertain
                 ) || (op.waits_for_codex_startup() && op.phase == HandoffPhase::Delivering)
             })
             .and_then(|op| op.target.clone())

@@ -3614,6 +3614,7 @@ impl Workspace {
         } else {
             operation.phase = match result["phase"].as_str() {
                 Some("cardCreated") => HandoffPhase::CardCreated,
+                Some("drafted") => HandoffPhase::Drafted,
                 Some("notSent") => HandoffPhase::NotSent,
                 Some("failed") => HandoffPhase::Failed,
                 _ if error.is_some() && operation.target.is_none() => HandoffPhase::Failed,
