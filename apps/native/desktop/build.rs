@@ -1,4 +1,18 @@
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let source = "src/macos/voice.m";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("matou_voice");
+        for framework in ["Foundation", "AVFoundation", "Speech"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {

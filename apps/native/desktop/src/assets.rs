@@ -8,6 +8,7 @@ impl AssetSource for NativeAssets {
         let bytes: &'static [u8] = match path {
             "icons/square-pen.svg" => include_bytes!("../assets/icons/square-pen.svg"),
             "icons/arrow-up.svg" => include_bytes!("../assets/icons/arrow-up.svg"),
+            "icons/voice.svg" => include_bytes!("../assets/icons/voice.svg"),
             "icons/plus.svg" => include_bytes!("../assets/icons/plus.svg"),
             "icons/graph-ring.svg" => include_bytes!("../assets/icons/graph-ring.svg"),
             "icons/history.svg" => include_bytes!("../assets/icons/history.svg"),

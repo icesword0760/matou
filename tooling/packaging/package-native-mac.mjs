@@ -284,6 +284,8 @@ function manifest(config, bundleId, version, appName, executableName) {
     LSApplicationCategoryType: config.mac.category,
     LSMinimumSystemVersion: minimumSystemVersion,
     CFBundleDocumentTypes: config.mac.extendInfo.CFBundleDocumentTypes,
+    NSMicrophoneUsageDescription: '仅在你点击开始后，用麦克风将语音转成可编辑的消息草稿。',
+    NSSpeechRecognitionUsageDescription: '在本机将语音转为文字。未确认的文字不会发送给 Agent。',
     NSHighResolutionCapable: true,
     NSPrincipalClass: 'NSApplication'
   }

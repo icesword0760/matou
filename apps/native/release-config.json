@@ -5,7 +5,7 @@
   "mac": {
     "category": "public.app-category.developer-tools",
     "identity": "Lu'an Yidayi Electronic Commerce Co.,Ltd. (JAKX72KQ6X)",
-    "entitlements": "apps/native/packaging/entitlements.mac.plist",
+    "entitlements": "apps/native/packaging/entitlements.desktop.mac.plist",
     "entitlementsInherit": "apps/native/packaging/entitlements.mac.plist",
     "icon": "apps/native/packaging/icon.icns",
     "extendInfo": {

@@ -3990,3 +3990,55 @@ fn codex_feedback_requires_a_live_command_and_logs_are_opt_in() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn dictation_inserts_only_reviewed_text_on_the_original_card() {
+    for (state, changed, inserted) in [
+        (4, false, false),
+        (1, false, false),
+        (3, true, false),
+        (3, false, true),
+    ] {
+        let mut h = Harness::new("原草稿");
+        h.update(|v, w, cx| v.open_card_action("dictate", w, cx));
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.update(|v, w, cx| {
+            if changed {
+                v.composer.catalog.as_mut().unwrap().scope += 1;
+            }
+            v.test_dictation(state, "听写结果", w, cx);
+            assert_eq!(
+                v.input.draft.read(cx).text,
+                if inserted {
+                    "原草稿\n听写结果"
+                } else {
+                    "原草稿"
+                }
+            );
+        });
+        let actions = h.actions.lock().unwrap();
+        if inserted {
+            assert!(
+                matches!(actions.as_slice(),[ConversationAction::EditDraft{text,composing:false,..}] if text=="原草稿\n听写结果")
+            );
+        } else {
+            assert!(actions.is_empty());
+        }
+        assert!(
+            !h.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, ComposerRequest::Submit(_)))
+        );
+    }
+    let mut h = Harness::new("");
+    h.update(|v, w, cx| v.open_card_action("dictate", w, cx));
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, cx| {
+        assert!(v.input.focus.is_focused(w));
+        assert!(v.input.draft.read(cx).text.is_empty());
+    });
+}

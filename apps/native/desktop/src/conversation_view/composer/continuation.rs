@@ -34,6 +34,15 @@ pub(crate) struct State {
     note: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
+impl State {
+    pub(super) fn cancel_voice(&mut self) {
+        if matches!(self.sheet, Some(Sheet::Voice(_))) {
+            self.sheet = None;
+        }
+    }
+}
+
 struct Aside {
     requests: Entity<ConversationView>,
     busy: bool,
@@ -42,7 +51,12 @@ struct Aside {
     error: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
+mod voice;
+
 enum Sheet {
+    #[cfg(target_os = "macos")]
+    Voice(voice::Panel),
     Files,
     Details,
     Skill(Key, String, String),
@@ -79,6 +93,12 @@ pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
             "details",
             l.text("会话详情", "Session details"),
             l.text("用量、活动与重连", "Usage and reconnect"),
+        ),
+        #[cfg(target_os = "macos")]
+        (
+            "dictate",
+            l.text("语音草稿", "Dictate"),
+            l.text("仅在本机识别", "On this Mac"),
         ),
         (
             "new",
@@ -320,6 +340,11 @@ impl ConversationView {
     pub(super) fn open_card_action(&mut self, name: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.composer.close();
         w.focus(&self.input.focus);
+        #[cfg(target_os = "macos")]
+        if name == "dictate" {
+            self.open_voice(w, cx);
+            return;
+        }
         if name == "drafts" {
             self.composer.continuation.sheet = Some(Sheet::Drafts);
             self.manage_drafts(DraftAction::List, cx);
@@ -1010,6 +1035,7 @@ impl ConversationView {
                 w.focus(&self.input.focus);
             }
         }
+        let s = &self.composer.continuation;
         let sheet = s.sheet.as_ref()?;
         let st = ConversationStyle::resolve(&self.skin);
         let mut main = div()
@@ -1033,6 +1059,8 @@ impl ConversationView {
                 }
             }));
         let title = match sheet {
+            #[cfg(target_os = "macos")]
+            Sheet::Voice(_) => l.text("语音草稿", "Dictation"),
             Sheet::Skill(_, title, _) => title.as_str(),
             Sheet::Files => l.text("项目文件","Project files"),
             Sheet::Details if self.composer.inspector.accounts => l.text("账号与使用范围","Account scope"),
@@ -1127,6 +1155,14 @@ impl ConversationView {
                     w,
                     cx,
                 ));
+            }
+            #[cfg(target_os = "macos")]
+            Sheet::Voice(panel) => {
+                return Some(
+                    main.track_focus(&panel.focus)
+                        .child(self.voice_body(panel, cx))
+                        .into_any_element(),
+                );
             }
             Sheet::Files => {
                 return Some(main.child(self.project_files(w,cx)).into_any_element());

@@ -55,6 +55,7 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
             "agent-panel" | "card-action" => match entry.native.as_str() {
                 "theme" | "color" => "icons/palette.svg",
                 "keybindings" | "keymap" => "icons/keyboard.svg",
+                "dictate" => "icons/voice.svg",
                 "new" => "icons/plus.svg",
                 "clear" => "icons/history.svg",
                 "files" | "open" | "projects" | "workspace" | "artifact" | "ide" => "icons/folder.svg",

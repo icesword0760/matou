@@ -48,6 +48,9 @@ windows = { version = "=0.61.3", features = [
 ] }
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 uuid = { version = "1", features = ["v4"] }
 
