@@ -1,7 +1,5 @@
 #![cfg(target_os = "macos")]
 
-#[path = "process_contract/cache_hud.rs"]
-mod cache_hud;
 #[path = "process_contract/card_layout.rs"]
 mod card_layout;
 #[path = "process_contract/claude_background.rs"]
@@ -12,6 +10,8 @@ mod claude_continuation;
 mod claude_fork_rebuild;
 #[path = "process_contract/claude_gateway_restart.rs"]
 mod claude_gateway_restart;
+#[path = "process_contract/claude_handoff.rs"]
+mod claude_handoff;
 #[path = "process_contract/claude_model_catalog.rs"]
 mod claude_model_catalog;
 #[cfg(unix)]
@@ -401,16 +401,55 @@ impl Drop for RuntimeChild {
 
 fn assert_shell_gone(pid: u32) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
-    while ProcessCommand::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid="])
-        .output()?
-        .status
-        .success()
-    {
+    // A sandbox may reject launching ps, and nonzero ps exit status need
+    // not mean the child exited. Signal zero only tests this exact PID.
+    let id = i32::try_from(pid)?;
+    ensure!(id > 0, "Expected a positive child pid");
+    loop {
+        // SAFETY: no signal is delivered for sig=0. Only ESRCH proves absence.
+        if unsafe { libc::kill(id, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {break;}
+            return Err(error.into());
+        }
         ensure!(Instant::now() < deadline, "child left Shell {pid} behind");
         thread::sleep(Duration::from_millis(20));
     }
     println!("verified real Shell pid={pid} exited");
+    Ok(())
+}
+
+#[test]
+fn gui_runtime_uses_available_file_slots_within_its_hard_limit() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let root = tempfile::tempdir()?;
+    let mut child = RuntimeChild::spawn_configured_with(
+        root.path(),
+        &format!("PROMPT='{PROMPT} '\n"),
+        Path::new("/bin/zsh"),
+        None,
+        |command| unsafe {
+            // Set limits only on the forked fixture, before executing the real runtime.
+            command.pre_exec(|| {
+                let limits = libc::rlimit {
+                    rlim_cur: 256,
+                    rlim_max: 512,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        },
+    )?;
+    child.hello()?;
+    child.input("printf 'FILE_SLOTS=%s/%s\\n' \"$(ulimit -Sn)\" \"$(ulimit -Hn)\"")?;
+    child.frame(|rows, _, _| rows.iter().any(|row| row == "FILE_SLOTS=512/512"))?;
+    child.send(Command::Shutdown)?;
+    child.closed()?;
+    let (status, stderr) = child.wait()?;
+    ensure!(status.success(), "runtime shutdown: {stderr}");
     Ok(())
 }
 
@@ -4043,6 +4082,7 @@ fn start_fresh_uses_the_queued_assignment_or_the_active_provider() -> Result<()>
         seed.ready()?;
         seed.send(Command::Shutdown)?;
         seed.closed()?;
+        fs::write(seed.data.join("locale.json"), r#"{"preference":"zh-CN"}"#)?;
         let (status, stderr) = seed.wait()?;
         ensure!(status.success(), "seed runtime shutdown: {stderr}");
         let mut providers = vec![json!({
@@ -4183,7 +4223,7 @@ exec /bin/sleep 60
             );
             assert_eq!(
                 settings["modelPicker"]["options"][0]["label"],
-                "Opus · next-opus"
+                "Opus · next-opus（启动时）"
             );
             assert!(
                 settings["env"]["ANTHROPIC_BASE_URL"]
@@ -4553,6 +4593,7 @@ fn claude_restore_rejects_a_child_hook_and_keeps_serving_the_confirmed_session()
     child.send(Command::GetAgentHud {
         request_id: 1,
         session_id: child.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -4745,9 +4786,9 @@ exec /bin/sleep 60
         };
         child.send(set("plan"))?;
         child.send(set("plan"))?;
-        child.send(set("auto"))?;
+        child.send(set("dontAsk"))?;
         assert!(
-            permission_mode_result(&mut child, "auto")?["error"]
+            permission_mode_result(&mut child, "dontAsk")?["error"]
                 .as_str()
                 .unwrap()
                 .contains("stopping")
@@ -5141,7 +5182,7 @@ fn fresh_permission_respawn_failure_does_not_record_an_identity() -> Result<()> 
             &stub,
             r#"#!/bin/sh
 case "$*" in
-  *'--permission-mode auto'*)
+  *'--permission-mode dontAsk'*)
     url=$(/usr/bin/plutil -extract hooks.UserPromptSubmit.0.hooks.0.url raw -o - "$2") || exit 91
     /usr/bin/curl --silent --fail --noproxy '*' --max-time 3 -H 'content-type: application/json' \
       --data-binary '{"hook_event_name":"SessionStart","session_id":"early-id"}' "$url" || exit 92
@@ -5166,7 +5207,7 @@ exec /bin/sleep 60
             ("plan", "returned a previous conversation ID")
         } else {
             child.frame(|_, screen, _| screen_has_line(screen, "initial ready"))?;
-            ("auto", "process exited with code 23")
+            ("dontAsk", "process exited with code 23")
         };
         child.send(Command::SetProviderPermissionMode {
             session_id: session.clone(),
@@ -5222,7 +5263,7 @@ fn permission_respawn_validates_coalesces_blocks_input_and_rolls_back_an_early_e
     fs::write(
         &stub,
         r#"#!/bin/sh
-case "$*" in *'--permission-mode auto'*) exit 23;; esac
+case "$*" in *'--permission-mode dontAsk'*) exit 23;; esac
 printf '%s' "$2" > "$0.settings"
 printf 'stub ready\n'
 while IFS= read -r line; do
@@ -5285,6 +5326,11 @@ done
          WHERE id = ?",
         [&source.id],
     )?;
+    child.send(set("auto"))?;
+    assert_eq!(
+        permission_mode_result(&mut child, "auto")?["error"],
+        "invalid permission mode"
+    );
     child.send(set("default"))?;
     assert!(
         permission_mode_result(&mut child, "default")?
@@ -5340,8 +5386,8 @@ done
     assert_eq!(previous.id, source.id);
     assert_eq!(previous.metadata["permissionMode"], "plan");
     assert_eq!(previous.metadata["custom"], serde_json::json!([1, 2]));
-    child.send(set("auto"))?;
-    let failure = permission_mode_result(&mut child, "auto")?;
+    child.send(set("dontAsk"))?;
+    let failure = permission_mode_result(&mut child, "dontAsk")?;
     let error = failure["error"].as_str().unwrap();
     // The same exit can reach either the startup check or the resume monitor.
     assert!(
@@ -6244,6 +6290,7 @@ fn assigned_claude_gateway_changes_target_without_restarting_the_cli() -> Result
     seed.ready()?;
     seed.send(Command::Shutdown)?;
     seed.closed()?;
+    fs::write(seed.data.join("locale.json"), r#"{"preference":"en"}"#)?;
     assert!(seed.wait()?.0.success());
 
     let provider = |id, endpoint, key| {
@@ -6318,7 +6365,7 @@ done
     let model_picker = serde_json::to_string(&settings["modelPicker"])?;
     assert_eq!(
         model_picker,
-        r#"{"replaceBuiltInOptions":true,"options":[{"model":"opus","label":"Opus · shared-model","description":"a"},{"model":"fable","label":"Fable · shared-model","description":"a"},{"model":"sonnet","label":"Sonnet · shared-model","description":"b"},{"model":"haiku","label":"Haiku · upstream-haiku","description":"a"}]}"#
+        r#"{"replaceBuiltInOptions":true,"options":[{"model":"opus","label":"Opus · shared-model (at launch)","description":"Fixture provider a · shared-model"},{"model":"fable","label":"Fable · shared-model (at launch)","description":"Fixture provider a · shared-model"},{"model":"sonnet","label":"Sonnet · shared-model (at launch)","description":"Fixture provider b · shared-model"},{"model":"haiku","label":"Haiku · upstream-haiku (at launch)","description":"Fixture provider a · upstream-haiku"}]}"#
     );
     println!("modelPicker from the live CLI settings file = {model_picker}");
     post_claude_identity(
@@ -6672,6 +6719,7 @@ while IFS= read -r line; do :; done
     child.send(Command::GetAgentHud {
         request_id: 55,
         session_id: child.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     let hud = loop {
@@ -6735,6 +6783,7 @@ while IFS= read -r line; do :; done
     child.send(Command::GetAgentHud {
         request_id: 56,
         session_id: child.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -7044,4 +7093,38 @@ exec /bin/sleep 60
     let (status, stderr) = child.wait()?;
     ensure!(status.success(), "runtime shutdown: {stderr}");
     Ok(())
+}
+
+// Supplemental single-PID evidence only. Keep assert_shell_gone unchanged.
+struct ObservedFixturePid(i32);
+
+impl ObservedFixturePid {
+    fn live(pid: u32) -> Result<Self> {
+        let pid = i32::try_from(pid)?;
+        ensure!(pid > 1, "Invalid fixture pid");
+        // Signal zero checks existence without delivering a signal.
+        ensure!(
+            unsafe { libc::kill(pid, 0) } == 0,
+            "Cannot confirm live fixture: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(Self(pid))
+    }
+
+    fn expect_esrch(self) -> Result<()> {
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            if unsafe { libc::kill(self.0, 0) } != 0 {
+                let err = std::io::Error::last_os_error();
+                ensure!(
+                    err.raw_os_error() == Some(libc::ESRCH),
+                    "Unexpected PID check: {err}"
+                );
+                println!("fixture PID {} verified live then ESRCH", self.0);
+                return Ok(());
+            }
+            ensure!(Instant::now() < until, "Fixture still present");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

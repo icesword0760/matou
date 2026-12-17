@@ -15,7 +15,6 @@ use crate::dsh_events::{js_whitespace, valid_session_id};
 
 use crate::conversation::dsh::handoff;
 
-const COMMAND_OVERRIDE: &str = "MATOU_DSH_COMMAND";
 const TUI: &str = "dsh-tui";
 const CONTROL_REQUIRED: [&str; 3] = [
     "MATOU_CONTROL_ENDPOINT",
@@ -102,6 +101,12 @@ pub fn prepare(input: DshLaunchInput<'_>) -> Result<DshLaunchPlan> {
     );
 
     let mut environment = input.inherited_environment;
+    // The second pass binds the run-local patch after the owner injects keys.
+    if input.patch_path.is_none() {
+        environment.retain(|key, _| {
+            !env_key_eq(key, "MATOU_DSH_ROUTE_KEY") && !env_key_eq(key, "MATOU_DSH_SUMMARY_KEY")
+        });
+    }
     environment.retain(|key, _| {
         !CONTROL_REQUIRED
             .iter()
@@ -131,6 +136,7 @@ pub fn prepare(input: DshLaunchInput<'_>) -> Result<DshLaunchPlan> {
     // bridge registers its backup token only inside the foreground shell.
     environment.retain(|key, _| {
         ![
+            "MATOU_CODEX_ROUTE_KEY",
             FALLBACK_CONTROL_TOKEN,
             "CLAUDECODE",
             "CLAUDE_CODE_CHILD_SESSION",
@@ -222,10 +228,7 @@ fn discover_executable(
     cwd: &Path,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<PathBuf> {
-    let command = env_value(environment, COMMAND_OVERRIDE)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new("dsh"))
-        .to_owned();
+    let command = matou_native_core::agent_cli::AgentCli::Dsh.command(environment);
     let path = Path::new(&command);
     #[cfg(unix)]
     let executable = resolve_command_with_login_path(path, cwd, environment).ok();
@@ -433,4 +436,498 @@ pub(crate) fn managed_defaults(dump: &str, settings: &handoff::Settings) -> Resu
 
 fn config_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+// Appended only to the per-run observer patch. DSH resolves the key from
+// this process at request time, never from a saved account or YAML literal.
+pub(crate) fn model_patch(
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+) -> Result<String> {
+    for id in ["llm-pi-ai", "agent-default-model"] {
+        // Cordis replaces the entire config mapping. Refuse custom entries
+        // rather than dropping options or copying private provider settings.
+        let mut lines = dump.lines();
+        let header = format!("- id: {id}");
+        ensure!(
+            dump.lines().filter(|line| *line == header).count() == 1 && lines.any(|s| s == header),
+            "DSH profile requires exactly one {id}"
+        );
+        let mut config = false;
+        for line in lines.take_while(|line| !line.starts_with("- ")) {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            ensure!(
+                !line.starts_with("  disabled:") || line == "  disabled: false",
+                "DSH model plugin {id} is disabled or conditional"
+            );
+            if line.starts_with("  config:") {
+                ensure!(
+                    line == "  config:" || line == "  config: {}",
+                    "Unsupported DSH model config"
+                );
+                config = true;
+            } else if !line.starts_with("    ") {
+                config = false;
+            } else if config {
+                let key = line
+                    .strip_prefix("    ")
+                    .and_then(|s| s.split_once(':'))
+                    .map(|p| p.0);
+                ensure!(
+                    id == "agent-default-model"
+                        && matches!(key, Some("provider" | "model" | "reasoningEffort")),
+                    "DSH custom model configuration cannot safely be overlaid"
+                );
+            }
+        }
+    }
+    let provider = format!("matou-{}", &route.endpoint_hash()[..16]);
+    let mut model = json!({"id":route.target.model,"name":route.target.model,
+        "contextWindow":route.context_window.unwrap_or(route.capacity)});
+    let mut selection = json!({"provider":provider,"model":route.target.model});
+    if let Some(effort) = &route.effort {
+        model["reasoningEfforts"] = json!({effort:effort});
+        selection["reasoningEffort"] = json!(effort);
+    }
+    let mut providers = json!({(provider.clone()):{"api":"openai-completions","apiKeyEnv":"MATOU_DSH_ROUTE_KEY",
+        "baseURL":route.endpoint,"models":[model]}});
+    let mut summary_patch = String::new();
+    if let Some(summary) = &route.compaction {
+        let model = json!({"id":summary.target.model,"name":summary.target.model,"contextWindow":summary.capacity});
+        let same = summary.target.source == route.target.source
+            && summary.target.provider_id == route.target.provider_id;
+        let summary_provider = if same {
+            if summary.target.model != route.target.model {
+                providers[&provider]["models"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(model);
+            }
+            provider.clone()
+        } else {
+            let key = format!("matou-summary-{}", &summary.endpoint_hash()[..16]);
+            providers[&key] = json!({"api":"openai-completions","apiKeyEnv":"MATOU_DSH_SUMMARY_KEY",
+                "baseURL":summary.endpoint,"models":[model]});
+            key
+        };
+        let window = route.context_window.unwrap_or(route.capacity);
+        if dump.contains("@deepseek-ai/dsh-agent-preset'") {
+            ensure!(
+                cfg!(any(target_os = "macos", target_os = "windows")),
+                "DSH standard compaction requires a verified platform"
+            );
+            summary_patch = matou_native_core::provider_config::standard_summary(
+                dump,
+                &provider,
+                &route.target.model,
+                window,
+                &summary_provider,
+                &summary.target.model,
+                if route.target == summary.target {
+                    window
+                } else {
+                    summary.capacity
+                },
+            )?;
+        } else {
+            let config = matou_native_core::provider_config::dsh_summary_config(
+                dump,
+                &provider,
+                &route.target.model,
+                window,
+                &summary_provider,
+                &summary.target.model,
+                if route.target == summary.target {
+                    window
+                } else {
+                    summary.capacity
+                },
+            )?;
+            summary_patch = format!("- id: compaction-basic\n  config: {config}\n");
+        }
+    }
+    Ok(format!(
+        "- id: llm-pi-ai\n  config:\n    providers: {providers}\n- id: agent-default-model\n  config: {selection}\n{summary_patch}"
+    ))
+}
+
+// DSH records provider and model together. The provider is the same private
+// endpoint-derived adapter identifier used by model_patch, never a URL or key.
+pub(crate) fn require_standard(patch: &str, metadata: &serde_json::Value) -> Result<String> {
+    let target = &metadata["agentCompaction"];
+    let same = target["source"] == metadata["providerSource"]
+        && target["providerId"] == metadata["providerConfigId"];
+    let main = switch_selection(metadata).context("Missing DSH main selection")?;
+    let hash = metadata["agentCompactionHash"]
+        .as_str()
+        .and_then(|v| v.get(..16))
+        .context("Missing DSH summary binding")?;
+    let provider = if same {
+        format!("matou-{hash}")
+    } else {
+        format!("matou-summary-{hash}")
+    };
+    let expected = json!({"provider":provider,"model":target["model"],"mainProvider":main["provider"],"mainModel":main["model"]});
+    let (observer, tui) = patch
+        .split_once("- id: dsh-tui\n")
+        .context("Missing DSH TUI")?;
+    Ok(format!(
+        "{observer}        standardSummary: {expected}\n- id: dsh-tui\n{tui}"
+    ))
+}
+
+fn switch_selection(metadata: &serde_json::Value) -> Option<serde_json::Value> {
+    let hash = metadata["agentEndpointHash"].as_str()?.get(..16)?;
+    let mut choice =
+        json!({"provider":format!("matou-{hash}"),"model":metadata["model"].as_str()?});
+    if let Some(level) = metadata["agentEffort"].as_str() {
+        choice["reasoningEffort"] = json!(level);
+    }
+    Some(choice)
+}
+
+pub(crate) fn matches_selection(metadata: &serde_json::Value, hud: &serde_json::Value) -> bool {
+    switch_selection(metadata).is_some_and(|choice| {
+        choice["provider"] == hud["provider"]
+            && choice["model"] == hud["model"]
+            && choice["reasoningEffort"] == hud["effort"]
+    })
+}
+
+pub(crate) fn switch_patch(patch: &str, id: &str, metadata: &serde_json::Value) -> Result<String> {
+    let choice = switch_selection(metadata).context("Incomplete DSH selection")?;
+    let (observer, tui) = patch
+        .split_once("- id: dsh-tui\n")
+        .context("Missing TUI patch")?;
+    // Keep Cordis consistent too. This alone does NOT turn off auto recap:
+    // 0.19 reads that preference from its own TUI settings document.
+    let tui = tui
+        .lines()
+        .filter(|line| !line.starts_with("    recapOnOpen:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(format!(
+        "{observer}        switchId: {}\n        switchChoice: {choice}\n- id: dsh-tui\n{tui}\n    recapOnOpen: false\n",
+        json!(id)
+    ))
+}
+
+// dsh-tui 0.19 can send a recap on --resume before the first keystroke.
+// Its settings service falls back to defaults for an invalid user layer.
+// Accept only the sparse layer verified in the isolated CLI contract until
+// the TUI exposes a resolved readback. Never edit or replicate this document.
+pub(crate) fn silent_resume(environment: &BTreeMap<OsString, OsString>) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Settings {
+        version: u32,
+        values: Values,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Values {
+        recap_on_open: bool,
+    }
+    let Some(home) = environment
+        .get(OsStr::new("HOME"))
+        .or_else(|| environment.get(OsStr::new("USERPROFILE")))
+        .map(Path::new)
+    else {
+        return false;
+    };
+    if !home.is_absolute() {
+        return false;
+    }
+    let file = home.join(".dsh-tui/settings.json");
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+    {
+        return false;
+    }
+    std::fs::read(file)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Settings>(&data).ok())
+        .is_some_and(|s| s.version == 1 && !s.values.recap_on_open)
+}
+
+const PROFILE_FILE: &str = "dsh-profile.json";
+
+fn valid_profile(name: &str) -> bool {
+    name.len() <= 100
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !name.ends_with('.')
+}
+
+/// An existing conversation without a recorded profile predates selection:
+/// it was always launched with dsh-tui, not today's new-session preference.
+pub(crate) fn profile_for_run(root: &Path, binding: Option<&serde_json::Value>) -> Result<String> {
+    let name = if let Some(metadata) = binding {
+        match metadata.get("dshProfile") {
+            Some(v) => v
+                .as_str()
+                .context("Invalid DSH profile binding")?
+                .to_owned(),
+            None => TUI.to_owned(),
+        }
+    } else {
+        match std::fs::read(root.join(PROFILE_FILE)) {
+            Ok(bytes) => {
+                serde_json::from_slice::<String>(&bytes).context("Invalid DSH profile selection")?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => TUI.to_owned(),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    ensure!(valid_profile(&name), "Invalid DSH profile name");
+    Ok(name)
+}
+
+fn save_profile(root: &Path, name: &str) -> Result<()> {
+    use std::io::Write;
+    ensure!(valid_profile(name), "Invalid DSH profile name");
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    file.write_all(&serde_json::to_vec(name)?)?;
+    file.as_file().sync_all()?;
+    file.persist(root.join(PROFILE_FILE))?;
+    Ok(())
+}
+
+// Keep a fingerprint only, never the configuration dump. Comments include
+// transient patch paths and do not describe the effective provider.
+pub(crate) fn profile_hash(dump: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut routing = false;
+    for line in dump.lines() {
+        if line.starts_with("- ") {
+            routing = matches!(
+                line,
+                "- id: llm-pi-ai"
+                    | "- id: agent-default-model"
+                    | "- id: credentials"
+                    | "- id: dsh-tui"
+            );
+        }
+        if routing && !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            hash.update(line.as_bytes());
+            hash.update(b"\n");
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn check_profile(dump: &str, binding: Option<&serde_json::Value>) -> Result<()> {
+    let mut rows = dump.lines().filter(|line| *line == "- id: dsh-tui");
+    ensure!(
+        rows.next().is_some() && rows.next().is_none(),
+        "DSH profile requires exactly one TUI"
+    );
+    ensure!(
+        !dump
+            .lines()
+            .skip_while(|l| *l != "- id: dsh-tui")
+            .skip(1)
+            .take_while(|l| !l.starts_with("- "))
+            .any(|l| l.starts_with("  disabled:") && l != "  disabled: false"),
+        "DSH TUI is disabled"
+    );
+    if let Some(expected) = binding.and_then(|m| m.get("dshProfileHash")) {
+        ensure!(
+            *expected == profile_hash(dump),
+            "DSH 配置已变化，请恢复原配置或新建会话。DSH profile changed; restore it or start a new session."
+        );
+    }
+    Ok(())
+}
+
+impl DshLaunchPlan {
+    pub(crate) fn select_profile(mut self, name: &str) -> Result<Self> {
+        ensure!(valid_profile(name), "Invalid DSH profile name");
+        self.argv[0] = name.into();
+        Ok(self)
+    }
+}
+
+fn tui_bundle(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    doc["dsh"]["profile"]["bundles"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|v| v == "@deepseek-harness-tui/dsh-tui"))
+}
+
+/// Inspect package manifests only, not patches or credential stores. DSH itself
+/// validates the effective TUI configuration when the user selects a name.
+pub fn profiles(root: &Path, env: &BTreeMap<OsString, OsString>) -> Result<(String, Vec<String>)> {
+    let home = env_value(env, "DSH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env_value(env, if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|v| Path::new(v).join(".dsh"))
+        })
+        .context("Missing DSH home")?;
+    ensure!(home.is_absolute(), "Invalid DSH home");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(home.join("profiles"))?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if valid_profile(&name)
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && tui_bundle(&entry.path().join("package.json"))
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok((profile_for_run(root, None)?, names))
+}
+
+/// Run on the settings worker; no profile edits, prompts or session starts.
+pub fn choose_profile(
+    root: &Path,
+    name: &str,
+    environment: BTreeMap<OsString, OsString>,
+) -> Result<()> {
+    ensure!(
+        profiles(root, &environment)?.1.iter().any(|n| n == name),
+        "Unknown DSH profile"
+    );
+    let plan = prepare(DshLaunchInput {
+        cwd: root,
+        patch_path: None,
+        resume_session_id: None,
+        inherited_environment: environment,
+        run_environment: Default::default(),
+    })?
+    .select_profile(name)?;
+    let dump = crate::host::dump_dsh_config(&plan, root)?;
+    check_profile(&dump, None)?;
+    observation_patch(&dump, "observer", "local", "check")?;
+    save_profile(root, name)
+}
+
+#[cfg(test)]
+mod native_profiles {
+    use super::*;
+    #[test]
+    fn cold_restore_uses_bound_profile_even_after_default_changes() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(profile_for_run(root.path(), None).unwrap(), TUI);
+        save_profile(root.path(), "studio").unwrap();
+        assert_eq!(profile_for_run(root.path(), None).unwrap(), "studio");
+        let binding = json!({"dshProfile":"studio"});
+        save_profile(root.path(), "other").unwrap();
+        assert_eq!(
+            profile_for_run(root.path(), Some(&binding)).unwrap(),
+            "studio"
+        );
+        assert_eq!(profile_for_run(root.path(), Some(&json!({}))).unwrap(), TUI);
+        for bad in ["--help", "../x", ".", "a/b", "", "a b", "a\\b"] {
+            assert!(save_profile(root.path(), bad).is_err());
+            assert!(profile_for_run(root.path(), Some(&json!({"dshProfile":bad}))).is_err());
+        }
+        assert_eq!(profile_for_run(root.path(), None).unwrap(), "other");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn only_verified_profiles_change_the_next_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for profile in ["studio", "headless", "--version", "other"] {
+            let dir = root.join("profiles").join(profile);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = if profile == "other" {
+                json!({})
+            } else {
+                json!({"dsh":{"profile":{"bundles":["@deepseek-harness-tui/dsh-tui"]}}})
+            };
+            std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        }
+        let cli = root.join("stub");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$2" = --dump-config ] || exit 17
+case "$1" in
+  studio) printf '%s\n' '- id: dsh-tui' '  config:' '    backend: dsh';;
+  headless) printf '%s\n' '- id: headless-runner';;
+  *) exit 9;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let environment = BTreeMap::from([
+            ("HOME".into(), root.as_os_str().to_owned()),
+            ("DSH_HOME".into(), root.as_os_str().to_owned()),
+            ("MATOU_DSH_COMMAND".into(), cli.into_os_string()),
+        ]);
+        assert_eq!(
+            profiles(root, &environment).unwrap().1,
+            ["headless", "studio"]
+        );
+        choose_profile(root, "studio", environment.clone()).unwrap();
+        assert!(choose_profile(root, "headless", environment.clone()).is_err());
+        assert!(choose_profile(root, "missing", environment.clone()).is_err());
+        let name = profile_for_run(root, None).unwrap();
+        assert_eq!(name, "studio");
+        let patch = root.join("run.yml");
+        let plan = prepare(DshLaunchInput {
+            cwd: root,
+            patch_path: Some(&patch),
+            resume_session_id: Some("example"),
+            inherited_environment: environment,
+            run_environment: Default::default(),
+        })
+        .unwrap()
+        .select_profile(&name)
+        .unwrap();
+        assert_eq!(
+            plan.argv,
+            [
+                OsStr::new("studio"),
+                OsStr::new("--patch"),
+                patch.as_os_str(),
+                OsStr::new("--resume"),
+                OsStr::new("example")
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_profile_identity_blocks_resume() {
+        let dump = "- id: dsh-tui\n  config:\n    backend: dsh\n- id: agent-default-model\n  config:\n    provider: local-a\n";
+        let binding = json!({"dshProfileHash":profile_hash(dump)});
+        assert!(check_profile(dump, Some(&binding)).is_ok());
+        assert!(check_profile(&dump.replace("local-a", "local-b"), Some(&binding)).is_err());
+        assert!(check_profile(&dump.replace("dsh-tui", "headless"), None).is_err());
+        assert!(
+            check_profile(
+                &dump.replace("  config:", "  disabled: true\n  config:"),
+                None
+            )
+            .is_err()
+        );
+    }
 }

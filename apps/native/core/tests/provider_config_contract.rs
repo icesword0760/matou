@@ -1001,3 +1001,549 @@ fn same_instance_serializes_writes_and_recovers_from_rejected_calls() -> Result<
     assert!(!root.join(TEMP).exists());
     Ok(())
 }
+
+#[test]
+fn shared_agent_row_keeps_four_choices_and_protects_references() -> Result<()> {
+    use matou_native_core::provider_config::{AgentChoice, AgentTarget};
+    let dir = temp();
+    let root = root(&dir);
+    let clients = [
+        ("claude-code", "anthropic-messages"),
+        ("antigravity", "gemini"),
+        ("codex", "openai-responses"),
+        ("dsh", "openai-completions"),
+    ];
+    let mut input = json!({"cli":"codex","name":"Shared","model":"legacy","endpoint":"https://example.invalid/v1","apiKey":"isolated-test-key"});
+    for (agent, protocol) in clients {
+        input["agentCatalogs"][agent] =
+            json!({"protocol":protocol,"models":[{"id":agent,"contextWindow":64000}]});
+    }
+    let saved = store(&root).upsert(&input)?;
+    let id = saved["id"].as_str().unwrap();
+    let choice = |agent: &str| AgentChoice {
+        target: AgentTarget {
+            source: "codex".into(),
+            provider_id: id.into(),
+            model: agent.into(),
+        },
+        effort: None,
+        context_window: None,
+        compaction_effort: None,
+        compact_at: None,
+        compaction: None,
+    };
+    for (i, (agent, _)) in clients.iter().enumerate() {
+        store(&root).save_agent_choice(agent, false, Some(&choice(agent)))?;
+        let mut draft = choice(agent);
+        draft.context_window = Some(10000 + i as u64);
+        draft.compact_at = Some(70 + i as u8);
+        store(&root).save_agent_choice(agent, true, Some(&draft))?;
+    }
+    let mut persisted = state(&root);
+    persisted["agentSettings"]["codex"]["draft"]["future"] = "private-field".into();
+    persisted["agentSettings"]["antigravity"]["default"]["future"] = true.into();
+    persisted["legacyExtra"] = json!([1, 2, 3]);
+    edit_disk(&root, &persisted)?;
+    let snapshot = store(&root).snapshot()?;
+    for (i, (agent, _)) in clients.iter().enumerate() {
+        assert_eq!(
+            store(&root).agent_default(agent)?.unwrap().target,
+            choice(agent).target
+        );
+        assert_eq!(
+            snapshot["agentSettings"][agent]["draft"]["contextWindow"],
+            10000 + i
+        );
+    }
+    assert!(!snapshot.to_string().contains("isolated-test-key"));
+    assert!(!snapshot.to_string().contains("private-field"));
+    assert_eq!(
+        persisted.to_string().matches("isolated-test-key").count(),
+        1
+    );
+    let mut changed = choice("codex");
+    changed.effort = Some("high".into());
+    store(&root).save_agent_choice("codex", true, Some(&changed))?;
+    let edited = state(&root);
+    assert_eq!(
+        edited["agentSettings"]["codex"]["draft"]["future"],
+        "private-field"
+    );
+    assert_eq!(
+        edited["agentSettings"]["antigravity"],
+        persisted["agentSettings"]["antigravity"]
+    );
+    assert_eq!(edited["legacyExtra"], persisted["legacyExtra"]);
+    assert_eq!(edited["activeProviderIds"], persisted["activeProviderIds"]);
+    assert!(
+        store(&root)
+            .save_agent_choice("dsh", false, Some(&changed))
+            .is_err()
+    );
+    input["id"] = json!(id);
+    input["agentCatalogs"]["codex"]["models"] = json!([]);
+    assert!(store(&root).upsert(&input).is_err());
+    input["agentCatalogs"] = json!({"antigravity":{"protocol":"openai-responses","models":[]}});
+    assert!(store(&root).upsert(&input).is_err());
+    input.as_object_mut().unwrap().remove("agentCatalogs");
+    input["endpoint"] = json!("https://other.invalid");
+    assert!(store(&root).upsert(&input).is_err());
+    assert_eq!(state(&root), edited);
+    for (agent, _) in clients {
+        store(&root).save_agent_choice(agent, false, None)?;
+        if agent != "codex" {
+            store(&root).save_agent_choice(agent, true, None)?;
+        }
+    }
+    assert!(store(&root).delete("codex", id).is_err());
+    store(&root).save_agent_choice("codex", true, None)?;
+    input.as_object_mut().unwrap().remove("apiKey");
+    assert!(store(&root).upsert(&input).is_err());
+    store(&root).delete("codex", id)?;
+    Ok(())
+}
+
+#[test]
+fn shared_catalog_editor_rejects_stale_or_unusable_choices_and_keeps_bindings() -> Result<()> {
+    use matou_native_core::provider_config::{AgentChoice, AgentTarget};
+    let dir = temp();
+    let root = root(&dir);
+    let db = store(&root);
+    let row = db.upsert(
+        &json!({"cli":"claude-code","name":"Shared","apiKey":"test-only",
+        "model":"legacy","endpoint":"https://example.invalid/v1"}),
+    )?;
+    let id = row["id"].as_str().unwrap();
+    let mut patch = json!({"cli":"claude-code","id":id,"revision":db.snapshot()?["revision"],
+        "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":"one","contextWindow":8000}]}}});
+    let view = db.patch_agent_catalog(&patch)?;
+    assert!(!view.to_string().contains("test-only"));
+    assert!(db.patch_agent_catalog(&patch).is_err());
+    let mut choice = AgentChoice {
+        target: AgentTarget {
+            source: "claude-code".into(),
+            provider_id: id.into(),
+            model: "one".into(),
+        },
+        effort: Some("high".into()),
+        context_window: Some(6000),
+        compaction_effort: None,
+        compact_at: None,
+        compaction: None,
+    };
+    db.edit_agent_choice("codex", true, Some(&choice))?;
+    assert!(db.agent_default("codex")?.is_none());
+    let saved = db.edit_agent_choice("codex", false, Some(&choice))?;
+    assert!(saved["agentSettings"]["codex"]["draft"].is_null());
+    let mut binding = db.agent_default("codex")?.unwrap().binding();
+    assert!(db.agent_launch("codex", Some(&json!({})))?.is_none());
+    assert!(db.agent_launch("dsh", Some(&binding)).is_err());
+    patch["revision"] = saved["revision"].clone();
+    patch["agentCatalogs"]["codex"]["models"] = json!([]);
+    assert!(db.patch_agent_catalog(&patch).is_err());
+    choice.compact_at = Some(75);
+    assert!(db.edit_agent_choice("codex", true, Some(&choice)).is_err());
+    choice.compact_at = None;
+    choice.effort = Some("max".into());
+    assert!(db.edit_agent_choice("codex", false, Some(&choice)).is_err());
+    db.edit_agent_choice("codex", false, None)?;
+    assert_eq!(
+        db.agent_launch("codex", Some(&binding))?
+            .unwrap()
+            .context_window,
+        Some(6000)
+    );
+    binding["agentEndpointHash"] = "changed".into();
+    assert!(db.agent_launch("codex", Some(&binding)).is_err());
+    binding.as_object_mut().unwrap().remove("providerConfigId");
+    assert!(db.agent_launch("codex", Some(&binding)).is_err());
+    Ok(())
+}
+
+#[test]
+fn dsh_compaction_rejects_inactive_ambiguous_or_overridden_plugins() -> Result<()> {
+    use matou_native_core::provider_config::dsh_summary_config;
+    let plugin = "- id: compaction-basic\n  name: '@deepseek-ai/dsh-compaction-basic'\n";
+    let apply = |dump: &str| dsh_summary_config(dump, "p1", "a", 128000, "p2", "b", 128000);
+    assert_eq!(apply(plugin)?["summarizationModel"], "b");
+    assert!(apply("").is_err());
+    assert!(apply(&plugin.repeat(2)).is_err());
+    assert!(apply(&format!("{plugin}  disabled: true")).is_err());
+    assert!(apply(&format!("{plugin}  config: !!js getConfig()")).is_err());
+    assert!(apply(&format!("{plugin}  config:\n    modelPolicies:\n      - provider: p1\n        model: a\n        summarizationProvider: p3\n        summarizationModel: c")).is_err());
+    assert!(dsh_summary_config(plugin, "p1", "a", 64000, "p2", "b", 128000).is_err());
+    Ok(())
+}
+
+#[test]
+fn agent_menu_separates_original_and_default_and_withholds_invalid_routes() -> Result<()> {
+    use matou_native_core::provider_config::{AgentChoice, AgentTarget, claude_reference};
+    let dir = temp();
+    let root = root(&dir);
+    let db = store(&root);
+    let mut row = json!({"cli":"codex","name":"Original","model":"legacy",
+        "apiKey":"fixture-private","endpoint":"https://original.invalid/v1",
+        "agentCatalogs":{"claude-code":{"protocol":"anthropic-messages","models":[{"id":"first","contextWindow":64000}]},
+        "antigravity":{"protocol":"gemini","models":[{"id":"managed","contextWindow":32000}]}}});
+    let original = db.upsert(&row)?;
+    let id = original["id"].as_str().unwrap();
+    row["name"] = json!("Next");
+    row["endpoint"] = json!("https://next.invalid/v1");
+    let next = db.upsert(&row)?;
+    let choice = AgentChoice {
+        target: AgentTarget {
+            source: "codex".into(),
+            provider_id: next["id"].as_str().unwrap().into(),
+            model: "managed".into(),
+        },
+        effort: None,
+        context_window: None,
+        compaction_effort: None,
+        compact_at: None,
+        compaction: None,
+    };
+    db.edit_agent_choice("antigravity", false, Some(&choice))?;
+    let binding = json!({"providerSource":"codex","providerConfigId":id});
+    let menu = db.agent_model_menu("antigravity", &binding)?;
+    assert_eq!(menu["currentName"], "Original");
+    assert_eq!(menu["defaultName"], "Next");
+    assert_eq!(menu["groups"].as_array().unwrap().len(), 2);
+    assert!(!menu.to_string().contains("fixture-private"));
+    let claude = db.agent_model_menu(
+        "claude-code",
+        &json!({"providerConfigId":claude_reference("codex",id)}),
+    )?;
+    assert_eq!(claude["currentName"], "Original");
+    assert_eq!(claude["groups"][0]["models"][0]["id"], "first");
+    let mut persisted = state(&root);
+    let invalid = persisted["providers"]["codex"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["id"] == next["id"])
+        .unwrap();
+    invalid["endpoint"] = json!("https://next.invalid/v1?secret=fixture-private");
+    edit_disk(&root, &persisted)?;
+    let menu = db.agent_model_menu("antigravity", &binding)?;
+    let group = menu["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["providerId"] == next["id"])
+        .unwrap();
+    assert!(group["endpoint"].is_null());
+    assert!(group["models"][0]["contextWindow"].is_null());
+    assert!(!menu.to_string().contains("fixture-private"));
+    Ok(())
+}
+
+#[test]
+fn codex_summary_is_bound_and_cannot_be_redirected() -> Result<()> {
+    use matou_native_core::provider_config::{AgentChoice, AgentTarget};
+    let dir = temp();
+    let root = root(&dir);
+    let db = store(&root);
+    let add = |model: &str| -> Result<AgentTarget> {
+        let row = db.upsert(&json!({"cli":"codex","name":model,"model":"legacy",
+            "apiKey":"synthetic","endpoint":format!("https://{model}.invalid"),
+            "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":model,"contextWindow":256000}]}}}))?;
+        Ok(AgentTarget {
+            source: "codex".into(),
+            provider_id: row["id"].as_str().unwrap().into(),
+            model: model.into(),
+        })
+    };
+    let main = add("main")?;
+    let summary = add("summary")?;
+    let mut choice = AgentChoice {
+        target: main,
+        effort: None,
+        context_window: Some(128000),
+        compaction: Some(summary.clone()),
+        compaction_effort: Some("low".into()),
+        compact_at: None,
+    };
+    let agent = "codex";
+    let direct = db.upsert(&json!({"cli":"codex","name":"Direct","model":"direct-api",
+        "apiKey":"synthetic","endpoint":"https://api.openai.com/v1",
+        "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":"direct-api","contextWindow":256000}]}}}))?;
+    let mut invalid = choice.clone();
+    invalid.compaction = Some(AgentTarget {source:CODEX.into(),provider_id:direct["id"].as_str().unwrap().into(),model:"direct-api".into()});
+    assert!(db.edit_agent_choice(agent, false, Some(&invalid)).is_err());
+    db.edit_agent_choice(agent, true, Some(&choice))?;
+    assert!(db.agent_default(agent)?.is_none());
+    assert!(db.delete("codex", &summary.provider_id).is_err());
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    let mut binding = store(&root).agent_default(agent)?.unwrap().binding();
+    assert!(!binding.to_string().contains("synthetic"));
+    let route = db.agent_launch(agent, Some(&binding))?.unwrap();
+    let routed = route.compaction.unwrap();
+    assert_eq!(routed.target, summary);
+    assert_eq!(routed.effort.as_deref(), Some("low"));
+    binding["agentCompactionHash"] = json!("changed");
+    assert!(db.agent_launch(agent, Some(&binding)).is_err());
+    choice.compaction_effort = Some("invalid".into());
+    assert!(db.edit_agent_choice(agent, false, Some(&choice)).is_err());
+    choice.compaction_effort = None;
+    choice.compaction = None;
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    assert!(db.agent_default(agent)?.unwrap().compaction.is_none());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os="macos")]
+fn agy_card_window_and_summary_reopen_independently() -> Result<()> {
+    use matou_native_core::provider_config::{AgentChoice, AgentTarget};
+    let dir = temp();
+    let root = root(&dir);
+    let db = store(&root);
+    let add = |model: &str| -> Result<AgentTarget> {
+        let row = db.upsert(&json!({"cli":"codex","name":model,"model":"legacy",
+            "apiKey":"synthetic","endpoint":format!("https://{model}.invalid"),
+            "agentCatalogs":{"antigravity":{"protocol":"gemini","models":[{"id":model,"contextWindow":256000}]}}}))?;
+        Ok(AgentTarget {
+            source: "codex".into(),
+            provider_id: row["id"].as_str().unwrap().into(),
+            model: model.into(),
+        })
+    };
+    let main = add("main")?;
+    let summary = add("gemini-4-neon")?;
+    let mut choice = AgentChoice {
+        target: main,
+        effort: None,
+        context_window: Some(128000),
+        compaction: Some(summary.clone()),
+        compaction_effort: Some("low".into()),
+        compact_at: None,
+    };
+    let agent = "antigravity";
+    db.edit_agent_choice(agent, true, Some(&choice))?;
+    assert!(db.agent_default(agent)?.is_none());
+    assert!(db.delete("codex", &summary.provider_id).is_err());
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    assert!(db.agy_auto_compaction(&summary)?);
+    assert!(!db.agy_auto_compaction(&choice.target)?);
+    assert_eq!(db.snapshot()?["agentSettings"][agent]["autoCompaction"], true);
+    let mut prior: Value = serde_json::from_slice(&fs::read(root.join(FILE))?)?;
+    prior["agentSettings"][agent]["default"].as_object_mut().unwrap().remove("autoCompaction");
+    fs::write(root.join(FILE),serde_json::to_vec(&prior)?)?;
+    assert!(!store(&root).agy_auto_compaction(&summary)?);
+    db.edit_agent_choice(agent, true, Some(&choice))?;
+    assert!(!db.agy_auto_compaction(&summary)?);
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    assert!(db.agy_auto_compaction(&summary)?);
+    let old = store(&root).agent_default(agent)?.unwrap();
+    assert_eq!(old.context_window, Some(128000));
+    assert_eq!(
+        old.compaction.as_ref().unwrap().effort.as_deref(),
+        Some("low")
+    );
+    assert!(db.delete("codex", &summary.provider_id).is_err());
+    let binding = old.binding();
+    for n in [0, 160000, 512000] {
+        choice.context_window = Some(n);
+        assert!(db.edit_agent_choice(agent, false, Some(&choice)).is_err());
+    }
+    choice.context_window = None;
+    choice.compaction = None;
+    assert!(db.edit_agent_choice(agent, false, Some(&choice)).is_err());
+    choice.compaction_effort = None;
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    assert!(
+        store(&root)
+            .agent_default(agent)?
+            .unwrap()
+            .compaction
+            .is_none()
+    );
+    assert!(!db.agy_auto_compaction(&summary)?);
+    let restored = store(&root).agent_launch(agent, Some(&binding))?.unwrap();
+    assert_eq!(restored.context_window, Some(128000));
+    assert_eq!(restored.compaction.unwrap().target, summary);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_shared_catalog_merge_is_idempotent_and_conflicts_are_preflighted() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path().join("home");
+    let dir = home.join(".gemini/config");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("config.json");
+    let db = ProviderConfigStore::new(&root.path().join("data"), ProviderConfigLocale::En)
+        .with_agy_profile(&home);
+    let add = |name: &str, id: &str, n: u64| {
+        db.upsert(&json!({"cli":"codex","name":name,"model":"other",
+        "endpoint":"http://127.0.0.1:19001","apiKey":"never-write-this",
+        "agentCatalogs":{"antigravity":{"protocol":"gemini","models":[{"id":id,"contextWindow":n}]}}}))
+    };
+    for bad in [
+        "{",
+        r#"{"x":{"field":1,"field":2}}"#,
+        r#"{"models":{"list":null}}"#,
+        r#"{"models":{"list":[{"modelId":"deepseek-chat"}]}}"#,
+        r#"{"api_key":"dummy"}"#,
+    ] {
+        fs::write(&file, bad)?;
+        assert!(add("first", "deepseek-chat", 512000).is_err());
+        assert_eq!(fs::read_to_string(&file)?, bad);
+    }
+    let outside = root.path().join("outside");
+    fs::rename(&file, &outside)?;
+    std::os::unix::fs::symlink(&outside, &file)?;
+    assert!(add("first", "deepseek-chat", 512000).is_err());
+    fs::remove_file(&file)?;
+    add("first", "deepseek-chat", 512000)?;
+    add("second", "qwen-plus", 128000)?;
+    add("third", "astra-x", 256000)?;
+    let extra = add("fourth", "qwen-plus", 128000)?;
+    assert!(add("conflict", "qwen-plus", 256000).is_err());
+    assert!(!file.exists());
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| assert_eq!(db.agy_catalog(&home, true).unwrap().len(), 3));
+        }
+    });
+    let data = fs::read(&file)?;
+    let mut config: Value = serde_json::from_slice(&data)?;
+    assert_eq!(config["models"]["list"].as_array().unwrap().len(), 3);
+    assert!(!config.to_string().contains("never-write-this"));
+    eprintln!("SYNTHETIC_CATALOG={config}");
+    // Simulate a crash after publishing the catalog, before finalizing ownership.
+    let manifest = root.path().join("data/agy-model-ownership.json");
+    let owned: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    let pending = json!({"pending":{"previous":{},"next":owned,
+        "before":format!("{:x}",Sha256::digest(b"{}")),"after":format!("{:x}",Sha256::digest(&data))}});
+    fs::write(&manifest, serde_json::to_vec(&pending)?)?;
+    fs::write(&file, br#"{"external":true}"#)?;
+    assert!(db.agy_catalog(&home, true).is_err());
+    assert_eq!(fs::read(&file)?, br#"{"external":true}"#);
+    fs::write(&file, &data)?;
+    db.agy_catalog(&home, true)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&manifest)?)?,
+        owned
+    );
+    assert_eq!(fs::read(&file)?, data);
+    // Interruption before publishing: the old state is still authoritative.
+    fs::write(&manifest, serde_json::to_vec(&pending)?)?;
+    fs::write(&file, b"{}")?;
+    db.agy_catalog(&home, true)?;
+    assert_eq!(fs::read(&file)?, data);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&manifest)?)?,
+        owned
+    );
+    db.delete(CODEX, extra["id"].as_str().unwrap())?;
+    db.agy_catalog(&home, true)?;
+    assert_eq!(fs::read(&file)?, data);
+    config["theme"] = json!({"unknown":true});
+    config["models"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"modelId":"external","custom":[1,2]}));
+    fs::write(&file, serde_json::to_vec(&config)?)?;
+    add("fifth", "extra", 64000)?;
+    db.agy_catalog(&home, true)?;
+    let mut after: Value = serde_json::from_slice(&fs::read(&file)?)?;
+    assert_eq!(after["theme"], config["theme"]);
+    assert_eq!(after["models"]["list"][0], config["models"]["list"][3]);
+    after["models"]["list"][1]["maxTokens"] = json!(1);
+    let changed = serde_json::to_vec(&after)?;
+    fs::write(&file, &changed)?;
+    assert!(db.agy_catalog(&home, true).is_err());
+    assert_eq!(fs::read(&file)?, changed);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_shared_catalog_respects_restorable_bindings_before_save() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let root = home.join("data");
+    let store = ProviderConfigStore::new(&root, ProviderConfigLocale::En).with_agy_profile(home);
+    let provider=store.upsert(&json!({
+        "cli":"codex","name":"Gateway","model":"legacy","endpoint":"http://127.0.0.1:19001","apiKey":"dummy",
+        "agentCatalogs":{"antigravity":{"protocol":"gemini","models":[{"id":"a","contextWindow":512000},{"id":"b","contextWindow":256000}]}}
+    }))?;
+    let id = provider["id"].as_str().unwrap();
+    let choice = |model: &str, n: u64| {
+        serde_json::from_value(
+            json!({"target":{"source":"codex","providerId":id,"model":model},"contextWindow":n}),
+        )
+        .unwrap()
+    };
+    store.edit_agent_choice("antigravity", false, Some(&choice("a", 128000)))?;
+    store.agy_catalog(home, true)?;
+    let sql = rusqlite::Connection::open(root.join("matou.sqlite"))?;
+    sql.execute_batch(
+        "CREATE TABLE provider_bindings(provider TEXT,resume_state TEXT,metadata_json TEXT)",
+    )?;
+    sql.execute(
+        "INSERT INTO provider_bindings VALUES('antigravity','ready',?)",
+        [json!({"agentWindows":{"a":128000}}).to_string()],
+    )?;
+    let path = home.join(".gemini/config/config.json");
+    let before = fs::read(&path)?;
+    assert!(
+        store
+            .edit_agent_choice("antigravity", false, Some(&choice("a", 256000)))
+            .is_err()
+    );
+    assert_eq!(
+        store.agent_default("antigravity")?.unwrap().context_window,
+        Some(128000)
+    );
+    assert_eq!(fs::read(&path)?, before);
+    store.edit_agent_choice("antigravity", false, Some(&choice("b", 256000)))?;
+    let catalog = store.agy_catalog(home, true)?;
+    assert_eq!((catalog["a"], catalog["b"]), (128000, 256000));
+    store.edit_agent_choice("antigravity", false, None)?;
+    assert!(store.delete(CODEX, id).is_err());
+    assert_eq!(fs::read(&path)?, before);
+    sql.execute("UPDATE provider_bindings SET resume_state='expired'", [])?;
+    store.delete(CODEX, id)?;
+    assert!(store.agy_catalog(home, true)?.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path)?)?["models"]["list"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_subscription_uses_the_confirmed_account_without_an_api_key() -> Result<()> {
+    use matou_native_core::provider_config::AgentTarget;
+    let dir=temp(); let root=root(&dir); let db=store(&root);
+    let mut account=subscription("codex");
+    account["subscription"]["credentialRef"]["authIndex"]=json!("test-index");
+    account["subscription"]["account"]["email"]=json!("first@example.invalid");
+    account["subscription"]["modelMetadata"].as_array_mut().unwrap().push(json!({"id":"gpt-image-1","contextWindow":32000}));
+    let row=db.adopt_subscription(&account)?;
+    let id=row["id"].as_str().unwrap();
+    let t=json!({"source":"codex-subscription","providerId":id,"model":"demo-sub"});
+    let target:AgentTarget=serde_json::from_value(t.clone())?;
+    let rev=|| db.snapshot().unwrap()["revision"].as_u64().unwrap();
+    let plan=json!({"defaultIndex":0,"rows":[{"target":t,"effort":"high","contextWindow":128000}]});
+    let snap=db.edit_agent_allocation(CODEX,false,rev(),Some(&plan))?;
+    let primary=db.agent_default(CODEX)?.unwrap();
+    assert!(primary.api_key.is_empty());
+    assert_eq!(primary.capacity,272000);
+    let binding=primary.binding();
+    let menu=db.agent_model_menu(CODEX,&binding)?;
+    assert_eq!(menu["groups"][0]["source"],"codex-subscription");
+    assert_eq!(menu["groups"][0]["models"].as_array().unwrap().len(),1);
+    assert_eq!(menu["groups"][0]["models"][0]["id"],"demo-sub");
+    for v in [&menu,&binding,&snap["agentSettings"]] {assert_redacted(&v.to_string());assert!(!v.to_string().contains("test-index"));assert!(!v.to_string().contains("first@example.invalid"));}
+    assert!(db.delete(CLAUDE,id).is_err());
+    for field in ["webSearch","compaction"] {let mut bad=plan.clone();bad[field]=t.clone();assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());}
+    let mut bad=plan.clone();bad["rows"][0]["effort"]=json!("low");assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());
+    assert!(db.resolve_agent("dsh",&target).is_err());
+    let mut changed=state(&root);changed["providers"][CLAUDE][1]["subscription"]["account"]["email"]=json!("second@example.invalid");edit_disk(&root,&changed)?;
+    assert!(db.agent_launch(CODEX,Some(&binding)).is_err());
+    Ok(())
+}

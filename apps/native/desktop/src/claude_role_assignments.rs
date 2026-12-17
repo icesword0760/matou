@@ -101,7 +101,7 @@ const VIEW_NARROW_BREAKPOINT: f32 = 640.;
 /// the same roles onto the active workspace/settings palette so the inline
 /// card, selects, and dropdown menu no longer paint a light surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AssignmentColors {
+pub(super) struct AssignmentColors {
     panel: u32,
     panel_muted: u32,
     input: u32,
@@ -135,7 +135,7 @@ const fn packed(hex: u32) -> u32 {
 }
 
 impl AssignmentColors {
-    fn new(skin: &ResolvedSkin) -> Self {
+    pub(super) fn new(skin: &ResolvedSkin) -> Self {
         let palette = &skin.palette;
         if skin.is_custom {
             let ext = skin.settings_ext;
@@ -622,24 +622,7 @@ impl AssignmentView {
             section = section.child(status_block);
         }
 
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .pt(px(2.))
-            .px(px(14.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgba(colors.line))
-            .relative()
-            .when(!self.skin.is_custom, |card| {
-                card.bg(rgba(colors.panel_muted))
-            })
-            .when(self.skin.is_custom, |card| {
-                card.child(div().absolute().inset_0().child(paint_skin_fill(
-                    &self.skin.fills.settings_allocation_card_bg,
-                    10.,
-                )))
-            });
+        let mut card = allocation_card(&self.skin);
 
         if status == AssignmentStatus::Ready {
             card = card.child(self.summary_bar(
@@ -1403,35 +1386,12 @@ impl AssignmentView {
         let label = assignment_display_label(select);
         let border = field_border(problem, open_here || focus.is_focused(window), &colors);
 
-        let mut trigger = div()
-            .id(SharedString::from(format!(
-                "claude-assignment-{row}-{}",
-                column.index()
-            )))
-            .w_full()
-            .h(px(34.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.))
-            .px(px(9.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(border)
-            .bg(rgba(colors.input))
-            .text_size(px(12.))
-            .text_color(rgba(colors.text))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label),
-            )
-            .child(icon("chevron-down", 12., colors.muted >> 8));
-
+        let mut trigger = allocation_trigger(
+            format!("claude-assignment-{row}-{}", column.index()),
+            label,
+            border,
+            &colors,
+        );
         let bounds_cell = self.trigger_bounds.clone();
         trigger = trigger.child(
             canvas(
@@ -1980,6 +1940,70 @@ fn with_alpha(color: u32, alpha: f32) -> Rgba {
     color
 }
 
+pub(super) fn allocation_card(skin: &ResolvedSkin) -> Div {
+    let colors = AssignmentColors::new(skin);
+    div()
+        .flex()
+        .flex_col()
+        .pt(px(2.))
+        .px(px(14.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(rgba(colors.line))
+        .relative()
+        .when(!skin.is_custom, |card| card.bg(rgba(colors.panel_muted)))
+        .when(skin.is_custom, |card| {
+            card.child(div().absolute().inset_0().child(paint_skin_fill(
+                &skin.fills.settings_allocation_card_bg,
+                10.,
+            )))
+        })
+}
+
+pub(super) fn agent_trigger(
+    key: String,
+    label: String,
+    focused: bool,
+    skin: &ResolvedSkin,
+) -> Stateful<Div> {
+    let colors = AssignmentColors::new(skin);
+    allocation_trigger(key, label, field_border(false, focused, &colors), &colors)
+}
+
+fn allocation_trigger(
+    key: String,
+    label: String,
+    border: Rgba,
+    colors: &AssignmentColors,
+) -> Stateful<Div> {
+    div()
+        .debug_selector(|| key.clone())
+        .id(SharedString::from(key))
+        .w_full()
+        .h(px(34.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .px(px(9.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(border)
+        .bg(rgba(colors.input))
+        .text_size(px(12.))
+        .text_color(rgba(colors.text))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(label),
+        )
+        .child(icon("chevron-down", 12., colors.muted >> 8))
+}
+
 fn field_border(problem: bool, focused: bool, colors: &AssignmentColors) -> Rgba {
     if problem {
         rgba(colors.view_error)
@@ -2023,8 +2047,8 @@ fn assignment_labeled_field(
         .child(field)
 }
 
-fn assignment_action_button<F>(
-    id: &'static str,
+pub(super) fn assignment_action_button<T: 'static, F>(
+    id: impl Into<SharedString>,
     label: &'static str,
     primary: bool,
     enabled: bool,
@@ -2032,13 +2056,15 @@ fn assignment_action_button<F>(
     keyboard_focus: bool,
     colors: &AssignmentColors,
     skin: &ResolvedSkin,
-    cx: &mut Context<AssignmentView>,
+    cx: &mut Context<T>,
     activate: F,
 ) -> AnyElement
 where
-    F: Fn(&mut AssignmentView, &mut Window, &mut Context<AssignmentView>) + 'static,
+    F: Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 {
+    let id = id.into();
     let base = div()
+        .debug_selector(|| id.to_string())
         .id(id)
         .relative()
         .h(px(32.))
@@ -2090,8 +2116,7 @@ where
             .cursor_pointer()
     };
 
-    let activate: Rc<dyn Fn(&mut AssignmentView, &mut Window, &mut Context<AssignmentView>)> =
-        Rc::new(activate);
+    let activate: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)> = Rc::new(activate);
     let key_activate = activate.clone();
     let click_activate = activate;
     let mouse_focus = focus.clone();
@@ -2586,11 +2611,11 @@ fn option(value: impl Into<String>, label: impl Into<String>) -> AssignmentOptio
     }
 }
 
-fn provider_option(provider: &Value) -> Option<AssignmentOption> {
+fn provider_option(provider: &Value, rows: &[Value]) -> Option<AssignmentOption> {
     let id = provider["id"].as_str()?;
     Some(AssignmentOption {
         value: id.into(),
-        label: provider["name"].as_str().unwrap_or(id).into(),
+        label: super::agent_settings::channel_name(provider, rows),
         provider_logo: Some(ProviderLogo::new(provider)),
     })
 }
@@ -2812,6 +2837,11 @@ impl ClaudeAssignments {
         true
     }
 
+    pub(crate) fn invalidate_account_catalog(&mut self) {
+        // Also discard the previous account's pending reply by its request ID.
+        self.native_catalog = NativeCatalog::Unrequested;
+    }
+
     pub(crate) fn load_catalog(
         &mut self,
         providers: &ProviderSettings,
@@ -2868,7 +2898,7 @@ impl ClaudeAssignments {
             .is_some_and(|pending| pending.operation == AssignmentRequest::Save)
     }
 
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.baseline.as_ref().is_some_and(|baseline| {
             baseline != &self.draft || self.search_baseline != self.search_draft
         })
@@ -3025,7 +3055,7 @@ impl ClaudeAssignments {
                     official(provider) || provider["hasApiKey"] == true
                 }
             })
-            .filter_map(provider_option)
+            .filter_map(|row| provider_option(row, providers.providers()))
             .collect();
         let all_enabled = enabled && !all_items.is_empty();
         let selected = single_provider
@@ -3105,8 +3135,17 @@ impl ClaudeAssignments {
     }
 
     pub(crate) fn provider_in_use(&self, id: &str, providers: &ProviderSettings) -> bool {
-        self.baseline.is_none()
-            || !self.used_tiers(id, providers).is_empty()
+        self.baseline.is_none() || self.references_provider(id, providers)
+    }
+
+    // Loading blocks deletion but does not establish a reference.
+    pub(super) fn references_provider(&self, id: &str, providers: &ProviderSettings) -> bool {
+        !self.used_tiers(id, providers).is_empty()
+            || self.draft.values().any(|target| target.provider_id == id)
+            || self
+                .search_draft
+                .as_ref()
+                .is_some_and(|target| target.provider_id == id)
             || self
                 .search_baseline
                 .as_ref()
@@ -3274,7 +3313,7 @@ impl ClaudeAssignments {
         let mut options: Vec<_> = providers
             .providers()
             .iter()
-            .filter_map(provider_option)
+            .filter_map(|row| provider_option(row, providers.providers()))
             .collect();
         if provider.is_none() && !provider_id.is_empty() {
             options.push(option(
@@ -3372,7 +3411,10 @@ impl ClaudeAssignments {
             // reason is visible. A signed-out subscription keeps its stored
             // value and can be re-authenticated from the row.
             let id = provider["id"].as_str()?;
-            Some(option(id, provider["name"].as_str().unwrap_or(id)))
+            Some(option(
+                id,
+                super::agent_settings::channel_name(provider, providers.providers()),
+            ))
         }));
 
         let mut model_items = vec![option("", locale.text(CHOOSE_MODEL, "Choose a model"))];
@@ -3505,6 +3547,27 @@ impl ClaudeAssignments {
             return;
         } else {
             match action {
+                AssignmentAction::ApplyAll(id) => {
+                    let Some(provider) = providers
+                        .providers()
+                        .iter()
+                        .find(|row| row["id"] == id.as_str())
+                    else {
+                        return;
+                    };
+                    if subscription(provider) && !subscription_ready(provider)
+                        || !subscription(provider)
+                            && !official(provider)
+                            && provider["hasApiKey"] != true
+                    {
+                        return;
+                    }
+                    for role in ROLES {
+                        let target = self.recommended_target(provider, role, false);
+                        self.draft.insert(role.to_owned(), target);
+                    }
+                    self.manual[..SEARCH_INDEX].fill(false);
+                }
                 AssignmentAction::Provider(index, id) => {
                     let index = *index;
                     if index == SEARCH_INDEX {
@@ -4414,6 +4477,29 @@ mod assignment_validation_tests {
             ),
             ["Opus", "Fable", "Sonnet", "Haiku"]
         );
+    }
+
+    #[test]
+    fn apply_all_preserves_search_and_waits_for_explicit_save() {
+        use super::{AssignmentAction, ProviderSettings};
+        let (cmds, drain) = RuntimeCommands::recording_for_test();
+        let mut state = ClaudeAssignments::new(cmds);
+        state.baseline = Some(Default::default());
+        state.search_draft =
+            Some(serde_json::from_value(json!({"providerId":"search","model":"web"})).unwrap());
+        let search = state.search_draft.clone();
+        let providers = ProviderSettings::with_test_providers(
+            vec![
+                json!({"id":"api","name":"test","hasApiKey":true,"model":"base","modelMapping":{"opus":"a","sonnet":"b","haiku":"c"}}),
+            ],
+            "api",
+        );
+        state.change(&AssignmentAction::ApplyAll("api".into()), &providers);
+        assert_eq!(state.draft.len(), 4);
+        assert_eq!(state.search_draft, search);
+        assert!(drain().is_empty());
+        state.change(&AssignmentAction::Restore, &providers);
+        assert!(state.draft.is_empty());
     }
 
     #[test]

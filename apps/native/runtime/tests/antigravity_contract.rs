@@ -1407,3 +1407,69 @@ fn antigravity_catalog_will_not_index_transcripts_outside_the_root() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn explicit_resume_routes_never_reuse_inherited_auth_or_model_mappings() -> Result<()> {
+    let temp = sandbox()?;
+    let root = temp.path();
+    let binary = executable(root, "agy")?;
+    let launch = |overrides: &[(&str, &str)]| {
+        let mut inherited = environment(&[
+            ("GEMINI_API_KEY", "old-api"),
+            ("GOOGLE_API_KEY", "old-google"),
+            ("GOOGLE_GEMINI_BASE_URL", "http://127.0.0.1:1"),
+            ("AGY_LLM_GATEWAY_HEADERS", "old-header"),
+            ("AGY_LLM_GATEWAY_API_KEY", "old-gateway"),
+            ("AGY_LLM_GATEWAY_MODELS", "old-model"),
+            ("AGY_LLM_GATEWAY_URL", "http://127.0.0.1:2"),
+        ]);
+        inherited.insert("MATOU_ANTIGRAVITY_COMMAND".into(), binary.clone().into());
+        prepare(LaunchInput {
+            cwd: root,
+            settings_path: None,
+            model: Some("selected"),
+            permission: PermissionMode::Default,
+            mode: LaunchMode::Resume("original".into()),
+            inherited_environment: inherited,
+            run_environment: environment(overrides),
+        })
+    };
+    for route in [
+        [
+            ("AGY_LLM_GATEWAY_URL", "http://127.0.0.1:3"),
+            ("AGY_LLM_GATEWAY_API_KEY", "new"),
+        ],
+        [
+            ("GOOGLE_GEMINI_BASE_URL", "http://127.0.0.1:4"),
+            ("GEMINI_API_KEY", "new"),
+        ],
+    ] {
+        let plan = launch(&route)?;
+        assert_eq!(
+            plan.argv,
+            ["--model", "selected", "--conversation", "original"]
+        );
+        for (name, value) in route {
+            assert_eq!(plan.environment[&OsString::from(name)], value);
+        }
+        assert!(
+            !plan
+                .environment
+                .values()
+                .any(|v| v.to_string_lossy().starts_with("old-"))
+        );
+    }
+    assert!(
+        launch(&[
+            ("AGY_LLM_GATEWAY_URL", "http://127.0.0.1:3"),
+            ("GEMINI_API_KEY", "wrong")
+        ])
+        .is_err()
+    );
+    assert!(launch(&[("AGY_LLM_GATEWAY_API_KEY", "key-without-destination")]).is_err());
+    assert_eq!(
+        launch(&[])?.environment[&OsString::from("GEMINI_API_KEY")],
+        "old-api"
+    );
+    Ok(())
+}

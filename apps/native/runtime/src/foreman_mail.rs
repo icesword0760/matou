@@ -1,6 +1,6 @@
 //! Mailbox and local session notifications for Foreman runs.
 
-use super::{Store, mailbox_path, numbered_mail, pid_alive, read_json, terminal_code};
+use super::{Store, mailbox_path, materials, numbered_mail, pid_alive, read_json, terminal_code};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -20,6 +20,7 @@ pub(super) fn run(store: &Store, args: &[&str]) -> Result<i32> {
     };
     let directory = store.task_dir(task)?;
     match *command {
+        "review" => review(store, task, &directory, args),
         "inbox" if args.is_empty() => inbox(store, task, &directory),
         "ask" | "answer" | "note" => message(store, task, &directory, command, args),
         "send" | "resume" => resume(store, task, &directory, args),
@@ -28,13 +29,83 @@ pub(super) fn run(store: &Store, args: &[&str]) -> Result<i32> {
     }
 }
 
+// Both runners store acceptance separately so a review never rewrites supervisor state.
+fn verdict_label(verdict: &str) -> Option<&'static str> {
+    match verdict {
+        "accept" => Some("验收通过"),
+        "rework" => Some("待返工"),
+        "decision" => Some("待用户决策"),
+        _ => None,
+    }
+}
+
+pub(super) fn last_review(directory: &Path, state: &Value) -> Option<Value> {
+    let round = super::turns(state).last()?["n"].as_u64()?;
+    let value = read_json(&mailbox_path(
+        materials(directory, state),
+        "reviews",
+        &format!("turn-{round}"),
+    ))
+    .ok()?;
+    verdict_label(value["verdict"].as_str()?)?;
+    (value["round"] == round && value["text"].is_string()).then_some(value)
+}
+
+pub(super) fn review_text(review: &Value) -> String {
+    let label = review["verdict"]
+        .as_str()
+        .and_then(verdict_label)
+        .unwrap_or_default();
+    format!("{label}\n{}", review["text"].as_str().unwrap_or_default())
+}
+
+fn review(store: &Store, task: &str, dir: &Path, args: &[&str]) -> Result<i32> {
+    let [round, verdict, options @ ..] = args else {
+        bail!("{}", super::USAGE)
+    };
+    let round: u64 = round.parse().context("无效的交付轮次")?;
+    ensure!(
+        round > 0 && verdict_label(verdict).is_some(),
+        "{}",
+        super::USAGE
+    );
+    let file = match options {
+        [] => None,
+        ["--message", path] => Some(Path::new(path)),
+        _ => bail!("{}", super::USAGE),
+    };
+    let text = read_prompt(file)?;
+    with_lock(dir, || {
+        let state = store.load(task)?;
+        check_owner(&state)?;
+        ensure!(
+            state["status"] == "completed"
+                && super::turns(&state)
+                    .last()
+                    .is_some_and(|last| last["n"] == round),
+            "请核对最新已交付轮次，不能验收运行中、失败或过期的交付"
+        );
+        ensure!(
+            last_review(dir, &state).is_none_or(|prior| prior["verdict"] == "decision"),
+            "该轮已有验收结论"
+        );
+        let review =
+            json!({"round":round, "verdict":verdict, "text":text.trim(), "createdAt":timestamp()});
+        write_json(
+            &mailbox_path(materials(dir, &state), "reviews", &format!("turn-{round}")),
+            &review,
+        )?;
+        println!("第 {round} 轮 · {}", review_text(&review));
+        Ok(0)
+    })
+}
+
 fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<i32> {
     let mut snapshot = resumable(store, task)?;
     let previous_run = snapshot["runStartedAt"].clone();
     let previous_rounds = snapshot["turns"].as_array().map_or(0, Vec::len);
     let settings = super::process::prepare_resume(store, &mut snapshot, args)?;
     let prompt = read_prompt(settings.prompt_file.as_deref())?;
-    let caller = identify();
     let offset = with_lock(directory, || {
         let mut state = resumable(store, task)?;
         ensure!(
@@ -42,7 +113,8 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
                 && state["turns"].as_array().map_or(0, Vec::len) == previous_rounds,
             "任务状态已更新，请查看最新一轮后再续跑"
         );
-        super::process::prepare_resume(store, &mut state, args)?;
+        let settings = super::process::prepare_resume(store, &mut state, args)?;
+        let caller = current_caller()?;
         let owner = state["ownerSession"]["ref"].as_str().map(str::to_owned);
         state["pendingExternalSend"] = Value::Null;
         if let Some(caller) = &caller {
@@ -54,7 +126,14 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
                 _ => {}
             }
         }
-        super::process::launch_turn_locked(store, task, &mut state, &prompt)
+        super::process::launch_turn_locked(
+            store,
+            task,
+            &mut state,
+            &prompt,
+            &settings.images,
+            &settings.ignored_role_flags,
+        )
     })?;
     if settings.follow {
         store.watch(task, Some(offset), settings.watch_minutes)
@@ -117,12 +196,20 @@ pub(super) fn with_lock<T>(directory: &Path, run: impl FnOnce() -> Result<T>) ->
 }
 
 pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
+    persist_json(path, value, false)
+}
+
+pub(super) fn persist_json(path: &Path, value: &Value, create_only: bool) -> Result<()> {
     let directory = path.parent().context("无效的 Foreman 写入路径")?;
     fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(&mut temporary, value)?;
     temporary.flush()?;
-    temporary.persist(path)?;
+    if create_only {
+        temporary.persist_noclobber(path)?;
+    } else {
+        temporary.persist(path)?;
+    }
     Ok(())
 }
 
@@ -187,11 +274,11 @@ fn open_state(store: &Store, task: &str) -> Result<Value> {
 }
 
 fn inbox(store: &Store, task: &str, directory: &Path) -> Result<i32> {
-    store.load(task)?;
+    let state = store.load(task)?;
     with_lock(directory, || {
         let mut messages = Vec::new();
         for (kind, prefix, receipt) in [("answers", "a-", "answer-"), ("notes", "n-", "note-")] {
-            for value in numbered_mail(directory, kind, prefix) {
+            for value in numbered_mail(materials(directory, &state), kind, prefix) {
                 if let Some(n) = value["n"].as_u64() {
                     let marker = mailbox_path(directory, "read", &format!("{receipt}{n}"));
                     if !marker.exists() {
@@ -259,16 +346,18 @@ fn message(
         }
     }
     let text = read_prompt(message)?;
-    let (n, wait) = with_lock(directory, || {
+    let (n, wait, files) = with_lock(directory, || {
         let state = open_state(store, task)?;
+        let files = materials(directory, &state);
         if command == "answer" {
-            let question = numbered_mail(directory, "questions", "q-")
+            check_owner(&state)?;
+            let question = numbered_mail(files, "questions", "q-")
                 .into_iter()
                 .find_map(|question| {
                     let n = question["n"].as_u64()?;
                     if number == Some(n)
                         || number.is_none()
-                            && !mailbox_path(directory, "answers", &format!("a-{n}")).exists()
+                            && !mailbox_path(files, "answers", &format!("a-{n}")).exists()
                     {
                         Some(n)
                     } else {
@@ -276,21 +365,21 @@ fn message(
                     }
                 })
                 .context("没有匹配的未回答问题")?;
-            let answer = mailbox_path(directory, "answers", &format!("a-{question}"));
+            let answer = mailbox_path(files, "answers", &format!("a-{question}"));
             ensure!(!answer.exists(), "问题 #{question} 已回答");
             write_json(
                 &answer,
                 &json!({"n": question, "text": text, "createdAt": timestamp()}),
             )?;
             println!("已回答 #{question}");
-            return Ok((question, 0.0));
+            return Ok((question, 0.0, files.to_owned()));
         }
         let (kind, prefix) = if command == "ask" {
             ("questions", "q-")
         } else {
             ("notes", "n-")
         };
-        let n = numbered_mail(directory, kind, prefix)
+        let n = numbered_mail(files, kind, prefix)
             .iter()
             .filter_map(|value| value["n"].as_u64())
             .max()
@@ -305,14 +394,14 @@ fn message(
             write_heartbeat(directory, n)?;
         }
         write_json(
-            &mailbox_path(directory, kind, &format!("{prefix}{n}")),
+            &mailbox_path(files, kind, &format!("{prefix}{n}")),
             &json!({
                 "n": n, "text": text, "createdAt": timestamp(),
                 "turn": state["turns"].as_array().map_or(0, Vec::len),
                 "pid": std::process::id(), "noWait": no_wait, "waitMin": wait
             }),
         )?;
-        Ok((n, wait))
+        Ok((n, wait, files.to_owned()))
     })?;
     match command {
         "answer" => Ok(0),
@@ -324,7 +413,7 @@ fn message(
             println!("已记录，先按你写的倾向继续；回答会出现在 inbox 里。");
             Ok(0)
         }
-        _ => wait_for_answer(directory, n, wait),
+        _ => wait_for_answer(directory, &files, n, wait),
     }
 }
 
@@ -335,14 +424,14 @@ fn write_heartbeat(directory: &Path, n: u64) -> Result<()> {
     )
 }
 
-fn wait_for_answer(directory: &Path, n: u64, minutes: f64) -> Result<i32> {
+fn wait_for_answer(directory: &Path, files: &Path, n: u64, minutes: f64) -> Result<i32> {
     let started = Instant::now();
     let until = Duration::from_secs_f64(minutes * 60.0);
     let mut heartbeat = started;
     loop {
         let done = with_lock(directory, || {
             let outcome = mailbox_path(directory, "outcomes", &format!("q-{n}"));
-            if let Ok(answer) = read_json(&mailbox_path(directory, "answers", &format!("a-{n}")))
+            if let Ok(answer) = read_json(&mailbox_path(files, "answers", &format!("a-{n}")))
                 && let Some(text) = answer["text"].as_str()
             {
                 io::stdout().write_all(text.as_bytes())?;
@@ -356,7 +445,7 @@ fn wait_for_answer(directory: &Path, n: u64, minutes: f64) -> Result<i32> {
             if started.elapsed() >= until {
                 write_json(&outcome, &json!({"status": "timedout"}))?;
                 println!(
-                    "等了 {minutes} 分钟没有收到回答。\n涉及产品范围、用户可见取舍、删除数据或不可逆操作时，请停下并在最终回复列出这个问题。其他问题按提问时的倾向处理，之后用 inbox 查看迟到的回答。"
+                    "等了 {minutes} 分钟没有收到回答。\n需要授权的操作请停下等待。其他问题按本轮「开工与沟通」处理，未明确时暂停相关工作并说明在等什么。用 inbox 查看迟到的回答。"
                 );
                 return Ok(true);
             }
@@ -378,15 +467,7 @@ fn mt(args: &[&str]) -> Result<Vec<u8>> {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let exit = crate::mt_cli::run_with(
         &arguments,
-        || {
-            (
-                std::env::var_os("MATOU_CONTROL_ENDPOINT"),
-                std::env::var("MATOU_CONTROL_TOKEN")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| std::env::var("DSH_MATOU_CONTROL_TOKEN").ok()),
-            )
-        },
+        || crate::mt_cli::control_identity(|key| std::env::var_os(key)),
         &mut stdout,
         &mut stderr,
     );
@@ -394,12 +475,52 @@ fn mt(args: &[&str]) -> Result<Vec<u8>> {
     Ok(stdout)
 }
 
-pub(super) fn identify() -> Option<Value> {
+// The host revokes the process grant when retiring a run. Never fall back
+// to an anonymous caller on a managed card, even if its ID is unchanged.
+pub(super) fn current_caller() -> Result<Option<Value>> {
+    super::process::require_supervisor()?;
+    let caller = identify();
+    if let Some(session) = std::env::var_os("MATOU_SESSION_ID").filter(|s| !s.is_empty()) {
+        let expected = format!("session:{}", session.to_string_lossy());
+        ensure!(
+            caller.as_ref().is_some_and(|c| c["ref"] == expected),
+            "当前主会话已失效或无法确认卡片，请从恢复后的原卡操作"
+        );
+    }
+    if std::env::var_os(crate::host_control::CONTROL_IDENTITY_FILE_ENV).is_some()
+        || std::env::var_os("MATOU_CONTROL_CALLER_RUN").is_some()
+    {
+        ensure!(caller.is_some(), "无法确认当前主会话，请从恢复后的原卡操作");
+    }
+    Ok(caller)
+}
+
+pub(super) fn check_owner(state: &Value) -> Result<()> {
+    if let Some(owner) = state["ownerSession"]["ref"].as_str() {
+        let caller = current_caller()?.context("请从原卡操作")?;
+        ensure!(caller["ref"] == owner, "请从原卡操作");
+    }
+    Ok(())
+}
+
+fn identify() -> Option<Value> {
     let value: Value = serde_json::from_slice(&mt(&["identify", "--json"]).ok()?).ok()?;
+    if let Ok(expected_run) = std::env::var("MATOU_CONTROL_CALLER_RUN")
+        && value["caller"]["runId"] != expected_run
+    {
+        return None;
+    }
     let target = &value["target"];
     let reference = target["ref"].as_str().filter(|value| !value.is_empty())?;
     let title = target["title"].as_str()?;
-    Some(json!({"ref": reference, "title": title}))
+    let mut owner = json!({"ref": reference, "title": title});
+    if let Some(path) = value["transcriptPath"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+    {
+        owner["transcriptPath"] = json!(path);
+    }
+    Some(owner)
 }
 
 pub(super) fn notify_started(directory: &Path, state: &mut Value, round: u64) {
@@ -450,10 +571,55 @@ pub(super) fn notify_started(directory: &Path, state: &mut Value, round: u64) {
     }
 }
 
+pub(super) fn notify_owner_wakeup(directory: &Path, state: &Value, round: u64, message: &str) {
+    let Some(owner) = state["ownerSession"]["ref"].as_str() else {
+        return;
+    };
+    let Some(task) = state["task"].as_str() else {
+        return;
+    };
+    let result = (|| -> Result<()> {
+        let body = json!({
+            "ownerRef": owner,
+            "round": round,
+            "task": task,
+            "wakeupMessage": message,
+            "at": timestamp(),
+        });
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("supervisor.log"))?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--mt-foreman", "__notify-owner", task])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0200);
+        }
+        let mut child = command.spawn()?;
+        serde_json::to_writer(child.stdin.take().context("通知输入不可用")?, &body)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("第 {round} 轮无法唤醒发起会话：{error:#}");
+    }
+}
+
 fn notify_owner(directory: &Path) -> Result<i32> {
     let body: Value = serde_json::from_str(&read_prompt(None)?)?;
     let owner = body["ownerRef"].as_str().context("缺少发起会话")?;
     let round = body["round"].as_u64().context("缺少任务轮次")?;
+    let wakeup_message = body["wakeupMessage"].as_str();
     let query = || -> Option<String> {
         let data: Value = serde_json::from_slice(&mt(&["list", "--all", "--json"]).ok()?).ok()?;
         Some(
@@ -482,15 +648,19 @@ fn notify_owner(directory: &Path) -> Result<i32> {
     }
     let reason = match status.as_deref() {
         Some("running" | "idle") => {
-            let task = body["task"].as_str().unwrap_or("");
-            let title = body["caller"]["title"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(200)
-                .collect::<String>();
-            let message = format!("任务 {task} 被 {title} 用 send 重新拉起一轮（第 {round} 轮）");
+            let message = if let Some(wakeup) = wakeup_message {
+                wakeup.to_owned()
+            } else {
+                let task = body["task"].as_str().unwrap_or("");
+                let title = body["caller"]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(200)
+                    .collect::<String>();
+                format!("任务 {task} 被 {title} 用 send 重新拉起一轮（第 {round} 轮）")
+            };
             if mt(&["send", owner, &message, "--enter"]).is_ok() {
                 return Ok(0);
             }
@@ -502,6 +672,10 @@ fn notify_owner(directory: &Path) -> Result<i32> {
         Some("not-found") => "找不到所有者会话",
         _ => "所有者状态无法确认",
     };
+    if wakeup_message.is_some() {
+        eprintln!("{} 脱离 watch 唤醒未注入发起会话（{reason}）", timestamp());
+        return Ok(0);
+    }
     write_json(
         &mailbox_path(
             directory,

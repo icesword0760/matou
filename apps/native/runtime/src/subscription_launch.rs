@@ -10,7 +10,11 @@ use std::{
 use matou_native_core::{
     claude_role_budget::{CLAUDE_ROLE_LABELS, CLAUDE_ROLES, disables_1m_context},
     journal::MAX_SAFE_INTEGER,
-    provider_launch::{EFFORTS, is_claude_model_environment, role_model_env_key},
+    provider_launch::{
+        EFFORTS, format_role_window, is_claude_model_environment, role_model_env_key,
+        role_picker_text,
+    },
+    sessions::InterfaceLocale,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -127,6 +131,7 @@ impl<'a> RoleModels<'a> {
 }
 
 pub struct LaunchInput<'a> {
+    pub locale: InterfaceLocale,
     pub provider: SubscriptionProvider,
     pub provider_name: &'a str,
     pub router_url: &'a str,
@@ -217,18 +222,21 @@ pub fn build_launch(input: LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
             .map_or(upstream, |name| name.trim_matches(js_whitespace));
         let mut description = format!("{} · {upstream}", input.provider_name);
         if let Some(window) = window {
-            let window = if window >= 1_000_000 {
-                format!("{}M", window as f64 / 1_000_000.0)
-            } else {
-                format!("{}K", window as f64 / 1000.0)
-            };
-            description.push_str(&format!(" · {window}"));
+            description.push_str(&format!(" · {}", format_role_window(window)));
         }
         let key = role.env_key();
         env.insert(format!("{key}_NAME"), name.to_owned());
-        env.insert(format!("{key}_DESCRIPTION"), description.clone());
+        env.insert(format!("{key}_DESCRIPTION"), description);
         env.insert(key, format!("{prefix}/{client_id}"));
-        picker.push(json!({"model": role.name(), "label": format!("{} · {name}", role.label()), "description": description}));
+        let (label, description) = role_picker_text(
+            role.label(),
+            Some(name),
+            upstream,
+            input.provider_name,
+            window,
+            input.locale,
+        );
+        picker.push(json!({"model": role.name(), "label": label, "description": description}));
         let alias = strip_context_marker(&client_id);
         if !aliases.iter().any(|current| current.alias == alias) {
             aliases.push(ModelAlias {
@@ -758,6 +766,7 @@ mod tests {
 
     fn input(default: &CatalogModel) -> LaunchInput<'_> {
         LaunchInput {
+            locale: InterfaceLocale::Chinese,
             provider: ChatGpt,
             provider_name: "Fixture subscription",
             router_url: ROUTER,
@@ -770,6 +779,28 @@ mod tests {
             context_window: None,
             inherited_env_names: &[],
         }
+    }
+
+    #[test]
+    fn subscription_picker_localizes_only_the_menu() {
+        let mut default = model("gpt-6.3-astra", 272_000);
+        default.display_name = Some(" GPT-6.3-Astra ".into());
+        let mut launch = input(&default);
+        launch.provider_name = "ChatGPT";
+        launch.locale = InterfaceLocale::English;
+        launch.context_window = Some(872_000);
+        let plan = build_launch(launch).unwrap();
+        let option = &plan.settings["modelPicker"]["options"][0];
+        assert_eq!(option["label"], "Opus · GPT-6.3-Astra (at launch)");
+        assert_eq!(option["description"], "ChatGPT · gpt-6.3-astra · 872K");
+        assert_eq!(
+            plan.env["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"],
+            "GPT-6.3-Astra"
+        );
+        assert_eq!(
+            plan.env["ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION"],
+            option["description"]
+        );
     }
 
     #[test]
@@ -832,7 +863,7 @@ mod tests {
         );
         assert_eq!(
             plan.settings["modelPicker"]["options"][0]["label"],
-            "Opus · Fixture Main"
+            "Opus · Fixture Main（启动时）"
         );
         assert_eq!(
             plan.settings["modelPicker"]["options"][0]["description"],
@@ -864,7 +895,7 @@ mod tests {
             );
             assert_eq!(
                 plan.settings["modelPicker"]["options"][1]["label"],
-                "Fable · fixture-fable"
+                "Fable · fixture-fable（启动时）"
             );
             assert_eq!(plan.settings["autoCompactWindow"], 200_000);
             for alias in ["claude-fable-5", "claude-fable-5-2", "claude-fable-5-5"] {

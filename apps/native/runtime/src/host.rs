@@ -3,7 +3,11 @@
 //! No SQLite, PTY, or Ghostty handle is accessed on the GPUI thread. The current
 //! vertical slice hosts the owner in a background thread; standalone runtime
 //! transport and additional windows remain separate migration work.
+mod agent_switch;
+mod agy_compact;
 mod project_session_catalog;
+use agent_switch::ModelSwitch;
+use matou_native_core::provider_config::{AgentChoice, AgentTarget};
 #[path = "provider_model_discovery.rs"]
 pub(crate) mod provider_model_discovery;
 
@@ -38,15 +42,16 @@ use crate::{
     codex_launch::{self, CodexLaunch},
     codex_permissions,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::store::get_saved_stats,
     dsh_catalog::{self, DshSessionCatalog},
     egress_probe::{self, EgressMonitor, EgressSample, Family, LiveEgressSampler, RuleMode},
     environment_runtime::{self, EnvironmentTarget, WorktreeExpectation},
+    handoff::{HandoffBrief, HandoffContentMode},
     history_worker::{HistoryReply, HistoryRequest, HistoryWorker},
     host_control::{ControlServer, RescueDelivery, RescuePrompt},
     owner::{
-        ClaudeForkRebuild, ConversationMode, DshLaunch, HandoffSource, LaunchActivity, OwnerEvent,
-        ShellOwner,
+        ClaudeForkRebuild, ConversationMode, DshLaunch, HANDOFF_FORK_COMMAND, HANDOFF_FORK_KEY_PREFIX,
+        HandoffOperation, HandoffPhase, HandoffPreviewKey, HandoffSource, LaunchActivity,
+        OwnerEvent, ShellOwner, build_handoff_from_snapshot,
     },
     protocol::{
         ClaudeModelCatalogReply, ClaudeModelCatalogResult, ClaudeModelPreferencesReply,
@@ -689,6 +694,23 @@ pub enum Command {
     GetProviderSettings {
         request_id: u64,
     },
+    CheckDshCompaction {
+        request_id: u64,
+        choice: AgentChoice,
+    },
+    SaveAgentAllocation {
+        request_id: u64,
+        agent: String,
+        draft: bool,
+        revision: u64,
+        allocation: Option<Value>,
+    },
+    SaveAgentChoice {
+        request_id: u64,
+        agent: String,
+        draft: bool,
+        choice: Option<AgentChoice>,
+    },
     SaveProvider {
         request_id: u64,
         input: Value,
@@ -830,11 +852,60 @@ pub enum Command {
         session_id: String,
         target: SessionEnvironmentTarget,
     },
+    GetClaudeQuotaRecovery {
+        request_id: u64,
+        session_id: String,
+    },
+    ApplyClaudeQuotaRecovery {
+        request_id: u64,
+        session_id: String,
+        role: String,
+        provider_id: String,
+        model: String,
+        effort: String,
+    },
+    #[serde(skip)]
+    CommitClaudeQuotaRecovery {
+        request_id: u64,
+        session_id: String,
+        role: String,
+        target: Value,
+        binding_id: String,
+        issue: Value,
+    },
     RetryProviderRestore {
         session_id: String,
     },
     StartFreshProviderSession {
         session_id: String,
+    },
+    InspectAgentModels {
+        request_id: u64,
+        session_id: String,
+    },
+    AutoCompactAgentSession {
+        session_id: String,
+        run_id: String,
+        binding_id: String,
+        revision: u64,
+        target: AgentTarget,
+        turn_id: u64,
+    },
+    CompactAgentSession {
+        request_id: u64,
+        session_id: String,
+        run_id: String,
+        binding_id: String,
+        revision: u64,
+        target: AgentTarget,
+    },
+    ConfirmAgentModelSwitch {
+        request_id: u64,
+        session_id: String,
+        run_id: String,
+        binding_id: String,
+        revision: u64,
+        target: AgentTarget,
     },
     SetProviderPermissionMode {
         session_id: String,
@@ -1059,24 +1130,65 @@ pub enum Command {
     GetAccountSummary {
         request_id: u64,
     },
-    GetContextOptimizerStats {
-        request_id: u64,
-    },
     GetAgentHud {
         request_id: u64,
         session_id: String,
+        #[serde(default)]
+        foreground: bool,
     },
+    // Keep the in-process constructors used by the current desktop. The
+    // extended wire forms decode under the existing command names.
+    #[serde(skip_deserializing)]
     GetSessionHandoffBrief {
         request_id: u64,
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supplement: Option<String>,
     },
+    #[serde(skip_deserializing)]
     RescueSessionWithHandoff {
         request_id: u64,
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supplement: Option<String>,
     },
-    WarmSessionCache {
+    GetHandoffCapabilities {
         request_id: u64,
         session_id: String,
+    },
+    #[serde(rename = "GetSessionHandoffBrief")]
+    GetSessionHandoffPreview {
+        request_id: u64,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supplement: Option<String>,
+        #[serde(default)]
+        content_mode: HandoffContentMode,
+    },
+    #[serde(rename = "RescueSessionWithHandoff")]
+    SubmitHandoffPreview {
+        request_id: u64,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supplement: Option<String>,
+        #[serde(default)]
+        content_mode: HandoffContentMode,
+        #[serde(default)]
+        resume_native: bool,
+        #[serde(default)]
+        brief_id: Option<String>,
+        #[serde(default)]
+        operation_id: Option<String>,
+        #[serde(default)]
+        origin_canvas_id: Option<String>,
     },
     ForkSession {
         scene_id: String,
@@ -1319,9 +1431,10 @@ impl StoragePhase {
                 | Command::EvaluateExternalLink { .. }
                 | Command::GetUpdateStatus { .. }
                 | Command::GetAccountSummary { .. }
-                | Command::GetContextOptimizerStats { .. }
                 | Command::GetAgentHud { .. }
-                | Command::GetSessionHandoffBrief { .. },
+                | Command::GetSessionHandoffBrief { .. }
+                | Command::GetSessionHandoffPreview { .. }
+                | Command::GetHandoffCapabilities { .. },
             ) => true,
             (
                 Self::ReadOnly,
@@ -2050,6 +2163,43 @@ fn wiring_result(kind: &str, request_id: u64, result: Result<Value>) -> Event {
     })
 }
 
+pub(crate) fn handoff_brief_value(session_id: &str, brief: &HandoffBrief) -> Value {
+    json!({
+        "sessionId": session_id,
+        "markdown": brief.markdown,
+        "modifiedFiles": brief.modified_files,
+        "logIds": brief.log_ids,
+        "contextPercent": brief.context_percent,
+        "sourceKind": brief.source_kind,
+        "targetKind": brief.target_kind,
+        "sourceSessionId": brief.source_session_id,
+        "providerSessionId": brief.provider_session_id,
+        "cwd": brief.cwd,
+        "branch": brief.branch,
+        "transcriptPath": brief.transcript_path,
+        "turnCount": brief.turn_count,
+        "includedTurns": brief.included_turns,
+        "modifiedFileCount": brief.modified_file_count,
+        "recentToolCount": brief.recent_tool_count,
+        "logIdCount": brief.log_id_count,
+        "estimatedChars": brief.estimated_chars,
+        "sourceBusy": brief.source_busy,
+        "gitSnapshotTimedOut": brief.git_snapshot_timed_out,
+        "transcriptUnavailable": brief.transcript_unavailable,
+        "redactionCount": brief.redaction_count,
+        "warnings": brief.warnings,
+        "coverageNotes": brief.coverage_notes,
+        "contentMode": brief.content_mode,
+        "modifiedFileGroups": brief.modified_file_groups,
+        "snapshot": brief.snapshot,
+        "nativeResume": brief.native_resume,
+        "resumeBoundary": brief.resume_boundary,
+        "briefId": brief.brief_id,
+        "capabilities": brief.capabilities,
+        "gitUnavailable": brief.git_unavailable,
+    })
+}
+
 fn git_reply_event(command: &Command) -> Option<(u64, fn(GitReply) -> Event)> {
     Some(match command {
         Command::GitStatusDetail { request_id, .. } => (*request_id, Event::GitStatusDetail),
@@ -2688,39 +2838,40 @@ impl RuntimeWiring {
                 *request_id,
                 account_summary(data_root),
             ),
-            Command::GetContextOptimizerStats { request_id } => (
-                "contextOptimizerStatsResult",
-                *request_id,
-                Ok(json!(get_saved_stats(data_root, SystemTime::now()))),
-            ),
             Command::GetAgentHud {
                 request_id,
                 session_id,
+                foreground,
             } => (
                 "agentHudResult",
                 *request_id,
                 owner.map_or_else(
                     || Ok(Value::Null),
-                    |owner| owner.agent_hud(session_id, data_root),
+                    |owner| owner.agent_hud_for_window(session_id, data_root, *foreground),
                 ),
             ),
-            Command::GetSessionHandoffBrief {
+            Command::GetSessionHandoffBrief { request_id, .. }
+            | Command::GetSessionHandoffPreview { request_id, .. } => {
+                ("sessionHandoffBriefResult", *request_id, Ok(Value::Null))
+            }
+            Command::GetHandoffCapabilities {
                 request_id,
                 session_id,
             } => (
-                "sessionHandoffBriefResult",
+                "handoffCapabilitiesResult",
                 *request_id,
-                Ok(owner
-                    .and_then(|owner| owner.session_handoff_brief(session_id, data_root))
-                    .map_or(Value::Null, |brief| {
-                        json!({
-                            "sessionId": session_id,
-                            "markdown": brief.markdown,
-                            "modifiedFiles": brief.modified_files,
-                            "logIds": brief.log_ids,
-                            "contextPercent": brief.context_percent,
-                        })
-                    })),
+                owner.map_or_else(
+                    || {
+                        Ok(json!(crate::handoff::HandoffCapabilities::for_path(
+                            None
+                        )))
+                    },
+                    |owner| {
+                        owner
+                            .handoff_capabilities(session_id)
+                            .map(|capabilities| json!(capabilities))
+                    },
+                ),
             ),
             _ => return None,
         };
@@ -3638,6 +3789,7 @@ impl EnvironmentChange {
 }
 
 enum RoleAssignmentsRequest {
+    Recover(String, Value, Sender<Result<()>>),
     Get {
         request_id: u64,
         include_compaction: bool,
@@ -3658,8 +3810,26 @@ enum RoleAssignmentsRequest {
 }
 
 enum ProviderSettingsRequest {
+    SwitchConflict(u64),
+    QuotaRecovery(ProviderBinding, Option<String>, Sender<Result<Value>>),
     Get(u64),
     Save(u64, Value),
+    CheckDshCompaction(u64, AgentChoice, BTreeMap<OsString, OsString>),
+    SaveAllocation {
+        id: u64,
+        agent: String,
+        draft: bool,
+        revision: u64,
+        allocation: Option<Value>,
+        dsh_environment: Option<BTreeMap<OsString, OsString>>,
+    },
+    SaveAgent(
+        u64,
+        String,
+        bool,
+        Option<AgentChoice>,
+        Option<BTreeMap<OsString, OsString>>,
+    ),
     FetchModels(u64, Value),
     Delete(u64, String, String),
     SetActive(u64, String, String),
@@ -3718,20 +3888,106 @@ impl ProviderSettingsWorker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let (request_id, result) = match request {
+                        ProviderSettingsRequest::QuotaRecovery(binding, selected, reply) => {
+                            let read_credentials = match selected {
+                                Some(id) => store.subscription(&id).ok().flatten().is_some(),
+                                None => {
+                                    binding.metadata["modelSelection"] != "exact"
+                                        && (store.has_subscription("codex").unwrap_or(false)
+                                            || store
+                                                .has_subscription("antigravity")
+                                                .unwrap_or(false))
+                                }
+                            };
+                            let files = subscriptions
+                                .as_ref()
+                                .filter(|_| read_credentials)
+                                .and_then(|service| service.recovery_credentials().ok())
+                                .unwrap_or_default();
+                            let _ = reply
+                                .send(quota_recovery_options(&data_root, &store, &binding, &files));
+                            continue;
+                        }
                         ProviderSettingsRequest::Get(id) => {
                             (id, store.snapshot().map(&project_windows))
                         }
+                        ProviderSettingsRequest::CheckDshCompaction(
+                            id,
+                            mut choice,
+                            environment,
+                        ) => {
+                            // Read-only probe of the selected model, with no message or inference.
+                            if choice.compaction.is_none() {
+                                choice.compaction = Some(choice.target.clone());
+                            }
+                            (
+                                id,
+                                check_dsh_choice(&data_root, &store, &choice, environment)
+                                    .map(|_| Accepted(true)),
+                            )
+                        }
+                        ProviderSettingsRequest::SaveAllocation {
+                            id, agent, draft, revision, allocation, dsh_environment,
+                        } => {
+                            let saved = (|| {
+                                if let (Some(environment), Some(plan)) = (dsh_environment, &allocation) {
+                                    check_dsh_allocation(&data_root, &store, plan, environment)?;
+                                }
+                                store.edit_agent_allocation(&agent, draft, revision, allocation.as_ref())
+                            })();
+                            (id, saved.map(&project_windows))
+                        }
+                        ProviderSettingsRequest::SaveAgent(
+                            id,
+                            agent,
+                            draft,
+                            choice,
+                            environment,
+                        ) => {
+                            let saved = (|| {
+                                if let Some(environment) = environment {
+                                    check_dsh_choice(
+                                        &data_root,
+                                        &store,
+                                        choice.as_ref().context("Missing DSH choice")?,
+                                        environment,
+                                    )?;
+                                }
+                                store.edit_agent_choice(&agent, draft, choice.as_ref())
+                            })();
+                            (id, saved.map(&project_windows))
+                        }
+                        ProviderSettingsRequest::SwitchConflict(id) => {
+                            (id, Err(anyhow::anyhow!("Provider needed for model switch")))
+                        }
                         ProviderSettingsRequest::Save(id, input)
-                            if input.get("contextWindowMode").is_some() =>
+                            if input.get("agentCatalogs").is_some()
+                                && input.get("name").is_none() =>
                         {
-                            let saved =
-                                open_role_assignments_writer(&data_root).and_then(|mut db| {
-                                    store.upsert_with_context_window(&mut db, &input, now())
-                                });
-                            (id, saved.map(Provider))
+                            let _guard = CLAUDE_ALLOCATION_WRITES.lock().unwrap();
+                            let saved = agent_switch::check_edit(&data_root, &store, &input)
+                                .and_then(|_| store.patch_agent_catalog(&input));
+                            (id, saved.map(&project_windows))
                         }
                         ProviderSettingsRequest::Save(id, input) => {
-                            (id, store.upsert(&input).map(Provider))
+                            let _guard = CLAUDE_ALLOCATION_WRITES.lock().unwrap();
+                            let saved = agent_switch::check_edit(&data_root, &store, &input)
+                                .and_then(|_| {
+                                    if input.get("contextWindowMode").is_some() {
+                                        open_role_assignments_writer(&data_root).and_then(
+                                            |mut db| {
+                                                store.upsert_with_context_window(
+                                                    &mut db,
+                                                    &input,
+                                                    now(),
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        store.upsert(&input)
+                                    }
+                                });
+                            (id, saved.map(Provider))
                         }
                         ProviderSettingsRequest::FetchModels(id, input) => (
                             id,
@@ -3740,6 +3996,7 @@ impl ProviderSettingsWorker {
                         ProviderSettingsRequest::Delete(id, cli, provider_id) => {
                             let result = (|| {
                                 let _guard = CLAUDE_ALLOCATION_WRITES.lock().unwrap();
+                                agent_switch::ensure_unbound(&data_root, &cli, &provider_id)?;
                                 let replacement = (cli == "claude-code")
                                     .then(|| {
                                         claude_provider_replacement(
@@ -4081,11 +4338,9 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
             Some(("claudeAccountsResult", *request_id))
         }
         Command::SetTaskStatus { request_id, .. } => Some(("taskStatusResult", *request_id)),
-        Command::RescueSessionWithHandoff { request_id, .. } => {
+        Command::RescueSessionWithHandoff { request_id, .. }
+        | Command::SubmitHandoffPreview { request_id, .. } => {
             Some(("rescueSessionWithHandoffResult", *request_id))
-        }
-        Command::WarmSessionCache { request_id, .. } => {
-            Some(("warmSessionCacheResult", *request_id))
         }
         Command::LoadDshSession { request_id, .. } => Some(("dshSessionLoadResult", *request_id)),
         Command::LoadAntigravitySession { request_id, .. } => {
@@ -4142,16 +4397,23 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
     }
     let request_id = match &command {
         Command::GetClaudeModelCatalog { request_id }
+        | Command::GetClaudeQuotaRecovery { request_id, .. }
+        | Command::ApplyClaudeQuotaRecovery { request_id, .. }
         | Command::GetClaudeRoleAssignments { request_id }
         | Command::GetClaudeModelPreferences { request_id }
         | Command::GetTimeZoneSettings { request_id }
-        | Command::GetContextOptimizerStats { request_id }
         | Command::SetTimeZoneSettings { request_id, .. }
         | Command::SetCardDynamicSort { request_id, .. }
         | Command::SetClaudeRoleAssignments { request_id, .. }
         | Command::SaveClaudeAllocation { request_id, .. }
         | Command::SetClaudeModelPreferences { request_id, .. }
         | Command::GetProviderSettings { request_id }
+        | Command::CheckDshCompaction { request_id, .. }
+        | Command::SaveAgentAllocation { request_id, .. }
+        | Command::SaveAgentChoice { request_id, .. }
+        | Command::InspectAgentModels { request_id, .. }
+        | Command::CompactAgentSession { request_id, .. }
+        | Command::ConfirmAgentModelSwitch { request_id, .. }
         | Command::SaveProvider { request_id, .. }
         | Command::FetchProviderModels { request_id, .. }
         | Command::DeleteProvider { request_id, .. }
@@ -5012,7 +5274,7 @@ fn run_writable_domain(
         InterfaceLocale::English => ProviderConfigLocale::En,
         InterfaceLocale::Chinese => ProviderConfigLocale::ZhCn,
     };
-    let provider_store = Arc::new(ProviderConfigStore::new(&data_root, locale));
+    let provider_store = Arc::new(ProviderConfigStore::new(&data_root, locale).with_agy_profile(&options.shell_home));
     let subscriptions = if live_services {
         match SubscriptionService::new(
             data_root.clone(),
@@ -5075,7 +5337,7 @@ fn run_writable_domain(
     let mut foreground_sessions: HashSet<_> = launchable_ids(&graph).map(str::to_owned).collect();
     let mut deferred_recovery = HashSet::new();
     let mut environment_changes = HashMap::<String, EnvironmentChange>::new();
-    let mut launch_preparations = HashMap::<String, Receiver<Result<PreparedLaunch>>>::new();
+    let mut launch_preparations = HashMap::<String, PendingAgentLaunch>::new();
     let mut pending_background_stops = HashMap::<String, PendingClaudeBackgroundStop>::new();
     let mut skip_claude_continuation = HashSet::new();
     let mut antigravity_stagger =
@@ -5140,6 +5402,9 @@ fn run_writable_domain(
     let mut dirty = HashSet::<String>::new();
     let mut sequence = HashMap::<String, u64>::new();
     let mut views = HashMap::<String, PendingView>::new();
+    let mut quota_reads = Vec::<(u64, String, Option<Command>, Receiver<Result<Value>>)>::new();
+    let mut quota_retry_results = HashMap::<String, (u64, String, Value)>::new();
+    let mut quota_applies = HashSet::<String>::new();
     let mut scroll_requests = HashMap::<String, u64>::new();
     let mut frame_delivery = HashMap::<String, FrameDelivery>::new();
     let mut operations = Vec::<WorkerOperation>::new();
@@ -5156,6 +5421,13 @@ fn run_writable_domain(
     let mut claude_launch_targets = HashMap::new();
     let mut permission_changes = HashMap::<String, PermissionChange>::new();
     let mut permission_results = Vec::new();
+    let mut model_results = Vec::new();
+    // An unconfirmed checkpoint may already have changed the conversation.
+    // Do not try again on subsequent turns until a manual checkpoint succeeds.
+    let mut agy_auto_failed = HashSet::<String>::new();
+    let mut latest_handoff_requests = HashMap::<String, u64>::new();
+    let (handoff_previews_send, handoff_previews_receive) =
+        mpsc::channel::<(u64, HandoffPreviewKey, HandoffBrief)>();
     let (catalog_requests, catalog_replies) = start_provider_catalog(
         owner.dsh_session_root.clone(),
         owner.codex_session_root(),
@@ -5182,11 +5454,16 @@ fn run_writable_domain(
     let (time_zone_changed, time_zone_changes) = mpsc::channel();
     let role_data_root = data_root.clone();
     let time_zone_events = send.clone();
+    let switch_store = Arc::clone(&provider_store);
     let role_worker = thread::Builder::new()
         .name("claude-role-assignments".into())
         .spawn(move || {
             for request in role_commands {
                 let reply = match request {
+                    RoleAssignmentsRequest::Recover(role, target, reply) => {
+                        let _ = reply.send(save_quota_role(&role_data_root, &role, &target));
+                        continue;
+                    }
                     RoleAssignmentsRequest::Get {
                         request_id,
                         include_compaction,
@@ -5268,8 +5545,7 @@ fn run_writable_domain(
     let mut catalog_details = Vec::new();
     let mut catalog_load_errors = Vec::new();
     let mut tasks_dirty = false;
-    let mut rescues = HashMap::<u64, (Value, RescuePrompt, Option<HandoffSource>)>::new();
-    let (warm_completed, warm_results) = mpsc::channel();
+    let mut rescues = HashMap::<u64, PendingRescue>::new();
     if recovery_request.is_some() {
         // Reject commands already on the wire during the recovered bootstrap.
         // Neither a second action nor ordinary writes join the new workspace.
@@ -5658,6 +5934,7 @@ fn run_writable_domain(
         let mut available_slots = 4usize.saturating_sub(restoring);
         let mut eligible = HashSet::new();
         let mut completed_launches = Vec::new();
+        let mut prepared_memories = HashMap::new();
         for session_id in launch_candidates {
             let needs_preparation = !launch_preparations.contains_key(&session_id)
                 && !pending_background_stops.contains_key(&session_id);
@@ -5733,7 +6010,23 @@ fn run_writable_domain(
                     &role_requests,
                 ) {
                     Ok(result) => {
-                        launch_preparations.insert(session_id, result);
+                        let memory = if fresh_codex
+                            || environment_changes.contains_key(&session_id)
+                            || catalog_loads.contains_key(&session_id)
+                            || recovering.contains_key(&session_id)
+                        {
+                            None
+                        } else {
+                            crate::project_memory::Preparation::start(owner, &options, &session_id)
+                        };
+                        launch_preparations.insert(
+                            session_id,
+                            PendingAgentLaunch {
+                                result,
+                                memory,
+                                ready: None,
+                            },
+                        );
                         preparing_antigravity |= prepares_antigravity;
                     }
                     Err(error) => completed_launches.push((session_id, Err(error), None)),
@@ -5741,20 +6034,15 @@ fn run_writable_domain(
             }
         }
         launch_preparations.retain(|id, _| eligible.contains(id));
-        launch_preparations.retain(|id, result| match result.try_recv() {
-            Ok(launch) => {
-                completed_launches.push((id.clone(), launch, None));
-                false
+        launch_preparations.retain(|id, pending| {
+            let Some(launch) = pending.poll() else {
+                return true;
+            };
+            if let Some(grant) = pending.ready.take() {
+                prepared_memories.insert(id.clone(), grant);
             }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                completed_launches.push((
-                    id.clone(),
-                    Err(anyhow!("session launch preparation disconnected")),
-                    None,
-                ));
-                false
-            }
+            completed_launches.push((id.clone(), launch, None));
+            false
         });
         for id in &eligible {
             if pending_background_stops
@@ -5769,6 +6057,25 @@ fn run_writable_domain(
         }
         let mut started_shell = false;
         for (session_id, launch, approval) in completed_launches {
+            let launch = launch.and_then(|prepared| {
+                if let Some((_, role, target)) = quota_retry_results.get(&session_id) {
+                    let matches = match &prepared {
+                        PreparedLaunch::ClaudeCode { launch, .. } => launch
+                            .launch
+                            .gateway
+                            .as_ref()
+                            .and_then(|g| g.role_assignments().get(role))
+                            .is_some_and(|assignment| {
+                                target["providerId"] == assignment.provider_id
+                                    && target["model"] == assignment.model
+                                    && assignment.effort.as_deref() == target["effort"].as_str()
+                            }),
+                        _ => false,
+                    };
+                    ensure!(matches, "档位设置已变化，请重新选择账号");
+                }
+                Ok(prepared)
+            });
             if let Some(approval) = &approval
                 && !approval.is_current(owner, &session_id, &catalog_loads, &environment_changes)?
             {
@@ -5894,6 +6201,10 @@ fn run_writable_domain(
             let resume = binding.as_ref().filter(|binding| binding.resumable);
             let mut waits_for_identity = resume.is_some();
             let mut uses_recovery_slot = resume.is_some();
+            owner.memory_hint = None;
+            owner.prepared_memory = prepared_memories
+                .remove(&session_id)
+                .filter(|_| !rebuilding && !automatic_startup);
             let result = launch.and_then(|launch| match launch {
                 PreparedLaunch::Shell(directory) => launch_shell(
                     owner,
@@ -6018,8 +6329,14 @@ fn run_writable_domain(
                         .map(|_| ())
                 }
             });
+            owner.prepared_memory = None;
             match result {
                 Ok(()) => {
+                    if let Some((opening, catalog)) = owner.memory_hint.take()
+                        && let Ok(Some(workspace)) = owner.session_workspace(&session_id)
+                    {
+                        send.send_blocking(Event::Graph(serde_json::json!({"type":"projectMemoryReady","workspace":workspace,"opening":opening,"catalog":catalog})))?;
+                    }
                     if let Some(change) = environment_changes.get_mut(&session_id) {
                         let EnvironmentPhase::Launching { failure } = &mut change.phase else {
                             unreachable!("queued environment launch")
@@ -6078,7 +6395,7 @@ fn run_writable_domain(
                     claude_launch_targets.remove(&session_id);
                     pending_input.retain(|input| input.session_id != session_id);
                     let recovering = rebuilding && error.downcast_ref::<HookSetup>().is_none();
-                    let failure = report_session_launch_failure(
+                    let failure = report_session_launch_issue(
                         owner,
                         send,
                         &session_id,
@@ -6089,6 +6406,9 @@ fn run_writable_domain(
                         } else {
                             fork_launch_error(&error)
                         },
+                        error
+                            .downcast_ref::<crate::subscription_service::LaunchMessage>()
+                            .and_then(|message| message.1.clone()),
                     )?;
                     failed_launches.insert(session_id, failure);
                 }
@@ -6109,6 +6429,7 @@ fn run_writable_domain(
                         shell_promotions.insert(
                             session_id.clone(),
                             ShellPromotion {
+                                memory_hint: None,
                                 launch,
                                 standalone,
                                 phase: ShellPromotionPhase::Clearing {
@@ -6207,6 +6528,43 @@ fn run_writable_domain(
                 send.send_blocking(with_graph_projection(reply, projection))?;
             }
         }
+        let mut quota_replies = Vec::new();
+        quota_reads.retain_mut(|(request, session, apply, receiver)| {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(_) => Err(anyhow!("账号列表读取失败，请重试")),
+            };
+            if let Some(command @ Command::CommitClaudeQuotaRecovery { .. }) = apply.take() {
+                let Command::CommitClaudeQuotaRecovery { role, target, .. } = &command else {
+                    unreachable!()
+                };
+                let valid = result.and_then(|result| {
+                    ensure!(
+                        result["applyAllowed"] == true
+                            && result["role"] == *role
+                            && result["options"]
+                                .as_array()
+                                .is_some_and(|rows| rows.iter().any(|row| row["available"]
+                                    == true
+                                    && ["providerId", "model", "effort"]
+                                        .iter()
+                                        .all(|k| row[*k] == target[*k]))),
+                        "所选账号或模型已不可用，请重新选择"
+                    );
+                    Ok(Value::Null)
+                });
+                if valid.is_ok() {
+                    replay_shell_inputs.push_back(command);
+                } else {
+                    quota_applies.remove(session);
+                    quota_replies.push(("applyClaudeQuotaRecoveryResult", *request, valid));
+                }
+            } else {
+                quota_replies.push(("claudeQuotaRecoveryResult", *request, result));
+            }
+            false
+        });
         let mut commands = (0..128).map(|_| {
             replay_shell_inputs
                 .pop_front()
@@ -6270,82 +6628,73 @@ fn run_writable_domain(
             if wiring.dispatch_live_update(&command, &data_root, send) {
                 continue;
             }
-            if let Command::WarmSessionCache {
-                request_id,
-                session_id,
-            } = &command
-            {
-                let request = *request_id;
-                let session = session_id.clone();
-                let completed = warm_completed.clone();
-                if let Err(error) = owner.warm_session_cache(&data_root, session_id, move |run, result| {
-                    let _ = completed.send((request, session, run, result));
-                }) {
-                    let reply = wiring_result("warmSessionCacheResult", request, Err(error));
-                    let projection =
-                        active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
-                    send.send_blocking(with_graph_projection(reply, projection))?;
-                }
-                continue;
-            }
-            if let Command::RescueSessionWithHandoff {
-                request_id,
-                session_id,
-            } = &command
-            {
-                if rescues.contains_key(request_id) {
+            if let Some(request) = HandoffSubmission::from_command(&command, &data_root) {
+                if rescues.contains_key(&request.request_id) {
                     continue;
                 }
-                let result = start_context_rescue(
+                let request_id = request.request_id;
+                match start_handoff_submission(
                     owner,
-                    &data_root,
+                    &request,
                     generation,
                     window_id,
-                    *request_id,
-                    session_id,
-                );
-                match result {
-                    Ok(Some((created, prompt, source))) => {
-                        let new_card = prompt.needs_launch();
-                        if new_card {
+                    scene_id.as_deref(),
+                ) {
+                    Ok(RescueStart::Pending(pending)) => {
+                        if pending.prompt.needs_launch() {
+                            let mut result =
+                                rescue_card_result(&pending.created, &pending.prompt.session);
+                            if let Some(operation_id) = &pending.operation_id {
+                                result["operationId"] = json!(operation_id);
+                                result["phase"] = json!(HandoffPhase::CardCreated);
+                            }
+                            if pending.native_resume {
+                                result["nativeResume"] = json!(true);
+                            }
                             send.send_blocking(wiring_result(
                                 "rescueSessionCreated",
-                                *request_id,
-                                Ok(json!({
-                                    "sessionId": prompt.session,
-                                    "sceneId": created["scene"]["id"],
-                                })),
+                                request_id,
+                                Ok(result),
                             ))?;
-                            let workspace_id = created["workspace"]["id"]
+                            let workspace_id = pending.created["workspace"]["id"]
                                 .as_str()
                                 .context("Rescue card has no workspace")?
                                 .to_owned();
                             if let Err(error) = checks.request(owner, &workspace_id) {
-                                send.send_blocking(Event::Diagnostic(format!(
-                                    "Rescue workspace validation: {error:#}"
-                                )))?;
-                            } else {
-                                failed_launches.remove(&prompt.session);
-                                launch_retries.insert(
-                                    prompt.session.clone(),
-                                    LaunchRetry {
+                                let message = format!("Rescue workspace validation: {error:#}");
+                                if pending.native_resume {
+                                    let failure = report_session_launch_failure(
+                                        owner, send, &pending.prompt.session, false, false, message,
+                                    )?;
+                                    failed_launches.insert(pending.prompt.session.clone(), failure);
+                                } else {
+                                    send.send_blocking(Event::Diagnostic(message))?;
+                                }
+                            } else if !pending.native_resume
+                                || owner.can_launch_provider(&pending.prompt.session)
+                            {
+                                failed_launches.remove(&pending.prompt.session);
+                                launch_retries.entry(pending.prompt.session.clone())
+                                    .or_insert(LaunchRetry {
                                         activity: LaunchActivity::Record,
                                         workspace_id,
                                         recovering: false,
                                         validated: false,
                                         fresh_codex: false,
                                         claude_rebuild: None,
-                                    },
-                                );
+                                    });
                             }
                             graph_dirty = true;
                         }
-                        rescues.insert(*request_id, (created, prompt, new_card.then_some(source)));
+                        rescues.insert(request_id, pending);
                     }
                     result => {
-                        let result = result.map(|_| Value::Null);
+                        let result = result.map(|result| match result {
+                            RescueStart::Reply(reply) => reply,
+                            RescueStart::Pending(_) => unreachable!("pending rescue started above"),
+                        });
                         let reply =
-                            wiring_result("rescueSessionWithHandoffResult", *request_id, result);
+                            wiring_result("rescueSessionWithHandoffResult", request_id, result);
                         let projection =
                             active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                         send.send_blocking(with_graph_projection(reply, projection))?;
@@ -6353,7 +6702,76 @@ fn run_writable_domain(
                 }
                 continue;
             }
+            let preview = match &command {
+                Command::GetSessionHandoffBrief {
+                    request_id,
+                    session_id,
+                    target_kind,
+                    supplement,
+                } => Some((
+                    *request_id,
+                    session_id,
+                    target_kind,
+                    supplement,
+                    HandoffContentMode::Brief,
+                )),
+                Command::GetSessionHandoffPreview {
+                    request_id,
+                    session_id,
+                    target_kind,
+                    supplement,
+                    content_mode,
+                } => Some((
+                    *request_id,
+                    session_id,
+                    target_kind,
+                    supplement,
+                    *content_mode,
+                )),
+                _ => None,
+            };
+            if let Some((request_id, session_id, target_kind, supplement, content_mode)) = preview {
+                if latest_handoff_requests
+                    .get(session_id)
+                    .is_some_and(|latest| *latest > request_id)
+                {
+                    continue;
+                }
+                latest_handoff_requests.insert(session_id.clone(), request_id);
+                let key = HandoffPreviewKey::new(
+                    session_id,
+                    target_kind.as_deref(),
+                    supplement.as_deref(),
+                    content_mode,
+                    &data_root,
+                );
+                let result = if !owner.handoff_in_main_window(session_id)? {
+                    Err(anyhow!("Handoff is available in the main window"))
+                } else if let Some(brief) = owner.handoff_previews.by_key(&key, Instant::now()) {
+                    Ok(handoff_brief_value(session_id, &brief))
+                } else if let Some(snapshot) = owner.prepare_session_handoff(key.clone()) {
+                    let complete = handoff_previews_send.clone();
+                    thread::spawn(move || {
+                        let _ =
+                            complete.send((request_id, key, build_handoff_from_snapshot(snapshot)));
+                    });
+                    continue;
+                } else {
+                    Ok(Value::Null)
+                };
+                send.send_blocking(wiring_result(
+                    "sessionHandoffBriefResult",
+                    request_id,
+                    result,
+                ))?;
+                continue;
+            }
             if let Some(reply) = wiring.handle(&command, &data_root, Some(owner)) {
+                if matches!(command, Command::GetHandoffCapabilities { .. }) {
+                    // Graph projection can refresh Git status for the focused card.
+                    send.send_blocking(reply)?;
+                    continue;
+                }
                 let projection =
                     active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                 send.send_blocking(with_graph_projection(reply, projection))?;
@@ -6518,15 +6936,21 @@ fn run_writable_domain(
                                     ));
                                 }
                                 if let Some(change) = permission_changes.remove(id) {
-                                    permission_results.push(permission_result(
-                                        id,
-                                        &change.mode,
-                                        Some("Card was closed during permission respawn".into()),
-                                    ));
-                                    if let Err(error) = change.rollback_if_pending(owner, id) {
-                                        send.send_blocking(Event::Diagnostic(format!(
-                                            "{error:#}"
-                                        )))?;
+                                    if let Some(switch) = &change.switch {
+                                        model_results.push(switch.result(id, "closed"));
+                                    } else {
+                                        permission_results.push(permission_result(
+                                            id,
+                                            &change.mode,
+                                            Some(
+                                                "Card was closed during permission respawn".into(),
+                                            ),
+                                        ));
+                                        if let Err(error) = change.rollback_if_pending(owner, id) {
+                                            send.send_blocking(Event::Diagnostic(format!(
+                                                "{error:#}"
+                                            )))?;
+                                        }
                                     }
                                 }
                                 sessions.remove(id);
@@ -6902,8 +7326,58 @@ fn run_writable_domain(
                     provider_settings.send(ProviderSettingsRequest::Get(request_id))?;
                     continue;
                 }
+                Command::CheckDshCompaction { request_id, choice } => {
+                    provider_settings.send(ProviderSettingsRequest::CheckDshCompaction(
+                        request_id,
+                        choice,
+                        owner.launch_environment(),
+                    ))?;
+                    continue;
+                }
+                Command::SaveAgentAllocation { request_id, agent, draft, revision, allocation } => {
+                    let dsh_environment = (agent == "dsh" && !draft && allocation.is_some())
+                        .then(|| owner.launch_environment());
+                    provider_settings.send(ProviderSettingsRequest::SaveAllocation {
+                        id: request_id, agent, draft, revision, allocation, dsh_environment,
+                    })?;
+                    continue;
+                }
+                Command::SaveAgentChoice {
+                    request_id,
+                    agent,
+                    draft,
+                    choice,
+                } => {
+                    let environment = (agent == "dsh"
+                        && choice
+                            .as_ref()
+                            .is_some_and(|c| !draft || c.compaction.is_some()))
+                    .then(|| owner.launch_environment());
+                    provider_settings.send(ProviderSettingsRequest::SaveAgent(
+                        request_id,
+                        agent,
+                        draft,
+                        choice,
+                        environment,
+                    ))?;
+                    continue;
+                }
                 Command::SaveProvider { request_id, input } => {
-                    provider_settings.send(ProviderSettingsRequest::Save(request_id, input))?;
+                    if permission_changes
+                        .values()
+                        .filter_map(|c| c.switch.as_ref())
+                        .any(|switch| {
+                            switch.references(
+                                input["cli"].as_str().unwrap_or_default(),
+                                input["id"].as_str().unwrap_or_default(),
+                            )
+                        })
+                    {
+                        provider_settings
+                            .send(ProviderSettingsRequest::SwitchConflict(request_id))?;
+                    } else {
+                        provider_settings.send(ProviderSettingsRequest::Save(request_id, input))?;
+                    }
                     continue;
                 }
                 Command::FetchProviderModels { request_id, input } => {
@@ -6916,7 +7390,17 @@ fn run_writable_domain(
                     cli,
                     id,
                 } => {
-                    provider_settings.send(ProviderSettingsRequest::Delete(request_id, cli, id))?;
+                    if permission_changes
+                        .values()
+                        .filter_map(|c| c.switch.as_ref())
+                        .any(|switch| switch.references(&cli, &id))
+                    {
+                        provider_settings
+                            .send(ProviderSettingsRequest::SwitchConflict(request_id))?;
+                    } else {
+                        provider_settings
+                            .send(ProviderSettingsRequest::Delete(request_id, cli, id))?;
+                    }
                     continue;
                 }
                 Command::SetActiveProvider {
@@ -7049,13 +7533,24 @@ fn run_writable_domain(
                     {
                         continue;
                     }
-                    if let Some((_, prompt, _)) = rescues
-                        .values_mut()
-                        .find(|(_, prompt, _)| prompt.session == session_id)
+                    // Navigating the Codex startup dialog is separate from
+                    // composing the first message in the new conversation.
+                    let trust_navigation = owner.codex_handoff_waiting_for_trust(&session_id)
+                        && matches!(
+                            bytes.as_slice(),
+                            b"\r" | b"\n" | b"\x1b" | b"\x1b[A" | b"\x1b[B" | b"\x1bOA" | b"\x1bOB"
+                        );
+                    if !trust_navigation
+                        && let Some(pending) = rescues
+                            .values_mut()
+                            .find(|pending| pending.prompt.session == session_id)
                     {
-                        prompt.yield_to_user_input();
+                        pending.prompt.yield_to_user_input();
                     }
-                    if permission_changes.contains_key(&session_id) {
+                    if let Some(change) = permission_changes.get(&session_id) {
+                        if change.switch.is_some() {
+                            continue;
+                        }
                         if let Err(error) = owner.send_permission_consent_input(&session_id, bytes)
                         {
                             send.send_blocking(Event::Diagnostic(format!("{error:#}")))?;
@@ -7339,52 +7834,128 @@ fn run_writable_domain(
                         false,
                     )
                 }
-                Command::SetProviderPermissionMode { session_id, mode } => {
-                    let profile = owner.session(&session_id)?.and_then(|session| {
-                        match session.kind.as_str() {
-                            "antigravity" => Some(LaunchProfile::Antigravity),
-                            "codex" => Some(LaunchProfile::Codex),
-                            "claude-code" => Some(LaunchProfile::ClaudeCode),
-                            _ => None,
-                        }
-                    });
-                    let Some((profile, normalized)) = profile.and_then(|profile| {
-                        normalize_provider_permission(profile, &mode).map(|mode| (profile, mode))
-                    }) else {
-                        let error = if profile.is_none()
-                            && CLAUDE_PERMISSION_MODES.contains(&mode.as_str())
-                        {
-                            "active AI Session is required for permission respawn"
-                        } else {
-                            "invalid permission mode"
-                        };
-                        permission_results.push(permission_result(
-                            &session_id,
-                            &mode,
-                            Some(error.into()),
-                        ));
-                        continue;
+                Command::InspectAgentModels {
+                    request_id,
+                    session_id,
+                } => {
+                    let mut result =
+                        agent_switch::inspect(owner, &options, &switch_store, &session_id)
+                            .unwrap_or_else(|_| json!({"reason":"unavailable"}));
+                    result["requestId"] = json!(request_id);
+                    result["sessionId"] = json!(session_id);
+                    result["state"] = json!("menu");
+                    model_results.push(result);
+                    continue;
+                }
+                command @ (Command::SetProviderPermissionMode { .. }
+                | Command::AutoCompactAgentSession { .. }
+                | Command::CompactAgentSession { .. }
+                | Command::ConfirmAgentModelSwitch { .. }) => {
+                    let auto_turn = match &command {
+                        Command::AutoCompactAgentSession { turn_id, .. } => Some(*turn_id),
+                        _ => None,
                     };
-                    let mode = normalized.to_owned();
-                    if let Some(change) = permission_changes.get(&session_id) {
-                        if change.mode != mode {
-                            permission_results.push(permission_result(
-                                &session_id,
-                                &mode,
-                                Some("AI Session is already stopping or recovering".into()),
-                            ));
+                    let compact = auto_turn.is_some() || matches!(command, Command::CompactAgentSession { .. });
+                    let (session_id, mode, model_request) = match command {
+                        Command::SetProviderPermissionMode { session_id, mode } => {
+                            (session_id, mode, None)
                         }
+                        Command::AutoCompactAgentSession { session_id, run_id, binding_id, revision, target, .. } => (
+                            session_id, "default".to_owned(), Some((0, run_id, binding_id, revision, target)),
+                        ),
+                        Command::CompactAgentSession {request_id,session_id,run_id,binding_id,revision,target}
+                        | Command::ConfirmAgentModelSwitch {
+                            request_id,
+                            session_id,
+                            run_id,
+                            binding_id,
+                            revision,
+                            target,
+                        } => (
+                            session_id,
+                            "default".to_owned(),
+                            Some((request_id, run_id, binding_id, revision, target)),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    if auto_turn.is_some() && permission_changes.get(&session_id)
+                        .and_then(|c| c.switch.as_ref())
+                        .is_some_and(|switch| switch.request_id == 0 && switch.checkpoint.is_some())
+                    {
+                        // A duplicate acknowledgement must not unlock a restart in flight.
+                        continue;
+                    }
+                    let model_id = model_request.as_ref().map(|r| r.0);
+                    if model_id.is_none()
+                        && permission_changes.get(&session_id).is_some_and(|c| {
+                            c.switch.is_none()
+                                && normalize_provider_permission(c.profile, &mode)
+                                    == Some(c.mode.as_str())
+                        })
+                    {
                         continue;
                     }
                     let attempt = (|| -> Result<Option<PermissionChange>> {
                         ensure!(
-                            !pending_launch.contains(&session_id)
+                            !permission_changes.contains_key(&session_id)
+                                && !pending_launch.contains(&session_id)
                                 && !recovering.contains_key(&session_id)
                                 && !launch_retries.contains_key(&session_id)
                                 && !shell_promotions.contains_key(&session_id)
                                 && !catalog_card_busy(&catalog_loads, &session_id),
                             "AI Session is already stopping or recovering"
                         );
+                        if let Some((request, run, binding, revision, target)) = model_request {
+                            if let Some(turn) = auto_turn {
+                                ensure!(
+                                    sessions.contains(&session_id)
+                                        && focused_session.as_ref() == Some(&session_id)
+                                        && !environment_changes.contains_key(&session_id)
+                                        && !pending_input.iter().any(|input| input.session_id == session_id)
+                                        && !shell_submissions.contains_key(&session_id)
+                                        && !operations.iter().any(|(id, _, _)| id == &session_id)
+                                        && !agy_auto_failed.contains(&binding)
+                                        && owner.agy_auto_turn(&session_id, Some(turn)).is_some()
+                                        && owner.antigravity_binding(&session_id)?.is_some_and(|b| {
+                                            b.id == binding && b.metadata["agentAutoCompaction"] == true
+                                        })
+                                        && switch_store.agy_auto_compaction(&target)?,
+                                    "Automatic compaction is no longer safe"
+                                );
+                            }
+                            return ModelSwitch::begin(
+                                owner,
+                                &options,
+                                &switch_store,
+                                &session_id,
+                                request,
+                                &run,
+                                &binding,
+                                revision,
+                                target,
+                                compact,
+                            )
+                            .map(Some);
+                        }
+                        let profile = owner.session(&session_id)?.and_then(|session| {
+                            match session.kind.as_str() {
+                                "antigravity" => Some(LaunchProfile::Antigravity),
+                                "codex" => Some(LaunchProfile::Codex),
+                                "claude-code" => Some(LaunchProfile::ClaudeCode),
+                                _ => None,
+                            }
+                        });
+                        let Some((profile, normalized)) = profile.and_then(|profile| {
+                            normalize_provider_permission(profile, &mode)
+                                .map(|mode| (profile, mode))
+                        }) else {
+                            if profile.is_none() && CLAUDE_PERMISSION_MODES.contains(&mode.as_str())
+                            {
+                                bail!("active AI Session is required for permission respawn");
+                            }
+                            bail!("invalid permission mode");
+                        };
+                        let mode = normalized.to_owned();
                         let binding = owner.permission_binding(&session_id)?;
                         if binding.as_ref().is_some_and(|binding| {
                             binding.metadata["permissionMode"]
@@ -7397,6 +7968,7 @@ fn run_writable_domain(
                         }
                         let stopped = owner.stop_for_permission_change(&session_id)?;
                         Ok(Some(PermissionChange {
+                            switch: None,
                             profile,
                             mode: mode.clone(),
                             binding,
@@ -7418,6 +7990,9 @@ fn run_writable_domain(
                             operations.retain(|(id, _, _)| id != &session_id);
                             searches.retain(|(id, _, _)| id != &session_id);
                             copies.retain(|(_, id, _, _)| id != &session_id);
+                            if let Some(switch) = &change.switch {
+                                model_results.push(switch.result(&session_id, "switching"));
+                            }
                             permission_changes.insert(session_id.clone(), change);
                             send.send_blocking(Event::Recovery {
                                 session_id,
@@ -7428,6 +8003,9 @@ fn run_writable_domain(
                         Ok(None) => {
                             permission_results.push(permission_result(&session_id, &mode, None))
                         }
+                        Err(error) if model_id.is_some() => model_results.push(json!({
+                            "sessionId":session_id,"requestId":model_id,"state":"blocked","error":error.to_string()
+                        })),
                         Err(error) => permission_results.push(permission_result(
                             &session_id,
                             &mode,
@@ -7897,12 +8475,101 @@ fn run_writable_domain(
                     }
                     continue;
                 }
-                Command::RetryProviderRestore { ref session_id }
+                Command::GetClaudeQuotaRecovery {
+                    request_id,
+                    ref session_id,
+                }
+                | Command::ApplyClaudeQuotaRecovery {
+                    request_id,
+                    ref session_id,
+                    ..
+                } => {
+                    let apply = matches!(command, Command::ApplyClaudeQuotaRecovery { .. });
+                    let result = (|| -> Result<()> {
+                        let binding = owner
+                            .claude_binding(session_id)?
+                            .filter(|b| {
+                                b.restore_state == "failed"
+                                    && b.metadata["restoreIssue"].is_object()
+                            })
+                            .context("这张卡没有可处理的账号恢复问题")?;
+                        let commit = if let Command::ApplyClaudeQuotaRecovery {
+                            ref role,
+                            ref provider_id,
+                            ref model,
+                            ref effort,
+                            ..
+                        } = command
+                        {
+                            ensure!(
+                                !quota_applies.contains(session_id)
+                                    && !provider_starting.contains_key(session_id)
+                                    && !permission_changes.contains_key(session_id)
+                                    && !shell_promotions.contains_key(session_id)
+                                    && !catalog_card_busy(&catalog_loads, session_id)
+                                    && !environment_changes.contains_key(session_id)
+                                    && !launch_retries.contains_key(session_id)
+                                    && !pending_launch.contains(session_id)
+                                    && !recovering.contains_key(session_id),
+                                "卡片正在恢复或切换环境，请稍后重试"
+                            );
+                            ensure!(
+                                binding.metadata["modelSelection"] != "exact"
+                                    && binding.metadata["restoreIssue"]["role"] == *role,
+                                "无法确定失败档位，请打开设置"
+                            );
+                            Some(Command::CommitClaudeQuotaRecovery {
+                                request_id,
+                                session_id: session_id.clone(),
+                                role: role.clone(),
+                                target: json!({"providerId":provider_id,"model":model,"effort":effort}),
+                                binding_id: binding.id.clone(),
+                                issue: binding.metadata["restoreIssue"].clone(),
+                            })
+                        } else {
+                            None
+                        };
+                        let (reply, rx) = mpsc::channel();
+                        let selected = match &command {
+                            Command::ApplyClaudeQuotaRecovery { provider_id, .. } => {
+                                Some(provider_id.clone())
+                            }
+                            _ => None,
+                        };
+                        provider_settings.send(ProviderSettingsRequest::QuotaRecovery(
+                            binding, selected, reply,
+                        ))?;
+                        if apply {
+                            quota_applies.insert(session_id.clone());
+                        }
+                        quota_reads.push((request_id, session_id.clone(), commit, rx));
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        let kind = if apply {
+                            "applyClaudeQuotaRecoveryResult"
+                        } else {
+                            "claudeQuotaRecoveryResult"
+                        };
+                        quota_replies.push((kind, request_id, Err(error)));
+                    }
+                    continue;
+                }
+                Command::CommitClaudeQuotaRecovery { ref session_id, .. }
+                | Command::RetryProviderRestore { ref session_id }
                 | Command::StartFreshProviderSession { ref session_id } => {
                     let Some(stored) = owner
                         .session(session_id)?
                         .filter(|session| session.archived_at.is_none())
                     else {
+                        if let Command::CommitClaudeQuotaRecovery { request_id, .. } = command {
+                            quota_applies.remove(session_id);
+                            quota_replies.push((
+                                "applyClaudeQuotaRecoveryResult",
+                                request_id,
+                                Err(anyhow!("卡片已关闭")),
+                            ));
+                        }
                         continue;
                     };
                     let codex = stored.kind == "codex";
@@ -7924,6 +8591,51 @@ fn run_writable_domain(
                         || (!owner.can_launch_provider(session_id)
                             && !((codex || antigravity)
                                 && owner.shell_worker_is_retiring(session_id)));
+                    if let Command::CommitClaudeQuotaRecovery {
+                        request_id,
+                        ref role,
+                        ref target,
+                        ref binding_id,
+                        ref issue,
+                        ..
+                    } = command
+                    {
+                        let result = (|| -> Result<()> {
+                            ensure!(
+                                !blocked
+                                    && !recovering.contains_key(session_id)
+                                    && !provider_starting.contains_key(session_id),
+                                "卡片正在恢复或切换环境，请稍后重试"
+                            );
+                            ensure!(
+                                stored.kind == "claude-code"
+                                    && owner
+                                        .claude_binding(session_id)?
+                                        .is_some_and(|b| b.id == *binding_id
+                                            && b.restore_state == "failed"
+                                            && b.metadata["restoreIssue"] == *issue),
+                                "卡片状态已变化，请重新选择账号"
+                            );
+                            let (reply, rx) = mpsc::channel();
+                            role_requests.send(RoleAssignmentsRequest::Recover(
+                                role.clone(),
+                                target.clone(),
+                                reply,
+                            ))?;
+                            rx.recv()?
+                                .map_err(|_| anyhow!("档位表保存失败，原设置已保留，请重试"))?;
+                            Ok(())
+                        })();
+                        if let Err(error) = result {
+                            quota_applies.remove(session_id);
+                            quota_replies.push((
+                                "applyClaudeQuotaRecoveryResult",
+                                request_id,
+                                Err(error),
+                            ));
+                            continue;
+                        }
+                    }
                     if codex
                         && !fresh
                         && !blocked
@@ -7945,29 +8657,49 @@ fn run_writable_domain(
                             continue;
                         }
                     }
-                    let accepted = if blocked {
-                        false
-                    } else if codex {
-                        owner.change_codex_restore(session_id, change)?
-                    } else if antigravity {
-                        owner.change_antigravity_restore(session_id, change)?
-                    } else if stored.kind == "dsh" {
-                        owner.change_dsh_restore(session_id, change)?
+                    let workspace_id = if let Command::CommitClaudeQuotaRecovery {
+                        request_id,
+                        ..
+                    } = command
+                    {
+                        let workspace = owner.session_workspace(session_id);
+                        let Some(workspace_id) = quota_retry_workspace(
+                            session_id,
+                            request_id,
+                            workspace,
+                            || owner.change_claude_restore(session_id, change),
+                            &mut quota_applies,
+                            &mut quota_replies,
+                        ) else {
+                            continue;
+                        };
+                        workspace_id
                     } else {
-                        stored.kind == "claude-code"
-                            && owner.change_claude_restore(session_id, change)?
-                    };
-                    if !accepted {
-                        if codex {
-                            provider_identity_events.push(json!({
-                                "result": "rejected", "provider": "codex", "sessionId": session_id,
-                                "reason": "restore-action-not-available", "error": codex_resume::action_error(fresh),
-                            }));
+                        let accepted = if blocked {
+                            false
+                        } else if codex {
+                            owner.change_codex_restore(session_id, change)?
+                        } else if antigravity {
+                            owner.change_antigravity_restore(session_id, change)?
+                        } else if stored.kind == "dsh" {
+                            owner.change_dsh_restore(session_id, change)?
+                        } else {
+                            stored.kind == "claude-code"
+                                && owner.change_claude_restore(session_id, change)?
+                        };
+                        if !accepted {
+                            if codex {
+                                provider_identity_events.push(json!({
+                                    "result": "rejected", "provider": "codex", "sessionId": session_id,
+                                    "reason": "restore-action-not-available", "error": codex_resume::action_error(fresh),
+                                }));
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let Some(workspace_id) = owner.session_workspace(session_id)? else {
-                        continue;
+                        let Some(workspace_id) = owner.session_workspace(session_id)? else {
+                            continue;
+                        };
+                        workspace_id
                     };
                     failed_launches.remove(session_id);
                     sessions.remove(session_id);
@@ -7989,6 +8721,18 @@ fn run_writable_domain(
                             state: RecoveryState::Restoring,
                             history_gap: None,
                         })?;
+                    }
+                    if let Command::CommitClaudeQuotaRecovery {
+                        request_id,
+                        ref role,
+                        ref target,
+                        ..
+                    } = command
+                    {
+                        quota_retry_results.insert(
+                            session_id.clone(),
+                            (request_id, role.clone(), target.clone()),
+                        );
                     }
                     checks.request(owner, &workspace_id)?;
                     launch_retries.insert(
@@ -8408,13 +9152,14 @@ fn run_writable_domain(
                 | Command::InstallUpdate { .. }
                 | Command::RunRetentionCleanup { .. }
                 | Command::GetAccountSummary { .. }
-                | Command::GetContextOptimizerStats { .. }
                 | Command::GetClaudeAccounts { .. }
                 | Command::ClaudeAccountCommand { .. }
                 | Command::GetAgentHud { .. }
                 | Command::GetSessionHandoffBrief { .. }
-                | Command::RescueSessionWithHandoff { .. }
-                | Command::WarmSessionCache { .. } => {
+                | Command::GetSessionHandoffPreview { .. }
+                | Command::GetHandoffCapabilities { .. }
+                | Command::SubmitHandoffPreview { .. }
+                | Command::RescueSessionWithHandoff { .. } => {
                     unreachable!("Runtime wiring command handled above")
                 }
                 #[cfg(all(test, target_os = "macos"))]
@@ -8966,8 +9711,13 @@ fn run_writable_domain(
                     ) {
                         claude_launch_targets.remove(id);
                         pending_input.retain(|input| input.session_id != id);
-                        failed_launches
-                            .insert(id.to_owned(), RecoveryState::Failed(error.to_owned()));
+                        let switching = permission_changes
+                            .get(id)
+                            .is_some_and(|c| c.switch.is_some());
+                        if !switching {
+                            failed_launches
+                                .insert(id.to_owned(), RecoveryState::Failed(error.to_owned()));
+                        }
                         if result.get("runId").is_some() {
                             sessions.remove(id);
                             dirty.remove(id);
@@ -8979,7 +9729,7 @@ fn run_writable_domain(
                             operations.retain(|(session, _, _)| session != id);
                             searches.retain(|(session, _, _)| session != id);
                             copies.retain(|(_, session, _, _)| session != id);
-                            if !environment_changes.contains_key(id) {
+                            if !switching && !environment_changes.contains_key(id) {
                                 send.send_blocking(Event::Recovery {
                                     session_id: id.to_owned(),
                                     state: RecoveryState::Failed(error.to_owned()),
@@ -9083,14 +9833,16 @@ fn run_writable_domain(
             .retain(|id, load| !load.failed_target_retiring || !owner.can_launch_provider(id));
         let mut finished_promotions = Vec::new();
         for (id, promotion) in &mut shell_promotions {
-            match promotion.advance(
+            let progress = promotion.advance(
                 owner,
                 &options,
                 id,
                 &terminal_layouts,
                 &role_requests,
                 &mut claude_launch_targets,
-            ) {
+            );
+            owner.prepared_memory = None;
+            match progress {
                 Ok(ShellPromotionProgress::Pending) => continue,
                 Ok(ShellPromotionProgress::Attached) => {
                     if promotion.launch.profile == LaunchProfile::Antigravity {
@@ -9102,6 +9854,12 @@ fn run_writable_domain(
                     continue;
                 }
                 Ok(ShellPromotionProgress::Ready) => {
+                    if matches!(promotion.phase, ShellPromotionPhase::Verifying { .. })
+                        && let Some((opening, catalog)) = promotion.memory_hint.take()
+                        && let Ok(Some(workspace)) = owner.session_workspace(id)
+                    {
+                        send.send_blocking(Event::Graph(serde_json::json!({"type":"projectMemoryReady","workspace":workspace,"opening":opening,"catalog":catalog})))?;
+                    }
                     sessions.insert(id.clone());
                     dirty.insert(id.clone());
                     pending_input.append(&mut promotion.inputs);
@@ -9212,9 +9970,76 @@ fn run_writable_domain(
             }
         }
         for (id, result) in completed_changes {
-            let change = permission_changes
+            let mut change = permission_changes
                 .remove(&id)
                 .expect("completed permission respawn");
+            if let Some(switch) = &mut change.switch {
+                graph_dirty = true;
+                if let Some(binding) = &change.binding && switch.checkpoint.is_some() {
+                    if switch.checkpoint == Some(true) && matches!(result, Ok(PermissionProgress::Confirmed)) {
+                        agy_auto_failed.remove(&binding.id);
+                    } else if switch.request_id == 0 {
+                        agy_auto_failed.insert(binding.id.clone());
+                    }
+                }
+                if matches!(result, Ok(PermissionProgress::Confirmed)) {
+                    failed_launches.remove(&id);
+                    let state = if switch.reverting {
+                        "restored"
+                    } else {
+                        "switched"
+                    };
+                    model_results.push(switch.result(&id, state));
+                    send.send_blocking(Event::Recovery {
+                        session_id: id.clone(),
+                        state: RecoveryState::Ready,
+                        history_gap: owner.recovery_history_gap(&id),
+                    })?;
+                } else {
+                    sessions.remove(&id);
+                    dirty.remove(&id);
+                    views.remove(&id);
+                    sequence.remove(&id);
+                    frame_delivery.remove(&id);
+                    if !switch.reverting && !matches!(change.phase, PermissionPhase::Stopping(_)) {
+                        switch.reverting = true;
+                        let stop = if owner.has_shell_worker(&id) {
+                            owner.stop_for_provider_relaunch(&id).map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        if let Ok(stop) = stop {
+                            model_results.push(switch.result(&id, "restoring-original"));
+                            change.phase = PermissionPhase::Stopping(stop);
+                            permission_changes.insert(id, change);
+                            continue;
+                        }
+                    }
+                    owner.retire_sessions(std::slice::from_ref(&id));
+                    model_results.push(switch.result(&id, "unconfirmed"));
+                    let state = RecoveryState::Failed("Original model recovery unconfirmed".into());
+                    failed_launches.insert(id.clone(), state.clone());
+                    send.send_blocking(Event::Recovery {
+                        session_id: id.clone(),
+                        state,
+                        history_gap: None,
+                    })?;
+                    if let Some(binding) = &change.binding
+                        && owner
+                            .antigravity_binding(&id)?
+                            .is_some_and(|b| b.id == binding.id)
+                    {
+                        owner.change_antigravity_restore(
+                            &id,
+                            ClaudeRestore::Fail {
+                                binding_id: &binding.id,
+                                error: "Original model recovery unconfirmed",
+                            },
+                        )?;
+                    }
+                }
+                continue;
+            }
             let error = match result {
                 Ok(PermissionProgress::Confirmed) => {
                     send.send_blocking(Event::Recovery {
@@ -9269,34 +10094,72 @@ fn run_writable_domain(
             permission_results.push(permission_result(&id, &change.mode, error));
             graph_dirty = true;
         }
-        for (request, session, run, result) in warm_results.try_iter() {
-            if owner.finish_session_cache_warm(&session, &run) {
-                let result = result.map(|outcome| json!(outcome));
-                let reply = wiring_result("warmSessionCacheResult", request, result);
-                let projection =
-                    active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
-                send.send_blocking(with_graph_projection(reply, projection))?;
-                // Detached and other subscribed windows may need the new heat as well.
-                graph_dirty = true;
+        while let Ok((request_id, key, brief)) = handoff_previews_receive.try_recv() {
+            if latest_handoff_requests.get(&key.session_id) != Some(&request_id) {
+                continue;
             }
+            let session_id = key.session_id.clone();
+            let result = if owner.handoff_in_main_window(&session_id)? {
+                let brief = owner.handoff_previews.insert(key, brief, Instant::now());
+                Ok(handoff_brief_value(&session_id, &brief))
+            } else {
+                Err(anyhow!("Handoff is available in the main window"))
+            };
+            send.send_blocking(wiring_result(
+                "sessionHandoffBriefResult",
+                request_id,
+                result,
+            ))?;
         }
         let mut rescue_results = Vec::new();
-        for (&request, (created, prompt, source)) in &mut rescues {
+        for (&request, pending) in &mut rescues {
+            let prompt = &mut pending.prompt;
+            let has_worker = owner.has_shell_worker(&prompt.session);
             let failed = failed_launches.contains_key(&prompt.session)
-                || (!owner.has_shell_worker(&prompt.session)
-                    && !launch_retries.contains_key(&prompt.session));
+                || (!has_worker && !launch_retries.contains_key(&prompt.session));
+            let known_unsent = pending.operation_id.is_some() && failed
+                && if pending.native_resume {
+                    prompt.may_retry_launch()
+                } else {
+                    !has_worker && prompt.needs_launch()
+                };
             if let Some(delivery) = prompt.poll(owner, failed, Instant::now(), self::now()) {
-                let mut result = json!({
-                    "sessionId": prompt.session,
-                    "sceneId": created["scene"]["id"],
-                    "taskId": created["task"]["id"],
-                    "workspaceId": created["workspace"]["id"],
-                    "delivery": "delivered",
-                });
-                if matches!(delivery, RescueDelivery::ClipboardFallback) {
+                let mut result = rescue_card_result(&pending.created, &prompt.session);
+                result["refreshed"] = json!(!pending.native_resume && pending.brief_id.is_none());
+                if pending.native_resume {
+                    result["nativeResume"] = json!(true);
+                }
+                let phase = match delivery {
+                    RescueDelivery::Delivered => HandoffPhase::Delivered,
+                    RescueDelivery::ClipboardFallback | RescueDelivery::NotSent
+                        if known_unsent
+                            && owner
+                                .release_unsent_handoff(&prompt.session)
+                                .unwrap_or(false) =>
+                    {
+                        HandoffPhase::CardCreated
+                    }
+                    RescueDelivery::ClipboardFallback => HandoffPhase::Uncertain,
+                    RescueDelivery::NotSent => HandoffPhase::NotSent,
+                };
+                if let Some(operation_id) = &pending.operation_id {
+                    if let Some(operation) = owner.handoff_operations.get_mut(operation_id) {
+                        operation.phase = phase;
+                        result["briefId"] = json!(operation.brief_id);
+                    }
+                    result["operationId"] = json!(operation_id);
+                    result["phase"] = json!(phase);
+                    result["delivery"] = json!(phase);
+                } else if phase == HandoffPhase::Uncertain && pending.brief_id.is_none() {
                     result["delivery"] = json!("clipboard_fallback");
                     result["markdown"] = json!(prompt.markdown);
-                } else if let Some(source) = source.take() {
+                } else {
+                    result["delivery"] = json!(phase);
+                    result["briefId"] = json!(pending.brief_id);
+                }
+                if phase == HandoffPhase::Delivered
+                    && let Some(source) = pending.source.take()
+                {
                     result["handoffSource"] = json!(source);
                     owner.show_handoff_source(prompt.session.clone(), source);
                 }
@@ -9397,6 +10260,41 @@ fn run_writable_domain(
         }
         while let Some(reply) = history.try_recv()? {
             send.send_blocking(Event::History(reply))?;
+        }
+        let mut completed = Vec::new();
+        for (session, (id, _, _)) in &quota_retry_results {
+            if launch_retries.contains_key(session)
+                || launch_preparations.contains_key(session)
+                || provider_starting.contains_key(session)
+            {
+                continue;
+            }
+            let binding = owner.claude_binding(session)?;
+            let issue = binding.as_ref().map(|b| &b.metadata["restoreIssue"]);
+            let error = failed_launches.get(session).and_then(|s| match s {
+                RecoveryState::Failed(s) | RecoveryState::StartFailed(s) => Some(s.as_str()),
+                _ => None,
+            });
+            let success = error.is_none()
+                && sessions.contains(session)
+                && binding
+                    .as_ref()
+                    .is_some_and(|b| b.resumable && b.restore_state == "none");
+            let result = json!({"restored":success,"issue":issue,"error":if success {None} else {Some(error.unwrap_or("恢复未完成，请重试"))}});
+            quota_replies.push(("applyClaudeQuotaRecoveryResult", *id, Ok(result)));
+            completed.push(session.clone());
+        }
+        for session in completed {
+            quota_retry_results.remove(&session);
+            quota_applies.remove(&session);
+        }
+        for (kind, request, result) in quota_replies {
+            let projection =
+                active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+            send.send_blocking(with_graph_projection(
+                wiring_result(kind, request, result),
+                projection,
+            ))?;
         }
         let role_graph_replies = role_replies
             .try_iter()
@@ -9584,13 +10482,17 @@ fn run_writable_domain(
                             ));
                         }
                         if let Some(change) = permission_changes.remove(id) {
-                            permission_results.push(permission_result(
-                                id,
-                                &change.mode,
-                                Some("Card was closed during permission respawn".into()),
-                            ));
-                            if let Err(error) = change.rollback_if_pending(owner, id) {
-                                send.send_blocking(Event::Diagnostic(format!("{error:#}")))?;
+                            if let Some(switch) = &change.switch {
+                                model_results.push(switch.result(id, "closed"));
+                            } else {
+                                permission_results.push(permission_result(
+                                    id,
+                                    &change.mode,
+                                    Some("Card was closed during permission respawn".into()),
+                                ));
+                                if let Err(error) = change.rollback_if_pending(owner, id) {
+                                    send.send_blocking(Event::Diagnostic(format!("{error:#}")))?;
+                                }
                             }
                         }
 
@@ -9699,8 +10601,22 @@ fn run_writable_domain(
                 Ok(egress_projection(status)),
             ))?;
         }
+        // A fresh high-water sample only proposes a restart. The desktop
+        // must lock input before acknowledging it on the same command FIFO.
+        if let Some(id) = focused_session.as_ref()
+            && sessions.contains(id)
+            && !permission_changes.contains_key(id)
+            && !environment_changes.contains_key(id)
+            && !pending_input.iter().any(|input| &input.session_id == id)
+            && let Some(turn) = owner.agy_auto_turn(id, None)
+            && let Ok(offer) = agent_switch::auto_offer(owner, &options, &switch_store, id, turn)
+            && offer["bindingId"].as_str().is_some_and(|binding| !agy_auto_failed.contains(binding))
+        {
+            model_results.push(offer);
+        }
         if (graph_dirty
             || !provider_identity_events.is_empty()
+            || !model_results.is_empty()
             || !permission_results.is_empty()
             || !catalog_lists.is_empty()
             || !catalog_details.is_empty()
@@ -9724,6 +10640,9 @@ fn run_writable_domain(
                 }
                 graph["agentNotifications"] =
                     Value::Array(std::mem::take(&mut agent_notifications));
+            }
+            if !model_results.is_empty() {
+                graph["agentModelResults"] = json!(std::mem::take(&mut model_results));
             }
             if !permission_results.is_empty() {
                 graph["providerPermissionModeResults"] =
@@ -9885,7 +10804,30 @@ static PERMISSION_STARTUP_WINDOW: LazyLock<Duration> = LazyLock::new(|| {
 // Preserve the Claude handoff even if its process stays quiet at launch.
 const SHELL_PROMOTION_SILENT_STARTUP_WINDOW: Duration = Duration::from_secs(2);
 
+struct PendingAgentLaunch {
+    result: Receiver<Result<PreparedLaunch>>,
+    memory: Option<crate::project_memory::Preparation>,
+    ready: Option<crate::project_memory::Grant>,
+}
+
+impl PendingAgentLaunch {
+    fn poll(&mut self) -> Option<Result<PreparedLaunch>> {
+        if let Some(job) = &self.memory {
+            self.ready = job.poll()?;
+            self.memory = None;
+        }
+        match self.result.try_recv() {
+            Ok(launch) => Some(launch),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(anyhow!("session launch preparation disconnected")))
+            }
+        }
+    }
+}
+
 struct ShellPromotion {
+    memory_hint: Option<(usize, usize)>,
     launch: InteractiveLaunch,
     standalone: bool,
     phase: ShellPromotionPhase,
@@ -9900,7 +10842,7 @@ enum ShellPromotionPhase {
     },
     Stopping(Receiver<Result<()>>),
     ReservingTerminal,
-    Preparing(Receiver<Result<PreparedLaunch>>),
+    Preparing(PendingAgentLaunch),
     Starting {
         run_id: String,
         started_at: Instant,
@@ -9978,13 +10920,18 @@ impl ShellPromotion {
                     self.phase = ShellPromotionPhase::ReservingTerminal;
                     return Ok(ShellPromotionProgress::Pending);
                 }
-                self.phase = ShellPromotionPhase::Preparing(prepare_launch(
+                let result = prepare_launch(
                     owner,
                     options,
                     session_id,
                     LaunchIntent::ShellPromotion(self.launch),
                     role_requests,
-                )?);
+                )?;
+                self.phase = ShellPromotionPhase::Preparing(PendingAgentLaunch {
+                    result,
+                    memory: crate::project_memory::Preparation::start(owner, options, session_id),
+                    ready: None,
+                });
                 Ok(ShellPromotionProgress::Pending)
             }
             ShellPromotionPhase::ReservingTerminal => {
@@ -9995,21 +10942,28 @@ impl ShellPromotion {
                         // An unconfigured CLI must still be able to show its
                         // sign-in flow. Only an unused reservation may fall back.
                         owner.cancel_terminal_reservation(&options.data_root, session_id)?;
-                        self.phase = ShellPromotionPhase::Preparing(prepare_launch(
+                        let result = prepare_launch(
                             owner,
                             options,
                             session_id,
                             LaunchIntent::ShellPromotion(self.launch),
                             role_requests,
-                        )?);
+                        )?;
+                        self.phase = ShellPromotionPhase::Preparing(PendingAgentLaunch {
+                            result,
+                            memory: crate::project_memory::Preparation::start(owner, options, session_id),
+                            ready: None,
+                        });
                         Ok(ShellPromotionProgress::Pending)
                     }
                 }
             }
-            ShellPromotionPhase::Preparing(result) => {
-                let Some(launch) = poll_promotion_result(result)? else {
+            ShellPromotionPhase::Preparing(pending) => {
+                let Some(launch) = pending.poll() else {
                     return Ok(ShellPromotionProgress::Pending);
                 };
+                let launch = launch?;
+                owner.prepared_memory = pending.ready.take();
                 let terminal = terminal_layouts
                     .get(session_id)
                     .copied()
@@ -10056,6 +11010,7 @@ impl ShellPromotion {
                     _ => bail!("promotion requires a fresh provider launch"),
                 };
                 owner.mark_promoted_terminal(session_id, &run_id, self.launch.mode);
+                self.memory_hint = owner.memory_hint.take();
                 self.phase = ShellPromotionPhase::Starting {
                     run_id,
                     started_at: Instant::now(),
@@ -10197,6 +11152,7 @@ fn shell_promotion_failure_message(
 }
 
 struct PermissionChange {
+    switch: Option<ModelSwitch>,
     profile: LaunchProfile,
     mode: String,
     binding: Option<ProviderBinding>,
@@ -10205,6 +11161,7 @@ struct PermissionChange {
 
 enum PermissionPhase {
     Stopping(Option<Receiver<Result<()>>>),
+    Compacting(Receiver<bool>),
     Preparing(Option<Receiver<Result<PreparedLaunch>>>),
     StoppingClaudeBackground {
         stop: BackgroundStop,
@@ -10238,6 +11195,16 @@ impl PermissionChange {
         catalog_loads: &HashMap<String, CatalogLoad>,
     ) -> Result<PermissionProgress> {
         match &mut self.phase {
+            PermissionPhase::Compacting(receive) => {
+                let checkpoint=match receive.try_recv() {
+                    Ok(done)=>done,
+                    Err(mpsc::TryRecvError::Empty)=>return Ok(PermissionProgress::Pending),
+                    Err(_)=>false,
+                };
+                self.switch.as_mut().context("Missing compaction")?.checkpoint=Some(checkpoint);
+                self.phase=PermissionPhase::Stopping(None);
+                return Ok(PermissionProgress::Pending);
+            }
             PermissionPhase::Stopping(stopped) => {
                 if let Some(stopped) = stopped {
                     match stopped.try_recv() {
@@ -10247,6 +11214,67 @@ impl PermissionChange {
                             return Err(error).context("wait for the current AI Session to stop");
                         }
                     }
+                }
+                if let Some(switch) = &mut self.switch {
+                    let binding = self.binding.as_ref().context("Missing original binding")?;
+                    let dsh = self.profile == LaunchProfile::Dsh;
+                    let current = if self.profile == LaunchProfile::Codex {
+                        owner.codex_binding(session_id)?
+                    } else if self.profile == LaunchProfile::ClaudeCode {
+                        owner.claude_binding(session_id)?
+                    } else if dsh {
+                        owner.dsh_binding(session_id)?
+                    } else {
+                        owner.antigravity_binding(session_id)?
+                    }
+                    .context("Lost original binding")?;
+                    ensure!(
+                        current.id == binding.id
+                            && current.provider_session_id == binding.provider_session_id,
+                        "Binding changed"
+                    );
+                    if let Some(job)=switch.compact.take() {
+                        let (send,receive)=mpsc::channel();
+                        let auto_root = (switch.request_id == 0).then(|| options.data_root.clone());
+                        let _ = thread::Builder::new().name("agy-compact".into()).spawn(move || {
+                            let _ = send.send(job.run(auto_root.as_deref()).unwrap_or(false));
+                        });
+                        self.phase=PermissionPhase::Compacting(receive);
+                        return Ok(PermissionProgress::Pending);
+                    }
+                    if switch.reverting && current.restore_state == "failed" {
+                        ensure!(
+                            if self.profile == LaunchProfile::ClaudeCode {
+                                owner.change_claude_restore(session_id, ClaudeRestore::Retry)?
+                            } else if self.profile == LaunchProfile::Codex {
+                                owner.change_codex_restore(session_id, ClaudeRestore::Retry)?
+                            } else if dsh {
+                                owner.change_dsh_restore(session_id, ClaudeRestore::Retry)?
+                            } else {
+                                owner
+                                    .change_antigravity_restore(session_id, ClaudeRestore::Retry)?
+                            },
+                            "Cannot recover original"
+                        );
+                    }
+                    let (target, hash) = switch.selected();
+                    self.phase = PermissionPhase::Preparing(None);
+                    self.phase = PermissionPhase::Preparing(Some(prepare_launch(
+                        owner,
+                        options,
+                        session_id,
+                        LaunchIntent::ModelRestart(
+                            target,
+                            hash,
+                            if switch.reverting {
+                                &binding.metadata
+                            } else {
+                                &switch.requested_settings
+                            },
+                        ),
+                        role_requests,
+                    )?));
+                    return Ok(PermissionProgress::Pending);
                 }
                 if let Some(binding) = &self.binding {
                     owner.write_provider_permission(
@@ -10281,6 +11309,19 @@ impl PermissionChange {
                         return Err(error).context("prepare the AI Session permission respawn");
                     }
                 };
+                if let PreparedLaunch::Dsh(launch) = launch {
+                    let binding = self.binding.as_ref().context("Missing DSH binding")?;
+                    ensure!(self.profile == LaunchProfile::Dsh && launch.switch
+                        && launch.plan.mode.expected_session_id() == Some(binding.provider_session_id.as_str())
+                        && owner.dsh_binding(session_id)?.is_some_and(|b| b.id == binding.id && b.resumable),
+                        "DSH binding changed");
+                    let run_id = owner.launch_dsh(session_id, terminal, &options.data_root,
+                        launch, false, LaunchActivity::Record)?;
+                    self.phase = PermissionPhase::AwaitingIdentity {
+                        run_id, startup_until: None, consent_shown: false, outcome: None,
+                    };
+                    return Ok(PermissionProgress::Launched);
+                }
                 if let PreparedLaunch::Codex(plan, mut resume) = launch {
                     ensure!(
                         self.profile == LaunchProfile::Codex && plan.permission_mode == self.mode,
@@ -10313,6 +11354,9 @@ impl PermissionChange {
                         false,
                         LaunchActivity::Record,
                     )?;
+                    if self.switch.is_some() && self.profile == LaunchProfile::Codex {
+                        owner.require_codex_title(session_id)?;
+                    }
                     self.phase = PermissionPhase::AwaitingIdentity {
                         run_id,
                         startup_until: self
@@ -10442,6 +11486,12 @@ impl PermissionChange {
                 if let Some(Err(error)) = outcome {
                     return Ok(PermissionProgress::RestoreFailed(std::mem::take(error)));
                 }
+                if self.switch.is_some() && self.profile != LaunchProfile::ClaudeCode {
+                    owner.check_provider_startup(session_id, run_id)?;
+                    if outcome.is_none() {
+                        return Ok(PermissionProgress::Pending);
+                    }
+                }
                 if self.profile != LaunchProfile::ClaudeCode {
                     if outcome.is_some() {
                         return Ok(PermissionProgress::Confirmed);
@@ -10496,6 +11546,7 @@ impl PermissionChange {
         if let PermissionPhase::AwaitingIdentity {
             run_id, outcome, ..
         } = &mut self.phase
+            && outcome.is_none()
             && identity["runId"] == *run_id
             && self
                 .binding
@@ -10503,7 +11554,35 @@ impl PermissionChange {
                 .is_none_or(|binding| identity["bindingId"] == binding.id)
         {
             match identity["result"].as_str() {
-                Some("confirmed") => *outcome = Some(Ok(())),
+                Some("confirmed") => {
+                    if let Some(switch) = &self.switch {
+                        let target = switch.selected().0;
+                        let metadata = &identity["metadata"];
+                        if !self
+                            .binding
+                            .as_ref()
+                            .is_some_and(|b| identity["providerSessionId"] == b.provider_session_id)
+                            || metadata["model"] != target.model
+                            || (self.profile != LaunchProfile::ClaudeCode
+                                && metadata["providerSource"] != target.source)
+                            || if self.profile == LaunchProfile::ClaudeCode {
+                                // The owner checked the live role alias before recording identity.
+                                // The public identity event intentionally omits assignedRole.
+                                metadata["providerConfigId"]
+                                    != matou_native_core::provider_config::claude_reference(
+                                        &target.source,
+                                        &target.provider_id,
+                                    )
+                            } else {
+                                metadata["providerConfigId"] != target.provider_id
+                            }
+                        {
+                            *outcome = Some(Err("Model identity unconfirmed".into()));
+                            return;
+                        }
+                    }
+                    *outcome = Some(Ok(()));
+                }
                 Some("restore-failed") => {
                     *outcome = Some(Err(identity["restoreError"]
                         .as_str()
@@ -10548,8 +11627,13 @@ impl PermissionChange {
         targets: &mut HashMap<String, Value>,
     ) -> Result<PermissionProgress> {
         targets.insert(session_id.to_owned(), claude_target_metadata(&plan.launch));
-        let run_id =
-            owner.launch_claude_permission(session_id, terminal, plan, binding.as_ref())?;
+        let run_id = owner.launch_claude_permission(
+            session_id,
+            terminal,
+            plan,
+            binding.as_ref(),
+            self.switch.is_some(),
+        )?;
         self.phase = PermissionPhase::AwaitingIdentity {
             run_id,
             startup_until: Some(Instant::now() + *PERMISSION_STARTUP_WINDOW),
@@ -10560,6 +11644,9 @@ impl PermissionChange {
     }
 
     fn rollback_if_pending(&self, owner: &mut ShellOwner, session_id: &str) -> Result<()> {
+        if self.switch.is_some() {
+            return Ok(());
+        }
         let pending = matches!(
             self.phase,
             PermissionPhase::Preparing(_)
@@ -11103,6 +12190,26 @@ fn report_session_launch_failure(
     fresh_codex: bool,
     message: String,
 ) -> Result<RecoveryState> {
+    report_session_launch_issue(
+        owner,
+        send,
+        session_id,
+        recovering,
+        fresh_codex,
+        message,
+        None,
+    )
+}
+
+fn report_session_launch_issue(
+    owner: &mut ShellOwner,
+    send: &async_channel::Sender<Event>,
+    session_id: &str,
+    recovering: bool,
+    fresh_codex: bool,
+    message: String,
+    issue: Option<Value>,
+) -> Result<RecoveryState> {
     if owner.pending_codex_fork(session_id)?.is_some() {
         let reason = if read_stored_failure(&message).is_some() {
             message
@@ -11197,12 +12304,34 @@ fn report_session_launch_failure(
             .is_some_and(|session| session.kind == "claude-code")
     {
         let reason = format!("provider process could not start: {message}");
-        if owner.change_claude_restore(
+        let issue = issue.map(|mut issue| {
+            if binding.metadata["modelSelection"] == "exact" {
+                issue["role"] = Value::Null;
+            } else if issue["role"].is_null() {
+                issue["role"] = json!(
+                    binding.metadata["assignedRole"]
+                        .as_str()
+                        .or_else(|| binding.metadata["model"]
+                            .as_str()?
+                            .strip_prefix("matou-role/"))
+                        .filter(|role| matou_native_core::claude_role_budget::CLAUDE_ROLES
+                            .contains(role))
+                );
+            }
+            for (key, fallback) in [("providerId", "providerConfigId"), ("model", "model")] {
+                if issue[key].is_null() {
+                    issue[key] = binding.metadata[fallback].clone();
+                }
+            }
+            issue
+        });
+        if owner.fail_claude_with_issue(
             session_id,
             ClaudeRestore::FailToStart {
                 binding_id: &binding.id,
                 error: &reason,
             },
+            issue.as_ref(),
         )? {
             return report_launch_failure(send, session_id, true, reason);
         }
@@ -11376,7 +12505,7 @@ fn unstarted_sessions(
             pending.insert(id.to_owned());
             continue;
         }
-        if owner.fresh_control_session(id)? {
+        if owner.fresh_sibling_session(id)? {
             pending.insert(id.to_owned());
             continue;
         }
@@ -11476,6 +12605,7 @@ fn claude_target_metadata(plan: &ClaudeLaunch) -> Value {
 }
 
 enum LaunchIntent<'a> {
+    ModelRestart(&'a AgentTarget, &'a str, &'a Value),
     Start {
         allow_continuation: bool,
     },
@@ -11625,6 +12755,236 @@ fn time_zone_snapshot(time_zone: String) -> TimeZoneSettingsSnapshot {
     }
 }
 
+// A saved route still needs a live card and an accepted retry. Always finish
+// the original request when either condition changes during the selection.
+fn quota_retry_workspace(
+    session: &str,
+    request: u64,
+    workspace: Result<Option<String>>,
+    accept_retry: impl FnOnce() -> Result<bool>,
+    applies: &mut HashSet<String>,
+    replies: &mut Vec<(&'static str, u64, Result<Value>)>,
+) -> Option<String> {
+    let result = workspace.and_then(|workspace| {
+        let workspace = workspace.context("卡片状态已变化，请重新选择账号")?;
+        ensure!(accept_retry()?, "卡片状态已变化，请重新选择账号");
+        Ok(workspace)
+    });
+    match result {
+        Ok(id) => Some(id),
+        Err(error) => {
+            applies.remove(session);
+            replies.push(("applyClaudeQuotaRecoveryResult", request, Err(error)));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quota_saved_but_retry_unavailable_finishes_request() {
+    for (accepted, workspace) in [
+        (false, Ok(Some("workspace".to_owned()))),
+        (true, Ok(None)),
+        (true, Err(anyhow!("workspace unavailable"))),
+    ] {
+        let mut applies = HashSet::from(["card".to_owned()]);
+        let mut replies = Vec::new();
+        let may_retry = matches!(workspace, Ok(Some(_)));
+        let mut attempted = false;
+        assert!(
+            quota_retry_workspace(
+                "card",
+                47,
+                workspace,
+                || {
+                    attempted = true;
+                    Ok(accepted)
+                },
+                &mut applies,
+                &mut replies
+            )
+            .is_none()
+        );
+        assert_eq!(attempted, may_retry);
+        assert!(applies.is_empty());
+        assert!(matches!(
+            replies.as_slice(),
+            [("applyClaudeQuotaRecoveryResult", 47, Err(_))]
+        ));
+    }
+}
+
+fn quota_recovery_options(
+    root: &Path,
+    store: &ProviderConfigStore,
+    binding: &ProviderBinding,
+    files: &[Value],
+) -> Result<Value> {
+    use matou_native_core::claude_role_budget::{CLAUDE_ROLE_LABELS, CLAUDE_ROLES};
+    let issue = &binding.metadata["restoreIssue"];
+    ensure!(
+        binding.restore_state == "failed" && issue.is_object(),
+        "这张卡没有可处理的账号恢复问题"
+    );
+    if binding.metadata["modelSelection"] == "exact" {
+        return Ok(
+            json!({"issue":issue,"currentProviderId":issue["providerId"],"role":null,
+            "roleLabel":null,"applyAllowed":false,"options":[]}),
+        );
+    }
+    let role = issue["role"].as_str().filter(|r| CLAUDE_ROLES.contains(r));
+    let label = role
+        .and_then(|r| CLAUDE_ROLES.iter().position(|key| *key == r))
+        .map(|i| CLAUDE_ROLE_LABELS[i]);
+    let preferences = load_role_preferences(root);
+    let snapshot = store.snapshot()?;
+    let providers = snapshot["providers"]["claude-code"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let active_id = snapshot["activeProviderIds"]["claude-code"].as_str();
+    let active = providers.iter().find(|p| p["id"].as_str() == active_id);
+    let effective = role.map(|r| {
+        matou_native_core::provider_config::claude_effective_role(
+            r,
+            &preferences.assignments,
+            active,
+        )
+    });
+    let assigned = effective.and_then(|r| preferences.assignments.get(r));
+    let current = if role.is_some() {
+        assigned.map(|a| a.provider_id.as_str()).or(active_id)
+    } else {
+        issue["providerId"].as_str()
+    };
+    let native = native_role_catalog();
+    let mut options = Vec::new();
+    let mut best = None;
+    for provider in providers {
+        let Some(id) = provider["id"].as_str() else {
+            continue;
+        };
+        let saved = assigned.filter(|a| a.provider_id == id);
+        let mapping = &provider["modelMapping"];
+        let mapped_role = role.map(|r| {
+            if r == "fable" && mapping[r].as_str().unwrap_or("").is_empty() {
+                "opus"
+            } else {
+                r
+            }
+        });
+        let official = provider["builtIn"] == true
+            && provider.get("modelMetadata").is_none()
+            && provider["endpoint"]
+                .as_str()
+                .is_some_and(|url| url.trim_end_matches('/') == "https://api.anthropic.com");
+        let model = saved
+            .map(|a| a.model.as_str())
+            .or_else(|| {
+                mapped_role
+                    .and_then(|r| mapping[r].as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                if !official {
+                    return None;
+                }
+                let r = role.unwrap_or("opus");
+                let prefix = format!("claude-{r}-");
+                native
+                    .iter()
+                    .filter_map(|m| m["id"].as_str())
+                    .find(|m| *m == r || m.starts_with(&prefix))
+            })
+            .or_else(|| {
+                provider["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty() && *m != "CLI 默认")
+            })
+            .or_else(|| {
+                (issue["providerId"] == id)
+                    .then(|| issue["model"].as_str())
+                    .flatten()
+                    .filter(|m| !m.starts_with("matou-"))
+            })
+            .or_else(|| {
+                role.is_none()
+                    .then(|| {
+                        provider["subscription"]["modelMetadata"]
+                            .as_array()?
+                            .first()?["id"]
+                            .as_str()
+                    })
+                    .flatten()
+            });
+        let Some(model) = model else { continue };
+        let effort = saved
+            .and_then(|a| a.effort.as_deref())
+            .or_else(|| mapped_role.and_then(|r| provider["effortMapping"][r].as_str()))
+            .or_else(|| provider["reasoningEffort"].as_str())
+            .unwrap_or("follow");
+        let target = json!({"providerId":id,"model":model,"effort":effort});
+        if validate_claude_role_assignments(root, &json!({(role.unwrap_or("opus")): target}))
+            .is_err()
+        {
+            continue;
+        }
+        let subscription = provider["kind"] == "subscription";
+        let info = if subscription {
+            let Some(row) = store.subscription(id)? else {
+                continue;
+            };
+            crate::subscription_service::recovery_account(&row, files)
+        } else {
+            let configured = provider["hasApiKey"] == true
+                && provider["endpoint"]
+                    .as_str()
+                    .and_then(|s| url::Url::parse(s).ok())
+                    .is_some_and(|url| url.has_host() && matches!(url.scheme(), "http" | "https"));
+            json!({"status":if configured {"available"} else {"unavailable"}})
+        };
+        let available = info["status"] == "available";
+        let text = match info["status"].as_str() {
+            Some("available") if subscription => "可用",
+            Some("available") => "无额度限制",
+            Some("quota") => "额度用尽",
+            Some("sign-in") => "需要重新登录",
+            Some("disabled") => "已禁用",
+            _ => "不可用",
+        };
+        let rank = (
+            !available,
+            binding.metadata["providerConfigId"] != id,
+            !preferences
+                .assignments
+                .iter()
+                .any(|(r, a)| Some(r.as_str()) != role && a.provider_id == id),
+            subscription,
+        );
+        if best.is_none_or(|(old, _)| rank < old) {
+            best = Some((rank, options.len()));
+        }
+        options.push(json!({"providerId":id,"providerName":provider["name"],"kind":if subscription {"subscription"} else {"api"},
+            "model":model,"effort":effort,"available":available,"status":info["status"],"statusText":text,"retryAt":info["retryAt"],"recommended":false,"usage":info["usage"]}));
+    }
+    if let Some((_, index)) = best {
+        options[index]["recommended"] = json!(true);
+    }
+    Ok(
+        json!({"issue":issue,"currentProviderId":current,"role":role,"roleLabel":label,"applyAllowed":role.is_some() && options.iter().any(|option| option["available"] == true),"options":options}),
+    )
+}
+
+fn save_quota_role(root: &Path, role: &str, target: &Value) -> Result<()> {
+    // Run on the same queue as Settings saves and launch snapshots.
+    let db = startup::open_read_only(&root.join("matou.sqlite"))?;
+    let mut assignments =
+        serde_json::to_value(read_claude_role_launch_preferences(&db).assignments)?;
+    assignments[role] = target.clone();
+    save_role_assignments_inner(root, 0, &assignments, None, None, None)?;
+    Ok(())
+}
+
 pub(crate) fn native_role_catalog() -> Vec<Value> {
     claude_model_catalog::models()
         .into_iter()
@@ -11766,6 +13126,14 @@ fn prepare_launch(
                 })?;
         }
         "claude-code" => {
+            let model_restart = match intent {
+                LaunchIntent::ModelRestart(target, stamp, settings) => Some((
+                    target.clone(),
+                    stamp.to_owned(),
+                    settings["assignedRole"].clone(),
+                )),
+                _ => None,
+            };
             // A promoted card always starts a new conversation even if old
             // data for this session ID includes a provider binding.
             let (binding, fork) = if matches!(intent, LaunchIntent::ShellPromotion(_)) {
@@ -11824,6 +13192,12 @@ fn prepare_launch(
                     .filter(|binding| binding.resumable)
                     .map(|binding| binding.provider_session_id.clone())
             };
+            if model_restart.is_some() {
+                ensure!(
+                    fork.is_none() && resume_id.is_some(),
+                    "Claude switch lost original conversation"
+                );
+            }
             let catalog_revision = if let LaunchIntent::CatalogLoad { revision } = intent {
                 ensure!(
                     fork.is_none() && resume_id.is_some() && metadata["spawnRevision"] == revision,
@@ -11885,6 +13259,12 @@ fn prepare_launch(
                     let cwd = Path::new(&session.cwd);
                     let result = (|| {
                         let preferences = role_preferences.recv()?;
+                        if let Some((target,_,role)) = &model_restart {
+                            let role=role.as_str().context("Missing Claude role")?;
+                            ensure!(agent_switch::matches_role(&preferences.assignments,role,target),"Claude assignment changed");
+                            metadata = json!({"permissionMode":metadata["permissionMode"],"providerConfigId":matou_native_core::provider_config::claude_reference(&target.source,&target.provider_id),
+                                "assignedRole":role,"model":target.model});
+                        }
                         let continuation = continuation_source.and_then(
                             |(source_binding_id, source_provider_session_id)| {
                                 let root = crate::owner::claude_projects_for(cwd, &environment)?;
@@ -11909,7 +13289,7 @@ fn prepare_launch(
                             None => {
                                 ensure!(
                                     launch.gateway.as_ref().is_none_or(|gateway| {
-                                        gateway.subscription_providers().next().is_none()
+                                        !gateway.requires_subscription_service()
                                     }),
                                     LaunchIssue::ServiceNotStarted.localized(
                                         current_interface_locale(read_locale_preference(
@@ -12017,7 +13397,13 @@ fn prepare_launch(
                                 .as_ref()
                                 .map(|plan| plan.target_provider_session_id.as_str())
                                 .or(resume_id.as_deref());
-                            let target = if fresh_launch {
+                            let target = if model_restart.is_some() {
+                                Some(ClaudeTarget::SwitchRole {
+                                    id: resume.context("Missing Claude conversation")?,
+                                    preferences: &preferences,
+                                    native_catalog: &native_role_catalog,
+                                })
+                            } else if fresh_launch {
                                 Some(ClaudeTarget::New {
                                     assignments: Some(&preferences.assignments),
                                     budget_preferences: Some((&preferences, &native_role_catalog)),
@@ -12047,7 +13433,23 @@ fn prepare_launch(
                                     &environment,
                                 )?;
                             }
-                            prepare_routes(launch)?
+                            let prepared = prepare_routes(launch)?;
+                            if let Some((requested, stamp, _)) = &model_restart {
+                                // Subscription preparation may update launch details. Confirm
+                                // the plan that will actually be handed to the PTY.
+                                let launch = &prepared.launch;
+                                let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
+                                let projection = launch.gateway.as_ref().context("Claude lost managed route")?;
+                                let role = metadata["assignedRole"].as_str().context("Unknown role")?;
+                                let (actual, _) = agent_switch::claude_stamp(
+                                    &store, None, projection, requested, role, 0,
+                                ).context("Claude switch route unavailable")?;
+                                ensure!(launch.provider_config_id == metadata["providerConfigId"]
+                                    && launch.model_for_binding() == requested.model
+                                    && launch.assigned_role == Some(role) && actual == *stamp,
+                                    "Claude switch destination changed");
+                            }
+                            prepared
                         };
                         let zone = startup::open_read_only(&data_root.join("matou.sqlite"))
                             .and_then(|db| read_claude_time_zone(&db))
@@ -12108,16 +13510,37 @@ fn prepare_launch(
                         AntigravityMode::Resume(binding.provider_session_id),
                         binding.metadata,
                     ),
-                    Some(binding) if owner.fresh_control_session(session_id)? => {
+                    Some(binding) if owner.fresh_sibling_session(session_id)? => {
                         (AntigravityMode::Fresh, binding.metadata)
                     }
                     _ => (AntigravityMode::Fresh, Value::Null),
                 }
             };
             let environment_handoff = matches!(intent, LaunchIntent::Environment);
+            let switch = match intent {
+                LaunchIntent::ModelRestart(target, hash, settings) => {
+                    Some((target.clone(), hash.to_owned(), settings.clone()))
+                }
+                _ => None,
+            };
+            let fresh_default = matches!(mode, AntigravityMode::Fresh)
+                && matches!(
+                    intent,
+                    LaunchIntent::ShellPromotion(_) | LaunchIntent::Start { .. }
+                )
+                && owner.antigravity_binding(session_id)?.is_none();
+            let root = options.data_root.clone();
+
             thread::Builder::new().name("antigravity-launch".into()).spawn(move || {
                 let result = (|| {
                     let cwd = Path::new(&session.cwd);
+                    let store=ProviderConfigStore::new(&root,ProviderConfigLocale::En);
+                    let route=agent_switch::route_for_launch(&store,&metadata,&mode,switch,fresh_default)?;
+                    let summary=store.agy_summary(if fresh_default {None}else{Some(&metadata)})?;
+                    ensure!(ProviderConfigStore::AGY_MANAGED || (summary.is_none()
+                        && !metadata["agentSharedWindow"].is_number()
+                        && !metadata["agentContextWindow"].is_number()),
+                        "Cannot restore managed Antigravity settings on this platform");
                     if !environment_handoff && let AntigravityMode::Resume(id) = &mode {
                         let mut catalog = AntigravityCatalog::new(&catalog_root);
                         ensure!(
@@ -12125,7 +13548,7 @@ fn prepare_launch(
                             "Antigravity session history is unavailable in this working directory"
                         );
                     }
-                    antigravity_launch::prepare_environment(&shell_home, &mut environment)?;
+                    antigravity_launch::prepare_environment(&shell_home,&mut environment)?;
                     let model = metadata["model"].as_str();
                     let model = if let AntigravityMode::Fork(id) = &mode
                         && let Some((source_cwd, source_failed)) = fork_source
@@ -12143,16 +13566,72 @@ fn prepare_launch(
                         model
                     };
                     let permission = AntigravityPermission::from_saved(metadata["permissionMode"].as_str().unwrap_or_default());
-                    let launch = antigravity_launch::prepare(antigravity_launch::LaunchInput {
+
+                    let verify_source = route.is_some() && matches!(mode, AntigravityMode::Resume(_))
+                        && (metadata["providerSource"] == antigravity_launch::OAUTH
+                            || antigravity_launch::official_binding(&metadata).is_some());
+                    let mut launch = antigravity_launch::prepare_routed(antigravity_launch::LaunchInput {
                         cwd, settings_path: None, model, permission, mode,
                         inherited_environment: environment, run_environment: Default::default(),
-                    })?;
+                    },route)?;
+                    if ProviderConfigStore::AGY_MANAGED && (launch.route.is_some() || summary.is_some()) {
+                        if launch.route.is_none() {
+                            launch.native_summary_profile(&shell_home)?;
+                        }
+                        let windows = store.agy_catalog(&shell_home, false)?;
+                        if launch.route.is_some() {
+                            launch.use_shared_models(&shell_home, &windows, &metadata)?;
+                        }
+                        ensure!(store.agy_catalog(&shell_home, true)? == windows, "Model catalog changed");
+                        if launch.preferences.is_null() {
+                            launch.preferences = json!({});
+                        }
+                        if let Some(summary) = summary {
+                            if (fresh_default && store.agy_auto_compaction(&summary.target)?)
+                                || (matches!(launch.mode, AntigravityMode::Resume(_)) && metadata["agentAutoCompaction"] == true)
+                            {
+                                launch.preferences["agentAutoCompaction"] = json!(true);
+                                launch.preferences["agentSummaryCapacity"] = json!(windows.get(&summary.target.model));
+                            }
+                            launch.preferences["agentCompaction"] = json!(summary.target);
+                            launch.preferences["agentCompactionHash"] = json!(summary.endpoint_hash());
+                            if summary.via_chat { launch.preferences["agentCompactionViaChat"] = json!(true); }
+                            launch.preferences["agentCompactionEffort"] = json!(summary.effort);
+                        }
+                        if launch
+                            .route
+                            .as_ref()
+                            .is_some_and(|(t, _, _)| t.source != antigravity_launch::OAUTH)
+                            && antigravity_launch::official_binding(&metadata).is_none()
+                            && let Some(digest) = launch.oauth_identity()
+                            && let Some(pair) = agent_switch::verified_official(&root, &shell_home, &digest)?
+                            && !windows.contains_key(pair["model"].as_str().unwrap_or_default())
+                        {
+                            launch.preferences["agentOAuthIdentity"] = json!(digest);
+                            launch.preferences["agentOfficial"] = pair;
+                        }
+                    } else if verify_source {
+                        launch.verify_transport()?;
+                    }
+                    launch.bind_native_identity(&metadata)?;
+                    if launch.route.is_some()
+                        && let Some(search) = store.agent_search("antigravity", (!fresh_default).then_some(&metadata))?
+                    {
+                        crate::agent_search::antigravity(&search, &mut launch)?;
+                    }
                     Ok(PreparedLaunch::Antigravity(launch, permission))
                 })();
                 let _ = send.send(result);
             })?;
         }
         "dsh" => {
+            let switch = match intent {
+                LaunchIntent::ModelRestart(target, hash, settings) => {
+                    Some((target.clone(), hash.to_owned(), settings.clone()))
+                }
+                _ => None,
+            };
+            let explicit_tui = matches!(intent, LaunchIntent::ShellPromotion(InteractiveLaunch { mode: "dsh-tui", .. }));
             let catalog_root = owner.dsh_session_root.clone();
             let mut environment = owner.launch_environment();
             if let Some(root) = &catalog_root {
@@ -12180,8 +13659,51 @@ fn prepare_launch(
                             inherited_environment: environment,
                             run_environment: Default::default(),
                         })?;
+                        let plan = if explicit_tui { plan } else {
+                            plan.select_profile(&crate::dsh_launch::profile_for_run(
+                                &data_root, binding.as_ref().map(|b| &b.metadata),
+                            )?)?
+                        };
                         let config_dump = dump_dsh_config(&plan, &data_root)?;
+                        crate::dsh_launch::check_profile(&config_dump, binding.as_ref().map(|b| &b.metadata))?;
+                        let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
+                        let route = if let Some((target, hash, settings)) = &switch {
+                            ensure!(
+                                crate::dsh_launch::silent_resume(&plan.environment),
+                                "DSH automatic recap cannot be excluded"
+                            );
+                            let original = binding.as_ref().context("Missing DSH binding")?;
+                            let mut metadata = original.metadata.clone();
+                            agent_switch::apply_main(&mut metadata, settings);
+                            let route = store
+                                .agent_launch("dsh", Some(&metadata))?
+                                .context("Missing DSH route")?;
+                            ensure!(
+                                route.target == *target && route.endpoint_hash() == *hash,
+                                "DSH destination changed"
+                            );
+                            Some(route)
+                        } else {
+                            store.agent_launch("dsh", binding.as_ref().map(|b| &b.metadata))?
+                        };
+                        if let Some(route) = route.as_ref().filter(|r| r.compaction.is_some()) {
+                            if switch.is_some() {
+                                ensure!(
+                                    crate::dsh_launch::model_patch(&config_dump, route)?
+                                        .lines()
+                                        .any(|l| l == "- id: preset-standard"),
+                                    "DSH standard summary required for switching"
+                                );
+                            }
+                            verify_dsh_summary(&plan, &data_root, &config_dump, route)?;
+                        }
+                        let search = if route.is_some() {
+                            store.agent_search("dsh", binding.as_ref().map(|b| &b.metadata))?
+                        } else { None };
                         Ok(PreparedLaunch::Dsh(DshLaunch {
+                            search,
+                            switch: switch.is_some(),
+                            route,
                             plan,
                             config_dump,
                             catalog_root,
@@ -12211,35 +13733,63 @@ fn prepare_launch(
                 | LaunchIntent::Environment
                 | LaunchIntent::TerminalRelaunch { .. }
                 | LaunchIntent::FreshCodex
+                | LaunchIntent::ModelRestart(..)
                 | LaunchIntent::PermissionRestart {
                     fresh_mode: None, ..
                 } => None,
                 _ => bail!("unsupported Codex launch intent"),
             };
             let fresh_mode = fresh_mode.map(str::to_owned);
-            let binding = if fresh_mode.is_none() {
+            let mut binding = if fresh_mode.is_none() {
                 owner.codex_binding(session_id)?
             } else {
                 None
             };
+            if let LaunchIntent::ModelRestart(target, hash, settings) = intent {
+                let binding = binding.as_mut().context("Codex binding required")?;
+                let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
+                let original =
+                    agent_switch::bound_target(&binding.metadata)?.context("No Codex route")?;
+                ensure!(
+                    binding.metadata["agentCodexStable"] == true
+                        || (original.source == target.source
+                            && original.provider_id == target.provider_id),
+                    "Codex provider changed"
+                );
+                agent_switch::apply_main(&mut binding.metadata, settings);
+                let route = store
+                    .agent_launch("codex", Some(&binding.metadata))?
+                    .context("No managed route")?;
+                ensure!(
+                    route.endpoint_hash() == hash && route.target == *target,
+                    "Codex destination changed"
+                );
+            }
             let fresh = fresh_handoff
                 || matches!(intent, LaunchIntent::FreshCodex)
                 || (matches!(intent, LaunchIntent::Environment) && binding.is_none())
                 || (!matches!(intent, LaunchIntent::TerminalRelaunch { .. })
-                    && owner.fresh_control_session(session_id)?);
+                    && owner.fresh_sibling_session(session_id)?);
+            ensure!(
+                !fresh || !matches!(intent, LaunchIntent::ModelRestart(..)),
+                "Codex switch requires an existing thread"
+            );
+            let access = owner.codex_subscription_access();
             thread::Builder::new()
                 .name("codex-launch".into())
                 .spawn(move || {
                     let terminal = default_terminal_options();
                     let cwd = Path::new(&session.cwd);
                     let result = if let Some(mode) = fresh_mode {
-                        codex_launch::prepare(
+                        codex_launch::prepare_for_card(
                             &data_root,
                             cwd,
                             Some(&json!(mode)),
                             env,
                             terminal.cols,
                             terminal.rows,
+                            None,
+                            access.as_ref(),
                         )
                         .map(|launch| (launch, None))
                     } else {
@@ -12251,6 +13801,7 @@ fn prepare_launch(
                             env,
                             terminal.cols,
                             terminal.rows,
+                            access.as_ref(),
                         )
                     }
                     .map(|(mut launch, resume)| {
@@ -12278,56 +13829,190 @@ fn prepare_launch(
     Ok(receive)
 }
 
+// Probe the installed profile once, off the terminal thread. A non-default
+// row is also a future launch target, not just display data.
+fn check_dsh_allocation(
+    data_root: &Path,
+    store: &ProviderConfigStore,
+    allocation: &Value,
+    environment: BTreeMap<OsString, OsString>,
+) -> Result<()> {
+    let rows = allocation["rows"].as_array().context("Missing DSH models")?;
+    let managed = rows.iter().filter(|r| r["target"]["source"] != "dsh-native");
+    if managed.clone().next().is_none() {
+        return Ok(());
+    }
+    let plan = crate::dsh_launch::prepare(crate::dsh_launch::DshLaunchInput {
+        cwd: data_root,
+        patch_path: None,
+        resume_session_id: None,
+        inherited_environment: environment,
+        run_environment: Default::default(),
+    })?.select_profile(&crate::dsh_launch::profile_for_run(data_root, None)?)?;
+    let dump = dump_dsh_config(&plan, data_root)?;
+    crate::dsh_launch::check_profile(&dump, None)?;
+    if !allocation["webSearch"].is_null() {
+        crate::agent_search::check_dsh(&dump)?;
+    }
+    for row in managed {
+        let choice: AgentChoice = serde_json::from_value(json!({
+            "target":row["target"], "contextWindow":row["contextWindow"], "effort":row["effort"],
+            "compaction":allocation["compaction"], "compactionEffort":allocation["compactionEffort"]
+        })).context("Invalid DSH model assignment")?;
+        let route = store.preview_agent_choice("dsh", &choice)?;
+        if route.compaction.is_some() {
+            verify_dsh_summary(&plan, data_root, &dump, &route)?;
+        } else {
+            crate::dsh_launch::model_patch(&dump, &route)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_dsh_choice(
+    data_root: &Path,
+    store: &ProviderConfigStore,
+    choice: &AgentChoice,
+    environment: BTreeMap<OsString, OsString>,
+) -> Result<()> {
+    let plan = crate::dsh_launch::prepare(crate::dsh_launch::DshLaunchInput {
+        cwd: data_root,
+        patch_path: None,
+        resume_session_id: None,
+        inherited_environment: environment,
+        run_environment: Default::default(),
+    })?.select_profile(&crate::dsh_launch::profile_for_run(data_root, None)?)?;
+    let dump = dump_dsh_config(&plan, data_root)?;
+    crate::dsh_launch::check_profile(&dump, None)?;
+    let route = store.preview_agent_choice("dsh", choice)?;
+    if route.compaction.is_some() {
+        verify_dsh_summary(&plan, data_root, &dump, &route)?;
+    } else {
+        crate::dsh_launch::model_patch(&dump, &route)?;
+    }
+    Ok(())
+}
+
+fn verify_dsh_summary(
+    plan: &crate::dsh_launch::DshLaunchPlan,
+    root: &Path,
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+) -> Result<()> {
+    use std::io::Write;
+    let patch = crate::dsh_launch::model_patch(dump, route)?;
+    let private = tempfile::Builder::new()
+        .prefix("dsh-check-")
+        .tempdir_in(root)?;
+    let mut file = tempfile::Builder::new()
+        .suffix(".yml")
+        .tempfile_in(private.path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    if let Some((models, _)) = patch.split_once("- id: preset-standard\n") {
+        let block = &patch[models.len()..];
+        file.write_all(models.as_bytes())?;
+        let before = dump_dsh_with_patch(plan, root, Some(file.path()))?;
+        matou_native_core::provider_config::verify_dsh_models(models, &before)?;
+        file.write_all(block.as_bytes())?;
+        let after = dump_dsh_with_patch(plan, root, Some(file.path()))?;
+        matou_native_core::provider_config::verify_standard_summary(
+            &before,
+            &after,
+            block,
+            file.path(),
+        )
+        .context("Unexpected DSH overlay change")?;
+        file.close()?;
+        return Ok(());
+    }
+    file.write_all(patch.as_bytes())?;
+    let effective = dump_dsh_with_patch(plan, root, Some(file.path()))?;
+    matou_native_core::provider_config::verify_dsh_summary_patch(&patch, &effective)
+}
+
 pub(crate) fn dump_dsh_config(plan: &crate::dsh_launch::DshLaunchPlan, data_root: &Path) -> Result<String> {
+    dump_dsh_with_patch(plan, data_root, None)
+}
+
+fn dump_dsh_with_patch(
+    plan: &crate::dsh_launch::DshLaunchPlan,
+    _data_root: &Path,
+    patch: Option<&Path>,
+) -> Result<String> {
     use std::io::Read;
     const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-    let mut output = tempfile::tempfile_in(data_root)?;
+
     let mut command = std::process::Command::new(&plan.executable);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    let [_, dump] = crate::dsh_launch::DUMP_CONFIG_ARGS;
+    command.arg(plan.argv.first().context("Missing DSH profile")?);
+    if let Some(path) = patch {
+        command.arg("--patch").arg(path);
+    }
     let mut child = command
-        .args(crate::dsh_launch::DUMP_CONFIG_ARGS)
+        .arg(dump)
         .current_dir(&plan.cwd)
         .env_clear()
         .envs(&plan.environment)
         .stdin(std::process::Stdio::null())
-        .stdout(output.try_clone()?)
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("Start the DSH configuration probe")?;
+    // Never spool the profile, which can contain credentials. Drain the
+    // bounded pipe concurrently, including when the subprocess times out.
+    let stdout = child.stdout.take().context("DSH probe pipe unavailable")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = tx.send(result);
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None)
-                if Instant::now() < deadline
-                    && output
-                        .metadata()
-                        .is_ok_and(|info| info.len() <= MAX_CONFIG_BYTES) =>
-            {
-                thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("DSH configuration probe exceeded its time or output limit");
+                return Err(error).context("Wait for DSH configuration probe");
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("DSH configuration probe timed out");
+                }
+                thread::sleep(Duration::from_millis(20));
             }
         }
     };
     ensure!(status.success(), "DSH configuration probe failed");
+    let bytes = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .and_then(Result::ok)
+        .context("DSH configuration probe unavailable")?;
     ensure!(
-        output.metadata()?.len() <= MAX_CONFIG_BYTES,
+        bytes.len() <= MAX_CONFIG_BYTES as usize,
         "DSH configuration probe returned too much data"
     );
-    std::io::Seek::rewind(&mut output)?;
-    let mut contents = String::new();
-    output
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut contents)?;
-    Ok(contents)
+    String::from_utf8(bytes)
+        .ok()
+        .context("Invalid DSH configuration encoding")
 }
 
 fn launch_shell(
@@ -12579,6 +14264,9 @@ fn active_graph(
                     // History stays readable even when the bound conversation cannot resume.
                     let binding = owner.environment_provider_binding(id, profile)?;
                     let resumable = binding.as_ref().is_some_and(|binding| binding.resumable);
+                    if profile=="antigravity" && resumable && let Some(model)=binding.as_ref().and_then(|b|b.metadata["agentCompaction"]["model"].as_str()) {
+                        node["manualSummaryModel"]=json!(model);
+                    }
                     let provider_session_id = binding
                         .filter(|binding| !binding.provider_session_id.is_empty())
                         .map(|binding| binding.provider_session_id);
@@ -12697,52 +14385,525 @@ fn canvas_messages() -> CanvasMessages<'static> {
         detached_session_must_return: "独立窗口中的会话需要先回到原会话列表",
     }
 }
-pub(crate) fn start_context_rescue(
+#[derive(Clone)]
+pub(crate) struct HandoffSubmission<'a> {
+    request_id: u64,
+    key: HandoffPreviewKey,
+    brief_id: Option<&'a str>,
+    operation_id: Option<&'a str>,
+    origin_canvas_id: Option<&'a str>,
+    resume_native: bool,
+    native_supplement: Option<&'a str>,
+}
+
+impl<'a> HandoffSubmission<'a> {
+    pub(crate) fn from_command(command: &'a Command, data_root: &Path) -> Option<Self> {
+        let (
+            request_id,
+            session_id,
+            target,
+            supplement,
+            mode,
+            brief_id,
+            operation_id,
+            origin_canvas_id,
+            resume_native,
+        ) = match command {
+            Command::RescueSessionWithHandoff {
+                request_id,
+                session_id,
+                target_kind,
+                supplement,
+            } => (
+                request_id,
+                session_id,
+                target_kind,
+                supplement,
+                HandoffContentMode::Brief,
+                None,
+                None,
+                None,
+                false,
+            ),
+            Command::SubmitHandoffPreview {
+                request_id,
+                session_id,
+                target_kind,
+                supplement,
+                content_mode,
+                brief_id,
+                operation_id,
+                origin_canvas_id,
+                resume_native,
+            } => (
+                request_id,
+                session_id,
+                target_kind,
+                supplement,
+                *content_mode,
+                brief_id.as_deref(),
+                operation_id.as_deref(),
+                origin_canvas_id.as_deref(),
+                *resume_native,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            request_id: *request_id,
+            key: HandoffPreviewKey::new(
+                session_id,
+                target.as_deref(),
+                supplement.as_deref(),
+                mode,
+                data_root,
+            ),
+            brief_id,
+            operation_id,
+            origin_canvas_id,
+            resume_native,
+            native_supplement: supplement.as_deref().filter(|text| !text.trim().is_empty()),
+        })
+    }
+
+    fn command(&self, generation: &str, window: &str, native: bool) -> CommandMetadata {
+        use sha2::{Digest, Sha256};
+        let mut hash = json!({
+            "sourceSessionId": self.key.session_id,
+            "targetKind": self.key.target_kind,
+            "supplement": self.key.supplement,
+            "contentMode": self.key.content_mode,
+            "originCanvasId": self.origin_canvas_id,
+        });
+        if native {
+            hash["nativeSupplement"] = json!(self.native_supplement);
+        }
+        let request_hash = if self.operation_id.is_some() {
+            format!(
+                "{:x}:{}",
+                Sha256::digest(hash.to_string()),
+                self.brief_id.unwrap_or_default()
+            )
+        } else {
+            format!("{:x}", Sha256::digest(hash.to_string()))
+        };
+        let command_id = if let Some(id) = self.operation_id {
+            format!("host-handoff-create:{id}")
+        } else {
+            format!(
+                "host-rescue-create:{generation}:{window}:{}",
+                self.request_id
+            )
+        };
+        CommandMetadata {
+            command_id,
+            command_type: "hierarchy.rescue-session".into(),
+            request_hash,
+            causation_id: None,
+            correlation_id: None,
+        }
+    }
+
+    fn native_target(&self) -> Option<&str> {
+        self.key.target_kind.as_deref().filter(|target| {
+            self.resume_native && matches!(*target, "claude-code" | "codex")
+        })
+    }
+}
+
+pub(crate) struct PendingRescue {
+    pub created: Value,
+    pub prompt: RescuePrompt,
+    source: Option<HandoffSource>,
+    operation_id: Option<String>,
+    brief_id: Option<String>,
+    native_resume: bool,
+}
+
+pub(crate) enum RescueStart {
+    Pending(PendingRescue),
+    Reply(Value),
+}
+
+fn rescue_card_result(created: &Value, session: &str) -> Value {
+    json!({
+        "sessionId": session,
+        "sceneId": created["scene"]["id"],
+        "taskId": created["task"]["id"],
+        "workspaceId": created["workspace"]["id"],
+    })
+}
+
+fn start_native_resume_handoff(
     owner: &mut ShellOwner,
-    data_root: &Path,
+    request: &HandoffSubmission<'_>,
+    target: &str,
     generation: &str,
     window_id: &str,
-    request_id: u64,
-    source: &str,
-) -> Result<Option<(Value, RescuePrompt, HandoffSource)>> {
-    let Some(brief) = owner.session_handoff_brief(source, data_root) else {
-        return Ok(None);
+    active_canvas: Option<&str>,
+) -> Result<RescueStart> {
+    let id = request
+        .operation_id
+        .context("Native handoff requires an operation ID")?;
+    let source = &request.key.session_id;
+    let mut command = request.command(generation, window_id, true);
+    command.command_type = HANDOFF_FORK_COMMAND.into();
+    let inputs_hash = command.request_hash.split(':').next().unwrap_or_default();
+    let created = if let Some((created, _)) = owner.handoff_creation_receipt(&command)? {
+        created
+    } else {
+        ensure!(
+            owner.handoff_in_main_window(source)?,
+            "Handoff is available in the main window"
+        );
+        let scene = request
+            .origin_canvas_id
+            .map(str::to_owned)
+            .or(owner.notification_scene_id(window_id, source)?)
+            .context("Source card has no canvas")?;
+        ensure!(
+            active_canvas == Some(scene.as_str()) && owner.handoff_in_canvas(source, &scene)?,
+            "The source canvas changed. Open the handoff again"
+        );
+        let binding = match owner.native_handoff_source_for_submission(source, target)? {
+            Ok(binding) => binding,
+            Err(reason) => {
+                let mut fallback = request.clone();
+                fallback.resume_native = false;
+                fallback.key.content_mode = HandoffContentMode::Brief;
+                fallback.brief_id = None;
+                let RescueStart::Reply(mut result) = start_handoff_submission(
+                    owner,
+                    &fallback,
+                    generation,
+                    window_id,
+                    active_canvas,
+                )?
+                else {
+                    unreachable!("handoff fallback requires a confirmed brief")
+                };
+                result["nativeResume"] = json!(false);
+                result["nativeResumeFallback"] = json!(true);
+                result["reason"] = json!(reason);
+                return Ok(RescueStart::Reply(result));
+            }
+        };
+        let origin = owner.session(source)?.context("Session does not exist")?;
+        let input = ForkSessionInput {
+            window_id: window_id.into(),
+            scene_id: scene,
+            source_session_id: source.clone(),
+            expected_binding_id: Some(binding.id),
+            placement: ForkPlacement::Peer,
+            name: format!("{} · 续", origin.provider_title.unwrap_or(origin.title)),
+            worktree_mode: ForkWorktreeMode::Current,
+            submission_key: format!("{HANDOFF_FORK_KEY_PREFIX}{id}"),
+            now: now(),
+        };
+        match owner.create_fork_child(&command, &input, &canvas_ids(), &canvas_messages()) {
+            Ok(result) => hierarchy::read_created_path(
+                owner.control_storage(),
+                result["sessionId"]
+                    .as_str()
+                    .context("Handoff fork has no session ID")?,
+            )?,
+            Err(error) => {
+                return Ok(RescueStart::Reply(json!({
+                    "operationId": id, "nativeResume": true, "phase": HandoffPhase::Failed,
+                    "reason": format!("{error:#}"),
+                })));
+            }
+        }
     };
-    let handoff_source = owner.handoff_source(source, &brief);
-    let scene = owner
-        .notification_scene_id(window_id, source)?
-        .context("Source card has no canvas")?;
-    let time = now();
-    let command = CommandMetadata {
-        command_id: format!("host-rescue-create:{generation}:{window_id}:{request_id}"),
-        command_type: "hierarchy.rescue-session".into(),
-        request_hash: json!({"sourceSessionId": source}).to_string(),
-        causation_id: None,
-        correlation_id: None,
-    };
-    let input = CreateShellSiblingInput {
-        window_id: window_id.into(),
-        scene_id: scene,
-        source_session_id: source.into(),
-        parent_session_id: None,
-        execution_context_id: None,
-        title: None,
-        navigation: Some("preserve".into()),
-        now: time,
-    };
-    let created = owner.create_agent_sibling(
-        &command,
-        &input,
-        &canvas_ids(),
-        &canvas_messages(),
-        None,
-    )?["created"]
-        .clone();
     let session = created["session"]["id"]
         .as_str()
-        .context("Rescue card has no session ID")?;
-    let prompt = RescuePrompt::new(owner, session.to_owned(), brief.markdown, time)?;
-    Ok(Some((created, prompt, handoff_source)))
+        .context("Handoff fork has no session ID")?;
+    let reply = |phase, reason: Option<String>| {
+        let mut result = rescue_card_result(&created, session);
+        result["operationId"] = json!(id);
+        result["nativeResume"] = json!(true);
+        result["phase"] = json!(phase);
+        result["delivery"] = json!(phase);
+        result["reason"] = json!(reason);
+        RescueStart::Reply(result)
+    };
+    let phase = owner
+        .handoff_operations
+        .get(id)
+        .filter(|operation| operation.target_session_id.as_deref() == Some(session))
+        .map_or_else(
+            || owner.handoff_delivery_receipt(session),
+            |operation| Ok(operation.phase),
+        )?;
+    if phase != HandoffPhase::CardCreated {
+        return Ok(reply(phase, None));
+    }
+    match owner.handoff_fork_state(session)?.as_deref() {
+        Some("pending") => {}
+        Some("failed") => {
+            let retry = metadata("hierarchy.retry-fork", &json!({"sessionId": session}));
+            if let Err(error) = owner.retry_fork(&retry, window_id, session, now()) {
+                return Ok(reply(HandoffPhase::CardCreated, Some(format!("{error:#}"))));
+            }
+        }
+        // A previous launch may have taken user input without this operation's reservation.
+        _ => return Ok(reply(HandoffPhase::NotSent, None)),
+    }
+    let text = request
+        .native_supplement
+        .unwrap_or("接着上一段继续；先说你停在哪，有活就干，完成就说完成并等我指令。")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let prompt = match RescuePrompt::native(owner, session.into(), text, now()) {
+        Ok(prompt) => prompt,
+        Err(error) => return Ok(reply(HandoffPhase::CardCreated, Some(format!("{error:#}")))),
+    };
+    owner.handoff_operations.insert(
+        id.into(),
+        HandoffOperation {
+            request_hash: inputs_hash.into(),
+            brief_id: None,
+            phase: HandoffPhase::Delivering,
+            target_session_id: Some(session.into()),
+            created_at: Instant::now(),
+        },
+    );
+    Ok(RescueStart::Pending(PendingRescue {
+        created,
+        prompt,
+        source: None,
+        operation_id: Some(id.into()),
+        brief_id: None,
+        native_resume: true,
+    }))
+}
+
+pub(crate) fn start_handoff_submission(
+    owner: &mut ShellOwner,
+    request: &HandoffSubmission<'_>,
+    generation: &str,
+    window_id: &str,
+    active_canvas: Option<&str>,
+) -> Result<RescueStart> {
+    let source = &request.key.session_id;
+    if let Some(id) = request.operation_id {
+        ensure!(
+            !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control),
+            "Invalid handoff operation ID"
+        );
+    }
+    let clock = Instant::now();
+    owner.handoff_operations.retain(|_, operation| {
+        operation.phase == HandoffPhase::Delivering
+            || clock.duration_since(operation.created_at) < Duration::from_secs(600)
+    });
+    if let Some(target) = request.native_target()
+        && (target == "claude-code"
+            || owner
+                .session(source)?
+                .is_some_and(|session| session.kind == target))
+    {
+        return start_native_resume_handoff(
+            owner,
+            request,
+            target,
+            generation,
+            window_id,
+            active_canvas,
+        );
+    }
+    let command = request.command(generation, window_id, false);
+    let existing_card = owner.handoff_creation_receipt(&command)?;
+    let inputs_hash = command.request_hash.split(':').next().unwrap_or_default();
+    if let (Some(id), Some((created, created_brief_id))) = (request.operation_id, &existing_card) {
+        let session = created["session"]["id"]
+            .as_str()
+            .context("Rescue card has no session ID")?;
+        let phase = if let Some(operation) = owner.handoff_operations.get(id) {
+            ensure!(
+                operation.request_hash == inputs_hash,
+                "Handoff operation ID was used with different inputs"
+            );
+            debug_assert_eq!(operation.target_session_id.as_deref(), Some(session));
+            operation.phase
+        } else {
+            owner.handoff_delivery_receipt(session)?
+        };
+        // A card with no reservation is safe to continue only while the exact
+        // confirmed preview is still available. A reservation fences any replay.
+        if phase != HandoffPhase::CardCreated
+            || request.brief_id != created_brief_id.as_deref()
+            || created_brief_id.as_deref().is_none_or(|brief_id| {
+                owner
+                    .handoff_previews
+                    .by_id(brief_id, &request.key, Instant::now())
+                    .is_err()
+            })
+        {
+            let mut result = rescue_card_result(created, session);
+            result["operationId"] = json!(id);
+            result["phase"] = json!(phase);
+            result["delivery"] = json!(phase);
+            result["briefId"] = json!(created_brief_id);
+            result["refreshed"] = json!(false);
+            return Ok(RescueStart::Reply(result));
+        }
+    }
+    ensure!(
+        owner.handoff_in_main_window(source)?,
+        "Handoff is available in the main window"
+    );
+    if let Some(origin) = request.origin_canvas_id {
+        ensure!(
+            active_canvas == Some(origin) && owner.handoff_in_canvas(source, origin)?,
+            "The source canvas changed. Open the handoff again"
+        );
+    }
+    if let Some(id) = request.operation_id
+        && let Some(operation) = owner.handoff_operations.get(id)
+    {
+        ensure!(
+            operation.request_hash == inputs_hash,
+            "Handoff operation ID was used with different inputs"
+        );
+    }
+    let record = |owner: &mut ShellOwner, phase, target_session_id| {
+        if let Some(id) = request.operation_id {
+            owner.handoff_operations.insert(
+                id.into(),
+                HandoffOperation {
+                    request_hash: inputs_hash.into(),
+                    brief_id: request.brief_id.map(str::to_owned),
+                    phase,
+                    target_session_id,
+                    created_at: clock,
+                },
+            );
+        }
+    };
+    let existing_preview = request
+        .brief_id
+        .map(|id| owner.handoff_previews.by_id(id, &request.key, clock));
+    let brief = match existing_preview {
+        Some(Ok(brief)) => brief,
+        invalid
+            if invalid.is_some()
+                || request.operation_id.is_some()
+                || request.origin_canvas_id.is_some() =>
+        {
+            let reason = invalid
+                .and_then(std::result::Result::err)
+                .unwrap_or("preview-required");
+            let preview = owner
+                .handoff_previews
+                .by_key(&request.key, clock)
+                .or_else(|| {
+                    let snapshot = owner.prepare_session_handoff(request.key.clone())?;
+                    let brief = build_handoff_from_snapshot(snapshot);
+                    Some(
+                        owner
+                            .handoff_previews
+                            .insert(request.key.clone(), brief, Instant::now()),
+                    )
+                });
+            let phase = if preview
+                .as_ref()
+                .is_some_and(|brief| brief.brief_id.is_some())
+            {
+                HandoffPhase::Previewed
+            } else {
+                HandoffPhase::Failed
+            };
+            let reason = if preview
+                .as_ref()
+                .is_some_and(|brief| brief.brief_id.is_none())
+            {
+                "preview-too-large"
+            } else {
+                reason
+            };
+            record(owner, phase, None);
+            return Ok(RescueStart::Reply(json!({
+                "refreshed": true, "reason": reason, "operationId": request.operation_id, "phase": phase,
+                "sessionId": Value::Null,
+                "briefId": preview.as_ref().and_then(|brief| brief.brief_id.as_deref()),
+                "preview": preview.as_ref().map(|brief| handoff_brief_value(source, brief)),
+            })));
+        }
+        None => {
+            let Some(snapshot) = owner.prepare_session_handoff(request.key.clone()) else {
+                return Ok(RescueStart::Reply(Value::Null));
+            };
+            build_handoff_from_snapshot(snapshot)
+        }
+        Some(Err(_)) => unreachable!("invalid previews return for confirmation"),
+    };
+    record(owner, HandoffPhase::Previewed, None);
+    let created = if let Some((created, _)) = existing_card {
+        created
+    } else {
+        let scene = request
+            .origin_canvas_id
+            .map(str::to_owned)
+            .or(owner.notification_scene_id(window_id, source)?)
+            .context("Source card has no canvas")?;
+        let input = CreateShellSiblingInput {
+            window_id: window_id.into(),
+            scene_id: scene,
+            source_session_id: source.clone(),
+            parent_session_id: None,
+            execution_context_id: None,
+            title: None,
+            navigation: Some("preserve".into()),
+            now: now(),
+        };
+        match owner.create_rescue_sibling(
+            &command,
+            &input,
+            &canvas_ids(),
+            &canvas_messages(),
+            request.key.target_kind.as_deref(),
+        ) {
+            Ok(result) => result["created"].clone(),
+            Err(error) => {
+                record(owner, HandoffPhase::Failed, None);
+                if let Some(id) = request.operation_id {
+                    return Ok(RescueStart::Reply(json!({
+                        "operationId": id, "phase": HandoffPhase::Failed, "briefId": brief.brief_id,
+                        "reason": format!("{error:#}"), "refreshed": false,
+                    })));
+                }
+                return Err(error);
+            }
+        }
+    };
+    let session = created["session"]["id"]
+        .as_str()
+        .context("Rescue card has no session ID")?
+        .to_owned();
+    record(owner, HandoffPhase::CardCreated, Some(session.clone()));
+    let handoff_source = ShellOwner::handoff_source(source, &brief);
+    let prompt = match RescuePrompt::new(owner, session.clone(), brief.markdown, now()) {
+        Ok(prompt) => prompt,
+        Err(error) if request.operation_id.is_some() => {
+            let mut result = rescue_card_result(&created, &session);
+            result["phase"] = json!(HandoffPhase::CardCreated);
+            result["operationId"] = json!(request.operation_id);
+            result["briefId"] = json!(brief.brief_id);
+            result["reason"] = json!(format!("{error:#}"));
+            result["refreshed"] = json!(false);
+            return Ok(RescueStart::Reply(result));
+        }
+        Err(error) => return Err(error),
+    };
+    record(owner, HandoffPhase::Delivering, Some(session));
+    Ok(RescueStart::Pending(PendingRescue {
+        created,
+        prompt,
+        source: Some(handoff_source),
+        operation_id: request.operation_id.map(str::to_owned),
+        brief_id: brief.brief_id,
+        native_resume: false,
+    }))
 }
 
 fn navigate(
@@ -13466,6 +15627,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adding_a_model_preserves_unedited_bound_search_catalog() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+        let row = store.upsert(&json!({"cli":"codex","name":"Gateway","model":"work",
+            "endpoint":"https://example.invalid","apiKey":"fixture",
+            "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[],
+                "searchEndpoint":"https://example.invalid/search",
+                "searchModels":[{"id":"lookup","contextWindow":64000}]}}}))?;
+        let db = Connection::open(root.join("matou.sqlite"))?;
+        db.execute_batch("CREATE TABLE provider_bindings(provider TEXT, resume_state TEXT, metadata_json TEXT)")?;
+        db.execute(
+            "INSERT INTO provider_bindings VALUES ('codex','available',?1)",
+            [json!({"agentWebSearch":{"source":"codex","providerId":row["id"],"model":"lookup"}}).to_string()],
+        )?;
+        let mut patch = json!({"cli":"codex","id":row["id"],"agentCatalogs":{"codex":{
+            "protocol":"openai-responses","models":[{"id":"work","contextWindow":128000}]}}});
+        agent_switch::check_edit(root,&store,&patch)?;
+        patch["agentCatalogs"]["codex"]["searchModels"] = json!([]);
+        assert!(agent_switch::check_edit(root,&store,&patch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn search_binding_protects_the_provider_until_session_expiry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = Connection::open(root.join("matou.sqlite"))?;
+        db.execute_batch("CREATE TABLE provider_bindings(provider TEXT, resume_state TEXT, metadata_json TEXT)")?;
+        db.execute(
+            "INSERT INTO provider_bindings VALUES ('codex','available',?1)",
+            [json!({"agentWebSearch":{"source":"claude-code","providerId":"search","model":"lookup"}}).to_string()],
+        )?;
+        agent_switch::ensure_unbound(root, "codex", "search")?;
+        assert!(agent_switch::ensure_unbound(root, "claude-code", "search").is_err());
+        db.execute("UPDATE provider_bindings SET resume_state='expired'", [])?;
+        agent_switch::ensure_unbound(root, "claude-code", "search")
+    }
+
+    #[test]
     fn update_timer_waits_for_initial_delay_and_then_polls() -> Result<()> {
         let (worker, jobs) = mpsc::channel();
         let initial = Duration::from_millis(150);
@@ -13632,6 +15833,37 @@ mod tests {
     }
 
     #[test]
+    fn unknown_role_and_exact_binding_cannot_apply_a_table_edit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::ZhCn);
+        store.upsert(&json!({"name":"API","cli":"claude-code","endpoint":"https://example.invalid","apiKey":"fixture","model":"default-model"}))?;
+        let mut binding = ProviderBinding {
+            id: "b".into(),
+            provider_session_id: "conversation".into(),
+            resumable: false,
+            restore_state: "failed".into(),
+            metadata: json!({"restoreIssue":{"role":null,"providerId":"subscription","kind":"quota","retryAt":123}}),
+        };
+        let unknown = quota_recovery_options(root.path(), &store, &binding, &[])?;
+        assert!(unknown["role"].is_null());
+        assert_eq!(unknown["applyAllowed"], false);
+        assert!(
+            unknown["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["model"] == "default-model")
+        );
+        binding.metadata["modelSelection"] = json!("exact");
+        binding.metadata["assignedRole"] = json!("haiku");
+        let fixed = quota_recovery_options(root.path(), &store, &binding, &[])?;
+        assert_eq!(fixed["options"], json!([]));
+        assert_eq!(fixed["applyAllowed"], false);
+        assert_eq!(fixed["issue"]["retryAt"], 123);
+        Ok(())
+    }
+
+    #[test]
     fn role_assignment_writer_uses_runtime_pragmas() -> Result<()> {
         let root = tempfile::tempdir()?;
         let owner = Connection::open(root.path().join("matou.sqlite"))?;
@@ -13706,6 +15938,7 @@ mod tests {
         );
         let (role_requests, requests) = mpsc::channel();
         let mut change = PermissionChange {
+            switch: None,
             profile: LaunchProfile::ClaudeCode,
             mode: "plan".into(),
             binding: None,
@@ -14669,4 +16902,59 @@ mod tests {
         );
         Ok(())
     }
+}
+
+// Only the isolated stock-TUI fixture invokes this test. Its temporary
+// wrapper confines the CLI to a signed-out synthetic root and loopback.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires scripts/check-dsh-switch.py --standard-runtime"]
+fn standard_overlay_fixture() -> Result<()> {
+    use matou_native_core::provider_config::AgentRoute;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = std::env::current_dir()?;
+    let port = std::env::var("FIXTURE_PORT")?.parse::<u16>()?;
+    let endpoint = format!("http://127.0.0.1:{port}/v1");
+    let make = |id: &str, model: &str| AgentRoute {
+        via_chat: false,
+        target: AgentTarget {
+            source: "claude-code".into(),
+            provider_id: id.into(),
+            model: model.into(),
+        },
+        endpoint: endpoint.clone(),
+        api_key: "synthetic".into(),
+        capacity: 128000,
+        context_window: None,
+        effort: None,
+        compaction: None,
+    };
+    let mut route = make("fixture-A", "fixture-A");
+    route.compaction = Some(Box::new(make("fixture-B", "summary-b")));
+    let plan = crate::dsh_launch::DshLaunchPlan {
+        cwd: root.join("work"),
+        executable: root.join("probe"),
+        argv: vec![crate::dsh_launch::DUMP_CONFIG_ARGS[0].into()],
+        environment: std::env::vars_os().collect(),
+        mode: crate::dsh_launch::DshLaunchMode::Fresh,
+    };
+    let base = dump_dsh_config(&plan, &root)?;
+    verify_dsh_summary(&plan, &root, &base, &route)?;
+    let observer = crate::dsh_launch::observation_patch(
+        &base,
+        root.join("observer/bridge.mjs").to_str().unwrap(),
+        &format!("http://127.0.0.1:{port}/observe"),
+        "synthetic",
+    )?;
+    let checked = crate::dsh_launch::require_standard(&observer, &route.binding())?;
+    let patch = crate::dsh_launch::model_patch(&base, &route)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("observation.yml"))?;
+    file.write_all(checked.as_bytes())?;
+    file.write_all(patch.as_bytes())?;
+    Ok(())
 }

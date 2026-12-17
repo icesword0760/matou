@@ -763,6 +763,15 @@ impl TerminalSurface {
         !self.input_disabled || self.starting_shell()
     }
 
+    pub(crate) fn can_pause_for_compaction(&self) -> bool {
+        !self.input_disabled
+            && !self.transport_suspended
+            && !self.composition.is_active()
+            && self.session_history.is_none()
+            && self.search.is_none()
+            && !self.selecting
+    }
+
     pub fn set_input_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         let disabled = disabled || self.terminal_active == Some(false);
         if self.input_disabled == disabled {

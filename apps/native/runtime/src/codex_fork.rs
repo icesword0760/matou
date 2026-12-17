@@ -51,6 +51,9 @@ pub struct CodexForkAuthority {
 }
 
 pub struct CodexForkLaunch {
+    pub(crate) search: Option<crate::agent_search::Router>,
+    pub(crate) router: Option<crate::codex_launch::compaction::Router>,
+    pub agent_binding: Option<serde_json::Value>,
     pub authority: CodexForkAuthority,
     pub launch: ShellLaunch,
     pub permission_mode: &'static str,
@@ -253,6 +256,18 @@ impl CodexForkIntent {
         &mut self,
         retry: bool,
         settings: CodexForkSettings<'_>,
+        checkpoint: impl FnMut(ForkStage, &ForkLease) -> Result<()>,
+        setup: impl FnOnce(&WorktreeBinding, &ForkLease) -> Result<()>,
+        bind_worktree: impl FnOnce(&WorktreeBinding, &ForkLease) -> Result<()>,
+    ) -> Result<CodexForkLaunch> {
+        self.begin_with_access(retry, settings, None, checkpoint, setup, bind_worktree)
+    }
+
+    pub(crate) fn begin_with_access(
+        &mut self,
+        retry: bool,
+        settings: CodexForkSettings<'_>,
+        access: Option<&crate::codex_launch::compaction::SubscriptionAccess>,
         mut checkpoint: impl FnMut(ForkStage, &ForkLease) -> Result<()>,
         setup: impl FnOnce(&WorktreeBinding, &ForkLease) -> Result<()>,
         bind_worktree: impl FnOnce(&WorktreeBinding, &ForkLease) -> Result<()>,
@@ -308,6 +323,7 @@ impl CodexForkIntent {
                 settings.environment,
                 settings.cols,
                 settings.rows,
+                access,
             )?;
             plan.launch.argv.extend([
                 "-c".into(),
@@ -332,6 +348,9 @@ impl CodexForkIntent {
                 permission_mode: plan.permission_mode,
             });
             Ok(CodexForkLaunch {
+                search: plan.search,
+                router: plan.router,
+                agent_binding: plan.agent_binding,
                 authority,
                 launch: plan.launch,
                 permission_mode: plan.permission_mode,

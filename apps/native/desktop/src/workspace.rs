@@ -108,6 +108,10 @@ use dag_window::DagWindow;
 
 #[path = "workspace_status.rs"]
 mod workspace_status;
+#[path = "quota_recovery.rs"]
+mod quota_recovery;
+use quota_recovery::QuotaRecovery;
+
 #[path = "workspace_wiring.rs"]
 mod workspace_wiring;
 use workspace_wiring::WorkspaceWiring;
@@ -136,7 +140,6 @@ use footer_controls::{
 
 #[path = "context_rescue_ui.rs"]
 mod context_rescue_ui;
-use context_rescue_ui::CacheWarmFeedback;
 
 #[path = "project_instructions.rs"]
 mod project_instructions;
@@ -915,9 +918,8 @@ enum PermissionMode {
 }
 
 impl PermissionMode {
-    const CLAUDE: [Self; 6] = [
+    const CLAUDE: [Self; 5] = [
         Self::Manual,
-        Self::Auto,
         Self::AcceptEdits,
         Self::Plan,
         Self::DontAsk,
@@ -959,6 +961,8 @@ impl PermissionMode {
             (Some("codex"), Some("plan")) => Some("readOnly"),
             (Some("codex"), Some("bypassPermissions")) => Some("fullAccess"),
             (Some("codex"), None) => Some("default"),
+            // A running CLI may still report its old mode until the next launch.
+            (Some("claude-code"), Some("auto")) => return Self::Auto,
             (Some("claude-code"), Some("default")) => Some("manual"),
             (Some("antigravity"), Some("bypassPermissions")) => return Self::AlwaysProceed,
             _ => value,
@@ -2778,8 +2782,12 @@ const CONTROLS: &[&str] = &[
     "footer-git",
     "footer-environment",
     "footer-quota",
+    "footer-model",
+    "model-cancel",
+    "footer-compact",
     "footer-stats",
     "footer-cache",
+    "footer-handoff",
     "permission-mode",
     "detached-permission-close",
     "detached-permission-cancel",
@@ -4300,6 +4308,7 @@ pub struct Workspace {
     #[cfg(target_os = "windows")]
     quit_confirmation: QuitConfirmation<QuitConfirmationFocus>,
     main_theme_window: AnyWindowHandle,
+    main_window_active: bool,
     locale: InterfaceLocale,
     locale_preference: LocalePreference,
     data_root: Option<PathBuf>,
@@ -4359,6 +4368,8 @@ pub struct Workspace {
     system_notification_targets: std::collections::VecDeque<NotificationEntry>,
     notification_open: bool,
     notification_scene_sessions: HashMap<String, (String, HashSet<String>)>,
+    memory_hint: Option<(String, String)>,
+    memory_hint_details: bool,
     task_toast: Option<String>,
     task_toast_error: bool,
     toast_generation: u64,
@@ -4366,10 +4377,10 @@ pub struct Workspace {
     footer_shell: Option<String>,
     project_instructions: HashMap<AnyWindowHandle, project_instructions::Instructions>,
     footer_popovers: HashMap<AnyWindowHandle, FooterPopover>,
+    model_feedback: HashMap<String, footer_controls::ModelFeedback>,
     context_rescue_requests: HashMap<String, ContextRescueRequest>,
     dismissed_handoff_source: HashSet<String>,
     context_pack_open: HashSet<String>,
-    cache_warm_feedback: HashMap<String, CacheWarmFeedback>,
     environment_actions: HashMap<String, EnvironmentActionState>,
     #[cfg(debug_assertions)]
     environment_picker_path: Option<PathBuf>,
@@ -4474,6 +4485,8 @@ pub struct Workspace {
     deferred_previews: HashMap<String, DeferredPreview>,
     deferred_controls: HashMap<String, [FocusHandle; 2]>,
     start_failure_controls: HashMap<String, [FocusHandle; 2]>,
+    provider_restore_controls: HashMap<String, [FocusHandle; 2]>,
+    quota: QuotaRecovery,
     pending_provider_restores: HashMap<String, PendingProviderRestore>,
     pending_loader_loads: HashMap<String, LoaderLoad>,
     loader_terminal_focus: Option<LoaderTerminalFocus>,
@@ -5422,6 +5435,7 @@ impl Workspace {
             }
         });
         cx.observe_window_activation(window, |this, window, cx| {
+            this.main_window_active = window.is_window_active();
             if !window.is_window_active() {
                 this.cancel_card_drag(cx);
             }
@@ -5568,6 +5582,7 @@ impl Workspace {
             last_shortcut_alt: None,
             locale_save_pending: false,
             main_theme_window: workspace_window,
+            main_window_active: window.is_window_active(),
             theme,
             theme_config,
             skins,
@@ -5621,6 +5636,8 @@ impl Workspace {
             system_notification_targets: std::collections::VecDeque::new(),
             notification_open: false,
             notification_scene_sessions: HashMap::new(),
+            memory_hint: None,
+            memory_hint_details: true,
             task_toast: None,
             task_toast_error: false,
             toast_generation: 0,
@@ -5631,10 +5648,10 @@ impl Workspace {
                 .map(str::to_owned),
             project_instructions: HashMap::new(),
             footer_popovers: HashMap::new(),
+            model_feedback: HashMap::new(),
             context_rescue_requests: HashMap::new(),
             dismissed_handoff_source: HashSet::new(),
             context_pack_open: HashSet::new(),
-            cache_warm_feedback: HashMap::new(),
             environment_actions: HashMap::new(),
             #[cfg(debug_assertions)]
             environment_picker_path: None,
@@ -5741,6 +5758,8 @@ impl Workspace {
             deferred_previews: HashMap::new(),
             deferred_controls: HashMap::new(),
             start_failure_controls: HashMap::new(),
+            provider_restore_controls: HashMap::new(),
+            quota: QuotaRecovery::new(cx),
             pending_provider_restores: HashMap::new(),
             pending_loader_loads: HashMap::new(),
             loader_terminal_focus: None,
@@ -5880,9 +5899,17 @@ impl Workspace {
             }
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
+            settings.set_claude_account_label(self.settings_account_name());
             settings.configure_data_root(self.data_root.clone());
             if let Some(id) = self.active_level_focus() {
                 self.configure_card_setting(&mut settings, id, cx);
+            }
+            if let Some(active) = self.hierarchy.as_ref().and_then(|h| h.workspace.as_ref()) {
+                settings.memory_projects = std::iter::once(active)
+                    .chain(self.workspaces.iter().filter(|w| w.id != active.id))
+                    .filter(|w| !w.root_directory.is_empty())
+                    .map(|w| (w.name.clone(), w.root_directory.clone().into()))
+                    .collect();
             }
             settings
         });
@@ -6044,6 +6071,15 @@ impl Workspace {
                         window,
                         cx,
                     );
+                }
+                SettingsShellEvent::ManageClaudeAccounts => {
+                    if this.account_footer_visible(window) && this.close_settings_for_navigation(window, cx) {
+                        this.toggle_accounts(window, cx);
+                    } else {
+                        settings.update(cx, |shell, cx| {
+                            shell.agents_account_unavailable(cx);
+                        });
+                    }
                 }
                 SettingsShellEvent::AgentReadinessChanged(readings) => {
                     this.agent_readiness = Some(readings.clone());
@@ -7392,6 +7428,7 @@ impl Workspace {
         self.recovery_controls.clear();
         self.start_failure_controls.clear();
         self.pending_provider_restores.clear();
+        self.quota.disconnected();
         self.copy_request_id += 1;
         self.resize_revisions.clear();
         self.reconnect_geometry = self.geometry_dirty.clone();
@@ -7770,6 +7807,7 @@ impl Workspace {
                     self.domain_ready = false;
                     self.pending_card_action = None;
                     self.pending_provider_restores.clear();
+                    self.quota.disconnected();
                     self.session_frames.clear();
                     self.restoring_sessions.clear();
                     if matches!(phase, ConnectionPhase::Reconnecting) {
@@ -7971,6 +8009,14 @@ impl Workspace {
                 return;
             }
             Event::TimeZoneSettings(reply) => {
+                if let Ok(zone) = &reply.result {
+                    self.quota.zone = Some(if zone.time_zone == "auto" {
+                        zone.system_time_zone.clone()
+                    } else {
+                        zone.time_zone.clone()
+                    });
+                    cx.notify();
+                }
                 if let Some((settings, _)) = &self.settings {
                     settings.update(cx, |settings, cx| settings.receive_time_zone(reply, cx));
                 }
@@ -8323,6 +8369,9 @@ impl Workspace {
                 }
                 self.scenes = scenes;
                 let search_focus_changed = self.focused != next_focus;
+                if search_focus_changed && let Some(id) = &self.focused {
+                    self.quota.discard_card(id);
+                }
                 self.focused = next_focus;
                 if let Some(read_only) = &mut self.read_only
                     && (fresh_read_only || scene_changed || focus_changed)
@@ -8538,9 +8587,11 @@ impl Workspace {
                     self.recovery_controls.remove(&id);
                     self.start_failure_controls.remove(&id);
                     self.pending_provider_restores.remove(&id);
+                    self.quota.discard_card(&id);
                     self.pending_loader_loads.remove(&id);
                     self.loader_remembered.remove(&id);
                     self.permission_changes.remove(&id);
+                    self.model_feedback.remove(&id);
                     self.permission_identities.remove(&id);
                     self.storage_fault_sessions.remove(&id);
                     self.storage_fault_feedback.remove(&id);
@@ -8699,12 +8750,45 @@ impl Workspace {
                 };
                 self.show_error_toast(text, cx);
             }
+            Event::Graph(graph) if graph["type"] == "projectMemoryReady" => {
+                if let Some(project) = self.hierarchy.as_ref().and_then(|h| h.workspace.as_ref())
+                    && graph["workspace"] == project.id
+                    && let Some(data) = self.data_root.clone()
+                {
+                    let id = project.id.clone();
+                    let path = PathBuf::from(&project.root_directory);
+                    let opening = graph["opening"].as_u64().unwrap_or_default();
+                    let catalog = graph["catalog"].as_u64().unwrap_or_default();
+                    let check = cx.background_executor().spawn(async move {
+                        matou_native_runtime::project_memory::first_hint(&data, &path)
+                    });
+                    cx.spawn(async move|this,cx|{
+                        if !check.await{return}
+                        let _=this.update(cx,|w,cx|{
+                            if w.hierarchy.as_ref().and_then(|h|h.workspace.as_ref()).is_some_and(|p|p.id==id){
+                                let text=match w.locale{
+                                    InterfaceLocale::Chinese=>format!("跨 Agent 记忆已开启 · 开场带入 {opening} 条 · 另有 {catalog} 条项目目录可查"),
+                                    InterfaceLocale::English=>format!("Project memory enabled · {opening} at start · {catalog} on demand"),
+                                };
+                                w.memory_hint_details = true;
+                                w.memory_hint = Some((id.clone(), text));
+                                cx.notify();
+                            }
+                        });
+                        cx.background_executor().timer(Duration::from_secs(9)).await;
+                        let _=this.update(cx,|w,cx|{
+                            if w.memory_hint.as_ref().is_some_and(|(key,_)|key==&id){w.memory_hint=None;cx.notify();}
+                        });
+                    }).detach();
+                }
+            }
             Event::Graph(mut graph) => {
                 if let (Some(kind), Some(request_id)) =
                     (graph["type"].as_str(), graph["requestId"].as_u64())
                 {
                     // Runtime can attach a scene projection to a command reply. Only
                     // navigation and standalone snapshots may replace the active graph.
+                    self.receive_quota_reply(kind, request_id, &graph, window, cx);
                     self.receive_wiring_reply(kind, request_id, &graph, window, cx);
                     self.receive_provider_loader_reply(kind, request_id, &graph, window, cx);
                     if let Some((settings, _)) = &self.settings {
@@ -9009,9 +9093,6 @@ impl Workspace {
             } => {
                 if self.is_stopped_session(&session_id) {
                     return;
-                }
-                if !matches!(state, RecoveryState::Ready) {
-                    self.cache_warm_feedback.remove(&session_id);
                 }
                 if matches!(state, RecoveryState::Ready) {
                     if let Some(code) = history_gap {
@@ -9631,6 +9712,22 @@ impl Workspace {
                     .entry(id.to_owned())
                     .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
             }
+            if node["archivedAt"].is_null()
+                && (Self::provider_restore_state(node) == Some("failed") || self.quota.applying(id))
+            {
+                self.provider_restore_controls
+                    .entry(id.to_owned())
+                    .or_insert_with(|| {
+                        [
+                            cx.focus_handle().tab_stop(true),
+                            cx.focus_handle().tab_stop(true),
+                        ]
+                    });
+            } else if let Some(controls) = self.provider_restore_controls.remove(id)
+                && controls.iter().any(|focus| focus.is_focused(window))
+            {
+                window.blur();
+            }
             if !node["archivedAt"].is_null() {
                 let terminal = self.terminals.remove(id);
                 self.conversation.remove(id);
@@ -9751,6 +9848,7 @@ impl Workspace {
             self.dismiss_history_context(cx);
         }
         self.refresh_level(cx);
+        self.sync_quota_cards(window, cx);
         self.fork_controls
             .retain(|id, _| self.card_controls.contains_key(id));
     }
@@ -9875,6 +9973,7 @@ impl Workspace {
                     cx,
                 );
             }
+            SurfaceEventKind::Input(_) if self.model_pending(&session_id) => return,
             SurfaceEventKind::Input(bytes) => self.send(
                 Command::Input {
                     session_id: session_id.clone(),
@@ -11412,7 +11511,8 @@ impl Workspace {
         }
         for (id, terminal) in &self.terminals {
             let blocked = self.recovery_blocked(id);
-            let blocked = blocked || self.recovery_water_covers_terminal(id);
+            let blocked =
+                blocked || self.recovery_water_covers_terminal(id) || self.model_pending(id);
             let restore_hidden = self.provider_restore_hides_terminal(id);
             if restore_hidden && terminal.read(cx).focus.is_focused(window) {
                 window.blur();
@@ -14164,13 +14264,18 @@ impl Workspace {
             .values()
             .any(|change| change.outcome != PermissionOutcome::Failed);
         self.permission_changes.clear();
+        self.interrupt_model_feedback();
         if was_pending {
             self.show_permission_failure(reason, cx);
         }
     }
 
     fn show_permission_failure(&mut self, reason: &str, cx: &mut Context<Self>) {
-        self.permission_toast = Some(format!("切换失败：{reason}"));
+        self.show_card_notice(format!("切换失败：{reason}"), cx);
+    }
+
+    fn show_card_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.permission_toast = Some(message);
         self.permission_toast_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = this.update(cx, |this, cx| {
@@ -14680,6 +14785,7 @@ impl Workspace {
             object.remove("cardFocusRequestId");
             object.remove("forkSessionResult")
         });
+        self.receive_model_results(&mut graph, window, cx);
         let permission_results = graph
             .as_object_mut()
             .and_then(|object| object.remove("providerPermissionModeResults"));
@@ -16161,7 +16267,7 @@ impl Workspace {
             && !self.wiring.is_detached(id)
             && !self.is_deferred(id)
             && self.graph_node(id).is_some_and(|node| {
-                Self::provider_restore_state(node) == Some("failed")
+                (Self::provider_restore_state(node) == Some("failed") || self.quota.applying(id))
                     && node["archivedAt"].is_null()
                     && fork_failure_copy(node).is_none()
                     && fork_progress_copy(node).is_none()
@@ -16221,6 +16327,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_provider_restore(id, fresh, true, window, cx);
+    }
+
+    fn send_provider_restore(
+        &mut self,
+        id: &str,
+        fresh: bool,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quota.busy(id) {
+            return;
+        }
         if (!self.order.iter().any(|session| session == id) && !self.wiring.is_detached(id))
             || self.dialog.is_some()
             || self.pending_close.is_some()
@@ -16244,6 +16364,7 @@ impl Workspace {
         if blocked.is_some() {
             return;
         }
+        let retry_at = quota_recovery::deadline(node);
         let revision = node["providerSpawnRevision"].as_u64();
         let session_id = id.to_owned();
         let command = if fresh {
@@ -16253,6 +16374,9 @@ impl Workspace {
         };
         match self.commands.send_at(self.runtime_generation, command) {
             Ok(()) => {
+                if let Some(at) = retry_at {
+                    self.quota.record_attempt(id, at);
+                }
                 let session_id = id.to_owned();
                 let watchdog = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(8)).await;
@@ -16279,7 +16403,9 @@ impl Workspace {
                 ) {
                     self.recovery.remove(id);
                 }
-                window.blur();
+                if interactive {
+                    window.blur();
+                }
             }
             Err(error) => self.show_toast(error.to_string(), cx),
         }
@@ -16925,7 +17051,7 @@ impl Workspace {
         }
     }
 
-    fn open_child_level(&mut self, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_child_level(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.active_scene_id().map(str::to_owned) else {
             return;
         };
@@ -16946,6 +17072,7 @@ impl Workspace {
         self.level_parent_by_scene
             .insert(scene.clone(), Some(id.to_owned()));
         self.refresh_level(cx);
+        self.sync_quota_cards(window, cx);
         if let Some(session_id) = preferred {
             self.send(
                 Command::FocusSession {
@@ -16961,7 +17088,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn return_to_parent(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn return_to_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.active_scene_id().map(str::to_owned) else {
             return;
         };
@@ -16976,6 +17103,7 @@ impl Workspace {
         self.cancel_new_card_reveal();
         self.level_parent_by_scene.insert(scene.clone(), ancestor);
         self.refresh_level(cx);
+        self.sync_quota_cards(window, cx);
         self.send(
             Command::FocusSession {
                 scene_id: scene,
@@ -17296,6 +17424,11 @@ impl Workspace {
                     && !mods.platform
                     && !settings.read(cx).modal_open()
                 {
+                    if settings.read(cx).memory_tab(mods.shift, window, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     self.keyboard_focus = true;
                     settings.update(cx, |settings, cx| {
                         settings.prepare_tab_focus(window, cx);
@@ -18538,47 +18671,43 @@ impl Workspace {
         dark: bool,
     ) -> Option<Stateful<Div>> {
         let mode = mode?;
-        let mark = div()
-            .id(SharedString::from(format!("provider-mark-{id}")))
-            .size(px(16.))
-            .flex_none()
-            .mr(px(8.));
-        let (mark, tooltip) = match mode {
-            "claude-code" => (
-                mark.child(icon(
-                    "provider-claude",
-                    16.,
-                    rgb(if dark { 0xe08a6c } else { 0xd97757 }),
-                )),
-                locale.text("Claude Code 会话", "Claude Code session"),
-            ),
-            "codex" => (
-                mark.child(icon(
-                    "provider-codex",
-                    16.,
-                    rgb(if dark { 0xededed } else { 0x20242a }),
-                )),
-                locale.text("Codex 会话", "Codex session"),
-            ),
-            "antigravity" => (
-                mark.child(ProviderBrand::Antigravity.mark(16., dark)),
-                locale.text("Antigravity 会话", "Antigravity session"),
-            ),
-            "dsh" => (
-                mark.child(ProviderBrand::DeepSeek.mark(16., dark)),
-                locale.text("DSH 会话", "DSH session"),
-            ),
-            "shell" => (
-                mark.child(icon(
-                    "provider-shell",
-                    16.,
-                    rgb(if dark { 0x98a1ae } else { 0x8a919b }),
-                )),
-                locale.text("Shell", "Shell"),
-            ),
+        let tooltip = match mode {
+            "claude-code" => locale.text("Claude Code 会话", "Claude Code session"),
+            "codex" => locale.text("Codex 会话", "Codex session"),
+            "antigravity" => locale.text("Antigravity 会话", "Antigravity session"),
+            "dsh" => locale.text("DSH 会话", "DSH session"),
+            "shell" => locale.text("Shell", "Shell"),
             _ => return None,
         };
-        Some(mark.tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.into())).into()))
+        Some(
+            div()
+                .id(SharedString::from(format!("provider-mark-{id}")))
+                .size(px(16.))
+                .flex_none()
+                .mr(px(8.))
+                .child(Self::session_artwork(mode, 16., dark))
+                .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.into())).into()),
+        )
+    }
+
+    pub(crate) fn session_artwork(mode: &str, size: f32, dark: bool) -> AnyElement {
+        match mode {
+            "claude-code" => ProviderBrand::Claude.mark(size, dark),
+            "codex" => icon(
+                "provider-codex",
+                size,
+                rgb(if dark { 0xededed } else { 0x20242a }),
+            )
+            .into_any_element(),
+            "antigravity" => ProviderBrand::Antigravity.mark(size, dark),
+            "dsh" => ProviderBrand::DeepSeek.mark(size, dark),
+            _ => icon(
+                "provider-shell",
+                size,
+                rgb(if dark { 0x98a1ae } else { 0x8a919b }),
+            )
+            .into_any_element(),
+        }
     }
 
     fn loading_badge_element(label: &'static str, color: Rgba) -> Div {
@@ -21942,7 +22071,6 @@ impl Workspace {
         let live = fields.as_ref().map_or(&Value::Null, |fields| {
             fields.live.unwrap_or(&fields.node["codexHud"])
         });
-        let cache = codex_hud::CacheHeat::from_value(&live["contextGuard"]["cache"]);
         let (agents, quota, more) = fields
             .as_ref()
             .filter(|fields| codex_hud::supports_details(fields.mode))
@@ -21955,9 +22083,14 @@ impl Workspace {
                 )
             });
         let footer_menu = footer_menu.filter(|popup| match popup.menu {
+            FooterMenu::Model => fields.as_ref().is_some_and(|f| !f.is_shell),
             FooterMenu::Quota => quota.is_some(),
             FooterMenu::Stats => more.is_some(),
-            FooterMenu::Cache => cache.is_some(),
+            FooterMenu::Handoff => fields.as_ref().is_some_and(|fields| {
+                !fields.is_shell
+                    && self.read_only.is_none()
+                    && matches!(fields.mode, "claude-code" | "codex" | "antigravity" | "dsh")
+            }),
             FooterMenu::Git => fields
                 .as_ref()
                 .and_then(|fields| fields.git.as_ref())
@@ -22007,6 +22140,13 @@ impl Workspace {
             if show_count { count_width } else { 0. },
             compact,
         );
+        // In a crowded child view the back arrow and count are enough to navigate.
+        // Let the session indicators use the space normally occupied by its title.
+        let breadcrumb_width = if child_level && compact && compact_controls {
+            breadcrumb_width.min(count_width + 39.)
+        } else {
+            breadcrumb_width
+        };
         let conversation_id = session.filter(|id| self.conversation.mode(id) == ConversationMode::Conversation);
         let conversation = conversation_id.and_then(|id| self.conversation.visible_view(id));
         let chip = session.filter(|_| conversation_id.is_none()).and_then(|id| self.permission_chip_for(id));
@@ -22382,6 +22522,7 @@ impl Workspace {
                     );
                 }
             }
+            let model_card = session.filter(|_| conversation_id.is_none() && !fields.is_shell && matches!(fields.mode,"antigravity"|"claude-code"|"codex"|"dsh"));
             let confirmed = conversation
                 .and_then(|view| view.read(cx).confirmed_model())
                 .filter(|name| !name.is_empty());
@@ -22389,7 +22530,7 @@ impl Workspace {
             // reports a wire ID and is only a fallback before the first poll.
             let name = fields.live_hud.as_ref().and(fields.name.as_deref())
                 .or(confirmed).or(fields.name.as_deref());
-            if let Some(name) = name.filter(|name| !name.is_empty()) {
+            if let Some(name) = name.filter(|name| !name.is_empty()).or_else(||model_card.map(|_|locale.text("模型","Model"))) {
                 let full_label = fields.live_hud.as_ref().and_then(|hud| hud.full_model_label())
                     .or_else(|| confirmed.map(|s| SharedString::from(s.to_owned())))
                     .or_else(|| fields.codex.as_ref().and_then(|hud| hud.full_model_label()))
@@ -22400,23 +22541,57 @@ impl Workspace {
                             .map(|model| model.to_owned().into())
                     })
                     .unwrap_or_else(|| name.to_owned().into());
-                primary.set(
-                    FooterSlot::Model,
-                    codex_hud::model_slot(
-                        name.to_owned().into(),
-                        full_label,
-                        locale,
-                        FOOTER_NAME_MAX_WIDTH,
-                        rgba(if fields.is_shell {
-                            palette.text
-                        } else {
-                            palette.model
-                        }),
-                    ).when_some(conversation.filter(|v| v.read(cx).hud_setting_available(false)).cloned(),
-                        |button, view| button.cursor_pointer().on_click(move |_, window, cx| {
-                            view.update(cx, |view, cx| view.open_hud_setting(false, window, cx));
-                        })),
+                let label = model_card
+                    .and_then(|id| self.model_pending_label(id))
+                    .unwrap_or_else(||name.to_owned());
+                let slot = codex_hud::model_slot(
+                    if model_card.is_some() {
+                        format!("{label} ▴").into()
+                    } else {
+                        label.to_owned().into()
+                    },
+                    full_label,
+                    locale,
+                    FOOTER_NAME_MAX_WIDTH,
+                    rgba(if fields.is_shell {
+                        palette.text
+                    } else {
+                        palette.model
+                    }),
                 );
+                let slot = slot.when_some(conversation.filter(|v| v.read(cx).hud_setting_available(false)).cloned(),
+                    |button, view| button.cursor_pointer().on_click(move |_, window, cx| {
+                        view.update(cx, |view, cx| view.open_hud_setting(false, window, cx));
+                    }));
+                if model_card.is_some() && self.read_only.is_none() {
+                    let button = div()
+                        .id("footer-model")
+                        .debug_selector(|| "footer-model".into())
+                        .flex()
+                        .min_w_0()
+                        .max_w(px(FOOTER_NAME_MAX_WIDTH))
+                        .child(slot);
+                    primary.set(
+                        FooterSlot::Model,
+                        self.footer_menu_trigger(
+                            button,
+                            FooterMenu::Model,
+                            footer_menu,
+                            window,
+                            cx,
+                        ),
+                    );
+                    if fields.mode=="antigravity" && let Some(model)=fields.node["manualSummaryModel"].as_str() {
+                        let text=if locale==InterfaceLocale::Chinese {format!("用 {model} 压缩")} else {format!("Compact with {model}")};
+                        let button=div().id("footer-compact").debug_selector(||"footer-compact".into())
+                            .max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .cursor_pointer().child(text);
+                        primary.set(FooterSlot::Compact,self.button(button,&self.control_focus["footer-compact"],
+                            |this,window,cx|this.open_compaction(window,cx),cx));
+                    }
+                } else {
+                    primary.set(FooterSlot::Model, slot);
+                }
             }
             let context = fields
                 .live_hud
@@ -22443,48 +22618,34 @@ impl Workspace {
                         )),
                 );
             }
-            if let Some(cache) = cache {
-                let tooltip: SharedString = cache.cache_tooltip_label(locale).into();
-                let label = cache.compact_cache_label(locale);
-                for (slot, label) in [
-                    (FooterSlot::Cache, Some(label.as_str())),
-                    (FooterSlot::CacheMark, None),
-                ] {
-                    let tooltip = tooltip.clone();
-                    primary.set(
-                        slot,
-                        self.footer_menu_trigger(
-                            context_rescue_ui::cache_pill(cache, skin, label)
-                                .id("footer-cache")
-                                .children(footer_bounds_probe("cache"))
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| CardTooltip(tooltip.clone())).into()
-                                }),
-                            FooterMenu::Cache,
-                            footer_menu,
-                            window,
-                            cx,
-                        ),
-                    );
-                }
+            if let Some(session) = session
+                && !fields.is_shell
+                && self.read_only.is_none()
+                && matches!(fields.mode, "claude-code" | "codex" | "antigravity" | "dsh")
+            {
+                let pressure = live["contextPercent"]
+                    .as_f64()
+                    .is_some_and(|percent| percent >= 75.0);
+                primary.set(
+                    FooterSlot::Handoff,
+                    self.footer_handoff_trigger(
+                        session,
+                        pressure,
+                        footer_menu,
+                        window,
+                        cx,
+                    ),
+                );
             }
             if let Some(agents) = agents {
                 primary.set(FooterSlot::Agents, agents);
             }
             if let Some(quota) = quota {
+                primary.subscription_quota = live["subscriptionRemaining"].is_object();
                 primary.set(FooterSlot::Quota, quota);
             }
-            if let Some(session) = session
-                && self.read_only.is_none()
-                && matou_native_desktop::context_optimizer_settings::ContextGuardHudView::from_live_hud(
-                    live, locale,
-                )
-                .is_some_and(|guard| guard.show_handoff_button)
-            {
-                primary.set(FooterSlot::Handoff, self.footer_handoff_brief(session, cx));
-            }
             primary.open_menu = footer_menu
-                .filter(|popup| matches!(popup.menu, FooterMenu::Cache | FooterMenu::Quota))
+                .filter(|popup| matches!(popup.menu, FooterMenu::Model | FooterMenu::Quota | FooterMenu::Handoff))
                 .map(|popup| (popup.menu, cx.weak_entity()));
             status = status
                 .child(
@@ -24504,6 +24665,18 @@ impl Render for Workspace {
                 }))
                 .children(in_split.then(|| self.render_live_teammates(id)).flatten())
                 .children(
+                    if (node.and_then(|node| self.provider_restore_banner(id, node)).is_some() || self.quota.applying(id))
+                        && !compact
+                        && self.read_only.is_none()
+                        && !self.is_deferred(id)
+                        && let Some(issue) = self.quota_issue_for_banner(id, node)
+                    {
+                        Some(self.render_quota_banner(id, issue, width, &action_bounds, window, cx))
+                    } else {
+                        None
+                    },
+                )
+                .children(
                     (placeholder
                         && terminal.is_some()
                         && self.read_only.is_none()
@@ -24889,6 +25062,74 @@ impl Render for Workspace {
             })
             .children(board)
             .children(carousel_overlay);
+        let memory_hint = self
+            .memory_hint
+            .as_ref()
+            .filter(|(id, _)| {
+                self.hierarchy
+                    .as_ref()
+                    .and_then(|h| h.workspace.as_ref())
+                    .is_some_and(|p| p.id == *id)
+            })
+            .map(|(_, text)| {
+                let colors = skin.palette.workspace;
+                div()
+                    .absolute()
+                    .left(px(16.))
+                    .bottom(px(52.))
+                    .max_w(window.viewport_size().width - px(32.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(colors.line))
+                    .bg(rgba(colors.panel))
+                    .shadow_lg()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(rgba(colors.text))
+                    .occlude()
+                    .child(div().flex().flex_wrap().items_center().gap(px(10.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgba(skin.tokens().success)))
+                    .child(text.clone())
+                    .child(div().id("hint-details").debug_selector(||"hint-details".into())
+                        .cursor_pointer().text_color(rgba(colors.muted))
+                        .child(if self.memory_hint_details {self.locale.text("收起说明","Hide details")}else{self.locale.text("展开说明","Show details")})
+                        .on_click(cx.listener(|w,_,_,cx|{w.memory_hint_details=!w.memory_hint_details;cx.notify()})))
+                    .child(
+                        div()
+                            .id("manage-memory")
+                            .cursor_pointer()
+                            .text_color(rgba(colors.accent))
+                            .child(self.locale.text("去设置管理 →", "Manage →"))
+                            .on_click(cx.listener(|w, _, window, cx| {
+                                w.memory_hint = None;
+                                if w.settings.is_none() {
+                                    w.toggle_settings(window, cx);
+                                }
+                                if let Some((settings, _)) = &w.settings {
+                                    settings.update(cx, |s, cx| {
+                                        s.select_page(SettingsPage::Memory, window, cx)
+                                    });
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-memory")
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(|w, _, _, cx| {
+                                w.memory_hint = None;
+                                cx.notify()
+                            })),
+                    )
+                    )
+                    .when(self.memory_hint_details, |v| v.child(div().text_color(rgba(colors.muted))
+                        .child(self.locale.text("首次跨 Agent 开新卡时静默显示一行，不打断工作流。底栏「交接 ↗」负责这一次工作现场，「设置 → 记忆」负责长期项目知识。","Handoff carries the current task. Settings → Memory manages long-term project knowledge."))))
+            });
         let toast = self.task_toast.as_ref().map(|text| {
             let (border, background, color) = if self.task_toast_error {
                 (0xf8514959, 0x2b1718, 0xffa198)
@@ -25086,6 +25327,7 @@ impl Render for Workspace {
             )
             .children(self.notification_panel(window, cx))
             .children(badge_tooltip.filter(|_| !canvas_dialog))
+            .children(memory_hint)
             .children(toast)
             .children(
                 self.fork_readiness
@@ -26155,29 +26397,26 @@ fn compact_git_label(label: &str) -> &str {
         .unwrap_or(label)
 }
 
-// Discriminants follow retention priority. Display order keeps the existing
-// positions and keyboard traversal of the independent controls.
+// Discriminants follow retention priority, independently of placement.
 #[derive(Clone, Copy)]
 enum FooterSlot {
     Permission,
     Handoff,
     Context,
     Agents,
-    Cache,
-    CacheMark,
     Model,
     Quota,
     Instructions,
+    Compact,
 }
 
 impl FooterSlot {
-    const DISPLAY_ORDER: [Self; 9] = [
+    const DISPLAY_ORDER: [Self; 8] = [
         Self::Instructions,
         Self::Permission,
         Self::Model,
+        Self::Compact,
         Self::Context,
-        Self::Cache,
-        Self::CacheMark,
         Self::Agents,
         Self::Quota,
         Self::Handoff,
@@ -26186,30 +26425,25 @@ impl FooterSlot {
 
 type FooterSlotWidths = [Option<Pixels>; FooterSlot::DISPLAY_ORDER.len()];
 
-fn fit_footer_primary(
+fn fit_footer_primary(widths: FooterSlotWidths, budget: Pixels, gap: Pixels) -> FooterSlotWidths {
+    fit_footer_in_order(widths, budget, gap, std::array::from_fn(|i| i))
+}
+
+fn fit_footer_in_order(
     widths: FooterSlotWidths,
     mut budget: Pixels,
     gap: Pixels,
+    order: [usize; 8],
 ) -> FooterSlotWidths {
     let mut fitted = FooterSlotWidths::default();
     let mut has_item = false;
-    for (index, width) in widths.into_iter().enumerate() {
+    for index in order {
+        let width = widths[index];
         let Some(width) = width else { continue };
-        if index == FooterSlot::CacheMark as usize {
-            continue;
-        }
         let spacing = if has_item { gap } else { px(0.) };
         let room = budget - spacing;
         if width > room {
-            if index == FooterSlot::Cache as usize {
-                let mark = FooterSlot::CacheMark as usize;
-                if let Some(mark_width) = widths[mark].filter(|width| *width <= room) {
-                    fitted[mark] = Some(mark_width);
-                    budget -= mark_width + spacing;
-                    has_item = true;
-                    continue;
-                }
-            } else if index == FooterSlot::Model as usize && room >= px(24.) {
+            if index == FooterSlot::Model as usize && room >= px(24.) {
                 fitted[index] = Some(room);
             }
             break;
@@ -26225,6 +26459,7 @@ fn fit_footer_primary(
 /// This element receives the remaining width in the same frame, including
 /// during resize. Selection never feeds back into the measured row width.
 struct FooterPrimary {
+    subscription_quota: bool,
     gap: Pixels,
     items: [Option<AnyElement>; FooterSlot::DISPLAY_ORDER.len()],
     open_menu: Option<(FooterMenu, WeakEntity<Workspace>)>,
@@ -26242,6 +26477,7 @@ impl FooterPrimary {
     fn new(gap: Pixels) -> Self {
         Self {
             gap,
+            subscription_quota: false,
             items: Default::default(),
             open_menu: None,
         }
@@ -26301,13 +26537,37 @@ impl Element for FooterPrimary {
             window.compute_layout(layout, intrinsic, cx);
             Some((layout, window.layout_bounds(layout).size))
         });
-        let widths = fit_footer_primary(
-            layouts.map(|layout| layout.map(|(_, size)| size.width)),
-            bounds.size.width,
-            self.gap,
-        );
+        let intrinsic_widths = layouts.map(|layout| layout.map(|(_, size)| size.width));
+        let widths = if self.subscription_quota {
+            let order = [
+                FooterSlot::Permission,
+                FooterSlot::Model,
+                FooterSlot::Quota,
+                FooterSlot::Context,
+                FooterSlot::Handoff,
+                FooterSlot::Agents,
+                FooterSlot::Instructions,
+                FooterSlot::Compact,
+            ];
+            fit_footer_in_order(
+                intrinsic_widths,
+                bounds.size.width,
+                self.gap,
+                order.map(|s| s as usize),
+            )
+        } else {
+            fit_footer_primary(intrinsic_widths, bounds.size.width, self.gap)
+        };
+        let right_width = [FooterSlot::Quota, FooterSlot::Handoff]
+            .into_iter()
+            .filter_map(|slot| widths[slot as usize])
+            .reduce(|total, width| total + self.gap + width)
+            .unwrap_or_default();
         let mut x = bounds.left();
         for slot in FooterSlot::DISPLAY_ORDER {
+            if matches!(slot, FooterSlot::Quota) {
+                x = bounds.right() - right_width;
+            }
             let index = slot as usize;
             let (Some(width), Some((layout, natural)), Some(item)) =
                 (widths[index], layouts[index], self.items[index].as_mut())
@@ -26332,10 +26592,7 @@ impl Element for FooterPrimary {
         }
         if let Some((menu, owner)) = self.open_menu.take() {
             let visible = match menu {
-                FooterMenu::Cache => {
-                    widths[FooterSlot::Cache as usize].is_some()
-                        || widths[FooterSlot::CacheMark as usize].is_some()
-                }
+                FooterMenu::Model => widths[FooterSlot::Model as usize].is_some(),
                 FooterMenu::Quota => widths[FooterSlot::Quota as usize].is_some(),
                 _ => true,
             };
@@ -26839,51 +27096,26 @@ mod hud_theme_and_footer_tests {
 
     #[::core::prelude::v1::test]
     fn footer_primary_fits_complete_slots_in_priority_order() {
-        // Permission, handoff, context, agents, cache, mark, model, quota, instructions.
-        let natural = [24., 54., 40., 28., 60., 16., 120., 80., 52.].map(|width| Some(px(width)));
-        let fit = |budget| fit_footer_primary(natural, px(budget), px(6.));
+        // Permission, handoff, context, agents, model, quota, instructions.
+        let natural = [24., 54., 40., 28., 120., 80., 52.].map(|width| Some(px(width)));
+        let fit = |budget| {
+            let mut widths = FooterSlotWidths::default();
+            widths[..natural.len()].copy_from_slice(&natural);
+            let result = fit_footer_primary(widths, px(budget), px(6.));
+            assert!(result[FooterSlot::Compact as usize].is_none());
+            std::array::from_fn::<_, 7, _>(|i| result[i])
+        };
         let on = |budget| fit(budget).map(|slot| slot.is_some());
-        assert_eq!(
-            on(520.),
-            [true, true, true, true, true, false, true, true, true]
-        );
-        assert_eq!(
-            on(465.),
-            [true, true, true, true, true, false, true, true, false]
-        );
-        assert_eq!(
-            on(430.),
-            [true, true, true, true, true, false, true, false, false]
-        );
-        assert_eq!(
-            on(360.),
-            [true, true, true, true, true, false, true, false, false]
-        );
-        assert_eq!(fit(270.)[FooterSlot::Model as usize], Some(px(34.)));
-        assert_eq!(
-            on(236.),
-            [true, true, true, true, true, false, false, false, false]
-        );
-        let compact_cache = fit(224.);
-        assert_eq!(compact_cache[FooterSlot::Cache as usize], None);
-        assert_eq!(compact_cache[FooterSlot::CacheMark as usize], Some(px(16.)));
-        assert_eq!(compact_cache[FooterSlot::Model as usize], Some(px(32.)));
-        assert_eq!(
-            on(192.),
-            [true, true, true, true, false, true, false, false, false]
-        );
-        assert_eq!(
-            on(164.),
-            [true, true, true, true, false, false, false, false, false]
-        );
-        assert_eq!(
-            on(130.),
-            [true, true, true, false, false, false, false, false, false]
-        );
-        assert_eq!(on(0.), [false; 9]);
+        assert_eq!(on(450.), [true, true, true, true, true, true, true]);
+        assert_eq!(on(400.), [true, true, true, true, true, true, false]);
+        assert_eq!(on(300.), [true, true, true, true, true, false, false]);
+        assert_eq!(fit(204.)[FooterSlot::Model as usize], Some(px(34.)));
+        assert_eq!(on(170.), [true, true, true, true, false, false, false]);
+        assert_eq!(on(130.), [true, true, true, false, false, false, false]);
+        assert_eq!(on(0.), [false; 7]);
 
         // The same actual bounds yield the same result after a resize in either direction.
-        for budget in [520., 224., 130., 0., 270., 520.] {
+        for budget in [450., 204., 130., 0., 300., 450.] {
             let fitted = fit(budget);
             let used = fitted.iter().flatten().copied().map(f32::from).sum::<f32>();
             let gaps = fitted.iter().flatten().count().saturating_sub(1);

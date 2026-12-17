@@ -421,7 +421,8 @@ fn compaction_gateway_rebuilds_on_cold_resume_fork_and_permission_restart() -> R
 fn assert_gateway_restarts(independent: Option<&str>) -> Result<()> {
     let web_search = independent == Some("search");
     let compaction = independent == Some("compaction");
-    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    // Respect the isolated TMPDIR so the control socket fits macOS sun_path.
+    let root = tempfile::Builder::new().prefix("").rand_bytes(5).tempdir()?;
     let no_shell = root.path().join("missing-shell");
     let mut seed = RuntimeChild::spawn_configured(root.path(), "", &no_shell, None)?;
     seed.ready()?;
@@ -688,7 +689,7 @@ exec /bin/sleep 60
     TcpStream::connect_timeout(&forked.address, Duration::from_secs(1))?;
     assert_shell_gone(u32::try_from(
         resumed_run.pid.context("resumed CLI process id")?,
-    )?)?;
+    )?).context("assert_shell_gone after Claude permission restart")?;
     upstream_request(&upstream, "b", json!({"model": "permission-sonnet"}))?;
     check_independent(&restarted, "a", "permission")?;
     check_independent(&forked, "b", "forked")?;

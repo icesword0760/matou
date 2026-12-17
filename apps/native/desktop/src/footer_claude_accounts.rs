@@ -300,7 +300,17 @@ impl Workspace {
         self.wiring.accounts.quota_state()
     }
 
-    pub(super) fn account_footer_visible(&self, window: &Window) -> bool {
+    pub(in crate::workspace) fn settings_account_name(&self) -> Option<String> {
+        let state = &self.wiring.accounts.state;
+        let id = state.current_id.as_ref()?;
+        state
+            .accounts
+            .iter()
+            .find(|a| &a.id == id)
+            .map(|a| a.name.clone())
+    }
+
+    pub(in crate::workspace) fn account_footer_visible(&self, window: &Window) -> bool {
         self.footer_session(window)
             .and_then(|id| self.hud_node(id))
             .and_then(|node| node["currentMode"].as_str())
@@ -449,14 +459,24 @@ impl Workspace {
             }
             ui.notice |= state.switched;
         }
+        let changed=state.switched || ui.state.current_id!=state.current_id ||
+            ui.state.detected.as_ref().map(|a|&a.id)!=state.detected.as_ref().map(|a|&a.id);
         ui.state = state;
         if ui.state.error.is_some() {
             ui.show_error(request);
         }
+        if changed && let Some((settings,_))=&self.settings {
+            let name=self.settings_account_name();
+            settings.update(cx,|s,cx|s.claude_account_changed(name,cx));
+        }
         cx.notify();
     }
 
-    fn toggle_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::workspace) fn toggle_accounts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.wiring.overlay == Some(Overlay::Accounts)
             && self.wiring.overlay_window == Some(window.window_handle())
         {
@@ -1256,7 +1276,7 @@ impl Workspace {
                         .flex()
                         .gap(px(16.))
                         .child(account_quota(
-                            locale.text("5 小时已用", "5-hour used"),
+                            locale.text("5 小时剩余", "5-hour remaining"),
                             usage.and_then(|u| u.five_hour.as_ref()),
                             locale,
                             colors,
@@ -1270,7 +1290,7 @@ impl Workspace {
                                 .border_l_1()
                                 .border_color(colors.line)
                                 .child(account_quota(
-                                    locale.text("每周已用", "Weekly used"),
+                                    locale.text("每周剩余", "Weekly remaining"),
                                     usage.and_then(|u| u.weekly.as_ref()),
                                     locale,
                                     colors,
@@ -1708,17 +1728,17 @@ fn account_quota(
     locale: InterfaceLocale,
     colors: Colors,
 ) -> Div {
-    let percent = window.map(|usage| usage.used.clamp(0., 100.));
+    let percent = window.map(|usage| 100. - usage.used.clamp(0., 100.));
     let tone = if let Some((_, danger)) = colors.danger {
-        if percent.is_some_and(|value| value >= 90.) {
+        if percent.is_some_and(|value| value <= 10.) {
             danger
         } else {
             colors.accent
         }
     } else {
         match percent {
-            Some(value) if value >= 100. => rgba(0xcf5856ff),
-            Some(value) if value >= 90. => rgba(0xbe822aff),
+            Some(value) if value <= 0. => rgba(0xcf5856ff),
+            Some(value) if value <= 10. => rgba(0xbe822aff),
             _ => rgba(0x526d91ff),
         }
     };
@@ -1741,7 +1761,7 @@ fn account_quota(
                         .text_color(tone)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(ui_text(
-                            percent.map_or_else(|| "—".into(), |value| format!("{value:.0}%")),
+                            percent.map_or_else(|| "—".into(), crate::ui_text::remaining_percent),
                         )),
                 ),
         )
@@ -1768,7 +1788,7 @@ fn account_quota(
                                 .h_full()
                                 .w(relative(value as f32 / 100.))
                                 .rounded(px(4.))
-                                .bg(if colors.primary.is_some() || value >= 90. {
+                                .bg(if colors.primary.is_some() || value <= 10. {
                                     tone
                                 } else {
                                     rgba(0x3284edff)

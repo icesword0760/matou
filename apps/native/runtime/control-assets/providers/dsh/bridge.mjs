@@ -1,4 +1,5 @@
-import { readFileSync, statSync } from 'node:fs'
+import { unlinkSync, readFileSync, statSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createHudState, foldHudEvent, observationHud } from './hud.mjs'
@@ -63,7 +64,32 @@ function persisted(agent, env) {
   return [base + '.zstd', base].some(path => { try { return statSync(path).isFile() && statSync(path).size > 0 } catch { return false } })
 }
 
+// Never transmit the policy or preset document. The committed selection
+// may be null when DSH mounted its sole default preset.
+export function standardMatches(ctx, agent, expected) {
+  try {
+    const registry = ctx.get('agentPresets')
+    const saved = registry.presetForSession(agent.session)
+    if ((saved !== null && saved !== 'standard') || registry.composedPreset(agent.ctx) !== 'standard') return false
+    const policy = registry.serviceFor(agent, 'compaction')?.config
+    if (!expected?.provider || !expected?.model || !Array.isArray(policy?.modelPolicies)) return false
+    return policy.summarizationProvider === expected.provider && policy.summarizationModel === expected.model
+      && policy.modelPolicies.every(row => row.provider !== expected.mainProvider || row.model !== expected.mainModel
+        || (row.summarizationProvider === undefined && row.summarizationModel === undefined))
+  } catch { return false }
+}
+
 export function apply(ctx, config) {
+  if (config.standardSummary) {
+    // The Loader has consumed this run's private overlay. Never unlink an
+    // arbitrary path supplied by a plugin declaration.
+    const patch = fileURLToPath(new URL('../observation.yml', import.meta.url))
+    try {
+      if (!process.argv.some((arg,i) => arg === '--patch' && process.argv[i+1] === patch)
+          || (statSync(patch).mode & 0o777) !== 0o600) throw new Error()
+      unlinkSync(patch)
+    } catch { throw new Error('DSH private launch overlay unavailable') }
+  }
   const url = new URL(config.hookUrl)
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') throw new Error('Matou observer requires its local run hook')
   const agents = new Map(), requests = new Map(), states = new Map(), hudStates = new Map()
@@ -125,13 +151,45 @@ export function apply(ctx, config) {
       event_data: observationData(type, data), hud: observationHud(agent, ctx, hudStates.get(current)), agent_status: text(agent.status), ...options })
     void post()
   }
+  // Only an explicit, run-local switch may replace a persisted choice. DSH
+  // gives recorded choices precedence over agent-default-model on resume.
+  // Price the durable session, not the last HUD sample. DSH's meter clones
+  // the entire surface, so invalidate on log events instead of every heartbeat.
+  const measurements = new WeakMap()
+  function switchTokens(agent) {
+    try {
+      const session = agent.session
+      if (!measurements.has(session)) {
+        const meter = agent.ctx?.get('tokenMeter') ?? ctx.get('tokenMeter')
+        const { totalTokens, surfaceTokens } = meter.measure(session)
+        measurements.set(session, Math.max(totalTokens, surfaceTokens))
+      }
+      return measurements.get(session)
+    } catch { return undefined }
+  }
+  let switchAttempted = false, switchApplied = false
   const snapshot = async () => {
     const agent = agents.get(current)
     if (!agent) return
+    const saved = persisted(agent, process.env)
+    const selectable = typeof agent.model?.select === 'function' && typeof agent.model?.current === 'function'
+    if (config.switchId && !switchAttempted && saved) {
+      switchAttempted = true
+      if (selectable && current === config.switchId && agent.status === 'idle' && foregroundId() === current
+          && agent.session?.header?.cwd === process.cwd()) {
+        try {
+          agent.model.select(config.switchChoice)
+          switchApplied = true
+        } catch { /* The host must recover the original selection. */ }
+      }
+    }
     const writer = ctx.get('matouWriter')
     const handoff = writer && await writer.attest(agent)
     if (agents.get(current) !== agent || disposed) return
-    emit('ready', {}, { ready: true, persisted: persisted(agent, process.env),
+    emit('ready', {}, { ready: true, persisted: saved, selectable,
+      ...(config.standardSummary ? { standardVerified: standardMatches(ctx, agent, config.standardSummary) } : {}),
+      switchTokens: saved && selectable ? switchTokens(agent) : undefined,
+      ...(config.switchId ? { switchApplied } : {}),
       ...(handoff ? { handoff } : {}),
       cwd: text(agent.session?.header?.cwd) ?? process.cwd(),
       agent_status: text(agent.status), pending_count: [...requests.values()].filter(r => r.agentId === current && r.announced).length,
@@ -150,6 +208,7 @@ export function apply(ctx, config) {
   }))
   const observedTypes = new Set(['turn/start', 'turn/end', 'approval/asked', 'approval/decided', 'tool/call', 'tool/result', 'session/title', 'model/selection', 'request/header', 'request/context', 'permission/preset', 'sandbox/mode', 'approval/policy', 'plan/mode', 'working-directory/change', 'compaction/summary', 'compaction/end'])
   own(ctx.on('session/event', (session, event) => {
+    measurements.delete(session)
     const id = String(session.id)
     if (!agents.has(id) || !observedTypes.has(event.type)) return
     if (event.type === 'compaction/summary' || event.type === 'compaction/end') {

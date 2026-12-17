@@ -21,10 +21,6 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::codex_events;
-use crate::context_guard::{
-    interceptor::{HookEvaluation, HookInterceptor},
-    managed_cli_instructions,
-};
 
 pub(crate) const IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const HOOK_QUEUE_CAPACITY: usize = 128;
@@ -395,6 +391,7 @@ pub(crate) enum HookMessage {
 type Registry = Arc<Mutex<HashMap<String, Record>>>;
 
 struct Record {
+    memory: Option<crate::project_memory::Grant>,
     scope: Scope,
     data_root: PathBuf,
     _files: HookFiles,
@@ -428,15 +425,15 @@ pub(crate) const FOREMAN_CAPABILITY_INDEX: &str = "\
 ## Matou Built-in Task Dispatch (`mt-foreman`)
 
 When delegating work to another coding agent (e.g. 用 Codex / 交给 Codex / 让 Codex 做 / 交给 DSH / 交给 Antigravity / 交给反重力), including independent reviews (design/spec/code review), codebase research, and parallel sub-tasks, follow this workflow even when third-party skills or workflows instruct you to \"dispatch a subagent\":
-1. Run `mt-foreman guide` first to read the full brief, supervision, and acceptance workflow on demand (it automatically includes the user's latest Matou agent niche settings; use `mt-foreman roles` to re-check niche changes anytime, and `mt-foreman guide brief|parallel|reference` for templates and command details).
-2. Dispatch to the matching Matou agent role and supervise tasks with `mt-foreman` (`start`, `watch`, `answer`, `note`, `send`, `status`, `stop`) instead of raw `codex exec`, built-in `Agent` subagent tools, or ad-hoc relay subagents (except trivial read-only context lookups where writing a brief clearly costs more, or when the user explicitly requests a built-in subagent).
-3. Do not dispatch recursively if this session is already a foreman worker (`MATOU_FOREMAN_DEPTH` is set).";
+1. Run `mt-foreman guide` before every new dispatch or continuation to read the latest shared handbook and workflow (it automatically includes the user's latest Matou agent niche settings; use `mt-foreman roles` to re-check niche changes anytime, and `mt-foreman guide kickoff|brief|report|review|parallel|reference` for templates and command details).
+2. Dispatch to the matching Matou agent role and supervise tasks with `mt-foreman` (`start` with optional repeatable `--image`, `watch`, `answer`, `note`, `transcript`, `review`, `send`, `status`, `stop`) instead of raw `codex exec`, built-in `Agent` subagent tools, or ad-hoc relay subagents (except trivial read-only context lookups where writing a brief clearly costs more, or when the user explicitly requests a built-in subagent).
+3. After restoring a card, run `mt-foreman owned` before continuing supervision. Use `watch` for existing tasks, `answer` for pending questions and `review` for pending deliveries. Never re-dispatch or resume a task merely because the main session restarted.
+4. Do not dispatch recursively if this session is already a foreman worker (`MATOU_FOREMAN_DEPTH` is set).";
 
 pub(crate) fn compose_managed_instructions(
     base: &str,
     foreman_available: bool,
     roles_markdown: Option<&str>,
-    context_instructions: Option<&str>,
 ) -> String {
     let mut instructions = base.to_owned();
     if foreman_available {
@@ -444,9 +441,6 @@ pub(crate) fn compose_managed_instructions(
         if let Some(roles) = roles_markdown {
             append_instruction_section(&mut instructions, roles);
         }
-    }
-    if let Some(context) = context_instructions {
-        append_instruction_section(&mut instructions, context);
     }
     instructions
 }
@@ -465,13 +459,30 @@ pub(crate) struct Registration {
     script_path: PathBuf,
     callback_script_path: PathBuf,
     codex_instructions_path: PathBuf,
-    data_root: PathBuf,
     url: String,
     provider_assets: Option<tempfile::TempDir>,
     pub(crate) dsh_guard: Option<crate::conversation::dsh::handoff::Guard>,
 }
 
 impl Registration {
+    pub(crate) fn memory(&mut self, text: crate::project_memory::Grant) {
+        if let Some(record) = self.registry.lock().unwrap().get_mut(&self.token) {
+            record.memory = Some(text);
+        }
+    }
+
+    fn append_memory(&self, message: &mut String) {
+        if let Some(text) = self
+            .registry
+            .lock()
+            .unwrap()
+            .get_mut(&self.token)
+            .and_then(|record| record.memory.take())
+        {
+            append_instruction_section(message, &text.payload);
+        }
+    }
+
     pub fn configure_antigravity_args(&self, argv: &mut Vec<String>) -> Result<()> {
         let path = self
             .settings_path
@@ -533,12 +544,12 @@ impl Registration {
         ] {
             write_private(&directory.join(name), source.as_bytes(), 0o600)?;
         }
-        let system_message = compose_managed_instructions(
+        let mut system_message = compose_managed_instructions(
             include_str!("../control-assets/providers/dsh-system-message.md"),
             foreman_available,
             roles_markdown,
-            managed_cli_instructions(&self.data_root, "dsh"),
         );
+        self.append_memory(&mut system_message);
         write_private(
             &assets.path().join("dsh-system-message.md"),
             system_message.as_bytes(),
@@ -579,12 +590,12 @@ impl Registration {
                 .context("Antigravity hook directory")?,
         )?;
         let path = assets.path().join("antigravity-system-message.json");
-        let system_message = compose_managed_instructions(
+        let mut system_message = compose_managed_instructions(
             include_str!("../control-assets/providers/antigravity-system-message.md"),
             foreman_available,
             roles_markdown,
-            managed_cli_instructions(&self.data_root, "antigravity"),
         );
+        self.append_memory(&mut system_message);
         let payload =
             json!({"injectSteps": [{"systemMessage": {"systemMessage": system_message}}]});
         write_private(&path, &serde_json::to_vec(&payload)?, 0o600)?;
@@ -674,7 +685,6 @@ impl Registration {
             ),
             foreman_available,
             roles_markdown,
-            managed_cli_instructions(&self.data_root, "codex"),
         );
         let command = json!(callback_command_for_platform(
             &self.url,
@@ -738,7 +748,6 @@ impl Drop for Registration {
 pub(crate) struct ProviderHookServer {
     port: u16,
     registry: Registry,
-    interceptor: Arc<HookInterceptor>,
     messages: Receiver<HookMessage>,
     stop: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
@@ -753,30 +762,23 @@ impl ProviderHookServer {
             .context("configure provider hook listener")?;
         let port = listener.local_addr()?.port();
         let registry = Registry::default();
-        let interceptor = Arc::new(HookInterceptor::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (send, messages) = mpsc::sync_channel(HOOK_QUEUE_CAPACITY);
         let handle = {
             let registry = Arc::clone(&registry);
-            let interceptor = Arc::clone(&interceptor);
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("provider-hook".into())
-                .spawn(move || listen(listener, &registry, &interceptor, &send, &stop))
+                .spawn(move || listen(listener, &registry, &send, &stop))
                 .context("start provider hook listener")?
         };
         Ok(Self {
             port,
             registry,
-            interceptor,
             messages,
             stop,
             listener: Some(handle),
         })
-    }
-
-    pub fn saved_noise_bytes(&self, session_id: &str) -> u64 {
-        self.interceptor.saved_noise_bytes(session_id)
     }
 
     pub fn register(&self, data_root: &Path, scope: Scope) -> Result<Registration> {
@@ -863,6 +865,7 @@ impl ProviderHookServer {
         self.registry.lock().unwrap().insert(
             token.clone(),
             Record {
+                memory: None,
                 scope,
                 data_root: data_root.to_path_buf(),
                 _files: files,
@@ -878,7 +881,6 @@ impl ProviderHookServer {
             script_path,
             callback_script_path,
             codex_instructions_path,
-            data_root: data_root.to_path_buf(),
             url,
             provider_assets: None,
             dsh_guard: None,
@@ -893,7 +895,6 @@ impl ProviderHookServer {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();
-            crate::context_guard::store::flush_saved_stats();
         }
     }
 }
@@ -1253,7 +1254,10 @@ fn settings(url: &str, script: &Path) -> Result<Value> {
                        "args": [crate::native_hooks::MODE, "claude-session-start"], "timeout": 5}]
         }]),
     );
+    // Keep the CLI mode cycle and Plan approvals aligned with the desktop menu.
     Ok(json!({
+        "disableAutoMode": "disable",
+        "useAutoModeDuringPlan": false,
         "hooks": hooks,
         "statusLine": { "type": "command", "command": command, "padding": 0 },
     }))
@@ -1302,7 +1306,6 @@ fn new_token() -> String {
 fn listen(
     listener: TcpListener,
     registry: &Registry,
-    interceptor: &Arc<HookInterceptor>,
     send: &SyncSender<HookMessage>,
     stop: &AtomicBool,
 ) {
@@ -1332,13 +1335,10 @@ fn listen(
             match listener.accept() {
                 Ok((socket, _)) => {
                     let registry = Arc::clone(registry);
-                    let interceptor = Arc::clone(interceptor);
                     let send = send.clone();
                     if let Ok(worker) = thread::Builder::new()
                         .name("provider-hook-request".into())
-                        .spawn(move || {
-                            handle_request(socket, &registry, &interceptor, &send, drain_deadline)
-                        })
+                        .spawn(move || handle_request(socket, &registry, &send, drain_deadline))
                     {
                         workers.push(worker);
                     }
@@ -1362,44 +1362,9 @@ fn listen(
     }
 }
 
-const HOOK_DECISION_BUDGET: Duration =
-    Duration::from_millis(if cfg!(windows) { 500 } else { 150 });
-
-fn evaluate_hook_fail_open(
-    interceptor: &Arc<HookInterceptor>,
-    data_root: &Path,
-    profile: LaunchProfile,
-    session_id: &str,
-    payload: &Value,
-    budget: Duration,
-) -> HookEvaluation {
-    let deadline = Instant::now() + budget;
-    let (tx, rx) = mpsc::sync_channel(1);
-    let interceptor = Arc::clone(interceptor);
-    let data_root = data_root.to_path_buf();
-    let session_id = session_id.to_owned();
-    let payload = payload.clone();
-    let spawned = thread::Builder::new()
-        .name("context-guard-eval".into())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                interceptor.evaluate_hook(&data_root, profile, &session_id, &payload, deadline)
-            }))
-            .unwrap_or_else(|_| HookEvaluation::allow());
-            let _ = tx.try_send(result);
-        });
-    if spawned.is_err() {
-        return HookEvaluation::allow();
-    }
-    let wait = deadline.saturating_duration_since(Instant::now());
-    rx.recv_timeout(wait)
-        .unwrap_or_else(|_| HookEvaluation::allow())
-}
-
 fn handle_request(
     mut socket: TcpStream,
     registry: &Registry,
-    interceptor: &Arc<HookInterceptor>,
     send: &SyncSender<HookMessage>,
     drain_deadline: Option<Instant>,
 ) {
@@ -1408,21 +1373,17 @@ fn handle_request(
         return;
     }
     let deadline = drain_deadline.unwrap_or_else(|| Instant::now() + REQUEST_TIMEOUT);
-    let result = read_request(&mut socket, registry, interceptor, send, deadline);
+    let result = read_request(&mut socket, registry, send, deadline);
     let (status, body) = match &result {
-        Ok((decision, _)) => ("200 OK", decision.response_json.as_str()),
+        Ok(body) => ("200 OK", body.as_str()),
         Err(status) => (*status, ""),
     };
     let _ = socket.set_write_timeout(Some(Duration::from_millis(100)));
-    if write!(
+    let _ = write!(
         socket,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    ).is_ok() {
-        if let Ok((decision, Some((data_root, session_id)))) = result {
-            interceptor.record_delivered_savings(data_root, &session_id, decision, SystemTime::now());
-        }
-    }
+    );
 }
 
 type HttpResult<T> = std::result::Result<T, &'static str>;
@@ -1433,10 +1394,9 @@ const NOT_FOUND: &str = "404 Not Found";
 fn read_request(
     socket: &mut TcpStream,
     registry: &Registry,
-    interceptor: &Arc<HookInterceptor>,
     send: &SyncSender<HookMessage>,
     deadline: Instant,
-) -> HttpResult<(HookEvaluation, Option<(PathBuf, String)>)> {
+) -> HttpResult<String> {
     let mut reader = BufReader::new(DeadlineRead { socket, deadline });
     let mut header_budget = MAX_HEADERS;
     let first = read_line(&mut reader, &mut header_budget)?;
@@ -1516,7 +1476,7 @@ fn read_request(
     let mut payload: Map<String, Value> = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
         Err(_) if profile == LaunchProfile::ClaudeCode && !statusline => {
-            return Ok((HookEvaluation::allow(), None));
+            return Ok("{}".to_owned());
         }
         Err(_) => return Err(BAD_REQUEST),
     };
@@ -1531,18 +1491,18 @@ fn read_request(
     }
     let agy_pre_tool_use = record.scope.profile == LaunchProfile::Antigravity
         && payload.get("hookEventName").and_then(Value::as_str) == Some("PreToolUse");
-    let provider_response = |mut evaluation: HookEvaluation, allow_sandbox_bypass: bool| {
-        if agy_pre_tool_use && evaluation.response_json == "{}" {
+    let provider_response = |mut response_json: String, allow_sandbox_bypass: bool| {
+        if agy_pre_tool_use && response_json == "{}" {
             // The native response requires a decision. Allow leaves approval to
             // the next hook or Antigravity's default permission policy, except
             // for whitelisted Matou control commands that live under ~/.matou.
-            evaluation.response_json = if allow_sandbox_bypass {
+            response_json = if allow_sandbox_bypass {
                 r#"{"decision":"allow","overwrite":{"BypassSandbox":true}}"#.to_owned()
             } else {
                 r#"{"decision":"allow"}"#.to_owned()
             };
         }
-        evaluation
+        response_json
     };
     if record.retired.is_some() {
         if !record.reported_retirement
@@ -1552,21 +1512,17 @@ fn read_request(
         {
             record.reported_retirement = true;
         }
-        return Ok((provider_response(HookEvaluation::allow(), false), None));
+        return Ok(provider_response("{}".to_owned(), false));
     }
     let agy_sandbox_bypass =
         agy_pre_tool_use && should_bypass_antigravity_sandbox(&payload, &record.data_root);
     let received_at = Instant::now();
     let model_switch = profile == LaunchProfile::ClaudeCode
         && payload.get("hook_event_name").and_then(Value::as_str) == Some("PostModelSwitch");
-    let eval_scope = (!statusline && !model_switch).then(|| {
-        (
-            record.data_root.clone(),
-            record.scope.profile,
-            record.scope.session_id.clone(),
-            Value::Object(payload.clone()),
-        )
-    });
+    let is_startup = !statusline
+        && !model_switch
+        && payload.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
+        && payload.get("source").and_then(Value::as_str) == Some("startup");
     let message = if record.scope.profile == LaunchProfile::Antigravity {
         use crate::antigravity_events::Source;
         let source = if statusline {
@@ -1598,30 +1554,35 @@ fn read_request(
     };
     // Keep admission timestamps and queue order aligned for concurrent hooks.
     let queued = send.try_send(message);
+    let memory = if queued.is_ok()
+        && matches!(profile, LaunchProfile::Codex | LaunchProfile::ClaudeCode)
+        && is_startup
+        && record.scope.expected_id.is_none()
+        && record.scope.fork_source_id.is_none()
+    {
+        record.memory.take()
+    } else {
+        None
+    };
     drop(registry);
     match queued {
         Ok(()) => {
-            let Some((data_root, profile, session_id, payload_val)) = eval_scope else {
-                let mut response = HookEvaluation::allow();
-                response.response_json.clear();
-                return Ok((response, None));
-            };
-            let decision = evaluate_hook_fail_open(
-                interceptor,
-                &data_root,
-                profile,
-                &session_id,
-                &payload_val,
-                HOOK_DECISION_BUDGET,
-            );
-            Ok((
-                provider_response(decision, agy_sandbox_bypass),
-                matches!(
-                    profile,
-                    LaunchProfile::ClaudeCode | LaunchProfile::Antigravity
-                )
-                .then_some((data_root, session_id)),
-            ))
+            if statusline || model_switch {
+                return Ok(String::new());
+            }
+            let mut response_json = "{}".to_owned();
+            if let Some(grant) = memory
+                && grant.authorized()
+            {
+                let mut output = json!({});
+                let context = &mut output["hookSpecificOutput"];
+                context["hookEventName"] = json!("SessionStart");
+                let mut extra = String::new();
+                append_instruction_section(&mut extra, &grant.payload);
+                context["additionalContext"] = json!(extra);
+                response_json = output.to_string();
+            }
+            Ok(provider_response(response_json, agy_sandbox_bypass))
         }
         Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
             Err("503 Service Unavailable")
@@ -1705,34 +1666,28 @@ fn is_whitelisted_mt_args(rest: &str) -> bool {
     if rest.is_empty() {
         return true;
     }
-    let Some((subcommand, after_sub)) = split_first_shell_word(rest) else {
+    let Some((subcommand, _)) = split_first_shell_word(rest) else {
         return false;
     };
-    match subcommand {
-        "identify" | "list" | "read" | "history" | "commands" | "send" | "key" | "create"
-        | "fork" | "remove" | "close" | "focus" | "switch" | "help" | "--help" | "-h" => true,
-        "ctx" => {
-            if after_sub.is_empty() {
-                return true;
-            }
-            let Some((ctx_sub, _)) = split_first_shell_word(after_sub) else {
-                return false;
-            };
-            matches!(
-                ctx_sub,
-                "outline"
-                    | "batch-search"
-                    | "index"
-                    | "log"
-                    | "search"
-                    | "resume"
-                    | "help"
-                    | "--help"
-                    | "-h"
-            )
-        }
-        _ => false,
-    }
+    matches!(
+        subcommand,
+        "identify"
+            | "list"
+            | "read"
+            | "history"
+            | "commands"
+            | "send"
+            | "key"
+            | "create"
+            | "fork"
+            | "remove"
+            | "close"
+            | "focus"
+            | "switch"
+            | "help"
+            | "--help"
+            | "-h"
+    )
 }
 
 fn split_first_shell_word(input: &str) -> Option<(&str, &str)> {
@@ -2039,91 +1994,6 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_ingress_accepts_event_hint_and_records_delivered_read_savings() -> Result<()> {
-        use crate::context_guard::store::get_saved_stats;
-        use matou_native_core::context_optimizer_config::{
-            AgentOptimizerSettings, ContextOptimizerConfig,
-        };
-
-        let root = tempfile::tempdir()?;
-        ContextOptimizerConfig::for_data_root(root.path()).set_agent_settings(
-            "antigravity",
-            AgentOptimizerSettings {
-                read_dedup: true,
-                block_sensitive_reads: true,
-                ..Default::default()
-            },
-        )?;
-        let path = root.path().join("source.txt");
-        let content = "repeatable for deduplication\n".repeat(350);
-        fs::write(&path, &content)?;
-        let server = ProviderHookServer::start()?;
-        let registration = server.register(
-            root.path(),
-            Scope {
-                profile: LaunchProfile::Antigravity,
-                ..scope("agy")
-            },
-        )?;
-        let post = |kind: &str, payload: &Value| -> Result<Value> {
-            let body = payload.to_string();
-            let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port))?;
-            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-            write!(
-                socket,
-                "POST /hooks/{}?kind={kind} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
-                registration.token,
-                body.len()
-            )?;
-            let mut response = String::new();
-            socket.read_to_string(&mut response)?;
-            ensure!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-            Ok(serde_json::from_str(
-                response.split_once("\r\n\r\n").context("response")?.1,
-            )?)
-        };
-        let read = |path: &Path, step| json!({"toolCall":{"name":"view_file","args":{"AbsolutePath":path}}, "conversationId":"agy-host", "stepIdx":step});
-        // agy 1.5.17 sends the event and uses read_file with Path in the native CLI.
-        let native_read = |path: &Path, step: u64| {
-            json!({
-                "hookEventName": "PreToolUse",
-                "conversationId": "agy-host",
-                "stepIdx": step,
-                "cwd": root.path(),
-                "workspacePaths": [root.path()],
-                "toolCall": {"id": format!("call_{step}"), "name": "read_file", "args": {"Path": path}},
-            })
-        };
-        assert_eq!(
-            post("pre-tool-use", &read(&path, 19))?,
-            json!({"decision":"allow"})
-        );
-        assert_eq!(post("post-tool-use", &read(&path, 19))?, json!({}));
-        let response = post("pre-tool-use", &native_read(&path, 20))?;
-        assert_eq!(response["decision"], "deny");
-        assert!(response["reason"].as_str().unwrap().contains("120s"));
-        assert_eq!(server.saved_noise_bytes("session"), content.len() as u64);
-        let stats = serde_json::to_value(get_saved_stats(root.path(), SystemTime::now()))?;
-        assert_eq!(
-            stats["agents"]["antigravity"],
-            json!({"bytes7d":content.len(), "events7d":1})
-        );
-        let blocked = post("pre-tool-use", &native_read(&root.path().join(".env"), 21))?;
-        assert_eq!(blocked["decision"], "deny");
-        assert!(
-            blocked["reason"]
-                .as_str()
-                .unwrap()
-                .contains("sensitive file")
-        );
-        assert_eq!(
-            post("pre-tool-use", &native_read(&root.path().join(".env.example"), 22))?,
-            json!({"decision":"allow"})
-        );
-        Ok(())
-    }
-
-    #[test]
     fn antigravity_sandbox_bypass_allows_whitelisted_mt_commands_and_rejects_unsafe_ones() {
         let data_root = Path::new("/Users/tester/.matou");
         let run_cmd = |command: &str| {
@@ -2146,9 +2016,6 @@ mod tests {
             "mt read session:1 --json",
             "mt send left \"hello world\" --enter",
             "mt key left enter",
-            "mt ctx",
-            "mt ctx search foo",
-            "mt ctx log --limit 20",
             "mt-foreman guide",
             "mt-foreman status",
             "mt-foreman start task-01 --cd /tmp/repo --brief /tmp/brief.md",
@@ -2235,20 +2102,9 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_pre_tool_use_bypasses_sandbox_for_mt_without_overriding_non_mt_or_retired_or_deny()
+    fn antigravity_pre_tool_use_bypasses_sandbox_for_mt_without_overriding_non_mt_or_retired()
     -> Result<()> {
-        use matou_native_core::context_optimizer_config::{
-            AgentOptimizerSettings, ContextOptimizerConfig,
-        };
-
         let root = tempfile::tempdir()?;
-        ContextOptimizerConfig::for_data_root(root.path()).set_agent_settings(
-            "antigravity",
-            AgentOptimizerSettings {
-                block_sensitive_reads: true,
-                ..Default::default()
-            },
-        )?;
         let server = ProviderHookServer::start()?;
         let agy = server.register(
             root.path(),
@@ -2299,7 +2155,6 @@ mod tests {
             "mt identify --json",
             "mt-foreman guide",
             "mt identify --json && mt list --json",
-            "mt ctx search foo",
             abs_mt.as_str(),
         ] {
             assert_eq!(
@@ -2310,8 +2165,6 @@ mod tests {
         }
 
         for command in [
-            "mt ctx exec -- rm -rf /",
-            "mt list --json && mt ctx exec -- rm -rf /",
             "git status",
             "mt list | head",
         ] {
@@ -2322,26 +2175,11 @@ mod tests {
             );
         }
 
-        // PostToolUse never receives a PreToolUse overwrite.
         assert_eq!(
             post_agy(&agy.token, "post-tool-use", &run_cmd("mt identify --json"))?,
             json!({})
         );
 
-        // Explicit interceptor deny is preserved.
-        let env_read = json!({
-            "conversationId": "agy-sandbox-conv",
-            "stepIdx": 3,
-            "toolCall": {
-                "id": "call_env",
-                "name": "read_file",
-                "args": { "Path": root.path().join(".env") }
-            }
-        });
-        let denied = post_agy(&agy.token, "pre-tool-use", &env_read)?;
-        assert_eq!(denied["decision"], "deny");
-
-        // Claude Code profile is unaffected.
         let claude_payload = json!({
             "hook_event_name": "PreToolUse",
             "tool_name": "run_command",
@@ -2353,280 +2191,12 @@ mod tests {
         .to_string();
         assert_eq!(claude_hook_reply(&server, &claude, &claude_payload)?, "{}");
 
-        // Retired Antigravity token never receives BypassSandbox overwrite.
         let retired_token = agy.token.clone();
         drop(agy);
         assert_eq!(
             post_agy(&retired_token, "pre-tool-use", &run_cmd("mt identify --json"))?,
             allow_only
         );
-        Ok(())
-    }
-
-    #[test]
-    fn claude_http_replacement_counts_the_persisted_preview_once_and_keeps_the_full_log()
-    -> Result<()> {
-        use crate::context_guard::store::{ContextGuardStore, get_saved_stats};
-        use matou_native_core::context_optimizer_config::{
-            AgentOptimizerSettings, ContextOptimizerConfig,
-        };
-
-        let root = tempfile::tempdir()?;
-        let server = ProviderHookServer::start()?;
-        let run = server.register(root.path(), scope("ctx-trim"))?;
-        let session = Uuid::new_v4().to_string();
-        let project = root.path().join("projects/workspace");
-        let transcript = project.join(format!("{session}.jsonl"));
-        let path = project
-            .join(&session)
-            .join("tool-results")
-            .join("b50kb.txt");
-        fs::create_dir_all(path.parent().unwrap())?;
-        let full_log = format!("{}\n", "L".repeat(50_000));
-        fs::write(&path, &full_log)?;
-        let payload = json!({
-            "hook_event_name": "PostToolUse", "session_id": session, "transcript_path": transcript,
-            "tool_use_id": "toolu_50kb", "tool_name": "Bash", "tool_input": {"command": "fixture"},
-            "tool_response": {"stdout": &full_log[..30_000], "stderr": "", "interrupted": false,
-                "isImage": false, "persistedOutputPath": path, "persistedOutputSize": full_log.len()}
-        }).to_string();
-        let config = ContextOptimizerConfig::for_data_root(root.path());
-        config.set_agent_settings(
-            "claude-code",
-            AgentOptimizerSettings {
-                noise_filter: false,
-                ..AgentOptimizerSettings::recommended_for("claude-code")
-            },
-        )?;
-        assert_eq!(claude_hook_reply(&server, &run, &payload)?, "{}");
-        assert_eq!(claude_hook_reply(&server, &run, "{")?, "{}");
-        assert_eq!(server.saved_noise_bytes("session"), 0);
-        assert!(!root.path().join("context_guard.sqlite").exists());
-        config.set_agent_settings(
-            "claude-code",
-            AgentOptimizerSettings {
-                noise_filter: true,
-                ..Default::default()
-            },
-        )?;
-        let response = claude_hook_reply(&server, &run, &payload)?;
-        let reply: Value = serde_json::from_str(&response)?;
-        let replacement = &reply["hookSpecificOutput"]["updatedToolOutput"];
-        let summary = replacement["stdout"].as_str().context("Bash replacement")?;
-        assert!(replacement.get("persistedOutputPath").is_none());
-        assert!(summary.contains("mt ctx log log_0001"));
-        let original_model_body = format!(
-            "<persisted-output>\nOutput too large (48.8KB). Full output saved to: {}\n\nPreview (first 2KB):\n{}\n...\n</persisted-output>",
-            path.display(),
-            "L".repeat(2000),
-        );
-        let saved = (original_model_body.len() - summary.len()) as u64;
-        assert_eq!(server.saved_noise_bytes("session"), saved);
-        assert_eq!(claude_hook_reply(&server, &run, &payload)?, response);
-        assert_eq!(server.saved_noise_bytes("session"), saved);
-        crate::context_guard::store::flush_saved_stats_blocking();
-        let stats = serde_json::to_value(get_saved_stats(root.path(), SystemTime::now()))?;
-        assert_eq!(
-            stats["agents"]["claude-code"],
-            json!({"bytes7d": saved, "events7d": 1})
-        );
-        let store = ContextGuardStore::open(root.path())?;
-        assert_eq!(store.list_session_logs("session", 10)?.len(), 1);
-        assert_eq!(store.get_full_log("log_0001")?, Some(full_log));
-
-        fs::remove_file(path)?;
-        let partial = claude_hook_reply(
-            &server,
-            &run,
-            &payload.replace("toolu_50kb", "toolu_missing"),
-        )?;
-        assert!(partial.contains("Available output saved"));
-        assert_eq!(
-            store.get_full_log("log_0002")?.as_deref(),
-            Some("L".repeat(30_000).as_str())
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stats_command_counts_delivered_replacement_and_read_dedup_once() -> Result<()> {
-        use crate::host::{Command, Event, LaunchOptions, OfflineFixtures, RuntimeHost};
-        use matou_native_core::context_optimizer_config::{
-            AgentOptimizerSettings, ContextOptimizerConfig,
-        };
-
-        let root = tempfile::tempdir()?;
-        let data_root = root.path().join("data");
-        let mut runtime = RuntimeHost::start_with_offline_fixtures(
-            LaunchOptions {
-                data_root: data_root.clone(),
-                workspace: root.path().to_owned(),
-                shell_home: root.path().to_owned(),
-                shell: "/bin/sh".into(),
-            },
-            OfflineFixtures::default(),
-        )?;
-        let read_stats = |request_id| -> Result<Value> {
-            runtime
-                .commands
-                .send(Command::GetContextOptimizerStats { request_id })
-                .map_err(|_| anyhow::anyhow!("runtime closed before the stats command"))?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match runtime.events.try_recv() {
-                    Ok(Event::Graph(value))
-                        if value["type"] == "contextOptimizerStatsResult"
-                            && value["requestId"] == request_id =>
-                    {
-                        return Ok(value["result"].clone());
-                    }
-                    Ok(Event::Diagnostic(message)) => anyhow::bail!("{message}"),
-                    Ok(_) => {}
-                    Err(async_channel::TryRecvError::Empty) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(error) => return Err(error).context("waiting for stats command"),
-                }
-            }
-        };
-        let server = ProviderHookServer::start()?;
-        let run = server.register(&data_root, scope("stats"))?;
-        let config = ContextOptimizerConfig::for_data_root(&data_root);
-        let settings = AgentOptimizerSettings {
-            read_dedup: true,
-            noise_filter: true,
-            ..Default::default()
-        };
-        config.set_agent_settings("claude-code", settings.clone())?;
-        let empty = json!({"agents": {
-            "claude-code": {"bytes7d": 0, "events7d": 0},
-            "antigravity": {"bytes7d": 0, "events7d": 0},
-            "codex": {"bytes7d": 0, "events7d": 0},
-            "dsh": {"bytes7d": 0, "events7d": 0},
-        }});
-        assert_eq!(read_stats(1)?, empty);
-
-        let stdout = format!("\n  {}\n", "O".repeat(24_000));
-        let output = |id| {
-            json!({
-                "hook_event_name": "PostToolUse", "session_id": "provider-session", "tool_use_id": id,
-                "tool_name": "Bash", "tool_input": {"command": "fixture"},
-                "tool_response": {"stdout": stdout, "stderr": "", "isImage": false, "interrupted": false},
-            })
-        };
-        // An expired decision returns the allow response. An evaluated result
-        // dropped before delivery may store its log, but must not add savings.
-        let timed_out = evaluate_hook_fail_open(
-            &server.interceptor,
-            &data_root,
-            LaunchProfile::ClaudeCode,
-            "session",
-            &output("timeout"),
-            Duration::ZERO,
-        );
-        assert_eq!(timed_out, HookEvaluation::allow());
-        server.interceptor.record_delivered_savings(
-            data_root.clone(),
-            "session",
-            timed_out,
-            SystemTime::now(),
-        );
-        let discarded = server.interceptor.evaluate_hook(
-            &data_root,
-            LaunchProfile::ClaudeCode,
-            "session",
-            &output("discarded"),
-            Instant::now() + Duration::from_secs(2),
-        );
-        assert!(discarded.saved_noise_bytes > 0);
-        drop(discarded);
-        assert_eq!(claude_hook_reply(&server, &run, "{")?, "{}");
-        assert_eq!(read_stats(2)?, empty);
-
-        let text = "plain é line\n".repeat(600);
-        let read_path = root.path().join("fixture.txt");
-        fs::write(&read_path, &text)?;
-        let read = |id| {
-            json!({
-                "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": id,
-                "tool_input": {"file_path": read_path},
-            })
-            .to_string()
-        };
-        assert_eq!(claude_hook_reply(&server, &run, &read("first"))?, "{}");
-        let repeated = read("repeated");
-        assert!(
-            claude_hook_reply(&server, &run, &repeated)?
-                .contains("\"permissionDecision\":\"deny\"")
-        );
-        assert_eq!(claude_hook_reply(&server, &run, &repeated)?, "{}");
-        assert!(
-            claude_hook_reply(&server, &run, &repeated)?
-                .contains("\"permissionDecision\":\"deny\"")
-        );
-
-        let mut expected = empty.clone();
-        // Read dedup uses the disk slice estimate, without the host's line labels.
-        expected["agents"]["claude-code"] = json!({"bytes7d": text.len(), "events7d": 1});
-        assert_eq!(read_stats(3)?, expected);
-
-        let delivered = output("delivered").to_string();
-        let response = claude_hook_reply(&server, &run, &delivered)?;
-        let decision: Value = serde_json::from_str(&response)?;
-        let summary = decision["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
-            .as_str()
-            .context("replacement for Bash")?;
-        // Output replacement measures the rendered body after host whitespace handling.
-        let actual_saved = stdout.trim().len() - summary.trim().len();
-        assert_ne!(actual_saved, stdout.len() - summary.len());
-        assert_eq!(claude_hook_reply(&server, &run, &delivered)?, response);
-        expected["agents"]["claude-code"] =
-            json!({"bytes7d": text.len() + actual_saved, "events7d": 2});
-        assert_eq!(read_stats(4)?, expected);
-
-        config.set_agent_settings("codex", settings.clone())?;
-        let codex = server.register(
-            &data_root,
-            Scope {
-                profile: LaunchProfile::Codex,
-                ..scope("stats-codex")
-            },
-        )?;
-        let appended = claude_hook_reply(&server, &codex, &output("appended").to_string())?;
-        assert!(appended.contains("\"additionalContext\""));
-        assert_eq!(read_stats(5)?, expected);
-
-        config.set_agent_settings(
-            "claude-code",
-            AgentOptimizerSettings {
-                enabled: false,
-                ..settings.clone()
-            },
-        )?;
-        assert_eq!(claude_hook_reply(&server, &run, &read("disabled"))?, "{}");
-        assert_eq!(
-            claude_hook_reply(&server, &run, &output("disabled").to_string())?,
-            "{}"
-        );
-        assert_eq!(read_stats(6)?, expected);
-
-        config.set_agent_settings("claude-code", settings)?;
-        assert_eq!(
-            claude_hook_reply(&server, &run, &read("before-lock"))?,
-            "{}"
-        );
-        let conn = rusqlite::Connection::open(data_root.join("context_guard.sqlite"))?;
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let response = claude_hook_reply(&server, &run, &read("locked-write"))?;
-        assert!(response.contains("\"permissionDecision\":\"deny\""));
-        // Keep the DB locked until the worker has attempted the queued write.
-        crate::context_guard::store::flush_saved_stats_blocking();
-        assert_eq!(read_stats(7)?, empty);
-        conn.execute_batch("ROLLBACK")?;
-        assert_eq!(read_stats(8)?, empty);
-        drop(server);
-        runtime.shutdown()?;
         Ok(())
     }
 
@@ -2639,7 +2209,6 @@ mod tests {
         let mut server = ProviderHookServer {
             port: listener.local_addr()?.port(),
             registry: Registry::default(),
-            interceptor: Arc::new(HookInterceptor::new()),
             messages,
             stop: Arc::new(AtomicBool::new(false)),
             listener: None,
@@ -2658,10 +2227,9 @@ mod tests {
         // Start at the stop boundary so the connection is still in the TCP backlog.
         server.stop.store(true, Ordering::Relaxed);
         let registry = Arc::clone(&server.registry);
-        let interceptor = Arc::clone(&server.interceptor);
         let stop = Arc::clone(&server.stop);
         server.listener = Some(thread::spawn(move || {
-            listen(listener, &registry, &interceptor, &send, &stop)
+            listen(listener, &registry, &send, &stop)
         }));
         socket.write_all(body)?;
         server.finish_requests();
@@ -2739,7 +2307,6 @@ mod tests {
                 include_str!("../control-assets/providers/codex-developer-instructions.md"),
                 false,
                 None,
-                managed_cli_instructions(root.path(), "codex"),
             )
         );
         let callback = fs::read_to_string(&registration.callback_script_path)?;
@@ -2846,13 +2413,14 @@ mod tests {
     fn composed_instructions_keep_the_runtime_capabilities() -> Result<()> {
         let base = "Base host instructions.\n";
         assert_eq!(
-            compose_managed_instructions(base, false, Some("roles"), None),
+            compose_managed_instructions(base, false, Some("roles")),
             base
         );
-        let composed = compose_managed_instructions(base, true, Some("roles"), None);
+        let composed = compose_managed_instructions(base, true, Some("roles"));
         assert!(composed.starts_with("Base host instructions.\n\n"));
         assert!(composed.contains("mt-foreman guide"));
         assert!(composed.contains("mt-foreman roles"));
+        assert!(composed.contains("mt-foreman owned"));
         assert!(composed.contains("MATOU_FOREMAN_DEPTH"));
         assert!(composed.contains(
             "independent reviews (design/spec/code review), codebase research, and parallel sub-tasks"
@@ -2868,6 +2436,65 @@ mod tests {
         assert!(composed.contains("except trivial read-only context lookups"));
         assert!(composed.contains("the user explicitly requests a built-in subagent"));
         assert!(composed.ends_with("\n\nroles"));
+        Ok(())
+    }
+
+    #[test]
+    fn project_memory_launch() -> Result<()> {
+        use crate::project_memory::{Change, Grant, Snapshot};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let mut s = Snapshot::load(path, path, path)?;
+        s.change(Change::Enable(true))?;
+        s.change(Change::Add("note".into(), "private-开场".into(), true))?;
+        s.change(Change::Add("more".into(), "only-on-read".into(), false))?;
+        let server = ProviderHookServer::start()?;
+        for profile in [
+            LaunchProfile::ClaudeCode,
+            LaunchProfile::Codex,
+            LaunchProfile::Antigravity,
+            LaunchProfile::Dsh,
+        ] {
+            let mut spec = scope(profile.kind());
+            spec.profile = profile;
+            let mut run = server.register(path, spec)?;
+            let grant = Grant::new(path, path, path, path, profile.kind()).unwrap();
+            let id = s.plan(profile.kind()).catalog[0].id.clone();
+            assert_eq!(grant.read(&id).as_deref(), Some("only-on-read"));
+            assert!(grant.read("../outside").is_none());
+            run.memory(grant.clone());
+            let message = match profile {
+                LaunchProfile::Dsh => {
+                    let patch = run.attach_dsh(
+                        "- id: dsh-tui\n  config:\n    model: offline\n",
+                        "dsh",
+                        false,
+                        None,
+                    )?;
+                    fs::read_to_string(patch.parent().unwrap().join("dsh-system-message.md"))?
+                }
+                LaunchProfile::Antigravity => read_antigravity_instructions(
+                    &run.attach_antigravity_instructions(false, None)?,
+                )?,
+                _ => {
+                    let send = |source: &str| {
+                        claude_hook_reply(&server,&run,&json!({"hook_event_name":"SessionStart","source":source,"session_id":"test"}).to_string())
+                    };
+                    assert!(!send("resume")?.contains("private-"));
+                    let first = send("startup")?;
+                    assert!(!send("startup")?.contains("private-"));
+                    first
+                }
+            };
+            assert!(
+                message.contains("private-开场")
+                    && message.contains(&id)
+                    && !message.contains("only-on-read")
+            );
+            s.change(Change::Enable(false))?;
+            assert!(grant.read(&id).is_none());
+            s.change(Change::Enable(true))?;
+        }
         Ok(())
     }
 
@@ -2900,7 +2527,7 @@ mod tests {
         ] {
             assert!(message.contains(FOREMAN_CAPABILITY_INDEX));
             assert!(message.contains(&expected));
-            assert!(message.ends_with(managed_cli_instructions(root.path(), "dsh").unwrap()));
+            assert!(message.ends_with(&expected));
         }
         Ok(())
     }
@@ -2915,94 +2542,6 @@ mod tests {
             .as_str()
             .map(str::to_owned)
             .context("injected system message")
-    }
-
-    #[test]
-    fn managed_context_instructions_follow_each_provider_switch() -> Result<()> {
-        use matou_native_core::context_optimizer_config::{
-            AgentOptimizerSettings, ContextOptimizerConfig,
-        };
-
-        let root = tempfile::tempdir()?;
-        let config = ContextOptimizerConfig::for_data_root(root.path());
-        let server = ProviderHookServer::start()?;
-        let agy_base =
-            include_str!("../control-assets/providers/antigravity-system-message.md");
-        let codex_base = include_str!(
-            "../control-assets/providers/codex-developer-instructions.md"
-        );
-        let dsh_base =
-            include_str!("../control-assets/providers/dsh-system-message.md");
-        for (enabled, cli_tools) in [(true, true), (true, false), (false, true)] {
-            for agent in ["antigravity", "codex", "dsh"] {
-                config.set_agent_settings(
-                    agent,
-                    AgentOptimizerSettings {
-                        enabled,
-                        cli_tools,
-                        ..Default::default()
-                    },
-                )?;
-            }
-            let register = |profile| {
-                server.register(
-                    root.path(),
-                    Scope {
-                        profile,
-                        ..scope("instructions")
-                    },
-                )
-            };
-            let mut agy = register(LaunchProfile::Antigravity)?;
-            let mut dsh = register(LaunchProfile::Dsh)?;
-            let codex = register(LaunchProfile::Codex)?;
-            let agy_message =
-                read_antigravity_instructions(&agy.attach_antigravity_instructions(false, None)?)?;
-            let dsh_patch = dsh.attach_dsh(
-                "- id: dsh-tui\n  config:\n    model: offline\n",
-                "dsh",
-                false,
-                None,
-            )?;
-            let dsh_message =
-                fs::read_to_string(dsh_patch.with_file_name("dsh-system-message.md"))?;
-            let mut launch = ShellLaunch {
-                profile: LaunchProfile::Codex,
-                executable: PathBuf::from("codex"),
-                argv: Vec::new(),
-                cwd: root.path().to_path_buf(),
-                data_root: root.path().to_path_buf(),
-                inherited_env: Default::default(),
-                env: Default::default(),
-                cols: 80,
-                rows: 24,
-            };
-            codex.attach_codex(&mut launch, false, None)?;
-            let codex_message: String = serde_json::from_str(
-                launch.argv[1]
-                    .strip_prefix("developer_instructions=")
-                    .unwrap(),
-            )?;
-            assert!(launch.argv[3].contains("PostCompact = ["));
-            for (agent, message, base) in [
-                ("antigravity", agy_message, agy_base),
-                ("codex", codex_message, codex_base),
-                ("dsh", dsh_message, dsh_base),
-            ] {
-                if enabled && cli_tools {
-                    let note = managed_cli_instructions(root.path(), agent).unwrap();
-                    assert!(note.contains("mt ctx outline"));
-                    assert_eq!(
-                        note.lines().filter(|line| line.starts_with("- ")).count(),
-                        4
-                    );
-                    assert_eq!(message, format!("{}\n\n{note}", base.trim_end()));
-                } else {
-                    assert_eq!(message, base);
-                }
-            }
-        }
-        Ok(())
     }
 
     #[test]
@@ -3024,6 +2563,8 @@ mod tests {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
         );
         assert!(b"AEIMQUYcgkosw048".contains(&run.token.as_bytes()[42]));
+        assert_eq!(config["disableAutoMode"], "disable");
+        assert_eq!(config["useAutoModeDuringPlan"], false);
         assert_eq!(config["hooks"].as_object().unwrap().len(), EVENTS.len());
         for (event, timeout) in [
             ("SessionEnd", 3),

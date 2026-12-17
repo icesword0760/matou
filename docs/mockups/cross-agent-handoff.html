@@ -1,0 +1,1873 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>跨 Agent 现场交接 · Matou 交互原型</title>
+<script>
+(function () {
+  try {
+    var dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #f5f4f0; --surface: #ffffff; --surface-2: #faf9f5; --surface-3: #f1efe9;
+    --fg: #1b1c20; --muted: #6b6f78; --line: #e2e0da; --line-strong: #cfccc4;
+    --accent: #3a63e8; --accent-ink: #2445b8; --accent-fg: #ffffff;
+    --accent-soft: rgba(58, 99, 232, .10);
+    --good: #1a7a43; --good-soft: rgba(26, 122, 67, .10);
+    --warn: #b4530a; --warn-soft: rgba(180, 83, 10, .10);
+    --info: #4b5568; --info-soft: rgba(75, 85, 104, .08);
+    --term-bg: #fbfaf6; --term-fg: #33363d; --term-dim: #81858e;
+    --shadow: 0 12px 30px rgba(28, 30, 36, .07);
+    --pop-shadow: 0 18px 48px rgba(24, 26, 32, .18);
+    --claude: #d97757; --codex: #10a37f; --agy: #3a63e8; --dsh: #7c5cff;
+    --claude-soft: rgba(217, 119, 87, .12);
+    --codex-soft: rgba(16, 163, 127, .12);
+    --agy-soft: rgba(58, 99, 232, .12);
+    --dsh-soft: rgba(124, 92, 255, .12);
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    --bg: #141519; --surface: #1c1e23; --surface-2: #202329; --surface-3: #262a31;
+    --fg: #e9eaee; --muted: #989ea9; --line: #2b2e36; --line-strong: #3a3e48;
+    --accent: #7a9bff; --accent-ink: #a8bdff; --accent-fg: #101218;
+    --accent-soft: rgba(122, 155, 255, .14);
+    --good: #4fce86; --good-soft: rgba(79, 206, 134, .13);
+    --warn: #f2a15a; --warn-soft: rgba(242, 161, 90, .13);
+    --info: #a8b0bf; --info-soft: rgba(168, 176, 191, .10);
+    --term-bg: #17191d; --term-fg: #d7dae1; --term-dim: #8b919c;
+    --shadow: 0 14px 40px rgba(0, 0, 0, .35);
+    --pop-shadow: 0 22px 60px rgba(0, 0, 0, .55);
+    --claude-soft: rgba(217, 119, 87, .16);
+    --codex-soft: rgba(16, 163, 127, .16);
+    --agy-soft: rgba(122, 155, 255, .16);
+    --dsh-soft: rgba(124, 92, 255, .16);
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", "IBM Plex Sans", system-ui, sans-serif;
+    font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased;
+    padding-left: max(18px, env(safe-area-inset-left, 0px));
+    padding-right: max(18px, env(safe-area-inset-right, 0px));
+    padding-bottom: 56px;
+  }
+  button, input { font-family: inherit; }
+  button { -webkit-tap-highlight-color: transparent; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .mono {
+    font-family: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+
+  /* ── 页头 ───────────────────────────────────────────── */
+  header.page-head { padding-block: 42px 6px; }
+  .eyebrow {
+    margin: 0 0 13px; color: var(--accent-ink);
+    font-family: "IBM Plex Sans", -apple-system, system-ui, sans-serif;
+    font-size: 11.5px; font-weight: 600; letter-spacing: .15em; text-transform: uppercase;
+  }
+  h1 {
+    margin: 0 0 12px; font-size: clamp(25px, 3.4vw, 37px); line-height: 1.22;
+    letter-spacing: -.015em; font-weight: 700; text-wrap: balance; max-width: 22ch;
+  }
+  .lede { margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.75; max-width: 72ch; }
+  .lede b { color: var(--fg); font-weight: 600; }
+
+  .controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    margin-top: 22px; padding: 8px 9px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    box-shadow: var(--shadow);
+  }
+  .controls-label {
+    padding-left: 4px; color: var(--muted); font-size: 10.5px;
+    letter-spacing: .12em; text-transform: uppercase; white-space: nowrap;
+  }
+  .seg { display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; border-radius: 10px; background: var(--surface-3); }
+  .seg-btn {
+    appearance: none; border: 1px solid transparent; border-radius: 8px;
+    background: transparent; color: var(--muted); cursor: pointer;
+    padding: 6px 10px; font-size: 12.5px; line-height: 1.35; white-space: nowrap;
+    transition: background .15s ease, color .15s ease, border-color .15s ease;
+  }
+  .seg-btn:hover { color: var(--fg); background: var(--surface-2); }
+  .seg-btn.is-active {
+    background: var(--surface); color: var(--fg); border-color: var(--line);
+    font-weight: 600; box-shadow: 0 1px 2px rgba(20, 22, 28, .05);
+  }
+  .controls-right { display: flex; gap: 6px; margin-left: auto; }
+  .ghost-btn {
+    appearance: none; display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--line); border-radius: 9px; background: var(--surface);
+    color: var(--muted); cursor: pointer; padding: 7px 10px;
+    font-size: 12px; line-height: 1.3; white-space: nowrap;
+    transition: color .15s ease, border-color .15s ease, background .15s ease;
+  }
+  .ghost-btn:hover { color: var(--fg); border-color: var(--line-strong); background: var(--surface-2); }
+  .ghost-btn svg { width: 13px; height: 13px; flex: none; }
+  .icon-sun { display: none; }
+  :root[data-theme="dark"] .icon-sun { display: inline-block; }
+  :root[data-theme="dark"] .icon-moon { display: none; }
+
+  /* ── 工作台窗口 ─────────────────────────────────────── */
+  .window {
+    position: relative; margin-top: 20px;
+    background: var(--surface); border: 1px solid var(--line-strong); border-radius: 16px;
+    box-shadow: 0 22px 54px rgba(28, 30, 36, .10), 0 2px 6px rgba(28, 30, 36, .04);
+  }
+  :root[data-theme="dark"] .window { box-shadow: var(--shadow); }
+  .win-bar {
+    display: flex; align-items: center; gap: 12px;
+    min-height: 40px; padding: 0 12px;
+    background: var(--surface-2); border-bottom: 1px solid var(--line);
+    border-radius: 16px 16px 0 0;
+  }
+  .traffic { display: flex; gap: 5px; flex: none; }
+  .traffic i { width: 9px; height: 9px; border-radius: 50%; background: var(--line-strong); opacity: .9; }
+  .traffic i:nth-child(1) { background: #d97b70; }
+  .traffic i:nth-child(2) { background: #d9ae59; }
+  .traffic i:nth-child(3) { background: #74b984; }
+  .win-path {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    font-size: 11.5px; color: var(--muted); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .win-path b { color: var(--fg); font-weight: 600; }
+  .win-path .sep { opacity: .6; }
+  .win-mini {
+    margin-left: auto; flex: none; padding: 2px 7px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); font-size: 9.5px;
+    letter-spacing: .04em; background: var(--surface);
+  }
+  @media (max-width: 620px) { .win-mini { display: none; } .win-path { font-size: 10.5px; } }
+
+  .canvas {
+    position: relative; display: grid; align-items: stretch;
+    grid-template-columns: minmax(0, 1.04fr) minmax(0, .96fr);
+    gap: 16px; padding: 16px; min-height: 548px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line);
+  }
+  .canvas::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .42;
+    background-image: radial-gradient(circle, var(--line-strong) .6px, transparent .75px);
+    background-size: 18px 18px;
+  }
+  .canvas > * { position: relative; z-index: 1; min-width: 0; }
+
+  /* ── 会话卡 ─────────────────────────────────────────── */
+  .session-card {
+    display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    box-shadow: var(--shadow);
+    transition: border-color .2s ease, box-shadow .2s ease;
+  }
+  .session-card.is-handoff { border-color: var(--line-strong); }
+  .card-head {
+    display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 8px; padding: 11px 12px 0;
+  }
+  .agent-id { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+  .agent-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--line-strong); }
+  .agent-dot.claude { background: var(--claude); }
+  .agent-dot.codex { background: var(--codex); }
+  .agent-dot.agy { background: var(--agy); }
+  .agent-dot.dsh { background: var(--dsh); }
+  .agent-name { font-size: 12.5px; font-weight: 650; letter-spacing: -.005em; white-space: nowrap; }
+  .rounds {
+    padding: 1px 6px; border-radius: 999px; background: var(--surface-3);
+    color: var(--muted); font-size: 9.5px; line-height: 1.5; white-space: nowrap;
+  }
+  .card-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .ctx-pill {
+    padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+    color: var(--good); background: var(--good-soft);
+    font-family: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, monospace;
+    font-size: 9.5px; line-height: 1.55;
+  }
+  .ctx-pill.is-high { color: var(--warn); background: var(--warn-soft); }
+  .ctx-pill.soft { color: var(--good); background: var(--good-soft); }
+  .card-title {
+    padding: 8px 12px 0; font-size: 15.5px; font-weight: 650;
+    line-height: 1.4; letter-spacing: -.01em; text-wrap: balance;
+  }
+  .card-sub {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+    padding: 4px 12px 9px; color: var(--muted);
+    font-family: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, monospace;
+    font-size: 9.5px; line-height: 1.6;
+  }
+  .card-sub .sep { opacity: .55; }
+  .handoff-done {
+    margin-left: 2px; padding: 1px 6px; border-radius: 999px;
+    color: var(--good); background: var(--good-soft); border: 1px solid var(--good-soft);
+    font-family: -apple-system, "PingFang SC", system-ui, sans-serif;
+    font-size: 9.5px; font-weight: 600; white-space: nowrap;
+  }
+  .ctx-meter { height: 2px; margin: 0 12px 9px; border-radius: 2px; background: var(--line); overflow: hidden; }
+  .ctx-meter i { display: block; height: 100%; border-radius: 2px; background: linear-gradient(90deg, var(--accent), var(--good)); }
+  .ctx-meter.is-high i { background: linear-gradient(90deg, var(--accent), var(--warn)); }
+  .ctx-meter.is-target i { background: linear-gradient(90deg, var(--brand, var(--accent)), var(--good)); }
+  .target-card[data-agent="codex"] { --brand: var(--codex); }
+  .target-card[data-agent="antigravity"] { --brand: var(--agy); }
+  .target-card[data-agent="dsh"] { --brand: var(--dsh); }
+  .target-card[data-agent="claude"] { --brand: var(--claude); }
+
+  .term {
+    flex: 1; min-height: 0; margin: 0 10px 10px;
+    padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--term-bg); color: var(--term-fg);
+    font-family: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, Consolas, monospace;
+    font-size: 11px; line-height: 1.7; overflow: auto;
+    scrollbar-width: thin;
+  }
+  .term-top {
+    display: flex; align-items: center; gap: 7px; padding-bottom: 7px; margin-bottom: 6px;
+    border-bottom: 1px solid var(--line); color: var(--term-dim); font-size: 9px;
+    letter-spacing: .02em;
+  }
+  .term-dots { display: inline-flex; gap: 3px; }
+  .term-dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--line-strong); }
+  .term-live { margin-left: auto; color: var(--good); white-space: nowrap; }
+  .term-body p { margin: 0 0 4px; word-break: break-word; }
+  .term-body p:last-child { margin-bottom: 0; }
+  .term .dim { color: var(--term-dim); }
+  .p-user { color: var(--accent-ink); font-weight: 700; }
+  .p-you { color: var(--accent-ink); font-weight: 600; }
+  .p-agent { color: var(--claude); font-weight: 600; }
+  .p-ok { color: var(--good); font-weight: 700; }
+  .term-alert {
+    margin-top: 6px !important; padding: 5px 6px; border-radius: 6px;
+    color: var(--warn); background: var(--warn-soft);
+    font-size: 9.5px; line-height: 1.55;
+  }
+  .caret {
+    display: inline-block; width: 6px; height: 11px; vertical-align: -1px;
+    background: var(--accent); opacity: .8; animation: blink 1.2s step-end infinite;
+  }
+  @keyframes blink { 0%, 55% { opacity: .8; } 56%, 100% { opacity: 0; } }
+
+  .card-foot {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 10px;
+    padding: 7px 12px; border-top: 1px solid var(--line); background: var(--surface-2);
+    color: var(--muted); font-family: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, monospace;
+    font-size: 9px; line-height: 1.5;
+  }
+
+  /* ── 待接力区 / 目标卡 ─────────────────────────────── */
+  .handoff-slot { display: flex; min-width: 0; }
+  .slot-empty {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 9px; padding: 30px 24px; text-align: center;
+    border: 1.5px dashed var(--line-strong); border-radius: 14px; color: var(--muted);
+  }
+  .slot-arrow { font-size: 25px; line-height: 1; opacity: .32; letter-spacing: -.1em; }
+  .slot-tag { font-size: 9px; letter-spacing: .16em; text-transform: uppercase; opacity: .62; }
+  .slot-empty p { margin: 0; max-width: 30em; font-size: 11.5px; line-height: 1.8; }
+  .slot-empty p b { color: var(--fg); font-weight: 600; }
+  .slot-empty .slot-note { color: var(--muted); font-size: 10px; opacity: .75; }
+  .target-card { flex: 1; animation: card-in .5s cubic-bezier(.22, .7, .2, 1) both; }
+  @keyframes card-in {
+    from { opacity: 0; transform: translateX(34px) scale(.992); }
+    to { opacity: 1; transform: translateX(0) scale(1); }
+  }
+  .handoff-from {
+    padding: 1px 6px; border-radius: 999px; white-space: nowrap;
+    border: 1px solid var(--claude-soft); background: var(--claude-soft);
+    color: var(--claude); font-size: 9px; font-weight: 600; line-height: 1.55;
+  }
+  .target-card .card-sub { padding-bottom: 8px; }
+  .target-card .card-sub .pulse-dot { width: 6px; height: 6px; background: var(--brand, var(--accent)); }
+  .target-status { color: var(--muted); }
+  .pulse-dot {
+    width: 6px; height: 6px; border-radius: 50%; flex: none;
+    background: var(--brand, var(--accent)); animation: pulse 1.4s ease-out infinite;
+  }
+  .pulse-dot.is-running { background: var(--good); animation-duration: 2.2s; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 var(--accent-soft); }
+    65% { box-shadow: 0 0 0 5px transparent; }
+    100% { box-shadow: 0 0 0 0 transparent; }
+  }
+  .target-term { display: flex; flex-direction: column; gap: 7px; }
+  .boot p { margin: 0 0 7px; font-size: 10px; }
+  .skeleton { display: grid; gap: 5px; }
+  .skeleton i {
+    display: block; height: 5px; border-radius: 3px;
+    background: linear-gradient(90deg, var(--line) 0%, var(--surface-3) 45%, var(--line) 90%);
+    background-size: 220% 100%; animation: shimmer 1.35s linear infinite;
+  }
+  .skeleton i:nth-child(2) { width: 82%; }
+  .skeleton i:nth-child(3) { width: 60%; }
+  @keyframes shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+
+  .received {
+    border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
+    background: var(--surface); font-family: -apple-system, "PingFang SC", system-ui, sans-serif;
+  }
+  .recv-head {
+    display: flex; align-items: center; gap: 6px; padding: 5px 7px;
+    background: var(--surface-2); border-bottom: 1px solid var(--line);
+    font-size: 9.5px; line-height: 1.5;
+  }
+  .recv-title { font-weight: 700; color: var(--fg); white-space: nowrap; }
+  .recv-meta { color: var(--good); white-space: nowrap; }
+  .recv-toggle {
+    appearance: none; margin-left: auto; flex: none;
+    border: 1px solid var(--line); border-radius: 5px; background: var(--surface);
+    color: var(--muted); cursor: pointer; padding: 1px 5px;
+    font-size: 9px; line-height: 1.5;
+  }
+  .recv-toggle:hover { color: var(--fg); border-color: var(--line-strong); }
+  .recv-body { display: grid; gap: 2px; padding: 6px 7px; }
+  .recv-row { display: flex; gap: 6px; font-size: 9.5px; line-height: 1.6; }
+  .recv-row span { flex: none; min-width: 38px; color: var(--muted); }
+  .recv-row b { font-weight: 500; color: var(--term-fg); word-break: break-word; }
+  .reply { padding-top: 1px; font-family: -apple-system, "PingFang SC", system-ui, sans-serif; }
+  .reply-head { display: flex; align-items: center; gap: 5px; margin-bottom: 4px; font-size: 9px; color: var(--muted); }
+  .reply-head b { color: var(--term-fg); font-size: 10px; font-weight: 650; }
+  .reply p { margin: 0 0 5px; font-size: 10.5px; line-height: 1.7; color: var(--term-fg); word-break: break-word; }
+  .reply p:last-child { margin-bottom: 0; }
+  .reply .reply-lead { color: var(--accent-ink); font-weight: 600; }
+
+  /* ── 底栏 ───────────────────────────────────────────── */
+  .statusbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 7px 12px; background: var(--surface-2);
+    border-radius: 0 0 16px 16px;
+  }
+  .status-left { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+  .status-right {
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+    margin-left: auto; justify-content: flex-end;
+  }
+  .cache-pill, .handoff-entry, .mini-pill {
+    display: inline-flex; align-items: center; height: 24px; padding: 0 9px;
+    border: 1px solid var(--line); border-radius: 999px;
+    background: var(--surface); color: var(--muted);
+    font-size: 10px; line-height: 1; white-space: nowrap;
+  }
+  .cache-pill {
+    appearance: none; font-family: inherit; gap: 5px; cursor: pointer;
+    transition: filter .15s ease, background .15s ease, border-color .15s ease;
+  }
+  .cache-pill.is-hot { color: var(--good); border-color: var(--good); background: var(--good-soft); }
+  .cache-pill.is-cold { color: var(--warn); border-color: var(--warn); background: var(--warn-soft); }
+  .cache-pill:hover { filter: brightness(.97); }
+  .cache-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex: none; }
+  .handoff-entry {
+    appearance: none; gap: 3px; cursor: pointer; font-family: inherit; font-weight: 600;
+    transition: color .15s ease, background .15s ease, border-color .15s ease;
+  }
+  .handoff-entry:hover { color: var(--fg); border-color: var(--line-strong); background: var(--surface-2); }
+  .handoff-entry.is-warm {
+    color: var(--warn); border-color: var(--warn); background: var(--warn-soft);
+    box-shadow: 0 0 0 2px var(--warn-soft);
+  }
+  .handoff-entry.is-warm:hover { filter: brightness(.97); background: var(--warn-soft); }
+  .handoff-entry:disabled { opacity: .65; cursor: default; }
+  .entry-arrow { font-size: 11px; line-height: 1; transform: translateY(-.5px); }
+  .mini-pill { font-size: 9.5px; }
+
+  /* ── 浮层通用 ───────────────────────────────────────── */
+  .popover {
+    position: absolute; z-index: 40; padding: 12px;
+    background: var(--surface); border: 1px solid var(--line-strong); border-radius: 13px;
+    box-shadow: var(--pop-shadow); width: min(420px, calc(100% - 20px));
+    max-height: calc(100% - 20px); overflow: auto; overscroll-behavior: contain;
+    animation: pop-in .17s ease-out;
+    scrollbar-width: thin;
+  }
+  @keyframes pop-in {
+    from { opacity: 0; transform: translateY(4px) scale(.996); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .popover::-webkit-scrollbar, .term::-webkit-scrollbar, .md::-webkit-scrollbar { width: 8px; height: 8px; }
+  .popover::-webkit-scrollbar-thumb, .term::-webkit-scrollbar-thumb, .md::-webkit-scrollbar-thumb {
+    background: var(--line-strong); border-radius: 4px;
+    border: 2px solid transparent; background-clip: padding-box;
+  }
+  .pop-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 9px; }
+  .pop-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+  .pop-title { font-size: 13.5px; font-weight: 700; line-height: 1.4; letter-spacing: -.005em; }
+  .pill-soft {
+    padding: 2px 6px; border-radius: 999px; border: 1px solid var(--line);
+    background: var(--surface-3); color: var(--muted); font-size: 9.5px;
+    line-height: 1.5; white-space: nowrap;
+  }
+  .redact-badge { color: var(--good); background: var(--good-soft); border-color: var(--good-soft); }
+  .icon-btn {
+    appearance: none; flex: none; width: 24px; height: 24px; display: grid; place-items: center;
+    border: 1px solid transparent; border-radius: 6px; background: transparent;
+    color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1;
+  }
+  .icon-btn:hover { background: var(--surface-3); color: var(--fg); }
+  .source-line {
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+    margin: 7px 0 10px; color: var(--muted); font-size: 10px; line-height: 1.5;
+  }
+  .source-line b { color: var(--fg); font-weight: 600; }
+
+  .field { margin-top: 9px; }
+  .field-label {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 5px; color: var(--muted); font-size: 10px; line-height: 1.5;
+    letter-spacing: .02em;
+  }
+  .field-label span { color: var(--muted); opacity: .8; font-size: 9.5px; }
+  .targets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .target {
+    appearance: none; display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    min-height: 43px; padding: 7px 7px; text-align: left; cursor: pointer;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+    color: var(--muted); font-size: 10.5px; line-height: 1.35;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .target:hover { border-color: var(--line-strong); background: var(--surface-2); }
+  .target:disabled { opacity: .55; cursor: default; }
+  .target:disabled:hover { border-color: var(--line); background: var(--surface); }
+  .target[data-target="codex"] { --brand: var(--codex); --brand-soft: var(--codex-soft); }
+  .target[data-target="antigravity"] { --brand: var(--agy); --brand-soft: var(--agy-soft); }
+  .target[data-target="dsh"] { --brand: var(--dsh); --brand-soft: var(--dsh-soft); }
+  .target[data-target="claude"] { --brand: var(--claude); --brand-soft: var(--claude-soft); }
+  .target[aria-pressed="true"] {
+    border-color: var(--brand); background: var(--brand-soft);
+    box-shadow: inset 0 0 0 1px var(--brand);
+  }
+  .target[aria-pressed="true"] .target-name { color: var(--fg); }
+  .target-top { display: flex; align-items: center; gap: 4px; min-width: 0; width: 100%; }
+  .target-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .target[data-target="antigravity"] .target-name { font-size: 10px; }
+  .target-note { font-size: 8px; line-height: 1.3; color: var(--muted); white-space: nowrap; }
+  .supplement-wrap { position: relative; }
+  .supplement-input {
+    width: 100%; padding: 8px 9px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--surface-2); color: var(--fg);
+    font-size: 11.5px; line-height: 1.5;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .supplement-input::placeholder { color: var(--muted); opacity: .82; }
+  .supplement-input:hover { border-color: var(--line-strong); }
+  .supplement-input:focus { border-color: var(--accent); background: var(--surface); }
+  .supplement-input:disabled { opacity: .65; }
+
+  .notice {
+    display: flex; align-items: flex-start; gap: 6px;
+    margin-top: 9px; padding: 6px 8px; border-radius: 8px;
+    border: 1px solid var(--line); font-size: 10px; line-height: 1.6;
+  }
+  .notice[data-tone="warn"] { color: var(--warn); background: var(--warn-soft); border-color: var(--warn-soft); }
+  .notice[data-tone="good"] { color: var(--good); background: var(--good-soft); border-color: var(--good-soft); }
+  .notice[data-tone="info"] { color: var(--info); background: var(--info-soft); border-color: var(--info-soft); }
+  .notice-icon {
+    flex: none; display: grid; place-items: center; width: 14px; height: 14px;
+    margin-top: 1px; border-radius: 50%; border: 1px solid currentColor;
+    font-family: ui-monospace, Menlo, monospace; font-size: 8.5px; font-weight: 700;
+  }
+  .notice-text { min-width: 0; }
+
+  .fold { margin-top: 8px; }
+  .fold-btn {
+    appearance: none; width: 100%; display: flex; align-items: center; gap: 7px;
+    padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--surface-2); color: var(--fg); cursor: pointer;
+    font-size: 10.5px; line-height: 1.5; text-align: left;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .fold-btn:hover { border-color: var(--line-strong); background: var(--surface-3); }
+  .fold-title { font-weight: 600; white-space: nowrap; }
+  .fold-hint { margin-left: auto; color: var(--muted); font-size: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fold-chev { flex: none; width: 11px; height: 11px; color: var(--muted); transition: transform .18s ease; }
+  .fold-btn[aria-expanded="true"] .fold-chev { transform: rotate(90deg); }
+  .fold-panel {
+    margin-top: 6px; padding: 8px; border: 1px solid var(--line);
+    border-radius: 8px; background: var(--surface-2);
+  }
+  .pack-row { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 7px; padding: 3px 0; font-size: 10px; line-height: 1.6; }
+  .pack-tag {
+    height: fit-content; padding: 0 4px; border-radius: 4px;
+    font-size: 9px; font-weight: 650; line-height: 1.6; white-space: nowrap;
+  }
+  .pack-tag.good { color: var(--good); background: var(--good-soft); }
+  .pack-tag.mid { color: var(--muted); background: var(--surface-3); }
+  .pack-tag.accent { color: var(--accent-ink); background: var(--accent-soft); }
+  .pack-row p { margin: 0; color: var(--muted); }
+  .pack-row p b { color: var(--fg); font-weight: 600; }
+  .pack-future {
+    display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 5px 6px;
+    border: 1px dashed var(--line-strong); border-radius: 6px;
+    color: var(--muted); font-size: 9px; line-height: 1.55;
+  }
+  .future-tag {
+    flex: none; padding: 0 4px; border-radius: 3px;
+    background: var(--surface-3); color: var(--muted); font-size: 8.5px; font-weight: 600;
+  }
+
+  .preview-panel { margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--term-bg); }
+  .preview-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 7px; border-bottom: 1px solid var(--line); background: var(--surface-2);
+    color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size: 8.5px;
+    line-height: 1.5;
+  }
+  .ok-chip { color: var(--good); white-space: nowrap; }
+  .md {
+    padding: 7px 8px 8px;
+    color: var(--term-fg); font-family: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, monospace;
+    font-size: 9.5px; line-height: 1.62;
+  }
+  .md-line { white-space: pre-wrap; word-break: break-word; }
+  .md-h1 { margin-bottom: 2px; color: var(--accent-ink); font-weight: 700; font-size: 10px; }
+  .md-h2 { margin-top: 5px; color: var(--fg); font-weight: 700; }
+  .md-li { padding-left: 2px; color: var(--muted); }
+  .md-gap { height: 3px; }
+
+  .packing {
+    display: flex; flex-direction: column; gap: 5px; margin-top: 9px; padding: 7px 8px;
+    border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-soft);
+  }
+  .packing-title { display: flex; align-items: center; gap: 6px; color: var(--accent-ink); font-size: 10.5px; font-weight: 650; }
+  .spinner {
+    width: 10px; height: 10px; flex: none; border-radius: 50%;
+    border: 1.5px solid currentColor; border-top-color: transparent;
+    animation: spin .7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .pack-steps { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; color: var(--muted); font-size: 8.5px; line-height: 1.6; }
+  .pack-steps em { color: var(--line-strong); font-style: normal; }
+  .pack-steps span { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+  .pack-steps span::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--line-strong); }
+  .pack-steps span.is-active { color: var(--accent-ink); }
+  .pack-steps span.is-active::before { background: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .pack-steps span.is-done { color: var(--good); }
+  .pack-steps span.is-done::before { background: var(--good); }
+
+  .pop-actions { display: flex; gap: 6px; margin-top: 9px; }
+  .handoff-pop { padding-bottom: 0; }
+  .handoff-pop .pop-footer {
+    position: sticky; bottom: 0; z-index: 2;
+    margin: 9px -12px 0; padding: 8px 12px 10px;
+    background: var(--surface); border-top: 1px solid var(--line);
+    border-radius: 0 0 13px 13px;
+    box-shadow: 0 -10px 16px -14px rgba(20, 22, 28, .35);
+  }
+  .handoff-pop .pop-footer .pop-actions { margin-top: 0; }
+  .handoff-pop .pop-footer .pop-foot { margin-top: 5px; }
+  .btn {
+    appearance: none; border-radius: 8px; cursor: pointer; font-size: 11.5px;
+    font-weight: 650; line-height: 1.45; padding: 7px 11px;
+    border: 1px solid transparent; transition: filter .15s ease, background .15s ease, border-color .15s ease;
+  }
+  .btn-primary { flex: 1; min-width: 0; background: var(--accent); border-color: var(--accent); color: var(--accent-fg); white-space: nowrap; }
+  .btn-primary:hover { filter: brightness(.96); }
+  .btn-primary:disabled { opacity: .8; cursor: default; filter: none; }
+  .btn-primary.is-busy { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .btn-ghost { background: var(--surface); border-color: var(--line); color: var(--fg); white-space: nowrap; }
+  .btn-ghost:hover { background: var(--surface-2); border-color: var(--line-strong); }
+  .btn-ghost:disabled { opacity: .55; cursor: default; }
+  .pop-foot { margin: 7px 0 0; color: var(--muted); font-size: 8.5px; line-height: 1.5; }
+
+  /* ── 缓存浮层 ───────────────────────────────────────── */
+  .cache-pop { width: min(356px, calc(100% - 20px)); }
+  .cache-sub { margin-left: 7px; font-size: 9.5px; white-space: nowrap; }
+  .cache-sub.is-hot { color: var(--good); }
+  .cache-sub.is-cold { color: var(--warn); }
+  .cache-stats { display: flex; gap: 4px; margin-top: 9px; }
+  .cache-stat { flex: 1; min-width: 0; padding: 5px 7px; border-radius: 6px; background: var(--surface-2); }
+  .cache-stat span { display: block; color: var(--muted); font-size: 8.5px; line-height: 1.5; }
+  .cache-stat b { display: block; font-size: 11px; font-weight: 650; line-height: 1.5; }
+  .cache-why { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line); }
+  .cache-why .label { display: block; margin-bottom: 2px; color: var(--fg); font-size: 10px; font-weight: 650; }
+  .cache-why p { margin: 0; color: var(--muted); font-size: 9.5px; line-height: 1.6; }
+  .cache-warm {
+    display: flex; align-items: center; gap: 8px; margin-top: 8px;
+    padding-top: 7px; border-top: 1px solid var(--line);
+  }
+  .cache-warm-note { flex: 1; min-width: 0; margin: 0; color: var(--muted); font-size: 9.5px; line-height: 1.55; }
+  .btn-warm { flex: none; padding: 5px 9px; font-size: 10px; }
+  .manual-warm.is-warmed {
+    color: var(--good); border-color: var(--good); background: var(--good-soft);
+    opacity: 1; cursor: default;
+  }
+  .cache-guide {
+    margin: 8px 0 0; padding-top: 7px; border-top: 1px dashed var(--line-strong);
+    color: var(--muted); font-size: 9px; line-height: 1.55; opacity: .82;
+  }
+
+  /* ── 底部说明 ───────────────────────────────────────── */
+  .notes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
+  .note-card {
+    padding: 17px 18px; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 14px; box-shadow: var(--shadow);
+  }
+  .note-kicker {
+    margin-bottom: 6px; color: var(--accent-ink); font-family: ui-monospace, Menlo, monospace;
+    font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase;
+  }
+  .note-card h2 { margin: 0 0 7px; font-size: 14.5px; font-weight: 700; line-height: 1.45; letter-spacing: -.005em; }
+  .note-card p { margin: 0 0 8px; color: var(--muted); font-size: 12.5px; line-height: 1.8; }
+  .note-card p:last-child { margin-bottom: 0; }
+  .note-card b { color: var(--fg); font-weight: 600; }
+  .note-list { display: grid; gap: 4px; margin: 0 0 8px; padding: 0; list-style: none; }
+  .note-list li {
+    position: relative; padding-left: 12px; color: var(--muted);
+    font-size: 12px; line-height: 1.7;
+  }
+  .note-list li::before {
+    content: ""; position: absolute; left: 1px; top: .68em;
+    width: 4px; height: 4px; border-radius: 50%; background: var(--accent); opacity: .55;
+  }
+  .note-foot { padding-top: 7px; border-top: 1px solid var(--line); font-size: 11.5px !important; }
+  .page-foot { margin: 22px 2px 0; color: var(--muted); font-size: 10.5px; line-height: 1.6; opacity: .85; }
+
+  /* ── Toast ──────────────────────────────────────────── */
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; z-index: 100;
+    display: flex; align-items: center; gap: 6px;
+    max-width: min(90vw, 420px); padding: 8px 13px; border-radius: 999px;
+    background: var(--fg); color: var(--bg); box-shadow: 0 12px 30px rgba(20, 22, 28, .22);
+    font-size: 11.5px; line-height: 1.5; pointer-events: none;
+    opacity: 0; transform: translate(-50%, 8px);
+    transition: opacity .2s ease, transform .2s ease;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .toast.warn { background: var(--warn); color: #fff; }
+  .toast::before { content: "✓"; font-weight: 700; }
+  .toast.warn::before { content: "!"; }
+
+  /* ── 响应式 ─────────────────────────────────────────── */
+  @media (max-width: 980px) {
+    .canvas { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+    .handoff-slot { min-height: 288px; }
+    .target-card { animation-name: card-in-stack; }
+    @keyframes card-in-stack {
+      from { opacity: 0; transform: translateY(16px) scale(.995); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .notes { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 860px) {
+    .controls-right { margin-left: 0; }
+  }
+  @media (max-width: 720px) {
+    body { padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); }
+    header.page-head { padding-top: 30px; }
+    .controls { padding: 7px; }
+    .controls-label { display: none; }
+    .status-right { width: 100%; margin-left: 0; justify-content: flex-end; }
+    .statusbar { gap: 6px 9px; }
+    .canvas { padding: 12px; gap: 12px; }
+    .card-head { padding-inline: 10px; }
+    .card-title, .card-sub { padding-inline: 10px; }
+    .ctx-meter { margin-inline: 10px; }
+    .term { margin-inline: 8px; }
+  }
+  @media (max-width: 480px) {
+    .targets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .seg-btn { font-size: 11.5px; padding: 6px 8px; }
+    .ghost-btn { font-size: 11px; padding: 6px 8px; }
+    .popover { padding: 10px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: .001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: .001ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="page-head">
+    <p class="eyebrow">MATOU · 跨 AGENT 现场交接</p>
+    <h1>干到一半换 Agent，怎么接得顺手又不丢思路？</h1>
+    <p class="lede">
+      入口只留底栏一个「交接 ↗」：平时安静，缓存变冷或上下文告急时自己微亮。原卡不动，旁边起一张目标 Agent 新卡，带上<b>真实对话脉络、改动文件与只读回查指针</b>。
+    </p>
+    <div class="controls">
+      <span class="controls-label">模拟场景</span>
+      <div class="seg" id="scenarioGroup" role="group" aria-label="模拟场景">
+        <button class="seg-btn is-active" type="button" data-scenario="hot" aria-pressed="true">平时换人（缓存热）</button>
+        <button class="seg-btn" type="button" data-scenario="cold" aria-pressed="false">上下文高 / 缓存已冷</button>
+        <button class="seg-btn" type="button" data-scenario="output" aria-pressed="false">原卡仍在输出 / Git 超时</button>
+        <button class="seg-btn" type="button" data-scenario="redact" aria-pressed="false">命中凭据脱敏</button>
+        <button class="seg-btn" type="button" data-scenario="dsh" aria-pressed="false">切换至 DSH（无原厂记忆）</button>
+      </div>
+      <div class="controls-right">
+        <button class="ghost-btn" id="themeBtn" type="button" aria-pressed="false" aria-label="切换到深色主题">
+          <svg class="icon-sun" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3.1" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.4v1.7M8 12.9v1.7M1.4 8h1.7M12.9 8h1.7M3.3 3.3l1.2 1.2M11.5 11.5l1.2 1.2M12.7 3.3l-1.2 1.2M4.5 11.5l-1.2 1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <svg class="icon-moon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.4 9.7A5.8 5.8 0 0 1 6.3 2.6a5.8 5.8 0 1 0 7.1 7.1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+          <span id="themeLabel">深色</span>
+        </button>
+        <button class="ghost-btn" id="resetBtn" type="button">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 6.4A5.2 5.2 0 1 1 3 9.4M3.2 6.4V2.9M3.2 6.4h3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          重置演示
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="window" id="appWindow" aria-label="Matou 工作台模拟窗口">
+      <div class="win-bar">
+        <div class="traffic" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="win-path">
+          <span>Matou</span><span class="sep">/</span><span>事项：跨会话交接升级</span><span class="sep">/</span><b>主画布</b>
+        </div>
+        <span class="win-mini">28 轮 · 现场</span>
+      </div>
+
+      <div class="canvas" id="canvas">
+        <article class="session-card" id="sourceCard" aria-label="Claude Code 会话卡">
+          <header class="card-head">
+            <div class="agent-id">
+              <span class="agent-dot claude" aria-hidden="true"></span>
+              <span class="agent-name">Claude Code</span>
+              <span class="rounds">28 轮</span>
+            </div>
+            <div class="card-actions">
+              <span class="ctx-pill" id="ctxPill" title="上下文占用">上下文 38%</span>
+            </div>
+          </header>
+          <h2 class="card-title">跨 Agent 交接架构排查</h2>
+          <div class="card-sub">
+            <span>main</span><span class="sep">·</span><span>~/AIProjects/matou</span>
+            <span class="handoff-done" id="sourceBadge" hidden></span>
+          </div>
+          <div class="ctx-meter" id="ctxMeter" aria-hidden="true"><i id="ctxMeterBar" style="width:38%"></i></div>
+          <div class="term" aria-label="Claude Code 最近工作现场">
+            <div class="term-top">
+              <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span>claude · 会话 28 轮</span>
+              <span class="term-live">● live</span>
+            </div>
+            <div class="term-body">
+              <p><span class="p-user">❯</span> 先在 owner.rs 里找交接入口，别动传输层。</p>
+              <p class="dim">… 已折叠 22 轮早期试错与重复读取</p>
+              <p><span class="p-you">你</span> 方案 B 不行：跨家直接同步私有数据库，耦合太重。</p>
+              <p><span class="p-agent">Claude</span> 同意，已否决。改走「确定性打包 + 只读回查指针」。</p>
+              <p><span class="p-ok">✓</span> 定位 owner.rs:412 · context_guard/mod.rs:88</p>
+              <p><span class="p-ok">✓</span> 改动 4 个文件 · 测试 12/12 通过</p>
+              <p class="term-alert" id="sourceTermAlert" hidden>第 28 轮仍在输出… 现在交接只会截到第 27 轮稳定点</p>
+              <p class="dim" aria-hidden="true">▌</p>
+            </div>
+          </div>
+          <footer class="card-foot">
+            <span>main · ~/AIProjects/matou</span>
+            <span>4 files · tests 12/12</span>
+          </footer>
+        </article>
+
+        <div class="handoff-slot" id="handoffSlot">
+          <div class="slot-empty" id="slotEmpty">
+            <span class="slot-arrow" aria-hidden="true">→</span>
+            <span class="slot-tag">待接力区</span>
+            <p>点击底栏<b>「交接 ↗」</b>体验跨 Agent 现场接力</p>
+            <span class="slot-note">原卡会留在左侧，不会被搬走。</span>
+          </div>
+        </div>
+      </div>
+
+      <footer class="statusbar">
+        <div class="status-left">
+          <span class="agent-dot claude" id="focusDot" aria-hidden="true"></span>
+          <span id="focusText">Claude Code · 38%</span>
+        </div>
+        <div class="status-right">
+          <button class="cache-pill is-hot" id="cachePill" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="cachePop">
+            <span class="cache-dot" aria-hidden="true"></span>
+            <span id="cachePillText">缓存热 · 剩 4m</span>
+          </button>
+          <button class="handoff-entry" id="handoffEntry" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="handoffPop">
+            <span id="handoffEntryText">交接</span>
+            <span class="entry-arrow" aria-hidden="true">↗</span>
+          </button>
+          <span class="mini-pill">Agents 0</span>
+          <span class="mini-pill">Claude 账户</span>
+        </div>
+      </footer>
+
+      <!-- 缓存浮层：只负责缓存信息，不再放交接入口 -->
+      <div class="popover cache-pop" id="cachePop" role="dialog" aria-label="本轮缓存" tabindex="-1" hidden>
+        <div class="pop-head">
+          <div class="pop-title-row">
+            <b class="pop-title">本轮缓存</b>
+            <span class="cache-sub is-hot" id="cacheSub">缓存热 · 剩余约 4m</span>
+          </div>
+          <button class="icon-btn" id="closeCache" type="button" aria-label="关闭缓存浮层">✕</button>
+        </div>
+        <div class="cache-stats">
+          <div class="cache-stat"><span>复用</span><b id="cacheReused">534K</b></div>
+          <div class="cache-stat"><span>新读</span><b id="cacheNewRead">48K</b></div>
+          <div class="cache-stat"><span>省下重读</span><b id="cacheSaved">92%</b></div>
+        </div>
+        <div class="cache-why">
+          <span class="label">缓存说明</span>
+          <p id="cacheWhyText">上一轮缓存命中良好，最近请求的缓存仍可复用；继续在本卡对话可以沿用这段缓存。</p>
+        </div>
+        <div class="cache-warm">
+          <p class="cache-warm-note" id="cacheWarmNote">缓存还热；需要延长时也可手动续温 1 次。</p>
+          <button class="btn btn-ghost btn-warm manual-warm" id="manualWarmBtn" type="button">手动续温</button>
+        </div>
+        <p class="cache-guide" id="cacheGuide" hidden>需要换新卡或换 Agent 时，点底栏「交接 ↗」</p>
+      </div>
+
+      <!-- 跨 Agent 交接浮层 -->
+      <div class="popover handoff-pop" id="handoffPop" role="dialog" aria-label="交接当前现场" tabindex="-1" hidden>
+        <div class="pop-head">
+          <div class="pop-title-row">
+            <b class="pop-title">交接当前现场</b>
+            <span class="pill-soft">保留原卡 · 同目录</span>
+            <span class="pill-soft redact-badge" id="redactBadge" hidden>2 处已脱敏</span>
+          </div>
+          <button class="icon-btn" id="closeHandoff" type="button" aria-label="关闭交接浮层">✕</button>
+        </div>
+        <p class="source-line">
+          <span class="agent-dot claude" aria-hidden="true"></span>
+          来源 <b>Claude Code</b> · 28 轮 · 上下文 <span id="sourceContextText">38%</span>
+        </p>
+
+        <div class="field">
+          <span class="field-label">交给谁接着干</span>
+          <div class="targets" id="targets" role="group" aria-label="目标 Agent">
+            <button class="target" type="button" data-target="codex" aria-pressed="true">
+              <span class="target-top"><span class="agent-dot codex" aria-hidden="true"></span><span class="target-name">Codex</span></span>
+            </button>
+            <button class="target" type="button" data-target="antigravity" aria-pressed="false">
+              <span class="target-top"><span class="agent-dot agy" aria-hidden="true"></span><span class="target-name">Antigravity</span></span>
+            </button>
+            <button class="target" type="button" data-target="dsh" aria-pressed="false">
+              <span class="target-top"><span class="agent-dot dsh" aria-hidden="true"></span><span class="target-name">DSH</span></span>
+            </button>
+            <button class="target" type="button" data-target="claude" aria-pressed="false">
+              <span class="target-top"><span class="agent-dot claude" aria-hidden="true"></span><span class="target-name">Claude Code</span></span>
+              <span class="target-note">同家新卡</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="supplement">一句话补充 <span>可选</span></label>
+          <div class="supplement-wrap">
+            <input class="supplement-input" id="supplement" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="可选：交代下一任先做什么（留空自动按当前进度接续）">
+          </div>
+        </div>
+
+        <div class="notice" id="handoffNotice" data-tone="warn" hidden>
+          <span class="notice-icon" id="noticeIcon" aria-hidden="true">!</span>
+          <span class="notice-text" id="noticeText"></span>
+        </div>
+
+        <div class="fold">
+          <button class="fold-btn" id="packToggle" type="button" aria-expanded="false" aria-controls="packPanel">
+            <span class="fold-title">会带走什么？</span>
+            <span class="fold-hint">脉络 · 4 文件 · 6.2K</span>
+            <svg class="fold-chev" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.5 2.5 8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="fold-panel" id="packPanel" hidden>
+            <div class="pack-row">
+              <span class="pack-tag good">会带走</span>
+              <p>对话脉络（原始目标 + 最近 6 轮关键结论与已否决方案）、4 个改动文件、5 条工具记录、原会话只读回查指针（约 6.2K）</p>
+            </div>
+            <div class="pack-row">
+              <span class="pack-tag mid">会甩掉</span>
+              <p>早期试错刷屏日志与重复读取的文件全文（省 84% 上下文）</p>
+            </div>
+            <div class="pack-row">
+              <span class="pack-tag accent">不丢原卡</span>
+              <p>原 Claude Code 卡片留在左侧画布，随时可切回</p>
+            </div>
+            <div class="pack-future">
+              <span class="future-tag">二期预留</span>
+              <span>跨家原厂记忆书目（按需自取，默认不塞正文）</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="fold">
+          <button class="fold-btn" id="previewToggle" type="button" aria-expanded="false" aria-controls="previewPanel">
+            <span class="fold-title">预览交接单</span>
+            <span class="fold-hint">只读 · 脱敏后</span>
+            <svg class="fold-chev" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.5 2.5 8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="preview-panel" id="previewPanel" hidden>
+            <div class="preview-head">
+              <span>matou://handoff/sess_7f3a2c9e</span>
+              <span class="ok-chip" id="previewRedact">已脱敏</span>
+            </div>
+            <div class="md" id="mdPreview" role="region" aria-label="交接单 Markdown 预览"></div>
+          </div>
+        </div>
+
+        <div class="packing" id="packing" hidden aria-live="polite">
+          <div class="packing-title"><span class="spinner" aria-hidden="true"></span><span>正在打包现场…</span></div>
+          <div class="pack-steps" id="packSteps">
+            <span data-step="0">抽取对话脉络</span><em aria-hidden="true">→</em>
+            <span data-step="1">扫描改动文件</span><em aria-hidden="true">→</em>
+            <span data-step="2">脱敏检查</span>
+          </div>
+        </div>
+
+        <div class="pop-footer">
+          <div class="pop-actions">
+            <button class="btn btn-primary" id="handoffGo" type="button">交给 Codex 接着干</button>
+            <button class="btn btn-ghost" id="handoffCopy" type="button">仅复制交接单</button>
+          </div>
+          <p class="pop-foot">打包在本地完成，不调用模型；原卡只读保留。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="notes" aria-label="设计说明">
+      <article class="note-card">
+        <div class="note-kicker">01 · 入口取舍</div>
+        <h2>为什么只放底栏，且独立于缓存</h2>
+        <p>一个入口，固定在底栏，和缓存信息各管各的：</p>
+        <ul class="note-list">
+          <li><b>卡片右上角留白</b>，不添乱，也不和卡片里的其他操作抢位置。</li>
+          <li><b>四家 Agent 通用</b>，包括没有缓存胶囊的 DSH——入口不依赖缓存。</li>
+          <li><b>平时安静常驻</b>，缓存变冷或上下文告急时自己微亮；缓存浮层同步瘦身，只管缓存。</li>
+        </ul>
+        <p class="note-foot">入口只有一个位置：底栏。缓存热不热，都不影响你随时换人。</p>
+      </article>
+      <article class="note-card">
+        <div class="note-kicker">02 · 二期衔接</div>
+        <h2>和「原厂记忆联邦」怎么接</h2>
+        <p>一期零后台模型、纯确定性打包：只搬当前现场，不猜、不生成摘要。二期不改入口，只需在同一浮层里亮起 <b>项目硬铁律（内联）</b> 和 <b>原厂差集书目（按需查）</b> 两个开关，默认关，需要时再取。</p>
+        <p class="note-foot">交互心智不变：换人还是这一下，带走什么由你看得见地决定。</p>
+      </article>
+    </section>
+
+    <p class="page-foot">Matou · 单文件交互原型 · 不连接任何服务，所有状态只在本地。</p>
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var $ = function (sel, root) { return (root || document).querySelector(sel); };
+  var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+  var reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  var AGENTS = {
+    codex: { name: "Codex", cta: "交给 Codex 接着干", dot: "codex" },
+    antigravity: { name: "Antigravity", cta: "交给 Antigravity 接着干", dot: "agy" },
+    dsh: { name: "DSH", cta: "交给 DSH 接着干", dot: "dsh" },
+    claude: { name: "Claude Code", cta: "开一张新 Claude Code 卡", dot: "claude" }
+  };
+
+  var CACHE_STATES = {
+    hot: {
+      label: "缓存热 · 剩 4m",
+      sub: "缓存热 · 剩余约 4m",
+      reused: "534K", newRead: "48K", saved: "92%",
+      why: "上一轮缓存命中良好，最近请求的缓存仍可复用；继续在本卡对话可以沿用这段缓存。",
+      note: "缓存还热；需要延长时也可手动续温 1 次。"
+    },
+    cold: {
+      label: "缓存已冷 · 距上次 8m",
+      sub: "缓存已冷 · 距上次 8 分钟",
+      reused: "0", newRead: "582K", saved: "0%",
+      why: "上次请求的缓存已过期，留在本卡继续聊会从头重读 582K。",
+      note: "缓存已冷，可手动续温 1 次；只在你点击时发送极短请求。"
+    }
+  };
+
+  var SCENARIOS = {
+    hot: { context: 38, cache: "hot", stable: "第 28 轮稳定点", git: "86ms · 4 个改动文件", redacted: 0 },
+    cold: { context: 82, cache: "cold", stable: "第 28 轮稳定点", git: "88ms · 4 个改动文件", redacted: 0 },
+    output: { context: 76, cache: "cold", stable: "第 27 轮（第 28 轮仍在输出）", git: "超时 412ms · 已降级为工具改动记录", redacted: 0 },
+    redact: { context: 76, cache: "cold", stable: "第 28 轮稳定点", git: "92ms · 4 个改动文件", redacted: 2 },
+    dsh: { context: 76, cache: "cold", stable: "第 28 轮稳定点", git: "88ms · 4 个改动文件", redacted: 0 }
+  };
+
+  var NOTICES = {
+    output: { tone: "warn", icon: "!", text: "原卡仍在输出，仅截取至上一稳定轮次；Git 快照超过 400ms，已降级为工具改动记录" },
+    redact: { tone: "good", icon: "✓", text: "预检发现 2 处凭据/Token，打包时已自动替换为 [REDACTED]" },
+    dsh: { tone: "info", icon: "i", text: "本次交接完整带走当前现场；DSH 暂无原厂长期记忆，长期项目铁律将在二期由工作空间硬规则补齐" }
+  };
+
+  var state = {
+    scenario: "hot",
+    target: "codex",
+    busy: false,
+    run: 0,
+    targetCard: null,
+    theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+    handoffAnchor: null,
+    focusOnTarget: false,
+    focusedAgent: "claude",
+    warmed: false
+  };
+
+  var el = {
+    window: $("#appWindow"),
+    canvas: $("#canvas"),
+    sourceCard: $("#sourceCard"),
+    slot: $("#handoffSlot"),
+    slotEmpty: $("#slotEmpty"),
+    sourceBadge: $("#sourceBadge"),
+    sourceTermAlert: $("#sourceTermAlert"),
+    ctxPill: $("#ctxPill"),
+    ctxMeter: $("#ctxMeter"),
+    ctxMeterBar: $("#ctxMeterBar"),
+    sourceContextText: $("#sourceContextText"),
+    handoffEntry: $("#handoffEntry"),
+    handoffEntryText: $("#handoffEntryText"),
+    cachePill: $("#cachePill"),
+    cachePillText: $("#cachePillText"),
+    cachePop: $("#cachePop"),
+    closeCache: $("#closeCache"),
+    cacheSub: $("#cacheSub"),
+    cacheReused: $("#cacheReused"),
+    cacheNewRead: $("#cacheNewRead"),
+    cacheSaved: $("#cacheSaved"),
+    cacheWhyText: $("#cacheWhyText"),
+    cacheWarmNote: $("#cacheWarmNote"),
+    manualWarmBtn: $("#manualWarmBtn"),
+    cacheGuide: $("#cacheGuide"),
+    handoffPop: $("#handoffPop"),
+    closeHandoff: $("#closeHandoff"),
+    targets: $("#targets"),
+    supplement: $("#supplement"),
+    notice: $("#handoffNotice"),
+    noticeIcon: $("#noticeIcon"),
+    noticeText: $("#noticeText"),
+    redactBadge: $("#redactBadge"),
+    previewRedact: $("#previewRedact"),
+    packToggle: $("#packToggle"),
+    packPanel: $("#packPanel"),
+    previewToggle: $("#previewToggle"),
+    previewPanel: $("#previewPanel"),
+    md: $("#mdPreview"),
+    packing: $("#packing"),
+    packSteps: $("#packSteps"),
+    handoffGo: $("#handoffGo"),
+    handoffCopy: $("#handoffCopy"),
+    focusText: $("#focusText"),
+    focusDot: $("#focusDot"),
+    toast: $("#toast"),
+    themeBtn: $("#themeBtn"),
+    themeLabel: $("#themeLabel"),
+    resetBtn: $("#resetBtn")
+  };
+
+  var timers = [];
+  var toastTimer = null;
+  var resizeTimer = null;
+
+  function later(ms, fn) {
+    var id = window.setTimeout(function () {
+      timers = timers.filter(function (item) { return item !== id; });
+      fn();
+    }, ms);
+    timers.push(id);
+    return id;
+  }
+  function clearTimers() {
+    timers.forEach(function (id) { window.clearTimeout(id); });
+    timers = [];
+  }
+
+  function syncScenarioUI() {
+    $$(".seg-btn").forEach(function (btn) {
+      var on = btn.dataset.scenario === state.scenario;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+  }
+  function syncTargetUI() {
+    $$(".target", el.targets).forEach(function (btn) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.target === state.target));
+    });
+  }
+  function currentNotice() {
+    if (state.scenario === "output") return NOTICES.output;
+    if (state.scenario === "redact") return NOTICES.redact;
+    if (state.scenario === "dsh" || state.target === "dsh") return NOTICES.dsh;
+    return null;
+  }
+  function syncNotice() {
+    var notice = currentNotice();
+    if (!notice) {
+      el.notice.hidden = true;
+      el.noticeText.textContent = "";
+      return;
+    }
+    el.notice.hidden = false;
+    el.notice.dataset.tone = notice.tone;
+    el.noticeIcon.textContent = notice.icon;
+    el.noticeText.textContent = notice.text;
+  }
+  function syncPrimary() {
+    if (state.busy) return;
+    el.handoffGo.textContent = AGENTS[state.target].cta;
+  }
+  function renderSourceCard() {
+    var scenario = SCENARIOS[state.scenario];
+    var high = scenario.context >= 70;
+    el.ctxPill.textContent = "上下文 " + scenario.context + "%";
+    el.ctxPill.classList.toggle("is-high", high);
+    el.ctxMeter.classList.toggle("is-high", high);
+    el.ctxMeterBar.style.width = scenario.context + "%";
+    el.sourceContextText.textContent = scenario.context + "%";
+    el.sourceTermAlert.hidden = state.scenario !== "output";
+  }
+
+  function renderBottomBar() {
+    var scenario = SCENARIOS[state.scenario];
+    var cache = CACHE_STATES[scenario.cache];
+    var focusedDsh = state.focusOnTarget && state.focusedAgent === "dsh";
+    var cacheVisible = !focusedDsh;
+
+    if (!cacheVisible) closeCache(false);
+    el.cachePill.hidden = !cacheVisible;
+    el.cachePill.setAttribute("aria-expanded", el.cachePop.hidden ? "false" : "true");
+    el.cachePill.classList.toggle("is-hot", scenario.cache === "hot");
+    el.cachePill.classList.toggle("is-cold", scenario.cache === "cold");
+    el.cachePillText.textContent = cache.label;
+
+    var warm = state.focusOnTarget
+      ? (cacheVisible && scenario.cache !== "hot")
+      : (scenario.context >= 70 || scenario.cache !== "hot");
+    el.handoffEntry.classList.toggle("is-warm", warm);
+
+    if (state.focusOnTarget) {
+      el.focusText.textContent = AGENTS[state.focusedAgent].name + " · 6.2K";
+      el.focusDot.className = "agent-dot " + AGENTS[state.focusedAgent].dot;
+    } else {
+      el.focusText.textContent = "Claude Code · " + scenario.context + "%";
+      el.focusDot.className = "agent-dot claude";
+    }
+  }
+
+  function renderCacheContent() {
+    var scenario = SCENARIOS[state.scenario];
+    var cache = CACHE_STATES[scenario.cache];
+    var hot = scenario.cache === "hot";
+
+    el.cacheSub.textContent = cache.sub;
+    el.cacheSub.classList.toggle("is-hot", hot);
+    el.cacheSub.classList.toggle("is-cold", !hot);
+    el.cacheReused.textContent = cache.reused;
+    el.cacheNewRead.textContent = cache.newRead;
+    el.cacheSaved.textContent = cache.saved;
+    el.cacheWhyText.textContent = cache.why;
+    el.cacheGuide.hidden = hot;
+    el.cacheWarmNote.textContent = state.warmed ? "本轮已用 1/1 次。" : cache.note;
+    el.manualWarmBtn.textContent = state.warmed ? "已续温 · 本轮 1/1 次" : "手动续温";
+    el.manualWarmBtn.disabled = state.warmed;
+    el.manualWarmBtn.classList.toggle("is-warmed", state.warmed);
+  }
+
+  function syncAll() {
+    syncScenarioUI();
+    syncTargetUI();
+    renderSourceCard();
+    renderBottomBar();
+    renderCacheContent();
+    syncNotice();
+    syncPrimary();
+    el.redactBadge.hidden = !SCENARIOS[state.scenario].redacted;
+    el.previewRedact.textContent = SCENARIOS[state.scenario].redacted ? "2 处已脱敏" : "已脱敏";
+  }
+
+  function setScenario(name) {
+    if (state.busy || !SCENARIOS[name]) return;
+    var previous = state.scenario;
+    state.scenario = name;
+    state.warmed = false;
+    if (name === "dsh") {
+      state.target = "dsh";
+    } else if (previous === "dsh" && state.target === "dsh") {
+      state.target = "codex";
+    }
+    syncAll();
+    if (!el.previewPanel.hidden) renderPreview();
+    if (state.targetCard) refreshReceived(state.targetCard);
+  }
+
+  function setTarget(target) {
+    if (state.busy || !AGENTS[target]) return;
+    state.target = target;
+    if (target !== "dsh" && state.scenario === "dsh") {
+      state.scenario = "hot";
+      state.warmed = false;
+    }
+    syncAll();
+    if (!el.previewPanel.hidden) renderPreview();
+    if (state.targetCard) refreshReceived(state.targetCard);
+  }
+
+  function setFold(btn, panel, open) {
+    btn.setAttribute("aria-expanded", String(open));
+    panel.hidden = !open;
+  }
+
+  function positionPopover(pop, trigger, kind) {
+    if (!pop || !trigger || pop.hidden) return;
+    var win = el.window.getBoundingClientRect();
+    var rect = trigger.getBoundingClientRect();
+    var pad = 10;
+    pop.style.position = "";
+    pop.style.width = "";
+    pop.style.maxHeight = "";
+    pop.style.top = "";
+    pop.style.bottom = "";
+
+    if (win.width < 560) {
+      var narrowGap = 10;
+      var narrowSpace = Math.max(160, rect.top - narrowGap - pad);
+      pop.style.position = "fixed";
+      pop.style.left = pad + "px";
+      pop.style.top = "auto";
+      pop.style.bottom = (window.innerHeight - rect.top + narrowGap) + "px";
+      pop.style.width = Math.max(240, window.innerWidth - pad * 2) + "px";
+      pop.style.maxHeight = narrowSpace + "px";
+      return;
+    }
+
+    var pw = pop.offsetWidth;
+    var left = rect.left - win.left + rect.width / 2 - pw / 2;
+    left = Math.max(pad, Math.min(left, win.width - pw - pad));
+
+    if (kind === "footer") {
+      var gap = 10;
+      var triggerTop = rect.top - win.top;
+      var windowSpace = triggerTop - gap - pad;
+      var viewportSpace = rect.top - gap - pad;
+      var available = Math.max(160, Math.min(windowSpace, viewportSpace));
+      pop.style.left = left + "px";
+      pop.style.top = "auto";
+      pop.style.bottom = (win.height - triggerTop + gap) + "px";
+      pop.style.maxHeight = available + "px";
+      return;
+    }
+
+    var top = Math.max(pad, rect.top - win.top - 6);
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+    pop.style.maxHeight = Math.max(200, win.height - top - pad) + "px";
+  }
+
+  function reposition() {
+    if (!el.handoffPop.hidden && state.handoffAnchor) {
+      positionPopover(el.handoffPop, state.handoffAnchor.trigger, state.handoffAnchor.kind);
+    }
+    if (!el.cachePop.hidden) {
+      positionPopover(el.cachePop, el.cachePill, "footer");
+    }
+  }
+
+  function renderPreview() {
+    var md = handoffMarkdown();
+    el.md.replaceChildren();
+    md.split("\n").forEach(function (line) {
+      var row = document.createElement("div");
+      row.className = "md-line";
+      var text = line;
+      if (line === "") {
+        row.className = "md-line md-gap";
+      } else if (line.indexOf("## ") === 0) {
+        row.classList.add("md-h2");
+        text = line.slice(3);
+      } else if (line.indexOf("# ") === 0) {
+        row.classList.add("md-h1");
+        text = line.slice(2);
+      } else if (line.indexOf("- ") === 0) {
+        row.classList.add("md-li");
+      }
+      row.textContent = text;
+      el.md.appendChild(row);
+    });
+    el.md.scrollTop = 0;
+  }
+
+  function handoffMarkdown() {
+    var target = AGENTS[state.target].name;
+    var scenario = SCENARIOS[state.scenario];
+    var supplement = el.supplement.value.trim();
+    var lines = [];
+    lines.push("# 交接单 · 跨 Agent 现场交接");
+    lines.push("schema: matou.handoff/v1");
+    lines.push("目标 Agent: " + target);
+    lines.push("来源会话: sess_7f3a2c9e · Claude Code · 28 轮");
+    lines.push("来源卡片: 跨 Agent 交接架构排查");
+    lines.push("源卡上下文: " + scenario.context + "% · " + CACHE_STATES[scenario.cache].label);
+    lines.push("工作目录: ~/AIProjects/matou");
+    lines.push("分支: main");
+    lines.push("打包体积: 约 6.2K（原会话 582K，省 84% 上下文）");
+    lines.push("截取稳定点: " + scenario.stable);
+    lines.push("Git 快照: " + scenario.git);
+    lines.push("");
+    lines.push("## 原始目标");
+    lines.push("把现有「带摘要开新卡」骨架升级成跨 Agent 确定性现场交接：任意两家之间都能接力，带上真实对话脉络、改动文件与工具状态，以及原会话只读回查指针；原卡完整留在左侧。");
+    lines.push("");
+    lines.push("## 已敲定");
+    lines.push("- 交接单由发送端一次性确定性打包，目标 Agent 只读，不回写源会话。");
+    lines.push("- 原会话保留为只读回查指针；原卡不迁移、不销毁。");
+    lines.push("- 默认只带最近 6 轮关键结论与已否决方案，不塞对话全文。");
+    lines.push("- 入口只保留底栏一个「交接 ↗」，与缓存浮层相互独立；缓存只负责显示状态。");
+    lines.push("");
+    lines.push("## 已否决");
+    lines.push("- 方案 B：直接同步各家私有数据库 —— 跨家耦合重，缺少本地确定性快照。");
+    lines.push("- 把完整对话原文塞进新会话 —— 重复读取，上下文继续膨胀。");
+    lines.push("- 交接时销毁或搬走原卡 —— 无法回查，也会打断左侧工作现场。");
+    lines.push("");
+    lines.push("## 近期轮次摘要（6 轮）");
+    lines.push("1. 确认推进顺序：先升级交接骨架，再验证原厂差集记忆。");
+    lines.push("2. 排除方案 B，确定「打包 + 只读指针」路线。");
+    lines.push("3. 定位 owner.rs:412 的交接入口与 context_guard/mod.rs:88 的只读守卫。");
+    lines.push("4. 完成 4 个文件的改动，测试 12/12 通过。");
+    lines.push("5. 确认原卡保留、同目录起新卡，不额外弹窗。");
+    lines.push("6. 待办：把交接单结构接到目标 Agent 的首轮输入。");
+    lines.push("");
+    lines.push("## 改动文件（4）");
+    lines.push("- apps/native/desktop/src/workspace/owner.rs");
+    lines.push("- apps/native/desktop/src/context_guard/mod.rs");
+    lines.push("- apps/native/desktop/src/context_rescue_ui.rs");
+    lines.push("- docs/brief-cross-agent-handoff-mockup.md");
+    lines.push("");
+    lines.push("## 最近工具结果（5）");
+    lines.push("- read owner.rs:412-470 → 找到 handoff_source 的读取入口");
+    lines.push("- read context_guard/mod.rs:72-120 → 只读守卫具备回查所需字段");
+    lines.push("- edit owner.rs → 抽出 build_handoff_snapshot");
+    lines.push("- bash cargo test context_guard → 12 passed / 0 failed");
+    lines.push("- bash git diff --stat → 4 files changed, 118 insertions(+)");
+    lines.push("");
+    lines.push("## 原会话只读回查");
+    lines.push("matou://session/sess_7f3a2c9e?source=claude&mode=readonly");
+    lines.push("原卡仍在左侧画布；切回原卡即可只读回查，不续写、不分叉。");
+    lines.push("");
+    lines.push("## 下一任补充");
+    lines.push(supplement ? "用户原话：" + supplement : "（未填写，按当前进度接续）");
+    lines.push("");
+    lines.push("## 脱敏");
+    lines.push(scenario.redacted ? "预检发现 2 处凭据/Token，已替换为 [REDACTED]。" : "未命中敏感内容。");
+    if (state.target === "dsh" || state.scenario === "dsh") {
+      lines.push("");
+      lines.push("## DSH 衔接边界");
+      lines.push("本次交接完整带走当前现场；DSH 暂无原厂长期记忆，长期项目铁律将在二期由工作空间硬规则补齐。");
+    }
+    if (state.scenario === "output") {
+      lines.push("");
+      lines.push("## 降级说明");
+      lines.push("原卡仍在输出，仅截取至上一稳定轮次（第 27 轮）；Git 快照超过 400ms，已降级为工具改动记录。");
+    }
+    return lines.join("\n");
+  }
+
+  function openHandoff(trigger, kind) {
+    if (state.busy) return;
+    closeCache(false);
+    state.handoffAnchor = { trigger: trigger, kind: kind };
+    el.handoffPop.hidden = false;
+    el.handoffPop.scrollTop = 0;
+    el.handoffEntry.setAttribute("aria-expanded", "true");
+    syncAll();
+    if (!el.previewPanel.hidden) renderPreview();
+    positionPopover(el.handoffPop, trigger, kind);
+    el.handoffPop.focus({ preventScroll: true });
+  }
+  function hideHandoffNow() {
+    el.handoffPop.hidden = true;
+    el.handoffEntry.setAttribute("aria-expanded", "false");
+    state.handoffAnchor = null;
+  }
+  function closeHandoff(returnFocus) {
+    if (state.busy) return;
+    var trigger = state.handoffAnchor && state.handoffAnchor.trigger;
+    hideHandoffNow();
+    if (returnFocus && trigger) trigger.focus({ preventScroll: true });
+  }
+  function toggleCache() {
+    if (state.busy || el.cachePill.hidden) return;
+    if (!el.cachePop.hidden) {
+      closeCache(true);
+      return;
+    }
+    if (!el.handoffPop.hidden) closeHandoff(false);
+    renderCacheContent();
+    el.cachePop.hidden = false;
+    el.cachePill.setAttribute("aria-expanded", "true");
+    positionPopover(el.cachePop, el.cachePill, "footer");
+    el.cachePop.focus({ preventScroll: true });
+  }
+  function closeCache(returnFocus) {
+    if (el.cachePop.hidden) return;
+    el.cachePop.hidden = true;
+    el.cachePill.setAttribute("aria-expanded", "false");
+    if (returnFocus && !el.cachePill.hidden) el.cachePill.focus({ preventScroll: true });
+  }
+
+  function markStep(index, status) {
+    $$("span[data-step]", el.packSteps).forEach(function (step, i) {
+      step.classList.remove("is-active", "is-done");
+      if (status === "all-done") {
+        step.classList.add("is-done");
+      } else if (i < index) {
+        step.classList.add("is-done");
+      } else if (i === index && status === "active") {
+        step.classList.add("is-active");
+      } else if (i === index && status === "done") {
+        step.classList.add("is-done");
+      }
+    });
+  }
+  function resetSteps() {
+    $$("span[data-step]", el.packSteps).forEach(function (step) {
+      step.classList.remove("is-active", "is-done");
+    });
+  }
+
+  function removeTargetCard() {
+    $$(".target-card", el.slot).forEach(function (card) { card.remove(); });
+    state.targetCard = null;
+  }
+
+  function buildTargetCard() {
+    var agent = AGENTS[state.target];
+    var card = document.createElement("article");
+    card.className = "session-card target-card";
+    card.dataset.agent = state.target;
+    card.setAttribute("aria-label", agent.name + " 接手卡");
+    card.innerHTML =
+      '<header class="card-head">' +
+        '<div class="agent-id"><span class="agent-dot" data-dot aria-hidden="true"></span><span class="agent-name" data-name></span></div>' +
+        '<div class="card-actions"><span class="handoff-from">接力自 Claude Code</span><span class="ctx-pill soft">6.2K</span></div>' +
+      '</header>' +
+      '<h2 class="card-title">接手：跨 Agent 交接架构排查</h2>' +
+      '<div class="card-sub"><span class="pulse-dot" data-pulse aria-hidden="true"></span><span class="target-status" data-status></span></div>' +
+      '<div class="ctx-meter is-target" aria-hidden="true"><i style="width:4%"></i></div>' +
+      '<div class="term target-term">' +
+        '<div class="boot" data-boot><p class="dim">正在同目录建立会话…</p><div class="skeleton" aria-hidden="true"><i></i><i></i><i></i></div></div>' +
+        '<div class="received" data-received hidden>' +
+          '<div class="recv-head"><span class="recv-title">已接收交接单</span><span class="recv-meta" data-recv-meta></span><button class="recv-toggle" type="button" data-recv-toggle aria-expanded="true">收起</button></div>' +
+          '<div class="recv-body" data-recv-body></div>' +
+        '</div>' +
+        '<div class="reply" data-reply hidden></div>' +
+      '</div>' +
+      '<footer class="card-foot"><span>main · ~/AIProjects/matou</span><span>只读接收 · 不回写源会话</span></footer>';
+
+    var dot = $("[data-dot]", card);
+    dot.classList.add(agent.dot);
+    $("[data-name]", card).textContent = agent.name;
+    $("[data-status]", card).textContent = "正在启动 " + agent.name + "…";
+
+    var toggle = $("[data-recv-toggle]", card);
+    var body = $("[data-recv-body]", card);
+    toggle.addEventListener("click", function () {
+      var willOpen = body.hidden;
+      body.hidden = !willOpen;
+      toggle.textContent = willOpen ? "收起" : "展开";
+      toggle.setAttribute("aria-expanded", String(willOpen));
+    });
+    return card;
+  }
+
+  function fillReceived(card) {
+    var scenario = SCENARIOS[state.scenario];
+    var rows = [
+      ["来源", "Claude Code · 28 轮"],
+      ["带走", "脉络 + 4 文件 + 5 工具记录"],
+      ["稳定点", scenario.stable],
+      ["Git", scenario.git]
+    ];
+    if (card.dataset.agent === "dsh") {
+      rows.push(["原厂记忆", "暂无 · 二期补工作区硬规则"]);
+    }
+    $("[data-recv-meta]", card).textContent = scenario.redacted ? "6.2K · 2 处已脱敏" : "6.2K · 已脱敏";
+    var body = $("[data-recv-body]", card);
+    body.replaceChildren();
+    rows.forEach(function (row) {
+      var line = document.createElement("div");
+      line.className = "recv-row";
+      var label = document.createElement("span");
+      label.textContent = row[0];
+      var value = document.createElement("b");
+      value.textContent = row[1];
+      line.append(label, value);
+      body.appendChild(line);
+    });
+  }
+
+  function refreshReceived(card) {
+    if (!card || !card.isConnected) return;
+    var received = $("[data-received]", card);
+    if (received && !received.hidden) fillReceived(card);
+  }
+
+  function baseReply() {
+    if (state.scenario === "output") {
+      return "第 28 轮还在输出，我只拿到第 27 轮稳定点，不猜还没落盘的内容。先复核 owner.rs 的改动记录，再继续 context_guard/mod.rs 的只读回查。";
+    }
+    if (state.scenario === "redact") {
+      return "交接单里 2 处凭据已替换为 [REDACTED]，我不会尝试反推。上一轮已否决「直接同步各家私有数据库」，继续沿 owner.rs 和 context_guard/mod.rs 推进。";
+    }
+    if (state.target === "dsh") {
+      return "DSH 暂无原厂长期记忆，我先以交接单和工作区规则为准。上一轮已否决「直接同步各家私有数据库」，接下来继续基于 owner.rs 和 context_guard/mod.rs 推进。";
+    }
+    return "上一轮已否决「直接同步各家私有数据库」，接下来继续基于 owner.rs 和 context_guard/mod.rs 推进，先把原会话只读回查指针接上，再补 12/12 之外的边界测试。";
+  }
+
+  function renderReply(card) {
+    var agent = AGENTS[state.target];
+    var supplement = el.supplement.value.trim();
+    var reply = $("[data-reply]", card);
+    reply.replaceChildren();
+
+    var head = document.createElement("div");
+    head.className = "reply-head";
+    var dot = document.createElement("span");
+    dot.className = "agent-dot " + agent.dot;
+    dot.setAttribute("aria-hidden", "true");
+    var name = document.createElement("b");
+    name.textContent = agent.name;
+    var time = document.createElement("span");
+    time.textContent = "刚刚 · 已读取交接单";
+    head.append(dot, name, time);
+
+    var lead = document.createElement("p");
+    lead.className = "reply-lead";
+    lead.textContent = supplement
+      ? "已接手。先按你的交代来：" + supplement + "。"
+      : "已接手。";
+
+    var body = document.createElement("p");
+    body.textContent = baseReply();
+
+    reply.append(head, lead, body);
+    reply.hidden = false;
+  }
+
+  function startHandoff() {
+    if (state.busy) return;
+
+    var run = ++state.run;
+    state.busy = true;
+    clearTimers();
+
+    setFold(el.packToggle, el.packPanel, false);
+    setFold(el.previewToggle, el.previewPanel, false);
+    el.packing.hidden = false;
+    resetSteps();
+    markStep(0, "active");
+
+    el.handoffGo.classList.add("is-busy");
+    el.handoffGo.disabled = true;
+    el.handoffGo.textContent = "正在打包现场…";
+    el.handoffCopy.disabled = true;
+    el.supplement.disabled = true;
+    $$(".target", el.targets).forEach(function (btn) { btn.disabled = true; });
+    el.handoffEntry.disabled = true;
+    el.handoffEntryText.textContent = "交接中…";
+
+    later(150, function () {
+      if (run !== state.run) return;
+      markStep(0, "done");
+      markStep(1, "active");
+    });
+    later(300, function () {
+      if (run !== state.run) return;
+      markStep(1, "done");
+      markStep(2, "active");
+    });
+    later(450, function () {
+      if (run !== state.run) return;
+      stepCard(run);
+    });
+    later(950, function () {
+      if (run !== state.run) return;
+      stepReceived(run);
+    });
+    later(1600, function () {
+      if (run !== state.run) return;
+      stepReply(run);
+    });
+  }
+
+  function stepCard(run) {
+    hideHandoffNow();
+    removeTargetCard();
+    var card = buildTargetCard();
+    el.slotEmpty.hidden = true;
+    el.slot.appendChild(card);
+    state.targetCard = card;
+
+    el.sourceCard.classList.add("is-handoff");
+    el.sourceBadge.hidden = false;
+    el.sourceBadge.textContent = "✓ 已交接 · " + AGENTS[state.target].name + " · 原卡只读保留";
+
+    if (window.innerWidth <= 980) {
+      later(70, function () {
+        if (run !== state.run) return;
+        card.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "nearest" });
+      });
+    }
+  }
+
+  function stepReceived(run) {
+    if (!state.targetCard) return;
+    $("[data-status]", state.targetCard).textContent = "已送入交接单 · 6.2K";
+    $("[data-boot]", state.targetCard).hidden = true;
+    var received = $("[data-received]", state.targetCard);
+    received.hidden = false;
+    fillReceived(state.targetCard);
+
+    state.focusOnTarget = true;
+    state.focusedAgent = state.target;
+    renderBottomBar();
+    markStep(2, "done");
+  }
+
+  function stepReply(run) {
+    if (!state.targetCard) return;
+    renderReply(state.targetCard);
+    $("[data-status]", state.targetCard).textContent = "正在运行 · 已读取交接单";
+    $("[data-pulse]", state.targetCard).classList.add("is-running");
+    markStep(2, "all-done");
+
+    state.busy = false;
+    el.handoffEntry.disabled = false;
+    el.handoffEntryText.textContent = "交接";
+    el.handoffGo.classList.remove("is-busy");
+    el.handoffGo.disabled = false;
+    el.handoffCopy.disabled = false;
+    el.supplement.disabled = false;
+    $$(".target", el.targets).forEach(function (btn) { btn.disabled = false; });
+    el.packing.hidden = true;
+    el.handoffGo.textContent = AGENTS[state.target].cta;
+  }
+
+  function showToast(message, warn) {
+    window.clearTimeout(toastTimer);
+    el.toast.textContent = message;
+    el.toast.classList.toggle("warn", !!warn);
+    el.toast.classList.add("show");
+    toastTimer = window.setTimeout(function () {
+      el.toast.classList.remove("show");
+    }, 2400);
+  }
+  function hideToast() {
+    window.clearTimeout(toastTimer);
+    el.toast.classList.remove("show");
+    el.toast.textContent = "";
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    area.style.top = "0";
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (err) {
+      ok = false;
+    }
+    area.remove();
+    return ok;
+  }
+
+  function copyHandoff() {
+    var text = handoffMarkdown();
+    var finish = function (ok) {
+      if (ok) {
+        showToast("已复制脱敏交接单");
+      } else {
+        showToast("浏览器未允许自动复制，请展开预览手动选择", true);
+      }
+    };
+    var fallback = function () {
+      finish(fallbackCopy(text));
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () {
+        finish(true);
+      }).catch(fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function resetDemo() {
+    state.run++;
+    clearTimers();
+    state.busy = false;
+    state.scenario = "hot";
+    state.target = "codex";
+    state.handoffAnchor = null;
+    state.focusOnTarget = false;
+    state.focusedAgent = "claude";
+    state.warmed = false;
+
+    hideHandoffNow();
+    closeCache(false);
+    el.supplement.value = "";
+    el.supplement.disabled = false;
+    el.handoffGo.classList.remove("is-busy");
+    el.handoffGo.disabled = false;
+    el.handoffGo.textContent = AGENTS.codex.cta;
+    el.handoffCopy.disabled = false;
+    el.handoffEntry.disabled = false;
+    el.handoffEntryText.textContent = "交接";
+    el.handoffEntry.setAttribute("aria-expanded", "false");
+    el.packing.hidden = true;
+    resetSteps();
+    $$(".target", el.targets).forEach(function (btn) { btn.disabled = false; });
+
+    setFold(el.packToggle, el.packPanel, false);
+    setFold(el.previewToggle, el.previewPanel, false);
+    el.md.replaceChildren();
+
+    removeTargetCard();
+    el.slotEmpty.hidden = false;
+    el.sourceCard.classList.remove("is-handoff");
+    el.sourceBadge.hidden = true;
+    el.sourceBadge.textContent = "";
+
+    syncAll();
+    hideToast();
+  }
+
+  function setTheme(theme) {
+    state.theme = theme;
+    document.documentElement.dataset.theme = theme;
+    var dark = theme === "dark";
+    el.themeLabel.textContent = dark ? "浅色" : "深色";
+    el.themeBtn.setAttribute("aria-label", dark ? "切换到浅色主题" : "切换到深色主题");
+    el.themeBtn.setAttribute("aria-pressed", String(dark));
+  }
+
+  /* ── 事件绑定 ───────────────────────────────────────── */
+  $("#scenarioGroup").addEventListener("click", function (event) {
+    var btn = event.target.closest(".seg-btn");
+    if (!btn) return;
+    setScenario(btn.dataset.scenario);
+  });
+
+  el.targets.addEventListener("click", function (event) {
+    var btn = event.target.closest(".target");
+    if (!btn || btn.disabled) return;
+    setTarget(btn.dataset.target);
+  });
+
+  el.handoffEntry.addEventListener("click", function (event) {
+    event.stopPropagation();
+    if (state.busy) return;
+    if (!el.handoffPop.hidden && state.handoffAnchor && state.handoffAnchor.trigger === el.handoffEntry) {
+      closeHandoff(true);
+      return;
+    }
+    openHandoff(el.handoffEntry, "footer");
+  });
+
+  el.cachePill.addEventListener("click", function (event) {
+    event.stopPropagation();
+    toggleCache();
+  });
+
+  el.manualWarmBtn.addEventListener("click", function (event) {
+    event.stopPropagation();
+    if (state.warmed) return;
+    state.warmed = true;
+    renderCacheContent();
+  });
+
+  el.handoffCopy.addEventListener("click", copyHandoff);
+  el.handoffGo.addEventListener("click", startHandoff);
+
+  el.closeHandoff.addEventListener("click", function () { closeHandoff(true); });
+  el.closeCache.addEventListener("click", function () { closeCache(true); });
+
+  el.packToggle.addEventListener("click", function () {
+    var open = el.packToggle.getAttribute("aria-expanded") !== "true";
+    setFold(el.packToggle, el.packPanel, open);
+    window.requestAnimationFrame(reposition);
+  });
+  el.previewToggle.addEventListener("click", function () {
+    var open = el.previewToggle.getAttribute("aria-expanded") !== "true";
+    setFold(el.previewToggle, el.previewPanel, open);
+    if (open) renderPreview();
+    window.requestAnimationFrame(reposition);
+  });
+
+  el.supplement.addEventListener("input", function () {
+    if (!el.previewPanel.hidden) renderPreview();
+  });
+  el.supplement.addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      if (!state.busy) startHandoff();
+    }
+  });
+
+  el.themeBtn.addEventListener("click", function () {
+    document.documentElement.dataset.themeLocked = "true";
+    setTheme(state.theme === "dark" ? "light" : "dark");
+  });
+  el.resetBtn.addEventListener("click", resetDemo);
+
+  document.addEventListener("click", function (event) {
+    var target = event.target;
+    if (target.closest("#scenarioGroup") || target.closest("#themeBtn")) return;
+    if (!el.handoffPop.hidden && !el.handoffPop.contains(target) &&
+        !target.closest("#handoffEntry")) {
+      closeHandoff(false);
+    }
+    if (!el.cachePop.hidden && !el.cachePop.contains(target) &&
+        !target.closest("#cachePill")) {
+      closeCache(false);
+    }
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") return;
+    if (!el.handoffPop.hidden) {
+      closeHandoff(true);
+    } else if (!el.cachePop.hidden) {
+      closeCache(true);
+    }
+  });
+
+  window.addEventListener("resize", function () {
+    if (resizeTimer) window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(reposition, 100);
+  });
+
+  var schemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  function onSchemeChange(event) {
+    if (document.documentElement.dataset.themeLocked === "true") return;
+    setTheme(event.matches ? "dark" : "light");
+  }
+  if (schemeQuery.addEventListener) {
+    schemeQuery.addEventListener("change", onSchemeChange);
+  } else if (schemeQuery.addListener) {
+    schemeQuery.addListener(onSchemeChange);
+  }
+
+  /* ── 初始化 ─────────────────────────────────────────── */
+  setTheme(state.theme);
+  syncAll();
+})();
+</script>
+</body>
+</html>

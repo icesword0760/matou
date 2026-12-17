@@ -1952,7 +1952,9 @@ fn projects_model_effort_and_permissions_in_order() -> Result<()> {
         (None, &[][..]),
         (Some("default"), &[][..]),
         (Some("ask"), &[][..]),
-        (Some("auto"), &["--permission-mode", "auto"][..]),
+        (Some("auto"), &[][..]),
+        (Some("manual"), &["--permission-mode", "default"][..]),
+        (Some("dontAsk"), &["--permission-mode", "dontAsk"][..]),
         (
             Some("acceptEdits"),
             &["--permission-mode", "acceptEdits"][..],
@@ -2799,5 +2801,117 @@ fn single_default_window_leaves_official_and_builtin_models_to_claude() -> Resul
             "{id}/{model}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn shared_claude_endpoint_only_changes_launch_not_the_editable_connection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+    let row = store.upsert(&json!({"cli":"claude-code","name":"Gateway","endpoint":"https://example.invalid/base",
+        "apiKey":"fixture-secret","model":"legacy","agentCatalogs":{"claude-code":{"protocol":"anthropic-messages",
+        "endpoint":"https://example.invalid/messages","models":[{"id":"fixture-tier","contextWindow":128000}]}}}))?;
+    let id = row["id"].as_str().unwrap();
+    let assignments = json!({"opus":{"providerId":id,"model":"fixture-tier","effort":"high"}});
+    store.save_claude_allocation(id, false, || Ok(()))?;
+    let launch = prepare_new(root, &assignments)?;
+    assert_env(&launch.launch, "ANTHROPIC_BASE_URL", "https://example.invalid/messages");
+    let snapshot = store.snapshot()?;
+    let original = snapshot["providers"]["claude-code"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(original["endpoint"], "https://example.invalid/base");
+    assert_eq!(original["agentCatalogs"]["claude-code"]["endpoint"], "https://example.invalid/messages");
+    Ok(())
+}
+
+#[test]
+fn shared_claude_role_uses_original_row_and_pins_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+    let saved=store.upsert(&json!({"cli":"codex","name":"Cross-group","endpoint":"https://example.invalid/messages",
+        "apiKey":"fixture-secret","model":"legacy-codex","agentCatalogs":{"claude-code":{"protocol":"anthropic-messages",
+        "models":[{"id":"fixture-tier","contextWindow":128000}]}}}))?;
+    let snapshot = store.snapshot()?;
+    assert!(!snapshot.to_string().contains("fixture-secret"));
+    let row = snapshot["providers"]["claude-code"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["sharedProviderId"] == saved["id"])
+        .context("Missing shared Claude route")?;
+    let id = row["id"].as_str().unwrap();
+    let assignments = json!({"opus":{"providerId":id,"model":"fixture-tier","effort":"high"}});
+    validate_claude_role_assignments(root, &assignments)?;
+    store.save_claude_allocation(id, false, || Ok(()))?;
+    let launch = prepare_new(root, &assignments)?;
+    assert_eq!(launch.assigned_role, Some("opus"));
+    assert_eq!(launch.model, "fixture-tier");
+    assert_eq!(launch.effort.as_deref(), Some("high"));
+    assert_env(
+        &launch.launch,
+        "ANTHROPIC_BASE_URL",
+        "https://example.invalid/messages",
+    );
+    assert_env(&launch.launch, "ANTHROPIC_API_KEY", "fixture-secret");
+    let binding =
+        json!({"providerConfigId":id,"model":launch.model,"assignedRole":"opus","effort":"high"});
+    store.save_claude_allocation("anthropic-official", true, || Ok(()))?;
+    let prefs = ClaudeRoleLaunchPreferences::default();
+    let resume = || {
+        prepare_managed_claude_launch(
+            root,
+            root,
+            &binding,
+            Some(ClaudeTarget::Restart {
+                resume_id: Some("history"),
+                remembered: true,
+                preferences: &prefs,
+                native_catalog: &Vec::new,
+            }),
+            BTreeMap::from([(
+                "MATOU_CLAUDE_COMMAND".into(),
+                std::env::current_exe()?.into_os_string(),
+            )]),
+            80,
+            24,
+        )
+    };
+    let restored = resume()?;
+    assert_eq!(restored.provider_config_id, id);
+    assert_eq!(restored.model, "fixture-tier");
+    assert_eq!(restored.effort.as_deref(), Some("high"));
+    assert!(
+        restored
+            .launch
+            .argv
+            .windows(2)
+            .any(|a| a == ["--resume", "history"])
+    );
+    let persisted = fs::read_to_string(root.join("provider-config.json"))?;
+    assert_eq!(persisted.matches("fixture-secret").count(), 1);
+    assert!(!persisted.contains("sharedProviderId"));
+    store.delete("codex", saved["id"].as_str().unwrap())?;
+    assert!(
+        resume().is_err(),
+        "must not send shared history to official"
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_chat_requires_gateway_for_claude() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+    let saved=store.upsert(&json!({"cli":"codex","name":"Third party","endpoint":"https://example.invalid/v1",
+        "apiKey":"fixture-secret","model":"chat-one","agentCatalogs":{"dsh":{"protocol":"openai-completions",
+        "models":[{"id":"chat-one","contextWindow":128000}]}}}))?;
+    let id=matou_native_core::provider_config::claude_reference("codex",saved["id"].as_str().unwrap());
+    store.save_claude_allocation(&id, false, || Ok(()))?;
+    let assignments=json!({"opus":{"providerId":id,"model":"chat-one"}});
+    validate_claude_role_assignments(root,&assignments)?;
+    let launch=prepare_new(root,&assignments)?;
+    assert!(launch.gateway.is_some(),"Messages must never go directly to Chat Completions");
     Ok(())
 }

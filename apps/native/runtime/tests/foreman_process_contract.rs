@@ -112,6 +112,52 @@ fn read(path: impl AsRef<Path>) -> String {
 }
 
 #[test]
+fn watch_attaching_after_final_feed_before_terminal_state_gets_reply_once() {
+    use std::io::{BufRead, BufReader, Read};
+    let fixture = Fixture::new(
+        r#"
+set -eu
+if [ "$1" = debug ]; then printf '%s\n' '{"models":[]}'; exit 0; fi
+/bin/cat "$FOREMAN_RUN_DIR/race/state.json" > running.json
+while [ "$1" != -o ]; do shift; done
+printf 'continued\n' > "$2"
+printf '%s\n' '{"type":"thread.started","thread_id":"test"}' '{"type":"turn.completed"}'
+"#,
+    );
+    let attached = check(
+        fixture
+            .start("race", &["--model", "gpt-fixture"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(attached.matches("continued").count(), 1, "{attached}");
+    let dir = fixture.runs.join("race");
+    assert!(read(dir.join("feed.log")).contains("continued"));
+    // Replay finish's two publications, pausing after the feed append until watch
+    // has sampled its initial cursor and printed the running notice.
+    let mut running: Value = serde_json::from_str(&read(fixture.cwd.join("running.json"))).unwrap();
+    running["supervisorPid"] = json!(std::process::id());
+    fs::rename(dir.join("state.json"), dir.join("terminal.json")).unwrap();
+    fs::write(dir.join("state.json"), running.to_string()).unwrap();
+    let mut watch = fixture
+        .command()
+        .args(["watch", "race", "--watch-min", "0.05"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(watch.stdout.take().unwrap());
+    let mut text = String::new();
+    output.read_line(&mut text).unwrap();
+    assert!(text.contains("进行中"), "{text}");
+    fs::rename(dir.join("terminal.json"), dir.join("state.json")).unwrap();
+    output.read_to_string(&mut text).unwrap();
+    assert!(watch.wait().unwrap().success());
+    assert_eq!(text.matches("continued").count(), 1, "{text}");
+    assert!(!text.contains("第 1 轮开始"), "{text}");
+}
+
+#[test]
 fn start_runs_codex_with_existing_scope_and_model_argv_and_persists_the_reply() {
     let fixture = Fixture::new(
         r#"
@@ -160,8 +206,17 @@ printf '%s\n' 'fixture diagnostic' >&2
     );
     assert!(watch.contains("sol → gpt-6.2-sol"));
     assert!(watch.contains("界面操作子代理 → gpt-6.1-terra"));
-    assert!(watch.contains("本轮完成"));
+    assert!(watch.contains("已交付，待验收"));
     assert!(watch.contains("我自己做的决定：无"));
+    assert!(
+        watch
+            .contains("交代书可能漏填或留空：用户目标、实现基准、原因与方案、工作边界、验收契约。")
+    );
+    assert!(
+        watch.contains(
+            "交活报告可能漏填或留空：未完成、未验证和偏离项、验收证据、交付物与额外发现。"
+        )
+    );
     let state = fixture.state(task);
     assert_eq!(state["status"], "completed");
     assert_eq!(state["agent"], "codex");
@@ -184,8 +239,12 @@ printf '%s\n' 'fixture diagnostic' >&2
     }
     let prompt = read(fixture.cwd.join("actual-prompt.txt"));
     assert!(prompt.contains("mt-foreman inbox 示例-codex"));
-    assert!(prompt.contains("mt-foreman ask 示例-codex --message \"问题.md\""));
+    assert!(prompt.contains("mt-foreman ask 示例-codex"));
     assert!(prompt.contains("验证旧工作区"));
+    // A fresh session aligns before starting; without a Matou owner there is no transcript to cite.
+    assert!(prompt.contains("guide kickoff 示例-codex 1"));
+    assert!(!prompt.contains("请升级给用户"));
+    assert!(!prompt.contains("原始记录："));
     assert_eq!(read(fixture.cwd.join("child-env.txt")), "1/codex\n");
     assert!(
         read(state["turns"][0]["files"]["events"].as_str().unwrap())
@@ -204,84 +263,311 @@ printf '%s\n' 'fixture diagnostic' >&2
     let indicator: Value = serde_json::from_str(&read(indicator)).unwrap();
     assert_eq!(indicator["state"], "completed");
     assert!(indicator["label"].as_str().unwrap().contains("快速"));
+    let review = fixture.base.join("验收反馈.md");
+    fs::write(&review, "补一张窄窗口截图").unwrap();
+    let record = |round, verdict, code| {
+        check(
+            fixture
+                .command()
+                .args(["review", task, round, verdict, "--message"])
+                .arg(&review)
+                .output()
+                .unwrap(),
+            code,
+        )
+    };
+    assert!(record("1", "rework", 0).contains("待返工"));
+    // Edit the handbook between rounds, even without a saved roles configuration.
+    let roles = fixture.base.join("dispatch-roles.json");
+    let store = matou_native_core::dispatch_roles::DispatchRolesStore::for_data_root(&fixture.base);
+    let custom = "交付时先列风险。\n本轮请附上验证步骤。";
+    use matou_native_core::dispatch_roles::DispatchDocument::{
+        Brief, Handbook, Kickoff, Report, Review,
+    };
+    store.save_document(Handbook, custom).unwrap();
+    store.save_document(Brief, "## 本次交代").unwrap();
+    store.save_document(Report, "## 本次交活").unwrap();
+    let guide = |args: &[&str]| {
+        check(
+            fixture
+                .command()
+                .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+                .arg("guide")
+                .args(args)
+                .output()
+                .unwrap(),
+            0,
+        )
+    };
+    assert!(guide(&[]).contains(custom));
+    assert!(!guide(&[]).contains("共同目标"));
+    assert!(guide(&["brief"]).contains("本次交代"));
+    assert!(guide(&["report"]).contains("本次交活"));
+    assert!(guide(&["kickoff", task, "1"]).contains("请升级给用户"));
+    assert!(guide(&["review", task, "1"]).contains("发起方独立验收"));
+    store.save_document(Kickoff, "开工先核对样本").unwrap();
+    store.save_document(Review, "按样本验收").unwrap();
+    assert!(guide(&["kickoff"]).contains("先核对样本"));
+    assert!(guide(&["review"]).contains("按样本验收"));
+    assert!(prompt.contains("guide report 示例-codex 1"));
+    assert!(!prompt.contains("一、未完成、未验证和偏离项"));
+    assert!(guide(&["report", task, "1"]).contains("一、未完成、未验证和偏离项"));
+    assert!(!guide(&[]).contains("本次交活"));
+    let watch = check(
+        fixture
+            .command()
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .args(["send", task, "--message"])
+            .arg(&fixture.brief)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let prompt = read(fixture.cwd.join("actual-prompt.txt"));
+    assert!(watch.contains(custom));
+    assert!(watch.contains("交活报告可能漏填或留空：本次交活"));
+    assert!(!watch.contains("交代书可能漏填"));
+    assert!(prompt.contains(custom));
+    assert!(prompt.contains("补一张窄窗口截图"));
+    record("1", "accept", 1);
+    fs::write(&review, "已核对截图").unwrap();
+    record("2", "accept", 0);
+    assert!(fixture.run(&["watch", task], 0).contains("验收通过"));
+    assert!(prompt.contains("续做"));
+    assert!(!prompt.contains("开工前对齐"));
+    assert!(prompt.contains("guide kickoff 示例-codex 2"));
+    assert!(guide(&["kickoff", task, "2"]).contains("先核对样本"));
+    store.save_document(Review, Review.default_text()).unwrap();
+    assert!(guide(&["review", task, "2"]).contains("按样本验收"));
+    assert!(guide(&["review"]).contains("发起方独立验收"));
+    assert!(prompt.contains("guide report 示例-codex 2"));
+    store.save_document(Report, Report.default_text()).unwrap();
+    assert!(guide(&["report", task, "2"]).contains("本次交活"));
+    assert!(guide(&["report"]).contains("保留三栏，先说缺口"));
+    assert!(guide(&["brief"]).contains("本次交代"));
+    store.save_document(Brief, Brief.default_text()).unwrap();
+    assert!(guide(&["brief"]).contains("保留五个栏名"));
+    assert!(guide(&[]).contains(custom));
+    store
+        .save_document(Handbook, Handbook.default_text())
+        .unwrap();
+    assert!(guide(&[]).contains("共同目标"));
+    assert!(!roles.exists());
 }
 
 #[test]
-fn codex_speed_keeps_precedence_and_normalizes_legacy_inputs() {
-    let fixture = Fixture::new(
-        r#"
-printf '%s\n' "$@" > actual-speed-argv.txt
-printf '%s\n' '{"type":"thread.started","thread_id":"fixture-speed-thread"}'
-printf '%s\n' '{"type":"turn.completed"}'
-"#,
-    );
+fn codex_dispatch_uses_current_roles_over_start_flags_and_environment() {
+    let fixture = codex_dispatch_roles_fixture();
     let roles = fixture.base.join("dispatch-roles.json");
-    let write_role_speed = |speed| {
-        let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
-        config.agents[0].speed = Some(speed);
-        fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
-    };
-    let assert_speed = |task: &str, tier, label| {
-        assert!(
-            read(fixture.cwd.join("actual-speed-argv.txt"))
-                .lines()
-                .any(|arg| arg == format!("service_tier={}", json!(tier)))
-        );
-        let indicator: Value = serde_json::from_str(&read(
-            fixture
-                .base
-                .join("agent-status")
-                .join(format!("codex-{task}.json")),
-        ))
-        .unwrap();
-        assert!(indicator["label"].as_str().unwrap().contains(label));
-    };
-    for (task, role, env, flags, tier, label) in [
+    let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+    config.agents[0].model = "sol".into();
+    config.agents[0].effort = "high".into();
+    fs::write(
+        fixture.base.join("config.json"),
+        json!({"version": 1, "defaults": {"model": "best", "effort": "low"}}).to_string(),
+    )
+    .unwrap();
+
+    for (task, speed, env, flags, tier, label) in [
         (
             "explicit",
+            Some("default"),
             "ultrafast",
-            "ultrafast",
-            &["--speed", "priority"][..],
-            "fast",
-            "快速",
-        ),
-        (
-            "explicit-default",
-            "ultrafast",
-            "fast",
-            &["--speed", "default"],
+            &["--speed", "ultrafast", "--model", "best", "--effort", "low"][..],
             "default",
             "标准",
         ),
-        ("environment", "ultrafast", "priority", &[], "fast", "快速"),
+        (
+            "environment",
+            Some("default"),
+            "ultrafast",
+            &[],
+            "default",
+            "标准",
+        ),
         (
             "configured",
-            "ultrafast",
+            Some("ultrafast"),
             "default",
             &[],
             "ultrafast",
             "超快",
         ),
-        ("legacy-priority", "priority", "flex", &[], "fast", "快速"),
-        ("legacy-flex", "flex", "", &[], "default", "标准"),
+        (
+            "legacy-priority",
+            Some("priority"),
+            "ultrafast",
+            &[],
+            "fast",
+            "快速",
+        ),
+        ("missing-speed", None, "ultrafast", &[], "default", "标准"),
     ] {
-        write_role_speed(role.to_owned());
-        check(
+        config.agents[0].speed = speed.map(str::to_owned);
+        fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+        let watch = check(
             fixture
                 .start(task, flags)
-                .args(["--model", "gpt-6.1-terra"])
                 .env("MATOU_FOREMAN_ROLES_FILE", &roles)
                 .env("CODEX_SERVICE_TIER", env)
                 .output()
                 .unwrap(),
             0,
         );
-        assert_speed(task, tier, label);
+        let state = fixture.state(task);
+        assert_eq!(state["options"]["modelRequest"], "sol");
+        assert_eq!(state["options"]["effort"], "high");
+        assert_eq!(state["options"]["serviceTier"], tier);
+        assert_eq!(state["options"]["rolesAuthoritative"], true);
+        assert_eq!(state["options"]["speedFromRoles"], true);
+        assert!(state["options"].get("speedOverride").is_none());
+        let args = read(fixture.cwd.join("actual-speed-argv.txt"));
+        assert!(args.contains("-m\ngpt-6.2-sol"));
+        assert!(args.contains("model_reasoning_effort=\"high\""));
+        assert_codex_speed(&fixture, task, tier, label);
+        let notices = watch
+            .lines()
+            .filter(|line| line.contains("已忽略"))
+            .collect::<Vec<_>>();
+        if task == "explicit" {
+            let launch: Value =
+                serde_json::from_str(&read(fixture.cwd.join("launch-state.json"))).unwrap();
+            assert_eq!(launch["options"]["model"], "sol");
+            assert_eq!(notices.len(), 1, "{watch}");
+            assert!(notices[0].contains(
+                "已忽略 --model/--effort/--speed：以码头派活设置为准（模型 sol · 推理 高 · 速度 标准）"
+            ));
+        } else {
+            assert!(notices.is_empty(), "{watch}");
+        }
     }
-    assert_eq!(
-        fixture.state("explicit")["options"]["speedOverride"],
-        "fast"
+}
+
+#[test]
+fn codex_send_and_resume_reload_role_speed_but_keep_intentional_model_and_effort() {
+    let fixture = codex_dispatch_roles_fixture();
+    let roles = fixture.base.join("dispatch-roles.json");
+    let task = "resume-role-speed";
+    // Seed an older task that stored a CLI speed and a resolved model alias.
+    check(
+        fixture
+            .start(task, &["--speed", "priority"])
+            .output()
+            .unwrap(),
+        0,
     );
+    assert_eq!(fixture.state(task)["options"]["speedOverride"], "fast");
+
+    let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+    config.agents[0].model = "terra".into();
+    config.agents[0].effort = "medium".into();
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+    let watch = check(
+        fixture
+            .command()
+            .args([
+                "send",
+                task,
+                "--speed",
+                "ultrafast",
+                "--model",
+                "best",
+                "--effort",
+                "low",
+                "--message",
+            ])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .env("CODEX_SERVICE_TIER", "ultrafast")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(
+        watch
+            .matches("已忽略 --speed：以码头派活设置为准（速度 标准）")
+            .count(),
+        1
+    );
+    let state = fixture.state(task);
+    assert!(state["options"].get("speedOverride").is_none());
+    assert_eq!(state["options"]["modelRequest"], "best");
+    assert_eq!(state["options"]["model"], "gpt-6.3-astra");
+    assert_eq!(state["options"]["effort"], "low");
+    assert_codex_speed(&fixture, task, "default", "标准");
+
+    config.agents[0].speed = Some("ultrafast".into());
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+    check(
+        fixture
+            .command()
+            .args(["resume", task, "--speed", "default", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let state = fixture.state(task);
+    assert_eq!(state["options"]["modelRequest"], "best");
+    assert_eq!(state["options"]["effort"], "low");
+    assert!(state["options"].get("speedOverride").is_none());
+    assert_codex_speed(&fixture, task, "ultrafast", "超快");
+
+    fs::remove_file(&roles).unwrap();
+    check(
+        fixture
+            .command()
+            .args(["send", task, "--speed", "fast", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let state = fixture.state(task);
+    assert!(state["options"].get("speedFromRoles").is_none());
+    assert!(state["options"].get("rolesAuthoritative").is_none());
+    assert_eq!(state["options"]["speedOverride"], "fast");
+    assert_codex_speed(&fixture, task, "fast", "快速");
+}
+
+#[test]
+fn codex_without_roles_keeps_cli_and_environment_precedence() {
+    let fixture = codex_dispatch_roles_fixture();
+    let missing_roles = fixture.base.join("dispatch-roles.json");
+    for (task, flags, tier, label) in [
+        (
+            "explicit",
+            &["--model", "best", "--effort", "low", "--speed", "priority"][..],
+            "fast",
+            "快速",
+        ),
+        (
+            "explicit-default",
+            &["--speed", "default"],
+            "default",
+            "标准",
+        ),
+        ("environment", &[], "ultrafast", "超快"),
+    ] {
+        let watch = check(
+            fixture
+                .start(task, flags)
+                .env("MATOU_FOREMAN_ROLES_FILE", &missing_roles)
+                .env("CODEX_SERVICE_TIER", "ultrafast")
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert!(!watch.contains("已忽略"));
+        assert_codex_speed(&fixture, task, tier, label);
+    }
+    let state = fixture.state("explicit");
+    assert_eq!(state["options"]["modelRequest"], "best");
+    assert_eq!(state["options"]["model"], "gpt-6.3-astra");
+    assert_eq!(state["options"]["effort"], "low");
+    assert_eq!(state["options"]["speedOverride"], "fast");
 
     let rejected = fixture
         .start("rejected", &["--speed", "flex"])
@@ -290,22 +576,92 @@ printf '%s\n' '{"type":"turn.completed"}'
     assert_eq!(rejected.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("无效的 --speed"));
     assert!(!fixture.runs.join("rejected/state.json").exists());
+}
 
-    let task = "legacy-flex";
-    let state_path = fixture.runs.join(task).join("state.json");
-    let mut state = fixture.state(task);
-    state["options"]["speedOverride"] = json!("priority");
-    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+fn codex_dispatch_roles_fixture() -> Fixture {
+    Fixture::new(
+        r#"
+if [ "$1" = debug ]; then
+  if [ -f "$FOREMAN_RUN_DIR/explicit/state.json" ]; then
+    /bin/cat "$FOREMAN_RUN_DIR/explicit/state.json" > launch-state.json
+  fi
+  printf '%s\n' '{"models":[{"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high"]},{"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high","low"]},{"slug":"gpt-6.1-terra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high","low"]}]}'
+  exit 0
+fi
+printf '%s\n' "$@" > actual-speed-argv.txt
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture-speed-thread"}'
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+    )
+}
+
+fn assert_codex_speed(fixture: &Fixture, task: &str, tier: &str, label: &str) {
+    assert!(
+        read(fixture.cwd.join("actual-speed-argv.txt"))
+            .lines()
+            .any(|arg| arg == format!("service_tier={}", json!(tier)))
+    );
+    let indicator: Value = serde_json::from_str(&read(
+        fixture
+            .base
+            .join("agent-status")
+            .join(format!("codex-{task}.json")),
+    ))
+    .unwrap();
+    assert!(indicator["label"].as_str().unwrap().contains(label));
+}
+
+#[test]
+fn dsh_uses_selected_provider_from_desktop_without_copying_credentials() {
+    let fixture = Fixture::new(
+        r#"
+printf '%s\n' '{"type":"final","reason":{"kind":"completed"},"text":"ok"}'
+"#,
+    );
+    let profile = fixture.base.join(".dsh/profiles/desktop");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("cordis.patch.yml"),
+        "- id: llm-pi-ai\n  config:\n    providers:\n      opencode-go: {apiKeyEnv: OPENCODE_GO_API_KEY}\n").unwrap();
+    let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+    config.agents[1].enabled = true;
+    config.agents[1].model = "opencode-go/example-model".into();
+    config.agents[1].effort = "medium".into();
+    let roles = fixture.base.join("dispatch-roles.json");
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
     check(
         fixture
-            .command()
-            .args(["send", task, "--message"])
-            .arg(&fixture.brief)
+            .start("go-task", &["--agent", "dsh"])
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .env("OPENCODE_GO_API_KEY", "private-fixture-value")
             .output()
             .unwrap(),
         0,
     );
-    assert_speed(task, "fast", "快速");
+    let patch = read(fixture.runs.join("go-task/dsh.patch.yml"));
+    assert!(patch.contains(r#"provider: "opencode-go""#));
+    assert!(patch.contains(r#"model: "example-model""#));
+    assert!(patch.contains(r#"reasoningEffort: "medium""#));
+    assert!(patch.contains("OPENCODE_GO_API_KEY"));
+    assert!(!patch.contains("private-fixture-value"));
+    assert_eq!(
+        fixture.state("go-task")["options"]["model"],
+        config.agents[1].model
+    );
+
+    fs::write(profile.join("cordis.patch.yml"), "[]").unwrap();
+    let output = fixture
+        .start("removed", &["--agent", "dsh"])
+        .env("MATOU_FOREMAN_ROLES_FILE", roles)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        fixture
+            .state("removed")
+            .to_string()
+            .contains("提供商已不可用")
+    );
+    assert!(!fixture.runs.join("removed/dsh.patch.yml").exists());
 }
 
 #[test]
@@ -590,5 +946,381 @@ done
     let watch = check(output, 0);
     assert!(watch.contains("没有动静（网络也没有数据）"));
     assert!(watch.contains("恢复活动：生成中"));
-    assert!(watch.contains("本轮完成"));
+    assert!(watch.contains("已交付，待验收"));
+}
+
+#[test]
+fn active_cli_switch_invalidates_fresh_aliases_even_on_rollback() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new("exit 99");
+    let package = fixture.base.join(".codex/packages/app-server-daemon");
+    let current = package.join("current");
+    for version in ["6.2", "6.3"] {
+        let bin = package.join(version).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("codex");
+        let models = json!({"models":[{"slug":format!("gpt-{version}-astra"),"visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high"]}]});
+        fs::write(&exe, format!("#!/bin/sh\necho '{models}'\n")).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for version in ["6.2", "6.3", "6.2"] {
+        symlink(version, &current).unwrap();
+        let models = || {
+            check(
+                fixture
+                    .command()
+                    .env_remove("CODEX_BIN")
+                    .args(["models", "--model", "best"])
+                    .output()
+                    .unwrap(),
+                0,
+            )
+        };
+        let first = models();
+        assert!(
+            first.contains(&format!("best → gpt-{version}-astra")),
+            "{first}"
+        );
+        assert!(first.contains("刚刚解析"));
+        assert!(models().contains("来自缓存"));
+        fs::remove_file(&current).unwrap();
+    }
+}
+
+#[test]
+fn codex_model_notice_tracks_the_latest_resolution_without_interfering_with_dispatch() {
+    let mut fixture = Fixture::new(
+        r#"
+if [ "$1" = debug ]; then
+  printf '%s\n' '{"models":[{"slug":"gpt-6.2-astra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["medium"]},{"slug":"gpt-6.1-terra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["medium"]}]}'
+  exit 0
+fi
+printf '%s\n' '{"type":"thread.started","thread_id":"notice-thread"}'
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+    );
+    let bin = fixture.base.join("bin/codex.js");
+    fs::create_dir(bin.parent().unwrap()).unwrap();
+    fs::rename(&fixture.bin, &bin).unwrap();
+    fixture.bin = bin;
+    fs::write(
+        fixture.base.join("package.json"),
+        r#"{"name":"@openai/codex","version":"0.169.1"}"#,
+    )
+    .unwrap();
+    let root = fixture.base.join(".matou");
+    fs::create_dir(&root).unwrap();
+    let roles = root.join("dispatch-roles.json");
+    let catalog = root.join("dispatch-model-catalog.json");
+    let snapshot = root.join("foreman-model-resolution.json");
+    let write_catalog = |model: &str| {
+        let row = |value, slug| {
+            json!({
+                "value":value, "group":"", "label":value, "efforts":["medium"],
+                "resolved_models":{"medium":slug}
+            })
+        };
+        fs::write(
+            &catalog,
+            json!({"refreshedAt":1,"agy":[],"codex":[
+                row("best",model),row("terra","gpt-6.2-terra")
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let start = |task: &str, managed: bool, warn: bool| {
+        let mut command = fixture.start(task, &["--model", "best", "--effort", "medium"]);
+        if managed {
+            command.env("MATOU_FOREMAN_ROLES_FILE", &roles);
+        }
+        check(command.output().unwrap(), 0);
+        let state = fixture.state(task);
+        let feed = read(fixture.runs.join(task).join("feed.log"));
+        assert_eq!(state["status"], "completed");
+        assert_eq!(state["options"]["model"], "gpt-6.2-astra");
+        let notice = state["modelNotice"].as_str();
+        println!("{task} status={} modelNotice={notice:?}", state["status"]);
+        assert_eq!(notice.is_some(), warn);
+        assert_eq!(feed.matches("⚠ 设置页显示").count(), usize::from(warn));
+        if let Some(message) = notice {
+            assert!(feed.contains(message));
+            assert!(fixture.run(&["status", task], 0).contains(message));
+            for part in [
+                "本次派活",
+                "gpt-6.2-astra",
+                "不认识 gpt-6.3-astra",
+                "0.169.1",
+                "CODEX_BIN",
+            ] {
+                assert!(message.contains(part));
+            }
+        }
+    };
+    start("missing", true, false);
+    fs::write(&catalog, "{").unwrap();
+    start("broken", true, false);
+    write_catalog("gpt-6.3-astra");
+    start("different", true, true);
+    let last = || {
+        let value: Value = serde_json::from_str(&read(&snapshot)).unwrap();
+        println!("snapshot={value}");
+        value
+    };
+    let mismatch = last();
+    assert_eq!(mismatch["mismatch"], true);
+    assert_eq!(mismatch["terraModel"], "gpt-6.1-terra");
+    assert_eq!(mismatch["terraMismatch"], true);
+    write_catalog("gpt-6.2-astra");
+    check(
+        fixture
+            .command()
+            .args(["resume", "different", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(fixture.state("different").get("modelNotice").is_none());
+    assert_eq!(last()["mismatch"], false);
+    start("same", true, false);
+    write_catalog("gpt-6.3-astra");
+    start("standalone", false, true);
+    assert_eq!(last()["mismatch"], false);
+    fs::remove_file(&snapshot).unwrap();
+    fs::create_dir(&snapshot).unwrap();
+    start("unwritable", true, true);
+}
+
+#[test]
+fn project_materials_follow_the_task_across_directories_and_rounds() {
+    let fixture = Fixture::new(
+        r#"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; reply=$1; fi
+  shift
+done
+/bin/cat >/dev/null
+printf '报告' > "$reply"
+printf '%s\n' '{"type":"thread.started","thread_id":"history"}' '{"type":"turn.completed"}'
+"#,
+    );
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&fixture.cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    check(git(&["init", "-q"]), 0);
+    let sub = fixture.cwd.join("子目录");
+    fs::create_dir(&sub).unwrap();
+    let run = |args: &[&str], code| {
+        check(
+            fixture
+                .command()
+                .env_remove("FOREMAN_RUN_DIR")
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .args(args)
+                .output()
+                .unwrap(),
+            code,
+        )
+    };
+    let brief = fixture.brief.to_str().unwrap();
+    let start = [
+        "start",
+        "检查",
+        "--cd",
+        sub.to_str().unwrap(),
+        "--brief",
+        brief,
+        "--model",
+        "explicit-model",
+    ];
+    run(&start, 0);
+    let task = fixture.cwd.join(".agent-foreman/检查");
+    let private = fixture.base.join(".agent-foreman/runs/检查");
+    assert!(private.join("state.json").is_file());
+    assert!(task.join("briefs/run-1.prompt.md").is_file());
+    assert!(task.join("logs/turn-1.events.jsonl").is_file());
+    assert_eq!(read(task.join("reports/turn-1.last.txt")), "报告");
+    assert!(!task.join("state.json").exists());
+    assert!(!fixture.cwd.join(".gitignore").exists());
+    assert!(check(git(&["status", "--porcelain"]), 0).is_empty());
+    run(&start, 1);
+    run(&["review", "检查", "1", "rework", "--message", brief], 0);
+    assert!(task.join("reviews/turn-1.json").is_file());
+    run(&["send", "检查", "--message", brief], 0);
+    assert!(read(task.join("briefs/turn-2.prompt.md")).contains("上轮验收反馈"));
+    assert!(run(&["status", "检查"], 0).contains("artifactsDir"));
+    assert_eq!(
+        read(fixture.cwd.join(".git/info/exclude"))
+            .matches("/.agent-foreman/")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn disabled_and_nested_dispatch_stop_before_any_cli_probe_or_turn_write() {
+    let fixture = codex_dispatch_roles_fixture();
+    check(fixture.start("prior", &[]).output().unwrap(), 0);
+    let before = fixture.state("prior");
+    fs::write(
+        &fixture.bin,
+        "#!/bin/sh\necho probe >> \"$HOME/probes\"\nexit 1\n",
+    )
+    .unwrap();
+    let roles = fixture.base.join("dispatch-roles.json");
+    for (depth, disabled, reason) in [
+        ("1", false, "执行者"),
+        ("2", false, "执行者"),
+        ("invalid", false, "执行者"),
+        ("", true, "停用"),
+    ] {
+        let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+        config.allow_sub_dispatch = true;
+        for role in &mut config.agents {
+            role.enabled = !disabled;
+        }
+        fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+        for verb in ["start", "send", "resume", "models"] {
+            let mut cmd = match verb {
+                "start" => fixture.start("blocked", &["--agent", "codex"]),
+                _ => fixture.command(),
+            };
+            match verb {
+                "models" => {
+                    cmd.args(["models", "--refresh-models"]);
+                }
+                "start" => {}
+                _ => {
+                    cmd.args([verb, "prior", "--message"]).arg(&fixture.brief);
+                }
+            }
+            let out = cmd
+                .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+                .env("MATOU_FOREMAN_DEPTH", depth)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains(reason),
+                "{verb}: {error}"
+            );
+        }
+    }
+    let legacy = fixture
+        .start("legacy", &["--agent", "dsh"])
+        .env("MATOU_FOREMAN_DEPTH", "1")
+        .env("MATOU_FOREMAN_PARENT_AGENT", "codex")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("执行者"));
+    assert!(!fixture.base.join("probes").exists());
+    assert!(!fixture.runs.join("blocked").exists());
+    assert_eq!(fixture.state("prior"), before);
+}
+
+#[test]
+fn start_and_send_forward_images_to_codex_and_clear_on_next_turn() {
+    let fixture = Fixture::new(
+        r#"
+if [ "$1" = debug ]; then
+  printf '%s\n' '{"models":[{"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"high"}]}]}'
+  exit 0
+fi
+round=1
+if [ -f round.count ]; then round=$(($(/bin/cat round.count) + 1)); fi
+printf '%s' "$round" > round.count
+printf '%s\n' "$@" > "argv-$round.txt"
+/bin/cat > "prompt-$round.txt"
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out=$1; fi
+  shift
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"img-thread-1"}'
+printf '第 %s 轮完成\n' "$round" > "$out"
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+    );
+    let img_dir = fixture.base.join("参考 截图");
+    fs::create_dir_all(&img_dir).unwrap();
+    let img1 = img_dir.join("shot-1.png");
+    let img2 = img_dir.join("shot-2.png");
+    let img3 = img_dir.join("shot-3.png");
+    for img in [&img1, &img2, &img3] {
+        fs::write(img, b"fake-png-bytes").unwrap();
+    }
+
+    // Reject missing image before creating state.json.
+    let bad = fixture
+        .start("图-失败", &["--image", "/nonexistent/missing.png"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(!fixture.runs.join("图-失败/state.json").exists());
+
+    // Turn 1: two images passed on start.
+    check(
+        fixture
+            .start(
+                "图-透传",
+                &[
+                    "--model",
+                    "gpt-6.2-sol",
+                    "--image",
+                    img1.to_str().unwrap(),
+                    "--image",
+                    img2.to_str().unwrap(),
+                ],
+            )
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv1 = read(fixture.cwd.join("argv-1.txt"));
+    let prompt1 = read(fixture.cwd.join("prompt-1.txt"));
+    assert!(argv1.contains(&format!("-i\n{}", img1.canonicalize().unwrap().display())), "{argv1}");
+    assert!(argv1.contains(&format!("-i\n{}", img2.canonicalize().unwrap().display())), "{argv1}");
+    assert!(argv1.contains(&format!("--add-dir\n{}", img_dir.canonicalize().unwrap().display())), "{argv1}");
+    assert!(prompt1.contains("## 本轮附图"), "{prompt1}");
+    assert!(prompt1.contains("shot-1.png") && prompt1.contains("shot-2.png"), "{prompt1}");
+    let state1 = fixture.state("图-透传");
+    assert_eq!(state1["turns"][0]["images"].as_array().unwrap().len(), 2);
+
+    // Turn 2: send with a single new image (must place -i after resume, before thread_id).
+    check(
+        fixture
+            .command()
+            .args(["send", "图-透传", "--message"])
+            .arg(&fixture.brief)
+            .args(["--image", img3.to_str().unwrap()])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv2 = read(fixture.cwd.join("argv-2.txt"));
+    let img3_real = img3.canonicalize().unwrap();
+    let expected_resume_seq = format!("resume\n-i\n{}\nimg-thread-1\n-", img3_real.display());
+    assert!(argv2.contains(&expected_resume_seq), "{argv2}");
+    assert!(!argv2.contains("shot-1.png"), "{argv2}");
+
+    // Turn 3: send without --image must NOT resend previous images.
+    check(
+        fixture
+            .command()
+            .args(["send", "图-透传", "--message"])
+            .arg(&fixture.brief)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv3 = read(fixture.cwd.join("argv-3.txt"));
+    let prompt3 = read(fixture.cwd.join("prompt-3.txt"));
+    assert!(!argv3.contains("\n-i\n"), "{argv3}");
+    assert!(!prompt3.contains("## 本轮附图"), "{prompt3}");
 }

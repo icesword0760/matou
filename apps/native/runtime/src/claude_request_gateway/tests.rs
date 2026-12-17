@@ -792,8 +792,7 @@ fn non_main_requests_preserve_main_line_hud_usage_and_warm_state() -> Result<()>
     let (mut headless_client, mut headless_server) = open(&other, "")?;
     reply(&mut headless_server, "200 OK", JSON, JSON_USAGE)?;
     read_response(&mut headless_client, JSON_USAGE)?;
-    assert!(gateway.context_observation().is_none());
-    assert!(!gateway.has_warm_snapshot());
+    assert!(gateway.context_usage().is_none());
     let mut hud = AgentHudProjection::new(&session, HudProvider::ClaudeCode, 1.);
     hud.ingest_provider(
         &json!({"contextWindow":{
@@ -816,29 +815,8 @@ fn non_main_requests_preserve_main_line_hud_usage_and_warm_state() -> Result<()>
     let sample = gateway.context_usage().context("main request usage")?;
     assert_eq!(sample.tokens.used_tokens(), Some(361_276.));
     assert_eq!(sample.window, Some(872_000));
-    let (snapshot, started, revision) = {
-        let mut warm = gateway.state.warm.lock().unwrap();
-        // Simulate one prewarm already used this turn. The process contract
-        // separately exercises real prewarm replays.
-        warm.used_this_turn = 1;
-        let snapshot = Arc::clone(warm.snapshot.as_ref().context("main warm snapshot")?);
-        assert_eq!(serde_json::from_slice::<Value>(&snapshot.body)?, main);
-        (snapshot, warm.latest_main.unwrap().started, warm.revision)
-    };
     let check_state = |case: &str, phase: &str| {
-        let warm = gateway.state.warm.lock().unwrap();
         assert_eq!(gateway.context_usage(), Some(sample), "{case}: {phase}");
-        assert_eq!(
-            warm.latest_main.unwrap().started,
-            started,
-            "{case}: {phase}"
-        );
-        assert!(
-            Arc::ptr_eq(warm.snapshot.as_ref().unwrap(), &snapshot),
-            "{case}: {phase}"
-        );
-        assert_eq!(warm.revision, revision, "{case}: {phase}");
-        assert_eq!(warm.used_this_turn, 1, "{case}: {phase}");
     };
     let check_response = |case: &str,
                           client: &mut BufReader<TcpStream>,
@@ -1819,7 +1797,11 @@ fn gateway_effort_only_uses_the_source_and_rewrites_messages_not_counts() -> Res
     );
     assert!(environment.get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
     assert_eq!(environment["NO_PROXY"], "127.0.0.1,localhost");
-    assert!(projection.model_picker().is_none());
+    assert!(
+        projection
+            .model_picker(InterfaceLocale::default())
+            .is_none()
+    );
     assert_eq!(plan.launch.argv, ["--model", "literal"]);
 
     let literal = br#"{"model":"unmatched","output_config":{"effort":"low"}}"#;
@@ -1928,14 +1910,15 @@ fn deferred_tool_cleanup_follows_the_resolved_route_and_model() -> Result<()> {
         });
         let state = State {
             prefix: String::new(),
+            opencode_session: "fixture-session".into(),
             projection: ProjectionSlot::new(Arc::new(plan), None, None),
             lazy_compaction: OnceCell::new(),
-            lazy_subscription: AsyncMutex::default(),
             locale: InterfaceLocale::default(),
             blocked_families: Arc::default(),
             stopped: AtomicBool::default(),
             token_usage: Arc::default(),
-            warm: Mutex::default(),
+            hud_model_cache: Mutex::default(),
+            failed_hud_override: Mutex::default(),
             read_context_usage: None,
             keep_alive_interval: gemini_sse_keepalive::INTERVAL,
             proxy_env: ProxyEnvironment::default(),
@@ -3356,37 +3339,66 @@ fn deepseek_gateway_reads_resumed_usage_from_hud_before_any_upstream_response() 
     Ok(())
 }
 
-#[test]
-fn historical_cache_ttl_uses_the_selected_role_or_the_bound_source() -> Result<()> {
-    let address: SocketAddr = "127.0.0.1:1".parse()?;
-    let mut plan = projection(address, address)?;
-    plan.source.as_mut().unwrap().endpoint = url::Url::parse("https://api.anthropic.com")?;
-    let sonnet = plan.request_role("matou-role/sonnet").unwrap();
-    plan.roles[sonnet].as_mut().unwrap().connection.endpoint =
-        url::Url::parse("https://api.deepseek.com/anthropic")?;
-    let gateway = Gateway::start(Arc::new(plan))?;
+#[path = "tests/proxy_and_oauth.rs"]
+mod proxy_and_oauth;
 
-    assert!(gateway.context_observation().is_none());
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("matou-role/sonnet")),
-        Some(600)
+// Companion for an isolated PTY. Both synthetic providers deliberately use
+// the same wire model: a model string alone must never identify a recipient.
+#[test]
+#[ignore = "requires two disposable loopback receivers and a private stdin/stdout pipe"]
+fn isolated_interactive_role_readback() -> Result<()> {
+    let ports: [u16; 2] =
+        serde_json::from_str(&io::stdin().lock().lines().next().context("ports")??)?;
+    let [a, b] = ports.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    let gateway = Gateway::start(Arc::new(projection(a, b)?))?;
+    println!("FIXTURE_URL={}", gateway.base_url());
+    io::stdout().flush()?;
+    let selector = io::stdin()
+        .lock()
+        .lines()
+        .next()
+        .context("statusline selector")??;
+    let route = gateway.managed_role(&selector).context("unknown role")?;
+    println!("FIXTURE_ROLE={}", json!(route));
+    io::stdout().flush()?;
+    ensure!(
+        io::stdin().lock().lines().next().context("close")?? == "close",
+        "unexpected input"
     );
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("source-sonnet")),
-        Some(600)
-    );
-    // A resolved role with an unknown upstream lifetime stays unknown.
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("source-haiku")),
-        None
-    );
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("literal-model")),
-        Some(300)
-    );
-    assert_eq!(gateway.fallback_estimated_cache_ttl(None), Some(300));
     Ok(())
 }
 
-#[path = "tests/proxy_and_oauth.rs"]
-mod proxy_and_oauth;
+#[test]
+fn chat_only_claude_roles_do_not_forward_messages_or_original_headers() -> Result<()> {
+    let main = listener()?;
+    let web = listener()?;
+    let mut projection = projection(main.local_addr()?,web.local_addr()?)?;
+    let index = projection.request_role("matou-role/sonnet").unwrap();
+    let connection = &mut projection.roles[index].as_mut().unwrap().connection;
+    connection.endpoint = url::Url::parse(&format!("http://{}/v1",web.local_addr()?))?;
+    connection.via_chat = true;
+    let gateway = Gateway::start(Arc::new(projection))?;
+    let (hits,tasks)=record(web,1,"200 OK","Content-Type: application/json\r\n",br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"answer-only"},"finish_reason":"stop"}],"usage":{"prompt_tokens":17,"completion_tokens":3,"total_tokens":20}}"#);
+    let payload=json!({"model":"matou-role/sonnet","messages":[{"role":"user","content":"Question from A"}],"max_tokens":1024,"stream":false});
+    let (status,_,reply)=exchange(&gateway,MESSAGES,&serde_json::to_vec(&payload)?,"X-Demo: local-only\r\n")?;
+    assert_eq!(status,200,"{}",String::from_utf8_lossy(&reply));
+    let (start,headers,bytes)=hits.recv_timeout(TIMEOUT)?;
+    assert_eq!(start,"POST /v1/chat/completions HTTP/1.1\r\n");
+    assert_eq!(headers["authorization"],"Bearer synthetic-b");
+    assert!(!headers.contains_key("x-demo"));
+    let sent:Value=serde_json::from_slice(&bytes)?;
+    assert_eq!(sent["model"],"shared");
+    assert_eq!(serde_json::from_slice::<Value>(&reply)?["content"][0]["text"],"answer-only");
+    for task in tasks { task.join().unwrap()?; }
+    Ok(())
+}
+
+#[test]
+fn opencode_session_header_applies_only_to_the_opencode_gateway() {
+    let ok = |url: &str| super::opencode_session_required(&url::Url::parse(url).unwrap());
+    assert!(ok("https://opencode.ai/inference/go/anthropic"));
+    assert!(ok("https://api.opencode.ai/v1"));
+    assert!(!ok("https://api.deepseek.com/anthropic"));
+    assert!(!ok("https://notopencode.ai/v1"));
+    assert!(!ok("http://127.0.0.1:1234/v1"));
+}

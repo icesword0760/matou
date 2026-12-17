@@ -21,7 +21,10 @@ use crate::{
     model_windows::{catalog_model_metadata, known_context_window, without_context_suffix},
     provider_config::custom_context_window,
     pty::{CALLER_SESSION_MARKERS, LaunchProfile, ShellLaunch, get_var, remove_var, set_var},
-    sessions::{ClaudeRoleLaunchPreferences, current_interface_locale, read_locale_preference},
+    sessions::{
+        ClaudeRoleLaunchPreferences, InterfaceLocale, current_interface_locale,
+        read_locale_preference,
+    },
 };
 
 mod official_oauth;
@@ -211,10 +214,9 @@ pub fn official_time_zone_endpoint(endpoint: Option<&OsStr>, official_host: &str
 }
 
 pub const EFFORTS: [&str; 6] = ["follow", "low", "medium", "high", "xhigh", "max"];
-pub const CLAUDE_PERMISSION_MODES: [&str; 7] = [
+pub const CLAUDE_PERMISSION_MODES: [&str; 6] = [
     "default",
     "manual",
-    "auto",
     "acceptEdits",
     "plan",
     "dontAsk",
@@ -224,6 +226,8 @@ pub const CLAUDE_PERMISSION_MODES: [&str; 7] = [
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Provider {
+    #[serde(default)]
+    via_chat: bool,
     id: String,
     endpoint: String,
     model: String,
@@ -431,6 +435,10 @@ pub struct ClaudeModelSelection {
 }
 
 impl ClaudeModelSelection {
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     pub fn new(
         provider_id: &str,
         model: &str,
@@ -865,6 +873,7 @@ pub struct PreparedSubscriptionTarget {
 
 #[derive(Clone)]
 pub struct ClaudeGatewayConnection {
+    pub via_chat: bool,
     pub endpoint: url::Url,
     pub api_key: String,
     pub official_oauth: Option<OfficialClaudeOAuth>,
@@ -928,6 +937,7 @@ pub struct ClaudeGatewayRole {
     pub connection: ClaudeGatewayConnection,
     pub model: String,
     catalog_model: String,
+    subscription_identity: Option<String>,
     display_name: Option<String>,
     provider_id: String,
     pub provider_name: String,
@@ -940,6 +950,54 @@ pub struct ClaudeGatewayRole {
 }
 
 impl ClaudeGatewayRole {
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    pub fn catalog_model(&self) -> &str {
+        &self.catalog_model
+    }
+
+    fn subscription_digest(row: &Value) -> String {
+        use sha2::{Digest, Sha256};
+        let identity = (&row["credentialRef"], &row["account"]["email"]);
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    }
+
+    pub(crate) fn matches_subscription(&self, row: &Value) -> bool {
+        self.subscription_identity.as_ref() == Some(&Self::subscription_digest(row))
+    }
+
+    // Internal only. Bind the confirmation to the actual wire receiver, not
+    // just a display name. OAuth tokens may rotate under the same identity.
+    pub fn receiver_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let c = &self.connection;
+        let receiver = (
+            &self.provider_id,
+            &self.catalog_model,
+            &self.model,
+            &self.effort,
+            self.context_window,
+            self.max_output_tokens,
+            c.endpoint.as_str(),
+            c.via_chat,
+            &c.api_key,
+            c.official_oauth.as_ref().map(|o| &o.identity),
+            &self.subscription_identity,
+            c.subscription
+                .as_ref()
+                .map(|s| (&s.provider_id, s.provider, &s.model)),
+        );
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&receiver).unwrap())
+        )
+    }
+
     /// The CLI routes by alias here, so the gateway must request the longer window.
     pub fn requests_long_context(&self) -> bool {
         self.connection.subscription.is_none()
@@ -1052,6 +1110,58 @@ impl ClaudeGatewayProjection {
                         ClaudeGatewayCompaction::OnFirstRequest(_) => None,
                     }),
             )
+    }
+
+    /// Connections needed before a Claude session can start. Auxiliary roles,
+    /// search, and snapshot compaction stay in the projection for request-time
+    /// preparation.
+    pub fn startup_connections(
+        &self,
+        current_role: Option<&str>,
+    ) -> impl Iterator<Item = &ClaudeGatewayConnection> {
+        let role =
+            current_role.and_then(|role| ROLES.iter().position(|candidate| *candidate == role));
+        let selected = role.and_then(|index| self.role_target(index));
+        let assigned = selected.is_some() && self.startup_role == current_role;
+        // An exact subscription reused as the default source is lazy when
+        // the CLI starts on a managed tier. Binding it here would block an
+        // API tier on an unrelated account's quota. Keep literal routes intact.
+        self.source
+            .iter()
+            .filter(move |source| {
+                !assigned
+                    || source
+                        .subscription
+                        .as_ref()
+                        .is_none_or(|s| s.model.is_none())
+            })
+            .chain(selected.map(|role| &role.connection))
+    }
+
+    /// A missing service may only leave an unused tier offline. Never
+    /// substitute a different account for that tier, search or compaction.
+    pub fn requires_subscription_service(&self) -> bool {
+        let Some(role) = self
+            .startup_role
+            .filter(|r| self.role_assignments.contains_key(*r))
+        else {
+            return self.subscription_providers().next().is_some();
+        };
+        self.startup_connections(Some(role))
+            .any(|c| c.subscription.is_some())
+            || self
+                .web_search
+                .as_ref()
+                .is_some_and(|t| t.connection.subscription.is_some())
+            || match &self.compaction {
+                Some(ClaudeGatewayCompaction::Snapshot { target, .. }) => {
+                    target.connection.subscription.is_some()
+                }
+                Some(ClaudeGatewayCompaction::OnFirstRequest(lazy)) => {
+                    lazy.subscription_provider.is_some()
+                }
+                None => false,
+            }
     }
 
     pub fn subscription_providers(&self) -> impl Iterator<Item = &'static str> {
@@ -1174,7 +1284,7 @@ impl ClaudeGatewayProjection {
     fn direct_gateway_required(&self) -> bool {
         self.stream_keep_alive
             || self.source.as_ref().is_some_and(|source| {
-                source.subscription.is_some()
+                source.via_chat || source.subscription.is_some()
                     || (source.endpoint.host_str() == Some("api.deepseek.com")
                         && source.endpoint.path().trim_end_matches('/') == "/anthropic")
             })
@@ -1333,24 +1443,26 @@ impl ClaudeGatewayProjection {
         serde_json::json!(projected)
     }
 
-    pub fn model_picker(&self) -> Option<Value> {
+    pub fn model_picker(&self, locale: InterfaceLocale) -> Option<Value> {
         if !self.has_role_assignments {
             return None;
         }
         let options: [Value; ROLES.len()] = std::array::from_fn(|index| {
             let role = ROLES[index];
-            let label = CLAUDE_ROLE_LABELS[index];
-            let model = self.display_model(index);
-            let provider_id = self
-                .role_target(index)
-                .map_or(self.source_provider_id.as_str(), |target| {
-                    &target.provider_id
-                });
-            serde_json::json!({
-                "model": role,
-                "label": format!("{label} · {model}"),
-                "description": provider_id,
-            })
+            let target = self.role_target(index);
+            // A missing provider name is stored as its ID upstream.
+            let provider = target
+                .filter(|t| t.provider_name.trim() != t.provider_id)
+                .map_or("", |t| t.provider_name.as_str());
+            let (label, description) = role_picker_text(
+                CLAUDE_ROLE_LABELS[index],
+                target.and_then(|t| t.display_name.as_deref()),
+                self.display_model(index),
+                provider,
+                target.and_then(|t| t.context_window),
+                locale,
+            );
+            json!({"model": role, "label": label, "description": description})
         });
         Some(serde_json::json!({
             "replaceBuiltInOptions": true,
@@ -1535,6 +1647,48 @@ fn clean_hud_model_name(raw: &str) -> Option<&str> {
     let plain = without_context_suffix(raw.trim());
     let cleaned = strip_internal_model_prefix(plain).unwrap_or(plain).trim();
     (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub fn format_role_window(window: u64) -> String {
+    if window >= 1_000_000 {
+        format!("{}M", window as f64 / 1_000_000.0)
+    } else {
+        format!("{}K", window as f64 / 1000.0)
+    }
+}
+
+pub fn role_picker_text(
+    role: &str,
+    display_name: Option<&str>,
+    model: &str,
+    provider: &str,
+    window: Option<u64>,
+    locale: InterfaceLocale,
+) -> (String, String) {
+    fn readable(value: &str) -> bool {
+        !value.is_empty()
+            && !value.contains(['\r', '\n', '\0'])
+            && uuid::Uuid::parse_str(value).is_err()
+    }
+
+    let model = clean_hud_model_name(model).filter(|v| readable(v));
+    let name = display_name
+        .and_then(clean_hud_model_name)
+        .filter(|v| readable(v))
+        .or(model)
+        .unwrap_or(role);
+    let suffix = locale.text("（启动时）", " (at launch)");
+    let window = window.filter(|n| *n > 0).map(format_role_window);
+    let description = [
+        Some(provider.trim()).filter(|v| readable(v)),
+        model,
+        window.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    (format!("{role} · {name}{suffix}"), description)
 }
 
 fn hud_role_alias(model: &str) -> Option<usize> {
@@ -1917,6 +2071,11 @@ pub fn prepare_claude_fork(
 
 #[derive(Clone, Copy)]
 pub enum ClaudeTarget<'a> {
+    SwitchRole {
+        id: &'a str,
+        preferences: &'a ClaudeRoleLaunchPreferences,
+        native_catalog: &'a dyn Fn() -> Vec<Value>,
+    },
     New {
         assignments: Option<&'a ClaudeRoleAssignments>,
         budget_preferences: Option<(&'a ClaudeRoleLaunchPreferences, &'a dyn Fn() -> Vec<Value>)>,
@@ -2068,7 +2227,31 @@ fn prepare_claude(
     }
     validate_cwd(cwd)?;
     let config = read_provider_config(data_root)?;
+    let switching = matches!(target, Some(ClaudeTarget::SwitchRole { .. }));
     let (managed_restart, target) = match target {
+        Some(ClaudeTarget::SwitchRole {
+            id,
+            preferences,
+            native_catalog,
+        }) => {
+            let role = binding["assignedRole"]
+                .as_str()
+                .context("Missing switch role")?;
+            let a = preferences
+                .assignments
+                .get(role)
+                .context("Missing switch assignment")?;
+            ensure!(
+                !id.trim().is_empty()
+                    && binding["providerConfigId"] == a.provider_id
+                    && binding["model"] == a.model,
+                "Claude switch binding changed"
+            );
+            (
+                Some((preferences, native_catalog)),
+                Some(ClaudeTarget::Resume(id)),
+            )
+        }
         Some(ClaudeTarget::Restart {
             resume_id,
             remembered,
@@ -2087,6 +2270,30 @@ fn prepare_claude(
         Some(ClaudeTarget::New { .. }) => &Value::Null,
         _ => binding,
     };
+    // An existing shared conversation keeps its exact receiver even when
+    // the user subsequently assigns its tier to another provider. Only an
+    // explicitly confirmed switch requests a new assigned receiver.
+    let pinned;
+    let provider_binding = if let Some(id) = provider_binding["providerConfigId"]
+        .as_str()
+        .filter(|id| !switching && id.starts_with("matou-shared-"))
+    {
+        let row =
+            provider_entry(&config, id).context("Saved shared Claude provider unavailable")?;
+        let model = provider_binding["model"]
+            .as_str()
+            .context("Missing saved Claude model")?;
+        ensure!(
+            row["modelMetadata"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|m| m["id"] == model)),
+            "Saved shared Claude model unavailable"
+        );
+        pinned = json!({"providerConfigId":id,"model":model,"modelSelection":"exact","effort":provider_binding["effort"]});
+        &pinned
+    } else {
+        provider_binding
+    };
     let remembered = matches!(
         target,
         Some(ClaudeTarget::PermissionRestart { remembered: true })
@@ -2098,6 +2305,7 @@ fn prepare_claude(
     let redirected = if subscriptions
         && target.is_some()
         && let Some(id) = provider_binding["providerConfigId"].as_str()
+        && !id.starts_with("matou-shared-")
         && provider_entries(&config).is_some()
         && (routing_provider_entry(&config, id).is_none()
             || (config[crate::provider_config::CLAUDE_ALLOCATION_FALLBACK].as_str() == active_id
@@ -2239,6 +2447,7 @@ fn prepare_claude(
         .map(|(_, preferences, native_catalog)| (preferences, native_catalog));
     let restart = managed_restart.or(catalog_restart);
     let recover_restart_role = !provider.is_subscription()
+        && !provider.id.starts_with("matou-shared-")
         && binding["providerConfigId"].as_str() == Some(provider.id.as_str())
         && bound_role.is_none()
         && binding["assignedRole"].as_str().is_none()
@@ -2508,6 +2717,16 @@ fn prepare_claude(
     if let (Some((preferences, native_catalog)), Some(environment)) = (restart, restart_environment)
     {
         launch.capture_restart_gateway(preferences, native_catalog, &environment)?;
+    }
+    if switching {
+        let gateway = launch
+            .gateway
+            .as_ref()
+            .context("Missing Claude switch gateway")?;
+        ensure!(
+            gateway.startup_role == launch.assigned_role && launch.assigned_role.is_some(),
+            "Claude switch lost requested tier"
+        );
     }
     Ok(launch)
 }
@@ -2780,6 +2999,10 @@ fn gateway_target(
         connection,
         model,
         catalog_model: catalog_model.into(),
+        subscription_identity: provider
+            .subscription
+            .as_ref()
+            .map(ClaudeGatewayRole::subscription_digest),
         display_name: metadata
             .and_then(|item| item["displayName"].as_str())
             .map(str::trim)
@@ -3267,6 +3490,7 @@ impl<'a> OfficialCapture<'a> {
             .account
             .get_or_init(|| self.environment.capture(name).ok());
         Some(ClaudeGatewayConnection {
+            via_chat: false,
             endpoint: url::Url::parse(OFFICIAL_ENDPOINT).expect("official HTTPS endpoint"),
             api_key: String::new(),
             official_oauth: Some(account.as_ref()?.clone()),
@@ -3279,6 +3503,7 @@ fn gateway_connection(provider: &Provider) -> Option<ClaudeGatewayConnection> {
     if provider.is_subscription() {
         let provider_kind = subscription_provider(provider.subscription.as_ref()?)?;
         return Some(ClaudeGatewayConnection {
+            via_chat: false,
             endpoint: url::Url::parse("http://127.0.0.1").expect("loopback endpoint"),
             api_key: String::new(),
             official_oauth: None,
@@ -3302,6 +3527,7 @@ fn gateway_connection(provider: &Provider) -> Option<ClaudeGatewayConnection> {
         return None;
     }
     Some(ClaudeGatewayConnection {
+        via_chat: provider.via_chat,
         endpoint,
         api_key: api_key.into(),
         official_oauth: None,
@@ -3329,7 +3555,7 @@ pub fn validate_cwd(cwd: &Path) -> Result<()> {
 
 fn read_provider_config(data_root: &Path) -> Result<Value> {
     let path = data_root.join("provider-config.json");
-    let config = match fs::read(&path) {
+    let mut config = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|error| {
             anyhow::anyhow!(
                 "read {}: invalid JSON at line {}, column {}",
@@ -3346,6 +3572,16 @@ fn read_provider_config(data_root: &Path) -> Result<Value> {
         "read {}: invalid provider configuration root",
         path.display()
     );
+    crate::provider_config::project_claude(&mut config)?;
+    if let Some(id) = config["activeProviderIds"]["claude-code"]
+        .as_str()
+        .filter(|id| id.starts_with("matou-shared-"))
+    {
+        ensure!(
+            provider_entry(&config, id).is_some(),
+            "Active shared Claude provider unavailable"
+        );
+    }
     Ok(config)
 }
 
@@ -3807,7 +4043,7 @@ fn claude_argv(
         Some("bypassPermissions") => argv.push("--dangerously-skip-permissions".into()),
         // The internal `default` name also works on versions that predate the Manual label.
         Some("manual") => argv.extend(["--permission-mode".into(), "default".into()]),
-        Some(mode @ ("auto" | "acceptEdits" | "plan" | "dontAsk")) => {
+        Some(mode @ ("acceptEdits" | "plan" | "dontAsk")) => {
             argv.extend(["--permission-mode".into(), mode.into()]);
         }
         _ => {}
@@ -4035,10 +4271,7 @@ pub fn resolve_claude_executable(
     cwd: &Path,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<PathBuf> {
-    let command = get_var(environment, "MATOU_CLAUDE_COMMAND")
-        .filter(|command| !command.is_empty())
-        .unwrap_or(OsStr::new("claude"))
-        .to_owned();
+    let command = crate::agent_cli::AgentCli::Claude.command(environment);
     let command = Path::new(&command);
     let cwd = std::path::absolute(cwd).context("resolve Claude Code working directory")?;
     let resolved = search_command(command, &cwd, environment);
@@ -4933,6 +5166,63 @@ mod tests {
                 gateway.resolve_hud_model(Some("matou-role/opus"), Some("Opus")),
                 Some("Mt-Opus/Gemini 4 Neon (High)".into())
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn role_picker_shows_launch_assignments_without_internal_ids() -> Result<()> {
+        let id = "cd3d49e8-4139-44d0-b422-a5a6dbb268e3";
+        let provider: Provider = serde_json::from_value(json!({
+            "id": id, "apiKey": "fixture", "endpoint": "https://example.invalid",
+            "model": "gpt-6.3-astra"
+        }))?;
+        let mut plan = api_projection(&json!({}), &provider);
+        plan.has_role_assignments = true;
+        let target = |name, model: &str, metadata: Value| {
+            gateway_target(
+                gateway_connection(&provider).unwrap(),
+                &provider,
+                name,
+                model,
+                Some(&metadata),
+                None,
+                None,
+            )
+        };
+        plan.roles[0] = target(
+            "ChatGPT",
+            "matou-chatgpt/gpt-6.3-astra",
+            json!({"displayName":"  GPT-6.3-Astra  ", "contextWindow":272000, "maxContextWindow":872000}),
+        );
+        plan.roles[2] = target(
+            "opencode",
+            "deepseek-v4.1-flash",
+            json!({"displayName":"  ", "resolvedModel":"matou-antigravity/deepseek-v4.1-flash[1m]"}),
+        );
+        plan.roles[3] = target(id, "matou-api/fast", json!({"contextWindow":1000000}));
+        let mut preferences = ClaudeRoleLaunchPreferences::default();
+        preferences
+            .context_windows
+            .insert(id.into(), json!("maximum"));
+        plan.apply_context_preferences(&json!({}), &preferences);
+        for (locale, suffix) in [
+            (InterfaceLocale::Chinese, "（启动时）"),
+            (InterfaceLocale::English, " (at launch)"),
+        ] {
+            let menu = plan.model_picker(locale).unwrap();
+            println!("{} {menu}", locale.value());
+            let options = &menu["options"];
+            assert_eq!(options[0]["label"], format!("Opus · GPT-6.3-Astra{suffix}"));
+            assert_eq!(options[0]["description"], "ChatGPT · gpt-6.3-astra · 872K");
+            assert_eq!(
+                options[2]["label"],
+                format!("Sonnet · deepseek-v4.1-flash{suffix}")
+            );
+            assert_eq!(options[2]["description"], "opencode · deepseek-v4.1-flash");
+            assert_eq!(options[3]["description"], "fast · 1M");
+            assert!(!menu.to_string().contains(id));
+            assert!(!menu.to_string().contains("matou-"));
         }
         Ok(())
     }

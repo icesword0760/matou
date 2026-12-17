@@ -3,7 +3,8 @@
 use crate::agent_hud_projection::timestamp_ms;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use matou_native_core::dispatch_roles::{
-    DispatchRolesConfig, DispatchRolesStore, ROLES_FILENAME, format_roles_markdown,
+    BUILTIN_AGENTS as AGENTS, DispatchDocument, DispatchRolesConfig, DispatchRolesStore,
+    ROLES_FILENAME, format_roles_markdown,
 };
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -17,32 +18,33 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod mail;
 #[path = "foreman_process.rs"]
 mod process;
+#[path = "foreman_transcript.rs"]
+mod transcript;
 
-const SKILL: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md"
-);
-const BRIEF: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/brief-template.md"
-);
-const PARALLEL: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/parallel.md"
-);
-const REFERENCE: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/reference.md"
-);
+pub use process::{agent_examples, common_example};
+
+const SKILL: &str =
+    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md");
+pub const PARALLEL: &str =
+    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/parallel.md");
+pub const REFERENCE: &str =
+    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/reference.md");
 const USAGE: &str = "Usage:
-  mt-foreman guide [brief|parallel|reference]
+  mt-foreman guide [kickoff|brief|report|review|parallel|reference]
+  mt-foreman guide <kickoff|report|review> <任务名> <轮次>
   mt-foreman roles
   mt-foreman config
   mt-foreman models [--model M] [--effort E] [--refresh-models]
   mt-foreman status [任务名]
+  mt-foreman owned  （本卡派出的任务）
+  mt-foreman transcript <任务名> [--last N | --all]
+  mt-foreman review <任务名> <轮次> accept|rework|decision [--message <文件>]
   mt-foreman watch <任务名> [--watch-min N]
-  mt-foreman start <任务名> --cd <目录> [--brief <文件>] [选项]
+  mt-foreman start <任务名> --cd <目录> [--brief <文件>] [--image <文件>]... [选项]
   mt-foreman stop <任务名>
-  mt-foreman send|resume <任务名> [--message <文件>] [选项]
+  mt-foreman send|resume <任务名> [--message <文件>] [--image <文件>]... [选项]
   mt-foreman ask|inbox|answer|note <任务名>";
 const DEFAULT_WATCH_MINUTES: f64 = 29.0;
-const AGENTS: [&str; 3] = ["codex", "dsh", "agy"];
 
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     let result =
@@ -60,13 +62,43 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                     println!("{USAGE}");
                     Ok(0)
                 }
-                ["guide", "brief"] => emit(BRIEF),
+                ["guide", "brief"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Brief)?)
+                }
+                ["guide", "report"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Report)?)
+                }
+                [
+                    "guide",
+                    topic @ ("kickoff" | "report" | "review"),
+                    task,
+                    round,
+                ] => {
+                    let dir = Store::from_environment()?.task_dir(task)?;
+                    let round: u64 = round.parse().context("无效的交付轮次")?;
+                    ensure!(round > 0, "无效的交付轮次");
+                    let text = fs::read_to_string(dir.join(format!("turn-{round}.{topic}.md")))
+                        .with_context(|| format!("此轮没有留存 {topic}，请核对当时的交代"))?;
+                    emit(&text)
+                }
+                ["guide", "kickoff"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Kickoff)?)
+                }
+                ["guide", "review"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Review)?)
+                }
                 ["guide", "parallel"] => emit(PARALLEL),
                 ["guide", "reference"] => emit(REFERENCE),
-                ["guide"] => match Store::from_environment()?.roles() {
-                    Some(roles) => emit(&format!("{}\n\n{roles}\n", SKILL.trim_end())),
-                    None => emit(SKILL),
-                },
+                ["guide"] => {
+                    let store = Store::from_environment()?;
+                    let handbook = store.document(DispatchDocument::Handbook)?;
+                    let mut guide =
+                        format!("{}\n## 当前协作手册\n\n{handbook}\n", SKILL.trim_end());
+                    if let Some(roles) = store.roles() {
+                        guide.push_str(&format!("\n{roles}\n"));
+                    }
+                    emit(&guide)
+                }
                 ["roles"] => {
                     println!("{}", Store::from_environment()?.roles().unwrap_or_else(|| {
                     "当前未配置 Matou 自定义 Agent 生态位，按内置 SKILL.md 默认分工执行。".into()
@@ -76,12 +108,20 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["config"] => process::config(&Store::from_environment()?),
                 ["models", options @ ..] => process::models(&Store::from_environment()?, options),
                 ["status"] => {
-                    Store::from_environment()?.list()?;
+                    Store::from_environment()?.list(None)?;
+                    Ok(0)
+                }
+                ["owned"] => {
+                    let caller = mail::current_caller()?.context("无法确认当前卡片")?;
+                    Store::from_environment()?.list(Some(&caller["ref"]))?;
                     Ok(0)
                 }
                 ["status", task] => {
                     Store::from_environment()?.status(task)?;
                     Ok(0)
+                }
+                ["transcript", task, options @ ..] => {
+                    transcript::run(&Store::from_environment()?, task, options)
                 }
                 ["watch", task, options @ ..] => {
                     let minutes = match options {
@@ -97,7 +137,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["__supervise", task] => process::supervise(&Store::from_environment()?, task),
                 ["stop", task] => process::stop(&Store::from_environment()?, task),
                 [
-                    "send" | "resume" | "ask" | "inbox" | "answer" | "note" | "__notify-owner",
+                    "review" | "send" | "resume" | "ask" | "inbox" | "answer" | "note"
+                    | "__notify-owner",
                     ..,
                 ] => mail::run(&Store::from_environment()?, &args),
                 _ => bail!("{USAGE}"),
@@ -122,11 +163,12 @@ fn emit(text: &str) -> Result<i32> {
 pub(crate) struct Store {
     root: PathBuf,
     has_override: bool,
+    legacy: Option<PathBuf>,
 }
 
 impl Store {
     pub(crate) fn from_environment() -> Result<Self> {
-        let default = std::env::home_dir().map(|home| home.join(".claude/agent-foreman/runs"));
+        let default = std::env::home_dir().map(|home| home.join(".agent-foreman/runs"));
         let override_dir = std::env::var_os("FOREMAN_RUN_DIR")
             .filter(|value| !value.is_empty())
             .map(std::path::absolute)
@@ -135,7 +177,16 @@ impl Store {
         let root = override_dir
             .or(default)
             .context("无法确定 Foreman 任务目录")?;
-        Ok(Self { root, has_override })
+        let legacy = if has_override {
+            None
+        } else {
+            std::env::home_dir().map(|home| home.join(".claude/agent-foreman/runs"))
+        };
+        Ok(Self {
+            root,
+            has_override,
+            legacy,
+        })
     }
 
     pub(crate) fn task_dir(&self, task: &str) -> Result<PathBuf> {
@@ -152,11 +203,40 @@ impl Store {
                         || matches!(ch, '\'' | '"' | '`' | '/' | '\\' | '\0')),
             "任务名不能包含空格、引号或斜杠，最长 40 个字"
         );
-        Ok(self.root.join(path))
+        let current = self.root.join(path);
+        if let Some(legacy) = &self.legacy {
+            let old = legacy.join(path);
+            if old.join("state.json").try_exists()? {
+                ensure!(
+                    !current.join("state.json").try_exists()?,
+                    "新旧目录中都有任务 {task}，请用 FOREMAN_RUN_DIR 指定目录"
+                );
+                return Ok(old);
+            }
+        }
+        Ok(current)
+    }
+
+    // Dispatch settings are owned by the existing configuration store.
+    fn config_path(&self) -> PathBuf {
+        let root = self.legacy.as_ref().unwrap_or(&self.root);
+        root.parent().unwrap_or(root).join("config.json")
     }
 
     pub(crate) fn load(&self, task: &str) -> Result<Value> {
         read_json(&self.task_dir(task)?.join("state.json"))
+    }
+
+    fn document(&self, kind: DispatchDocument) -> Result<String> {
+        let Some(path) = std::env::var_os("MATOU_FOREMAN_ROLES_FILE").map(PathBuf::from) else {
+            return Ok(kind.default_text().into());
+        };
+        if path.file_name().is_none_or(|name| name != ROLES_FILENAME) {
+            return Ok(kind.default_text().into());
+        }
+        DispatchRolesStore::for_data_root(path.parent().context("缺少派活配置目录")?)
+            .document(kind)
+            .with_context(|| format!("无法读取派活文档 {kind:?}"))
     }
 
     fn roles(&self) -> Option<String> {
@@ -191,18 +271,20 @@ impl Store {
     }
 
     fn legacy_default_agent(&self) -> Option<String> {
-        let config = read_json(&self.root.parent()?.join("config.json")).ok()?;
+        let config = read_json(&self.config_path()).ok()?;
         let agent = config["defaults"]["agent"].as_str()?;
         (config["version"].as_u64() == Some(1) && AGENTS.contains(&agent)).then(|| agent.into())
     }
 
-    fn list(&self) -> Result<()> {
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries.collect::<io::Result<Vec<_>>>()?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error).with_context(|| self.root.display().to_string()),
-        };
-        let mut entries = entries;
+    fn list(&self, owner: Option<&Value>) -> Result<()> {
+        let mut entries = Vec::new();
+        for root in std::iter::once(&self.root).chain(&self.legacy) {
+            match fs::read_dir(root) {
+                Ok(files) => entries.extend(files.collect::<io::Result<Vec<_>>>()?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).with_context(|| root.display().to_string()),
+            }
+        }
         entries.sort_by_cached_key(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             (name.to_lowercase(), name)
@@ -220,6 +302,30 @@ impl Store {
             };
             let state: Value =
                 serde_json::from_slice(&bytes).with_context(|| file.display().to_string())?;
+            if let Some(owner) = owner {
+                if &state["ownerSession"]["ref"] != owner {
+                    continue;
+                }
+                let dir = entry.path();
+                let status = if orphaned(&state) {
+                    "failed".into()
+                } else if state["status"] == "completed" {
+                    mail::last_review(&dir, &state)
+                        .map(|review| shown(&review["verdict"]))
+                        .unwrap_or_else(|| "pending-review".into())
+                } else if let Some(question) = blocking_question(&dir, &state) {
+                    format!("waiting-answer #{}", question["n"])
+                } else {
+                    shown(&state["status"])
+                };
+                rows.push(format!(
+                    "{}\t{status}\t{}\t{}",
+                    entry.file_name().to_string_lossy(),
+                    agent_id(&state),
+                    turns(&state).len()
+                ));
+                continue;
+            }
             rows.push(format!(
                 "{}\t{}\t{}",
                 entry.file_name().to_string_lossy(),
@@ -268,7 +374,25 @@ impl Store {
         .as_object()
         .expect("status view is a JSON object")
         .clone();
-        copy_fields(&state, &mut view, &["status", "threadId", "error"]);
+        copy_fields(
+            &state,
+            &mut view,
+            &["status", "threadId", "error", "modelNotice"],
+        );
+        if let Some(cwd) = state["options"]["cd"].as_str() {
+            view.insert("workDir".into(), json!(cwd));
+            view.insert("artifactsDir".into(), json!(materials(&directory, &state)));
+        }
+        if state["status"] == "completed" {
+            view.insert(
+                "review".into(),
+                mail::last_review(&directory, &state)
+                    .unwrap_or_else(|| json!({"verdict": "pending"})),
+            );
+        }
+        if let Some((_, decisions)) = worker_decisions(&directory, &state) {
+            view.insert("decisions".into(), json!(decisions));
+        }
         copy_fields(&state["options"], &mut view, &["model"]);
         if agent == "agy" {
             let effort = state["options"]["model"].as_str().and_then(|model| {
@@ -329,17 +453,20 @@ impl Store {
             }
         }
         if orphaned(&state) || (state["status"] == "failed" && state["exitCode"] == 6) {
+            clear_watcher(&directory);
             return unexpected_exit(&mut out);
         }
         let mut offset = match offset {
             Some(offset) => offset,
             None => {
                 if let Some(code) = terminal_code(&state) {
-                    out.write_all(final_text(task, &state).as_bytes())?;
+                    clear_watcher(&directory);
+                    out.write_all(final_text(&directory, task, &state).as_bytes())?;
                     return Ok(code);
                 }
                 if let Some(question) = blocking_question(&directory, &state) {
-                    self.question_notice(&mut out, task, &directory, &question)?;
+                    clear_watcher(&directory);
+                    self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
                 let offset = fs::metadata(&feed).map(|file| file.len()).unwrap_or(0);
@@ -348,10 +475,25 @@ impl Store {
                 offset
             }
         };
+        let initial_offset = offset;
+        let mut drain = |state: &Value, out: &mut io::StdoutLock<'_>| {
+            // Recover a final record skipped at attachment, not one already streamed
+            // by an earlier poll while state.json still said running.
+            if offset == initial_offset
+                && let Some(start) = state["finalFeedOffset"].as_u64()
+                && start < initial_offset
+                && terminal_code(state).is_some()
+            {
+                offset = start;
+            }
+            drain_feed(&feed, &mut offset, out)
+        };
+        set_watcher_attached(&directory);
         loop {
             state = self.load(task)?;
-            drain_feed(&feed, &mut offset, &mut out)?;
+            drain(&state, &mut out)?;
             if let Some(code) = terminal_code(&state) {
+                clear_watcher(&directory);
                 return if code == 6 {
                     unexpected_exit(&mut out)
                 } else {
@@ -365,14 +507,16 @@ impl Store {
                         .unwrap_or(false)
                 });
                 if seen || start.elapsed() >= max {
-                    self.question_notice(&mut out, task, &directory, &question)?;
+                    clear_watcher(&directory);
+                    self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
             }
             if !pid_alive(&state["supervisorPid"]) {
+                clear_watcher(&directory);
                 // The old supervisor may have published its final state as it exited.
                 state = self.load(task)?;
-                drain_feed(&feed, &mut offset, &mut out)?;
+                drain(&state, &mut out)?;
                 return match terminal_code(&state) {
                     Some(code) if code != 6 => Ok(code),
                     _ => unexpected_exit(&mut out),
@@ -380,6 +524,7 @@ impl Store {
             }
             let remaining = max.saturating_sub(start.elapsed());
             if remaining.is_zero() {
+                set_watcher_detached(&directory, "watch-limit");
                 writeln!(
                     out,
                     "⏳ {task} 仍在运行（跟踪满 {minutes} 分钟自动交回，任务不受影响）；继续跟踪：{}mt-foreman watch {}",
@@ -403,10 +548,10 @@ impl Store {
         let prefix = self.command_prefix();
         let argument = task_argument(task);
         let path = mailbox_path(directory, "questions", &format!("q-{number}"));
-        let answer = format!("{prefix}mt-foreman answer {argument} {number} --message \"回答.md\"");
+        let answer = format!("{prefix}mt-foreman answer {argument} {number}");
         writeln!(
             out,
-            "❓ {task} 正在等你回答 #{number}：{}\n完整问题：{}\n将回答保存为 UTF-8 文件后运行：{answer}\n回答后用 Monitor 运行 {prefix}mt-foreman watch {argument} 继续跟踪",
+            "❓ {task} 正在等你回答 #{number}：{}\n完整问题：{}\n从标准输入传入回答和理由，运行：{answer}\n回答后用 Monitor 运行 {prefix}mt-foreman watch {argument} 继续跟踪",
             short(question["text"].as_str().unwrap_or_default(), 300),
             path.display()
         )?;
@@ -429,6 +574,63 @@ impl Store {
 fn read_json(path: &Path) -> Result<Value> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
     serde_json::from_slice(&bytes).with_context(|| path.display().to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WatcherState {
+    Attached,
+    Detached,
+    NeverWatched,
+}
+
+fn watcher_path(directory: &Path) -> PathBuf {
+    directory.join(".watcher.json")
+}
+
+fn set_watcher_attached(directory: &Path) {
+    let _ = mail::write_json(
+        &watcher_path(directory),
+        &json!({
+            "pid": std::process::id(),
+            "attached": true,
+            "detached": false,
+            "at": mail::timestamp(),
+        }),
+    );
+}
+
+fn set_watcher_detached(directory: &Path, reason: &str) {
+    let _ = mail::write_json(
+        &watcher_path(directory),
+        &json!({
+            "pid": Value::Null,
+            "attached": false,
+            "detached": true,
+            "reason": reason,
+            "at": mail::timestamp(),
+        }),
+    );
+}
+
+pub(super) fn clear_watcher(directory: &Path) {
+    let _ = fs::remove_file(watcher_path(directory));
+}
+
+pub(super) fn watcher_status(directory: &Path) -> WatcherState {
+    let Ok(value) = read_json(&watcher_path(directory)) else {
+        return WatcherState::NeverWatched;
+    };
+    if value["attached"] == true {
+        if pid_alive(&value["pid"]) {
+            WatcherState::Attached
+        } else {
+            WatcherState::Detached
+        }
+    } else if value["detached"] == true {
+        WatcherState::Detached
+    } else {
+        WatcherState::NeverWatched
+    }
 }
 
 fn copy_fields(source: &Value, target: &mut Map<String, Value>, keys: &[&str]) {
@@ -514,22 +716,87 @@ fn orphaned(state: &Value) -> bool {
         && !pid_alive(&state["pid"])
 }
 
-fn final_text(task: &str, state: &Value) -> String {
+// Advisory only. Compare headings against the caller's template, never a fixed list.
+// The lead still checks the evidence, subitems and whether “无” is truthful.
+fn field_notice(kind: &str, template: &str, text: &str) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+    static HEADING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:#{2,6}\s+)?(?:[一二三四五六七八九十百]+、|[0-9]+[、.)])\s*|^#{2,6}\s+",
+        )
+        .unwrap()
+    });
+    fn clean(s: &str) -> &str {
+        s.trim_matches(['*', ' ', '\t', '-', '#', '：', ':'])
+    }
+    let fields: Vec<_> = template
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim().trim_start_matches('*');
+            let prefix = HEADING.find(line)?;
+            let name = clean(line[prefix.end()..].split(['：', ':']).next()?);
+            (!name.is_empty()).then_some(name)
+        })
+        .collect();
+    if fields.is_empty() {
+        return Some(format!("{kind}未识别到分栏标题，请按原文逐项核对。"));
+    }
+    let names: HashSet<_> = fields.iter().copied().collect();
+    let mut filled = HashSet::new();
+    let mut current = None;
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let line = line.trim_start_matches(['-', '*', ' ']);
+        let body = HEADING.replace(line, "");
+        let (label, value) = body.split_once(['：', ':']).unwrap_or((&body, ""));
+        if let Some(&name) = names.get(clean(label)) {
+            current = Some(name);
+            if clean(value).is_empty() {
+                continue;
+            }
+        }
+        if !clean(line).is_empty()
+            && let Some(name) = current.take()
+        {
+            filled.insert(name);
+        }
+    }
+    let missing: Vec<_> = fields
+        .into_iter()
+        .filter(|name| !filled.contains(name))
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{kind}可能漏填或留空：{}。请逐栏核对，没有就写「无」。",
+            short(&missing.join("、"), 300)
+        )
+    })
+}
+
+fn final_text(directory: &Path, task: &str, state: &Value) -> String {
     let status = &state["status"];
-    let final_line = match status.as_str() {
-        Some("completed") => {
+    let review = mail::last_review(directory, state);
+    let final_line = match (status.as_str(), review.as_ref()) {
+        (Some("completed"), Some(review)) => {
+            format!(
+                "{task} 第 {} 轮 · {}",
+                review["round"],
+                mail::review_text(&review)
+            )
+        }
+        (Some("completed"), None) => {
             let last = turns(state).last().unwrap_or(&Value::Null);
             let elapsed = timestamp_ms(&last["endedAt"])
                 .zip(timestamp_ms(&last["startedAt"]))
                 .map(|(end, start)| end - start);
             format!(
-                "✅ {task} 本轮完成（第 {} 轮，用时 {}）",
+                "📦 {task} 已交付，待验收（第 {} 轮，用时 {}）",
                 shown(&last["n"]),
                 duration(elapsed)
             )
         }
-        Some("stopped") => format!("■ {task} 已手动停止"),
-        Some("timeout") => {
+        (Some("stopped"), _) => format!("■ {task} 已手动停止"),
+        (Some("timeout"), _) => {
             format!("⏱ {task} 超时停下，等待处理（不算失败；用 send 让它从断点接着做）")
         }
         _ => format!(
@@ -541,6 +808,24 @@ fn final_text(task: &str, state: &Value) -> String {
     let mut result = format!("{when} {final_line}");
     if status != "stopped" {
         let (path, reply) = last_reply(state);
+        if status == "completed" && review.is_none() {
+            if let Some(round) = turns(state).last().and_then(|turn| turn["n"].as_u64())
+                && let Ok(template) =
+                    fs::read_to_string(directory.join(format!("turn-{round}.report.md")))
+                && let Some(notice) = field_notice("交活报告", &template, &reply)
+            {
+                result.push_str(&format!("\n{when} ⚠ {notice}"));
+            }
+            if let Some((decisions_path, decisions)) = worker_decisions(directory, state) {
+                result.push_str(&format!(
+                    "\n{when} --- 协作者记录的内部取舍（{}） ---\n{decisions}",
+                    decisions_path.display()
+                ));
+            }
+            result.push_str(&format!(
+                "\n{when} 💡 验收提醒：先对照用户原意与基准核查真实产物，最后再看下方自检报告查漏。"
+            ));
+        }
         if status == "completed" || !reply.trim().is_empty() {
             let name = agent_name(state);
             let reply = if let Some((at, _)) = reply.char_indices().nth(6000) {
@@ -557,6 +842,36 @@ fn final_text(task: &str, state: &Value) -> String {
     }
     result.push('\n');
     result
+}
+
+// Tasks created before project storage keep their original, single directory.
+fn materials<'a>(dir: &'a Path, state: &'a Value) -> &'a Path {
+    state["artifactsDir"].as_str().map(Path::new).unwrap_or(dir)
+}
+
+fn worker_decisions(directory: &Path, state: &Value) -> Option<(PathBuf, String)> {
+    let primary = materials(directory, state).join("decisions.md");
+    let candidates = if primary.parent() == Some(directory) {
+        vec![primary]
+    } else {
+        vec![primary, directory.join("decisions.md")]
+    };
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = if let Some((at, _)) = trimmed.char_indices().nth(1500) {
+            format!("{}…（完整内容见 {}）", &trimmed[..at], path.display())
+        } else {
+            trimmed.to_owned()
+        };
+        return Some((path, body));
+    }
+    None
 }
 
 fn mailbox_path(directory: &Path, kind: &str, file: &str) -> PathBuf {
@@ -596,7 +911,7 @@ fn owner_notifications(directory: &Path) -> Vec<Value> {
 
 fn blocking_question(directory: &Path, state: &Value) -> Option<Value> {
     let turn = turns(state).len() as u64;
-    numbered_mail(directory, "questions", "q-")
+    numbered_mail(materials(directory, state), "questions", "q-")
         .into_iter()
         .find(|question| {
             let Some(number) = question["n"].as_u64() else {
@@ -604,7 +919,12 @@ fn blocking_question(directory: &Path, state: &Value) -> Option<Value> {
             };
             !question["noWait"].as_bool().unwrap_or(false)
                 && question["turn"].as_u64() == Some(turn)
-                && !mailbox_path(directory, "answers", &format!("a-{number}")).exists()
+                && !mailbox_path(
+                    materials(directory, state),
+                    "answers",
+                    &format!("a-{number}"),
+                )
+                .exists()
                 && !mailbox_path(directory, "outcomes", &format!("q-{number}")).exists()
                 && timestamp_ms(&question["createdAt"])
                     .zip(question["waitMin"].as_f64())
@@ -628,7 +948,13 @@ fn activity(out: &mut impl Write, task: &str, directory: &Path, state: &Value) -
     let waiting = state["waitingQuestions"].get(0).and_then(Value::as_u64);
     let mut detail = None;
     if let Some(number) = waiting {
-        if !mailbox_path(directory, "answers", &format!("a-{number}")).exists() {
+        if !mailbox_path(
+            materials(directory, state),
+            "answers",
+            &format!("a-{number}"),
+        )
+        .exists()
+        {
             writeln!(
                 out,
                 "{when} … {task} 等待回答 #{number}：{}",

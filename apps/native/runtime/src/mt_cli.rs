@@ -89,24 +89,6 @@ const NOT_CONNECTED: &str = "未连接到 Matou Host Control；请在 Matou 托�
 
 /// Invoke the CLI from the runtime child before the stdio handshake.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
-    let args: Vec<_> = args.into_iter().collect();
-    if let [ctx, exec, rest @ ..] = args.as_slice()
-        && ctx == "ctx"
-        && exec == "exec"
-    {
-        let mut stderr = io::stderr().lock();
-        return match crate::context_guard::cli::run_ctx_exec(
-            rest,
-            &mut io::stdout().lock(),
-            &mut stderr,
-        ) {
-            Ok(code) => code,
-            Err(error) => {
-                let _ = writeln!(stderr, "{error:#}");
-                1
-            }
-        };
-    }
     let args: Vec<_> = args
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -212,29 +194,6 @@ pub(crate) fn run_with(
     if command == "skin" {
         return run_skin_check(&args[1..], stdout, stderr);
     }
-    if command == "ctx" {
-        return match crate::context_guard::cli::run_ctx_command(&args[1..], None) {
-            Ok(text) => {
-                let output = if json_output {
-                    cap_ctx_response(&text, |text| pretty_json(&json!({ "text": text })))
-                } else {
-                    text
-                };
-                if writeln!(stdout, "{output}").is_ok() {
-                    0
-                } else {
-                    1
-                }
-            }
-            Err(error) => {
-                let cli_err = |message: &str| CliError::new("INVALID_ARGUMENT", message);
-                let message = &error.to_string();
-                let output = cap_ctx_response(message, |message| cli_err(message).format(json_output));
-                let _ = writeln!(stderr, "{output}");
-                cli_err(message).exit_code()
-            }
-        };
-    }
     let (endpoint, token) = identity();
     let result = request(command, &args[1..], endpoint, token);
     match result {
@@ -283,29 +242,6 @@ pub(crate) fn run_with(
             error.exit_code()
         }
     }
-}
-
-fn cap_ctx_response(text: &str, format: impl Fn(&str) -> String) -> String {
-    let limit = crate::context_guard::filter::HARD_CAP_BYTES - 1;
-    let output = format(text);
-    if output.len() <= limit {
-        return output;
-    }
-
-    let (mut start, mut end) = (0, text.len());
-    while start < end {
-        let mid = start + (end - start).div_ceil(2);
-        let candidate = &text[..text.floor_char_boundary(mid)];
-        if format(&format!("{candidate}\n... [capped at 8.8 KB]")).len() <= limit {
-            start = mid;
-        } else {
-            end = mid - 1;
-        }
-    }
-    format(&format!(
-        "{}\n... [capped at 8.8 KB]",
-        &text[..text.floor_char_boundary(start)]
-    ))
 }
 
 fn request(
@@ -858,6 +794,17 @@ fn navigation_request<'a>(
 }
 
 fn discovery_request(command: &str, args: &[String]) -> Result<(&'static str, Value), CliError> {
+    if command == "memory" {
+        let args = args.strip_suffix(&["--json".to_owned()]).unwrap_or(args);
+        if let [op, id] = args
+            && op == "read"
+            && id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(("memory.read", json!({"id":id})));
+        }
+        return Err(CliError::new("INVALID_ARGUMENT", "mt memory read <id>"));
+    }
     if !matches!(command, "identify" | "list") {
         return Err(CliError::new(
             "INVALID_REQUEST",
@@ -1761,6 +1708,7 @@ const HELP: &str = r#"Matou Host Control
 Usage:
   mt skin check <path.matouskin> [--id <slug>] [--json]  (local, no host connection)
   mt identify [--json]
+  mt memory read <id> [--json]
   mt list [--all] [--json]
   mt read TARGET [--lines N] [--bytes N] [--cursor BYTE:BLOCK] [--through BYTE:BLOCK] [--json]
   mt history TARGET [--lines N] [--bytes N] [--cursor BYTE:BLOCK] [--through BYTE:BLOCK] [--json]

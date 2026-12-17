@@ -56,6 +56,9 @@ fn models_urls(endpoint: &str) -> Result<Vec<Url>, &'static str> {
         return Err("invalid");
     }
     match (url.host_str(), url.path().trim_end_matches('/')) {
+        (Some("opencode.ai"), "/inference/go/anthropic") => {
+            url.set_path("/inference/go/v1/models");
+        }
         (Some("api.minimax.cn" | "api.minimax.io" | "api.minimaxi.com"), "/anthropic") => {
             url.set_path("/anthropic/v1/models");
         }
@@ -148,8 +151,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reads_nested_catalog_limits_and_preserves_explicit_windows() {
+        let result = discovery_result(&json!({"data": [
+            {"id": "nested", "limit": {"context": 1_000_000, "output": 384_000}},
+            {"id": "explicit", "context_window": 128_000, "limit": {"context": 1_000_000}}
+        ]})).unwrap();
+        assert_eq!(result["modelMetadata"][0]["contextWindow"], 128_000);
+        assert_eq!(result["modelMetadata"][1]["contextWindow"], 1_000_000);
+        assert_eq!(result["modelMetadata"][1]["maxOutputTokens"], 384_000);
+    }
+
+    #[test]
     fn maps_only_the_known_anthropic_endpoints() {
         for (endpoint, path) in [
+            (
+                "https://opencode.ai/inference/go/anthropic",
+                "/inference/go/v1/models",
+            ),
             ("https://api.minimax.cn/anthropic", "/anthropic/v1/models"),
             ("https://api.minimax.io/anthropic/", "/anthropic/v1/models"),
             ("https://api.minimaxi.com/anthropic", "/anthropic/v1/models"),
@@ -294,6 +312,13 @@ mod tests {
     }
 
     #[test]
+    fn search_declarations_are_not_verification() {
+        let result=discovery_result(&json!({"data":[{"id":"search-chat","capabilities":{"tools":true}},{"id":"b","capabilities":{"web_search":true}},{"id":"c","capabilities":{"web_search":false}}]})).unwrap();
+        assert!(result["modelCandidates"][0].get("webSearchHint").is_none());
+        assert_eq!(result["modelCandidates"][1]["webSearchHint"], "declared");
+        assert_eq!(result["modelCandidates"][2]["webSearchHint"], "unsupported");
+    }
+    #[test]
     fn preserves_response_order_for_candidates_without_reordering_the_catalog() {
         let discovery = discovery_result(&json!({
             "data": [{"id":"z-first"}, {"id":false}, {"id":"a-last"}]
@@ -348,8 +373,11 @@ mod tests {
 }
 
 async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str> {
-    let (_, body) = fetch_body(request).await?;
-    discovery_result(&body)
+    discovery_result(&read_json(request).await?)
+}
+
+pub(crate) async fn read_json(request: Request<Empty<Bytes>>) -> Result<Value, &'static str> {
+    Ok(fetch_body(request).await?.1)
 }
 
 async fn fetch_body(request: Request<Empty<Bytes>>) -> Result<(StatusCode, Value), &'static str> {
@@ -447,12 +475,21 @@ fn discovery_result(body: &Value) -> Result<Value, &'static str> {
                     && name.encode_utf16().count() <= 240
                     && !name.chars().any(char::is_control)
             });
+            let context_window =
+                if row["context_window"].is_null() && row["max_context_window"].is_null() {
+                    &row["limit"]["context"]
+                } else {
+                    &row["context_window"]
+                };
+            let max_output_tokens = row["max_output_tokens"]
+                .as_u64()
+                .or_else(|| row["limit"]["output"].as_u64());
             json!({
                 "id": row["id"],
                 "displayName": name.map_or_else(|| row["display_name"].clone(), |name| json!(name)),
-                "contextWindow": row["context_window"],
+                "contextWindow": context_window,
                 "maxContextWindow": row["max_context_window"],
-                "maxOutputTokens": row["max_output_tokens"],
+                "maxOutputTokens": max_output_tokens,
                 "supportedEfforts": row["effort"]["supported_levels"],
             })
         })
@@ -472,6 +509,12 @@ fn discovery_result(body: &Value) -> Result<Value, &'static str> {
         .filter_map(|row| {
             let id = row["id"].as_str().filter(|id| valid_ids.contains(id))?;
             let mut candidate = json!({"id": id});
+            // Discovery only reads the model catalog. A claim is not a verified
+            // search, nor does ordinary function calling imply web access.
+            if let Some(declared) = row["capabilities"]["web_search"].as_bool() {
+                candidate["webSearchHint"] =
+                    json!(if declared { "declared" } else { "unsupported" });
+            }
             if let Some(created_at) = model_created_at(row) {
                 candidate["createdAt"] = json!(created_at);
             }

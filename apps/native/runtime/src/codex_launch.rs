@@ -19,11 +19,19 @@ use serde_json::{Value, json};
 
 use crate::codex_permissions;
 
+pub(crate) mod compaction;
+
+// Matou binding only; never supplied as a Codex model_provider override.
+pub(crate) const NATIVE: &str = "codex-native";
+
 pub(crate) const STARTUP_GRACE: Duration = Duration::from_millis(150);
 
 pub(crate) struct CodexLaunch {
     pub launch: ShellLaunch,
+    pub router: Option<compaction::Router>,
+    pub search: Option<crate::agent_search::Router>,
     pub provider_config_id: String,
+    pub agent_binding: Option<Value>,
     pub model: String,
     pub reasoning_effort: Option<String>,
     pub permission_mode: &'static str,
@@ -55,12 +63,11 @@ pub(crate) fn finish_argv(
         status_directory.and_then(|path| shell_environment_path_arg("MATOU_AGENT_STATUS_DIR", path))
     {
         argv.extend(["-c".into(), status_arg]);
-        if roles_file.is_file()
-            && let Some(roles_arg) =
-                shell_environment_path_arg("MATOU_FOREMAN_ROLES_FILE", roles_file)
-        {
-            argv.extend(["-c".into(), roles_arg]);
-        }
+    }
+    // The first save can happen after this process starts. Its role file is
+    // independent of whether the optional HUD status directory is writable.
+    if let Some(roles_arg) = shell_environment_path_arg("MATOU_FOREMAN_ROLES_FILE", roles_file) {
+        argv.extend(["-c".into(), roles_arg]);
     }
     argv.extend(subcommand.into_iter().flatten());
 }
@@ -88,19 +95,39 @@ pub(crate) fn failure_message(error: &anyhow::Error) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn prepare(
+    data_root: &Path,
+    cwd: &Path,
+    permission_mode: Option<&Value>,
+    environment: BTreeMap<OsString, OsString>,
+    cols: u16,
+    rows: u16,
+) -> Result<CodexLaunch> {
+    prepare_for_card(
+        data_root,
+        cwd,
+        permission_mode,
+        environment,
+        cols,
+        rows,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn prepare_for_card(
     data_root: &Path,
     cwd: &Path,
     permission_mode: Option<&Value>,
     mut environment: BTreeMap<OsString, OsString>,
     cols: u16,
     rows: u16,
+    binding: Option<&Value>,
+    access: Option<&compaction::SubscriptionAccess>,
 ) -> Result<CodexLaunch> {
     validate_cwd(cwd)?;
-    let command = get_var(&environment, "MATOU_CODEX_COMMAND")
-        .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new("codex"))
-        .to_owned();
+    let command = matou_native_core::agent_cli::AgentCli::Codex.command(&environment);
     let path = Path::new(&command);
     let cwd = std::path::absolute(cwd)?;
     #[cfg(unix)]
@@ -117,7 +144,32 @@ pub(crate) fn prepare(
         })
     })?;
 
-    let provider = active_provider(data_root)?;
+    use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+    let store = ProviderConfigStore::new(data_root, ProviderConfigLocale::En);
+    let route = store.agent_launch("codex", binding)?;
+    let allocation = if binding.is_none() {
+        store.agent_allocation("codex")?
+    } else {
+        None
+    };
+    let provider = if let Some(route) = &route {
+        json!({"id":route.target.provider_id,"model":route.target.model,"reasoningEffort":route.effort})
+    } else if binding.is_some_and(|b| b["providerConfigId"] == NATIVE) {
+        json!({"id": NATIVE})
+    } else if let Some(plan) = &allocation {
+        // A native default deliberately has no AgentRoute. It does not mean
+        // the legacy active API gateway should supply a key, URL or model.
+        let index = plan["defaultIndex"]
+            .as_u64()
+            .context("Missing Codex default")? as usize;
+        ensure!(
+            plan["rows"][index]["target"]["source"] == NATIVE,
+            "Codex default changed"
+        );
+        json!({"id": NATIVE})
+    } else {
+        active_provider(data_root)?
+    };
     ensure!(
         provider["kind"] != "subscription",
         "Subscription launch service is unavailable"
@@ -125,11 +177,34 @@ pub(crate) fn prepare(
     let field = |key: &str| provider[key].as_str().unwrap_or_default().trim();
     let model = field("model");
     let mut argv = vec!["-c".into(), "check_for_update_on_startup=false".into()];
+    // Codex records the provider ID in the thread header. Only newly allocated
+    // managed cards get a logical ID. Legacy sessions retain their endpoint ID.
+    let stable = route.is_some()
+        && match binding {
+            Some(meta) => meta["agentCodexStable"] == true,
+            None => allocation.is_some(),
+        };
+    ensure!(
+        route
+            .as_ref()
+            .is_none_or(|r| !r.is_codex_subscription() || stable),
+        "Codex subscription requires a managed thread"
+    );
+    let router = match &route {
+        Some(route) => {
+            managed_provider_for_card(route, &mut argv, &mut environment, stable, access)?
+        }
+        None => None,
+    };
+    if route.is_some() && title_model(model) && default_title(&cwd, &environment) {
+        argv.extend(["-c".into(), MODEL_TITLE.into()]);
+    }
     if let Some(status_line) = status_line_arg(&cwd, &environment) {
         argv.extend(["-c".into(), status_line]);
     }
-    let reasoning_effort = Some(field("reasoningEffort"))
-        .filter(|effort| *effort != "follow" && EFFORTS.contains(effort));
+    let reasoning_effort = Some(field("reasoningEffort")).filter(|effort| {
+        !effort.is_empty() && *effort != "follow" && (route.is_some() || EFFORTS.contains(effort))
+    });
     if let Some(effort) = reasoning_effort {
         argv.extend([
             "-c".into(),
@@ -150,7 +225,22 @@ pub(crate) fn prepare(
             environment.insert(name.into(), value.into());
         }
     }
+    let mut agent_binding = route.as_ref().map(|r| r.binding());
+    let search = if let Some(metadata) = &mut agent_binding {
+        if stable {
+            metadata["agentCodexStable"] = json!(true);
+        }
+        store
+            .agent_search("codex", binding)?
+            .as_ref()
+            .map(|s| crate::agent_search::codex(s, metadata, &mut argv, &mut environment))
+            .transpose()?
+    } else {
+        None
+    };
     Ok(CodexLaunch {
+        router,
+        search,
         launch: ShellLaunch {
             profile: LaunchProfile::Codex,
             executable,
@@ -162,12 +252,120 @@ pub(crate) fn prepare(
             cols,
             rows,
         },
+        agent_binding,
         provider_config_id: field("id").to_owned(),
         model: model.to_owned(),
         reasoning_effort: reasoning_effort.map(str::to_owned),
         permission_mode,
         permission_warning,
     })
+}
+
+// Both endpoint-bound and stable providers use the same stock TUI. The
+// provider boundary is enforced separately, never inferred from the slug.
+pub(crate) fn title_model(model: &str) -> bool {
+    model.len() <= 256
+        && model.split('/').all(|part| {
+            part.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && part
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && !part.contains("..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        })
+}
+
+pub(crate) const STABLE_PROVIDER: &str = "matou_managed";
+
+#[cfg(test)]
+fn managed_provider(
+    route: &matou_native_core::provider_config::AgentRoute,
+    argv: &mut Vec<String>,
+    environment: &mut BTreeMap<OsString, OsString>,
+) -> Result<Option<compaction::Router>> {
+    managed_provider_for_card(route, argv, environment, false, None)
+}
+
+fn managed_provider_for_card(
+    route: &matou_native_core::provider_config::AgentRoute,
+    argv: &mut Vec<String>,
+    environment: &mut BTreeMap<OsString, OsString>,
+    stable: bool,
+    access: Option<&compaction::SubscriptionAccess>,
+) -> Result<Option<compaction::Router>> {
+    let router = compaction::Router::start_with_access(route, environment, access)?;
+    let (base, key) = match &router {
+        Some(local) => (local.base_url.as_str(), &local.token),
+        None => (route.endpoint.trim_end_matches('/'), &route.api_key),
+    };
+    // A dedicated Responses provider never selects the user's ChatGPT login.
+    let name = if stable {
+        STABLE_PROVIDER.to_owned()
+    } else {
+        format!("matou_{}", &route.endpoint_hash()[..16])
+    };
+    let mut overrides = vec![
+        format!("model_provider={}", json!(name)),
+        format!("model_providers.{name}.name={}", json!(name)),
+        format!("model_providers.{name}.base_url={}", json!(base)),
+        format!("model_providers.{name}.env_key=\"MATOU_CODEX_ROUTE_KEY\""),
+        format!("model_providers.{name}.wire_api=\"responses\""),
+        format!("model_providers.{name}.requires_openai_auth=false"),
+    ];
+    if route.is_codex_subscription() {
+        // The engine owns quota/cooldown. Never replay a failed prompt.
+        overrides.push(format!("model_providers.{name}.request_max_retries=0"));
+        overrides.push(format!("model_providers.{name}.stream_max_retries=0"));
+    }
+    if route.via_chat {
+        // The native hosted web_search tool is not a Chat tool. A separate
+        // search assignment, when present, is installed independently.
+        overrides.push("web_search=\"disabled\"".into());
+    }
+    if router.is_some() {
+        // Never send the local exchange (including its run token) through an
+        // inherited HTTP proxy. Preserve exclusions for all other destinations.
+        let mut bypass = get_var(environment, "NO_PROXY")
+            .or_else(|| get_var(environment, "no_proxy"))
+            .unwrap_or_default()
+            .to_owned();
+        if !bypass.is_empty() {
+            bypass.push(",");
+        }
+        bypass.push("127.0.0.1");
+        environment.insert("NO_PROXY".into(), bypass.clone());
+        if !cfg!(windows) {
+            environment.insert("no_proxy".into(), bypass);
+        }
+        overrides.push("shell_environment_policy.set.MATOU_CODEX_ROUTE_KEY=\"\"".into());
+        overrides.push(format!(
+            "model_providers.{name}.remote_compaction=\"unsupported\""
+        ));
+        overrides.push(format!("model_providers.{name}.supports_websockets=false"));
+    }
+    if let Some(window) = route.context_window {
+        overrides.push(format!("model_context_window={window}"));
+    }
+    for arg in overrides {
+        argv.extend(["-c".into(), arg]);
+    }
+    environment.retain(|key, _| {
+        ![
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "MATOU_CODEX_ROUTE_KEY",
+        ]
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(OsStr::new(k)))
+    });
+    environment.insert("MATOU_CODEX_ROUTE_KEY".into(), key.clone().into());
+    Ok(router)
 }
 
 pub(crate) fn config_root<'a>(get: impl Fn(&str) -> Option<&'a OsStr>) -> Option<PathBuf> {
@@ -199,6 +397,42 @@ fn read_status_line_config(root: &Path) -> Option<StatusLineConfig> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(StatusLineConfig::default()),
         Err(_) => None,
     }
+}
+
+pub(crate) const MODEL_TITLE: &str = r#"tui.terminal_title=["thread-id","model"]"#;
+
+pub(crate) fn default_title(cwd: &Path, env: &BTreeMap<OsString, OsString>) -> bool {
+    let Some(home) = config_root(|key| get_var(env, key)) else {
+        return false;
+    };
+    // Include profile-specific settings. Never change a user's title format.
+    fn clear(dir: &Path) -> bool {
+        fn contains_title(value: &toml::Value) -> bool {
+            value.as_table().is_some_and(|table| {
+                table.contains_key("terminal_title") || table.values().any(contains_title)
+            })
+        }
+        match fs::read_to_string(dir.join("config.toml")) {
+            Ok(text) => toml::from_str::<toml::Value>(&text).is_ok_and(|v| !contains_title(&v)),
+            Err(err) => err.kind() == io::ErrorKind::NotFound,
+        }
+    }
+    let root = cwd.join(home);
+    let Some(cfg) = read_status_line_config(&root) else {
+        return false;
+    };
+    let markers = cfg
+        .project_root_markers
+        .unwrap_or_else(|| vec![".git".into()]);
+    let project = cwd
+        .ancestors()
+        .find(|dir| markers.iter().any(|name| dir.join(name).exists()))
+        .unwrap_or(cwd);
+    clear(&root)
+        && cwd
+            .ancestors()
+            .take_while(|dir| dir.starts_with(project))
+            .all(|dir| clear(&dir.join(".codex")))
 }
 
 fn status_line_arg(cwd: &Path, environment: &BTreeMap<OsString, OsString>) -> Option<String> {
@@ -303,7 +537,11 @@ pub(crate) fn resolve_executable(
         let extensions = get_var(environment, "PATHEXT").unwrap_or(OsStr::new(".EXE;.CMD;.BAT"));
         std::env::split_paths(extensions)
             .filter_map(|extension| extension.to_str()?.strip_prefix('.').map(str::to_owned))
-            .filter(|extension| ["exe", "cmd", "bat"].iter().any(|allowed| extension.eq_ignore_ascii_case(allowed)))
+            .filter(|extension| {
+                ["exe", "cmd", "bat"]
+                    .iter()
+                    .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+            })
             .chain(["exe".to_owned(), "cmd".to_owned()])
             .find_map(|extension| executable_at(path.with_extension(extension)))
     };
@@ -335,9 +573,11 @@ fn executable_at(path: PathBuf) -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub(crate) fn is_batch(path: &Path) -> bool {
-    path.extension().and_then(OsStr::to_str).is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-    })
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        })
 }
 
 const WINDOWS_BATCH_COMMAND_LINE_BUDGET: usize = 7_500;
@@ -393,7 +633,9 @@ pub(crate) fn codex_command_line_over_budget_for_platform(
 #[cfg(windows)]
 pub(crate) fn run_batch_agent(args: impl IntoIterator<Item = OsString>) -> i32 {
     let mut args = args.into_iter();
-    let Some(path) = args.next().map(PathBuf::from) else { return 2 };
+    let Some(path) = args.next().map(PathBuf::from) else {
+        return 2;
+    };
     if !path.is_absolute() || !is_batch(&path) || !path.is_file() {
         eprintln!(
             "Codex batch agent path is invalid: {}",
@@ -428,6 +670,54 @@ pub(crate) fn run_batch_agent(args: impl IntoIterator<Item = OsString>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_native_assignment_never_injects_legacy_active_provider() -> Result<()> {
+        use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+        let root = tempfile::tempdir()?;
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::En);
+        let gateway = store.upsert(&json!({"cli":"codex","name":"fixture","model":"legacy",
+            "apiKey":"fixture-key","endpoint":"http://127.0.0.1:19101/v1"}))?;
+        let mut state = store.snapshot()?;
+        let native = json!({"target":{"source":"codex-native","providerId":"","model":""}});
+        let plan = json!({"rows":[native],"defaultIndex":0});
+        store.edit_agent_allocation(
+            "codex",
+            false,
+            state["revision"].as_u64().unwrap(),
+            Some(&plan),
+        )?;
+        let file = root.path().join("provider-config.json");
+        state = serde_json::from_slice(&fs::read(&file)?)?;
+        state["activeProviderIds"]["codex"] = gateway["id"].clone();
+        fs::write(&file, serde_json::to_vec(&state)?)?;
+        assert_eq!(active_provider(root.path())?["model"], "legacy");
+        let env = BTreeMap::from([
+            (
+                "MATOU_CODEX_COMMAND".into(),
+                std::env::current_exe()?.into_os_string(),
+            ),
+            ("CODEX_HOME".into(), root.path().into()),
+        ]);
+        for binding in [None, Some(json!({"providerConfigId":"codex-native"}))] {
+            let launch = prepare_for_card(
+                root.path(),
+                root.path(),
+                None,
+                env.clone(),
+                80,
+                24,
+                binding.as_ref(),
+                None,
+            )?;
+            assert_eq!(launch.provider_config_id, "codex-native");
+            assert!(launch.model.is_empty());
+            for key in ["OPENAI_BASE_URL", "OPENAI_API_KEY", "MATOU_CODEX_ROUTE_KEY"] {
+                assert!(!launch.launch.env.contains_key(OsStr::new(key)));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn codex_status_line_preserves_custom_items_and_honors_project_layers() -> Result<()> {
@@ -510,6 +800,7 @@ status_line = ["approval-mode", "model-with-reasoning", "current-dir",
                 argv,
                 base.iter()
                     .cloned()
+                    .chain(["-c".into(), roles_arg.clone()])
                     .chain(tail.clone().into_iter().flatten())
                     .collect::<Vec<_>>()
             );
@@ -522,7 +813,15 @@ status_line = ["approval-mode", "model-with-reasoning", "current-dir",
                 tail.clone(),
             );
             let mut expected = base.clone();
-            expected.extend(["-c".into(), status_arg.clone()]);
+            expected.extend([
+                "-c".into(),
+                status_arg.clone(),
+                "-c".into(),
+                config(
+                    "MATOU_FOREMAN_ROLES_FILE",
+                    &temp.path().join("missing.json"),
+                ),
+            ]);
             expected.extend(tail.into_iter().flatten());
             assert_eq!(argv, expected);
         }

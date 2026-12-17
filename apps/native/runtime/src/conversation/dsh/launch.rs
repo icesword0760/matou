@@ -100,7 +100,7 @@ impl Default for DshLaunch {
             provider: std::env::var("MATOU_DSH_PROVIDER")
                 .unwrap_or_else(|_| "deepseek-official".into()),
             model: std::env::var("MATOU_DSH_MODEL")
-                .unwrap_or_else(|_| matou_native_core::dispatch_roles::DSH_MODELS[0].into()),
+                .unwrap_or_else(|_| matou_native_core::dispatch_roles::model_options("dsh")[0].0.into()),
             composer_v1: false,
             expected_created: None,
         }

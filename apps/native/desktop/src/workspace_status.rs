@@ -82,7 +82,11 @@ impl Workspace {
             }
             add(State::EgressPaused, v.message, enabled);
         }
-        let provider = self.provider_restore_banner(id, node);
+        // Account recovery owns the retry action while a quota issue is active.
+        let provider = self.provider_restore_banner(id, node).filter(|_| {
+            self.read_only.is_some() || self.wiring.is_detached(id)
+                || self.quota_issue_for_banner(id, Some(node)).is_none()
+        });
         if matches!(
             provider,
             Some(

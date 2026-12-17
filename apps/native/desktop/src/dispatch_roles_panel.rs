@@ -1,5 +1,17 @@
 //! Unified Matou-local dispatch settings and the live Foreman instruction preview.
 
+mod handbook;
+mod guides;
+
+use guides::Topic;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Agents,
+    Document(DispatchDocument),
+    Guide(Topic),
+}
+
 use std::{
     sync::Arc,
     cell::{Cell, RefCell},
@@ -10,10 +22,12 @@ use std::{
 
 use gpui::{prelude::*, *};
 use matou_native_core::{
-    dispatch_model_catalog::{DispatchModelCatalog, probe_local_cli_models},
+    dispatch_model_catalog::{
+        DispatchModelCatalog, foreman::ForemanModelResolution, probe_local_cli_models,
+    },
     dispatch_roles::{
         AGY_EFFORTS, AgentRoleConfig, BUILTIN_AGENTS, CODEX_EFFORTS, DSH_EFFORTS, DispatchRoleMode,
-        DispatchRolesConfig, DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS,
+        DispatchDocument, DispatchRolesConfig, DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS,
         agent_display_name, agy_effort_suffix, default_role_text, effort_is_fixed, effort_label_zh,
         format_roles_markdown, speed_options,
     },
@@ -230,11 +244,21 @@ impl Colors {
 }
 
 pub struct DispatchRolesPanel {
+    documents: [handbook::Editor; 5],
+    page: Page,
+    reader: Option<Entity<RenameInput>>,
+    guides: guides::Controls,
+    last_template: DispatchDocument,
+    last_rule: DispatchDocument,
+    document_tabs: [FocusHandle; 12],
+    attachments_focus: FocusHandle,
+    show_attachments: bool,
     store: Rc<DispatchRolesStore>,
     data_root: PathBuf,
     saved: DispatchRolesConfig,
     draft: DispatchRolesConfig,
     catalog: DispatchModelCatalog,
+    last_resolution: Option<ForemanModelResolution>,
     numbers: [Entity<RenameInput>; 4],
     roles: [Entity<RenameInput>; 3],
     search: Entity<RenameInput>,
@@ -248,7 +272,6 @@ pub struct DispatchRolesPanel {
     pane_width: Rc<Cell<Pixels>>,
     refresh_focus: FocusHandle,
     preview_focus: FocusHandle,
-    sub_dispatch_focus: FocusHandle,
     enabled_focus: [FocusHandle; 3],
     role_reset_focus: [FocusHandle; 3],
     restore_focus: FocusHandle,
@@ -265,6 +288,7 @@ impl DispatchRolesPanel {
     pub fn new(
         store: Rc<DispatchRolesStore>,
         snapshot: DispatchRolesSnapshot,
+        documents: [(DispatchDocument, String); 5],
         locale: InterfaceLocale,
         skin: Arc<ResolvedSkin>,
         cx: &mut Context<Self>,
@@ -317,8 +341,28 @@ impl DispatchRolesPanel {
                 cx.notify();
             }
         }));
+        let documents = documents.map(|(kind, text)| {
+            let editor = handbook::Editor::new(kind, text, cx);
+            subscriptions.push(cx.subscribe(&editor.editor, move |this, _, event, cx| {
+                if matches!(event, RenameInputEvent::Changed) {
+                    this.documents[kind as usize].changed(cx);
+                    cx.notify();
+                }
+            }));
+            editor
+        });
         let mut panel = Self {
+            documents,
+            page: Page::Agents,
+            reader: None,
+            guides: guides::Controls::new(cx),
+            last_template: DispatchDocument::Brief,
+            last_rule: DispatchDocument::Handbook,
+            attachments_focus: cx.focus_handle().tab_stop(true),
+            show_attachments: false,
+            document_tabs: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             store,
+            last_resolution: ForemanModelResolution::load(&data_root),
             data_root,
             draft: saved.clone(),
             saved,
@@ -336,7 +380,6 @@ impl DispatchRolesPanel {
             pane_width: Rc::default(),
             refresh_focus: cx.focus_handle().tab_stop(true),
             preview_focus: cx.focus_handle().tab_stop(true),
-            sub_dispatch_focus: cx.focus_handle().tab_stop(true),
             enabled_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             role_reset_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             restore_focus: cx.focus_handle().tab_stop(true),
@@ -349,9 +392,20 @@ impl DispatchRolesPanel {
             _subscriptions: subscriptions,
         };
         panel.configure(locale, skin, cx);
-        if panel.catalog.is_stale() {
-            panel.refresh(false, cx);
-        }
+        // Filesystem and login-shell discovery must not delay the first frame.
+        let snapshot = panel.catalog.clone();
+        let roles = panel.draft.clone();
+        let stale = cx.background_executor().spawn(async move { snapshot.is_stale(&roles) });
+        cx.spawn(async move |this, cx| {
+            if stale.await {
+                let _ = this.update(cx, |panel, cx| {
+                    if panel.refresh_generation == 0 {
+                        panel.refresh(false, cx);
+                    }
+                });
+            }
+        })
+        .detach();
         panel
     }
 
@@ -367,7 +421,8 @@ impl DispatchRolesPanel {
         let colors = Colors::new(&self.skin);
         let input_text = rgba(colors.input_text);
         let muted = rgba(colors.palette.muted);
-        for input in self.numbers.iter().chain(&self.roles).chain([&self.search]) {
+        for input in self.numbers.iter().chain(&self.roles).chain([&self.search]).chain(&self.reader)
+            .chain(self.documents.iter().flat_map(|doc| [&doc.editor, &doc.original])) {
             let placeholder = if *input == self.search {
                 self.text("搜索模型…", "Search models…")
             } else {
@@ -526,26 +581,27 @@ impl DispatchRolesPanel {
         self.refresh_generation += 1;
         let generation = self.refresh_generation;
         let root = self.data_root.clone();
+        let roles = self.draft.clone();
+        let requested = BUILTIN_AGENTS.iter().filter(|id| roles.enabled(id)).count();
         let probe = cx
             .background_executor()
-            .spawn(async move { probe_local_cli_models(&root) });
+            .spawn(async move { probe_local_cli_models(&root, &roles) });
         cx.spawn(async move |this, cx| {
             let result = probe.await;
             if this
                 .update(cx, |this, cx| {
                     this.catalog = result.catalog;
+                    this.last_resolution = ForemanModelResolution::load(&this.data_root);
                     this.refreshing = false;
                     this.refresh_status = show_feedback.then_some(
-                        match (
-                            result.codex_updated,
-                            result.agy_updated,
-                            result.cache_error.is_some(),
-                        ) {
-                            (false, false, _) => "failed",
-                            (_, _, true) => "cache",
-                            (true, true, false) => "ok",
-                            (true, false, false) => "codex",
-                            (false, true, false) => "agy",
+                        match [result.codex_updated, result.agy_updated, result.dsh_updated]
+                            .into_iter().filter(|updated| *updated).count()
+                        {
+                            0 if requested == 0 => "disabled",
+                            0 => "failed",
+                            _ if result.cache_error.is_some() => "cache",
+                            count if count == requested => "ok",
+                            _ => "partial",
                         },
                     );
                     if let Some(menu) = &mut this.menu {
@@ -709,7 +765,11 @@ impl DispatchRolesPanel {
                 options.extend(entries.iter().map(|entry| ChoiceItem {
                     value: entry.value.clone(),
                     label: self.model_label(&entry.value, &entry.label_for_effort(&agent.effort)),
-                    group: self.group_label(&entry.group),
+                    group: if agent.id == "dsh" {
+                        entry.group.clone()
+                    } else {
+                        self.group_label(&entry.group)
+                    },
                 }));
                 options
             }
@@ -780,6 +840,11 @@ impl DispatchRolesPanel {
     }
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if std::mem::take(&mut self.guides.menu_open) {
+            window.focus(&self.guides.trigger);
+            cx.notify();
+            return true;
+        }
         let Some(menu) = self.menu.take() else {
             return false;
         };
@@ -841,6 +906,10 @@ impl DispatchRolesPanel {
     }
 
     fn menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guides.menu_open {
+            self.guide_menu_key(event, window, cx);
+            return;
+        }
         let Some(menu) = self.menu.as_ref() else {
             return;
         };
@@ -1231,6 +1300,11 @@ impl DispatchRolesPanel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            if this.guides.menu_open {
+                                this.close_menu(window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             let target = CHOICE_ORDER.into_iter().find(|choice| {
                                 this.anchor_bounds.borrow()[choice.slot()]
                                     .is_some_and(|bounds| bounds.contains(&event.position))
@@ -1251,7 +1325,7 @@ impl DispatchRolesPanel {
         .into_any_element()
     }
 
-    fn header(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+    fn header(&self, colors: Colors, compact: bool, cx: &mut Context<Self>) -> Div {
         let label = if self.refreshing {
             self.text("正在刷新…", "Refreshing…")
         } else {
@@ -1267,13 +1341,10 @@ impl DispatchRolesPanel {
                 "Updated available results. Could not write the cache.",
             ),
             Some("ok") => self.text("已刷新本机模型", "Local models refreshed"),
-            Some("codex") => self.text(
-                "Codex 已刷新，反重力沿用已有目录",
-                "Codex refreshed. Kept the Antigravity catalog.",
-            ),
-            Some("agy") => self.text(
-                "反重力已刷新，Codex 沿用已有目录",
-                "Antigravity refreshed. Kept the Codex catalog.",
+            Some("disabled") => self.text("未启用执行者", "No agents enabled"),
+            Some("partial") => self.text(
+                "部分刷新成功，未能读取的目录保持不变",
+                "Partial refresh. Unavailable catalogs were kept.",
             ),
             _ => "",
         };
@@ -1285,16 +1356,37 @@ impl DispatchRolesPanel {
             |this, _, cx| this.refresh(true, cx),
             cx,
         );
-        div().flex().flex_col().gap(px(3.)).flex_none()
-            .child(div().flex().items_start().justify_between().gap(px(8.)).pr(px(36.))
+        let intro = match self.page {
+            Page::Guide(topic) => self.guide_intro(topic),
+            Page::Document(DispatchDocument::Handbook) => self.text("主会话和协作者每轮共同遵循的原则。",
+                "Shared each round. Edit briefs and reports in Templates."),
+            Page::Document(DispatchDocument::Kickoff) => self.text("双方按这份约定对齐目标、处理分歧和等待答复。",
+                "How both parties align, handle disagreements and wait for answers."),
+            Page::Document(DispatchDocument::Review) => self.text("主会话按这份约定检查成果、补验和安排返工。",
+                "How the lead verifies the work and requests changes."),
+            Page::Document(DispatchDocument::Brief) => self.text("派活前，主会话按这份模板写交代书。每栏必填，没有就写「无」。",
+                "The lead fills every brief field before dispatch. Write “None” if not applicable."),
+            Page::Document(DispatchDocument::Report) => self.text("交活时，协作者按这份模板向主会话汇报。每栏必填，没有就写「无」。",
+                "The collaborator reports to the lead. Fill every field or write “None”."),
+            Page::Agents => self.text("设置模型和职责。保存后新派活生效，旧任务保留原执行者。",
+                "Changes apply to new tasks. Existing tasks keep their agent."),
+        };
+        let stack_tabs = compact || self.pane_width.get() < px(520.);
+        let lookup = self.lookup_button(colors, cx);
+        div().flex().flex_col().gap(px(5.)).flex_none()
+            .child(div().flex().items_center().justify_between().gap(px(8.))
+                .pr(px(36.))
                 .child(div().text_size(px(19.)).line_height(px(23.)).font_weight(FontWeight(680.))
                     .child(self.text("派活", "Dispatch")))
-                .child(refresh))
-            .child(Self::label(colors, self.text(
-                "为码头托管会话统一设置各执行者的启停、默认模型、生态位职责与监督策略。保存后立即对新派活生效，正在运行或续跑的旧任务仍沿用原执行者。",
-                "Set agent availability, default models, responsibilities and supervision for Matou-managed sessions. Changes take effect immediately for new dispatches; ongoing or resumed tasks keep their original agent.",
-            )))
-            .when(!feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
+                .child(div().flex().items_center().gap(px(12.))
+                    .when(!stack_tabs, |el| el.child(self.tabs(colors, cx))
+                        .child(div().w(px(1.)).h(px(18.)).bg(rgba(colors.palette.line_strong))))
+                    .child(lookup)))
+            .when(stack_tabs, |el| el.child(self.tabs(colors, cx)))
+            .child(div().flex().gap(px(6.)).items_center().justify_between()
+                .child(Self::label(colors, intro).flex_1().min_w_0().whitespace_normal())
+                .when(self.page == Page::Agents, |el| el.child(refresh)))
+            .when(self.page == Page::Agents && !feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
     }
 
     fn number_field(&self, index: usize, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -1371,51 +1463,10 @@ impl DispatchRolesPanel {
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let targets = self
-            .draft
-            .sub_dispatch_targets()
-            .map(|agent| self.agent_label(&agent.id))
-            .collect::<Vec<_>>();
-        let inactive = self.draft.allow_sub_dispatch && targets.is_empty();
-        let description = if !self.draft.allow_sub_dispatch {
-            self.text(
-                "已关闭跨执行者二次转包，所有任务仅允许由顶层监工直接派活。",
-                "Sub-dispatch is off. Only the top-level supervisor can dispatch work.",
-            )
-            .to_owned()
-        } else if targets.is_empty() {
-            if let Some(agent) = self
-                .draft
-                .agents
-                .iter()
-                .find(|agent| agent.enabled && agent.mode == DispatchRoleMode::Auto)
-            {
-                let name = self.agent_label(&agent.id);
-                match self.locale {
-                    InterfaceLocale::Chinese => format!(
-                        "当前仅 {name} 处于「按职责自动派」，暂无其他自动派协作者可接收转包；仅由顶层监工直接派活。"
-                    ),
-                    InterfaceLocale::English => format!(
-                        "Only {name} is set to Auto by responsibility. With no eligible peer, the top-level supervisor dispatches all work."
-                    ),
-                }
-            } else {
-                self.text(
-                    "暂无可接收二次转包的协作者，仅由顶层监工直接派活。",
-                    "There are no eligible peers for sub-dispatch. Only the supervisor can dispatch work.",
-                ).to_owned()
-            }
-        } else {
-            let names = targets.join(self.text("、", ", "));
-            match self.locale {
-                InterfaceLocale::Chinese => format!(
-                    "开启后，执行者干活时遇到其他「按职责自动派」协作者（当前：{names}）擅长的部分，可跨执行者转派 1 层子任务。"
-                ),
-                InterfaceLocale::English => format!(
-                    "An agent can delegate one level of work to other agents set to Auto by responsibility when it matches their role (currently {names})."
-                ),
-            }
-        };
+        let description = self.text(
+            "只有直接打开的主会话可以派活或续跑。执行者需要协作时会向发起方提问。",
+            "Only main sessions can dispatch or resume work. Workers ask the supervisor for help.",
+        );
         let default = self.choices(Choice::Default);
         let fallback = div()
             .flex()
@@ -1429,27 +1480,6 @@ impl DispatchRolesPanel {
                 colors,
                 cx,
             )));
-        let toggle = Self::button(
-            "dispatch-sub-dispatch",
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(11.))
-                .font_weight(FontWeight(600.))
-                .child(Self::checkbox(self.draft.allow_sub_dispatch, colors))
-                .child(self.text(
-                    "允许执行者跨职责二次转包（1 层）",
-                    "Allow 1-level cross-agent sub-dispatch",
-                )),
-            &self.sub_dispatch_focus,
-            true,
-            |this, _, cx| {
-                this.draft.allow_sub_dispatch = !this.draft.allow_sub_dispatch;
-                this.changed(cx);
-            },
-            cx,
-        );
         let number_row = |range: std::ops::Range<usize>, cx: &mut Context<Self>| {
             div()
                 .flex()
@@ -1466,9 +1496,7 @@ impl DispatchRolesPanel {
         } else {
             number_row(0..4, cx)
         };
-        let description = Self::label(colors, description)
-            .pl(px(21.))
-            .when(inactive, |el| el.text_color(rgba(colors.palette.accent)));
+        let description = Self::label(colors, description);
         #[cfg(debug_assertions)]
         let description = observe_layout(description, |probe, children| {
             probe.description = children[0];
@@ -1493,9 +1521,9 @@ impl DispatchRolesPanel {
                         Self::label(
                             colors,
                             if self.preview {
-                                self.text("收起自动注入文本", "Hide injected text")
+                                self.text("收起分工预览", "Hide role preview")
                             } else {
-                                self.text("查看自动注入文本", "View injected text")
+                                self.text("查看分工预览", "Preview roles")
                             },
                         )
                         .text_color(rgba(colors.palette.accent)),
@@ -1521,7 +1549,6 @@ impl DispatchRolesPanel {
                             .flex()
                             .flex_col()
                             .gap(px(3.))
-                            .child(toggle)
                             .child(description),
                     ),
             )
@@ -1599,6 +1626,19 @@ impl DispatchRolesPanel {
                             .child(self.trigger(choice, &options, colors, cx)),
                     ),
             );
+            if agent.id == "codex"
+                && matches!(choice, Choice::Model(_))
+                && let Some(message) = self
+                    .last_resolution
+                    .as_ref()
+                    .and_then(|last| last.notice(&self.catalog, self.locale))
+            {
+                form = form.child(
+                    Self::label(colors, message)
+                        .pl(px(72.))
+                        .text_color(rgba(colors.error)),
+                );
+            }
         }
         if fixed {
             form = form.child(
@@ -1875,7 +1915,7 @@ impl DispatchRolesPanel {
                         "dispatch-restore",
                         self.action(
                             colors,
-                            self.text("恢复全部默认", "Restore all defaults"),
+                            self.text("恢复本页默认", "Reset this tab"),
                             false,
                         ),
                         &self.restore_focus,
@@ -1935,7 +1975,7 @@ impl Render for DispatchRolesPanel {
         // Previous-frame anchors are read by the menu. Each enabled trigger
         // publishes its new bounds in the current frame.
         let menu = self.render_menu(viewport, colors, cx);
-        let backdrop = menu.as_ref().map(|_| self.backdrop(viewport, cx));
+        let backdrop = (menu.is_some() || self.guides.menu_open).then(|| self.backdrop(viewport, cx));
         let root = div();
         #[cfg(debug_assertions)]
         let root = observe_layout(root, |probe, children| {
@@ -1945,7 +1985,7 @@ impl Render for DispatchRolesPanel {
                 probe.footer = *footer;
             }
         });
-        root
+        let root = root
             .id("dispatch-unified")
             .flex()
             .flex_col()
@@ -1967,9 +2007,16 @@ impl Render for DispatchRolesPanel {
                 .absolute()
                 .inset_0()
                 .size_full(),
-            )
-            .child(self.header(colors, cx))
-            .child(self.policy(narrow, compact, viewport, colors, cx))
+            );
+        if let Page::Guide(topic) = self.page {
+            return root.child(self.guide_view(topic, colors, cx));
+        }
+        let root = root.child(self.header(colors, compact, cx));
+        if let Page::Document(kind) = self.page {
+            return root.capture_key_down(cx.listener(Self::document_key))
+                .child(self.document_view(kind, colors, compact, cx)).children(backdrop);
+        }
+        root.child(self.policy(narrow, compact, viewport, colors, cx))
             .child(
                 div()
                     .id("dispatch-agent-scroll")
@@ -1992,8 +2039,48 @@ impl Render for DispatchRolesPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::Colors;
+    use super::{Colors, DispatchModelCatalog, InterfaceLocale};
     use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+
+    #[test]
+    fn last_dispatch_hint_follows_the_displayed_catalog() {
+        let catalog: DispatchModelCatalog = serde_json::from_value(serde_json::json!({
+            "refreshedAt": 1, "agy": [], "codex": [{
+                "value": "best", "label": "best", "group": "", "efforts": ["medium"],
+                "resolved_models": {"medium": "gpt-6.3-astra"}
+            }]
+        }))
+        .unwrap();
+        for actual in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+            let last = catalog.compare_foreman(
+                "best",
+                "medium",
+                actual,
+                None,
+                std::path::Path::new("codex"),
+                &[serde_json::json!({"slug": actual})],
+            );
+            let mut snapshot = serde_json::to_value(last).unwrap();
+            snapshot["cliVersion"] = serde_json::json!("0.169.1");
+            let last: super::ForemanModelResolution = serde_json::from_value(snapshot).unwrap();
+            for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+                let hint = last.notice(&catalog, locale);
+                println!("{actual} {locale:?} {hint:?}");
+                if actual == "gpt-6.2-astra" {
+                    let text = hint.unwrap();
+                    for part in ["gpt-6.3-astra", actual, "best", "medium", "0.169.1", "CODEX_BIN"] {
+                        assert!(text.contains(part));
+                    }
+                } else {
+                    assert!(hint.is_none());
+                }
+                assert!(
+                    last.notice(&DispatchModelCatalog::default(), locale)
+                        .is_none()
+                );
+            }
+        }
+    }
 
     #[test]
     fn dark_dispatch_surfaces_are_opaque_and_themed() {

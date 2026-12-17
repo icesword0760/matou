@@ -522,3 +522,40 @@ fn packaged_argv_for_builtin_cc_in_clean_zsh() -> Result<()> {
     );
     shutdown(runtime)
 }
+
+#[test]
+fn project_memory_claude_native_session_start() -> Result<()> {
+    use matou_native_runtime::project_memory::{Change, Snapshot};
+    let mut fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    let stub = root.join("claude");
+    let invoke = r#"
+runtime=$(/usr/bin/perl -MJSON::PP -0777 -ne 'print decode_json($_)->{hooks}{SessionStart}[0]{hooks}[0]{command}' "$2")
+for source in startup resume clear compact fork; do
+    printf '{"hook_event_name":"SessionStart","session_id":"fixture","source":"%s"}' "$source" |
+        "$runtime" --hook claude-session-start > "$HOME/$source.json"
+done
+"#;
+    fs::write(
+        &stub,
+        fs::read_to_string(&stub)?.replace("printf 'PLUGIN", &format!("{invoke}\nprintf 'PLUGIN")),
+    )?;
+    let mut runtime = fixture.spawn(&format!("PROMPT='{PROMPT} '\n"))?;
+    runtime.hello()?;
+    let home = root.join("Shell 家目录");
+    let mut s = Snapshot::load(&runtime.data, &home, &runtime.workspace)?;
+    s.change(Change::Add("Intro".into(), "CLAUDE_FIXTURE".into(), true))?;
+    s.change(Change::Enable(true))?;
+    runtime.input("claude")?;
+    fixture.next_launch(&mut runtime, "project memory", &[])?;
+    for source in ["startup", "resume", "clear", "compact", "fork"] {
+        let output: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.join(format!("{source}.json")))?)?;
+        let context = output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("mt identify"));
+        assert_eq!(context.contains("CLAUDE_FIXTURE"), source == "startup");
+    }
+    shutdown(runtime)
+}

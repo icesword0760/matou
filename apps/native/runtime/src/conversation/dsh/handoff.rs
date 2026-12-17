@@ -76,7 +76,7 @@ impl Settings {
             || self.credential_source != original.credential_source
             || self.created != original.created
             || self.cwd != original.cwd
-            || !matou_native_core::dispatch_roles::DSH_MODELS.contains(&self.model.as_str())
+            || !matou_native_core::dispatch_roles::model_options("dsh").iter().any(|(id, _)| *id == self.model)
             || !matches!(self.effort.as_str(), "off" | "low" | "high" | "max")
         {
             return None;

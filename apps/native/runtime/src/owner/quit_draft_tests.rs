@@ -559,7 +559,7 @@ fn terminal_inspect_and_first_provider_launch_are_distinct_from_unverified_resta
         [ConversationUpdate::Mode(ConversationMode::Terminal)]
     ));
     owner.promote_shell_to_agent(ID, LaunchProfile::Codex)?;
-    assert!(!owner.fresh_control_session(ID)?);
+    assert!(!owner.fresh_sibling_session(ID)?);
     let record = ConversationModeRecord {
         conversation_mode: ConversationMode::Conversation,
         ..Default::default()

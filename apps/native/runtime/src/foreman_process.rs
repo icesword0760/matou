@@ -1,16 +1,21 @@
 //! Start and supervise Foreman workers in the existing on-disk format.
 
-use super::mail::{identify, notify_started, read_prompt, timestamp, with_lock, write_json};
+use super::mail::{
+    current_caller, notify_owner_wakeup, notify_started, read_prompt, timestamp, with_lock,
+    write_json,
+};
 use super::{
-    AGENTS, DEFAULT_WATCH_MINUTES, Store, USAGE, agent_id, agent_name, clock, final_text,
-    mailbox_path, now_ms, numbered_mail, pid_alive, read_json, short, task_argument, terminal_code,
-    timestamp_ms, turns,
+    AGENTS, DEFAULT_WATCH_MINUTES, Store, USAGE, WatcherState, agent_id, agent_name, clear_watcher,
+    clock, final_text, mailbox_path, materials, now_ms, numbered_mail, pid_alive, read_json, short,
+    task_argument, terminal_code, timestamp_ms, turns, watcher_status,
 };
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
+use matou_native_core::dispatch_model_catalog::{DispatchModelCatalog, dsh};
+use matou_native_core::dispatch_roles::DSH_PROVIDER_EFFORTS;
 use matou_native_core::dispatch_roles::{
-    CODEX_SPEEDS as CODEX_TIERS, DispatchRoleMode, DispatchRolesConfig, agy_effort_suffix,
-    normalize_codex_speed as normalize_codex_tier, speed_options,
+    CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRolesConfig, agy_effort_suffix,
+    effort_is_fixed, effort_label_zh, normalize_codex_speed as normalize_codex_tier, speed_options,
 };
 use matou_native_core::git_repo::git_command;
 use regex::Regex;
@@ -36,6 +41,8 @@ pub(super) struct LaunchSettings {
     pub(super) follow: bool,
     pub(super) watch_minutes: f64,
     pub(super) prompt_file: Option<PathBuf>,
+    pub(super) images: Vec<PathBuf>,
+    pub(super) ignored_role_flags: Vec<&'static str>,
 }
 
 struct Arguments {
@@ -49,6 +56,8 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
         follow: true,
         watch_minutes: DEFAULT_WATCH_MINUTES,
         prompt_file: None,
+        images: Vec::new(),
+        ignored_role_flags: Vec::new(),
     };
     let mut values = Map::new();
     let mut agent = None;
@@ -66,6 +75,15 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
             "--watch-min" => settings.watch_minutes = positive_minutes(next()?)?,
             "--brief" if !resume => settings.prompt_file = Some(std::path::absolute(next()?)?),
             "--message" if resume => settings.prompt_file = Some(std::path::absolute(next()?)?),
+            "--image" => {
+                let path = physical_path(&std::path::absolute(next()?)?);
+                ensure!(
+                    path.is_file(),
+                    "图片文件不存在或不可读：{}",
+                    path.display()
+                );
+                settings.images.push(path);
+            }
             "--cd" if !resume => {
                 values.insert("cd".into(), json!(std::path::absolute(next()?)?));
             }
@@ -175,11 +193,7 @@ struct SavedOptions {
 }
 
 fn saved_options(store: &Store, agent: &str) -> SavedOptions {
-    let path = store
-        .root
-        .parent()
-        .unwrap_or(&store.root)
-        .join("config.json");
+    let path = store.config_path();
     let mut report = SavedOptions {
         exists: path.exists(),
         path,
@@ -262,8 +276,8 @@ pub(super) fn config(store: &Store) -> Result<i32> {
     values.insert("agent".into(), json!(agent));
     let mut defaults = Value::Object(values);
     let mut report = json!({"path": path, "exists": exists, "ignored": ignored});
-    if let Some(roles) = roles {
-        defaults["allowSubDispatch"] = json!(roles.allow_sub_dispatch);
+    defaults["allowSubDispatch"] = json!(false);
+    if roles.is_some() {
         if agent == "codex" {
             defaults["serviceTier"] = json!(codex_tier(&defaults));
         }
@@ -271,6 +285,9 @@ pub(super) fn config(store: &Store) -> Result<i32> {
             report["matouRolesPath"] = json!(PathBuf::from(path));
         }
     }
+    let default_fields = defaults.as_object_mut().unwrap();
+    default_fields.remove("rolesAuthoritative");
+    default_fields.remove("speedFromRoles");
     report["defaults"] = defaults;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
@@ -282,13 +299,12 @@ fn role_options(
     options: &mut Map<String, Value>,
     resume: bool,
 ) {
-    let Some(roles) = roles else {
-        options.remove("subDispatchPeers");
-        if !resume {
-            options.insert("allowDshSubDispatch".into(), json!(true));
-        }
-        return;
-    };
+    // Resume may load these markers from an earlier turn. Recompute them from the current file.
+    options.remove("rolesAuthoritative");
+    options.remove("speedFromRoles");
+    options.remove("subDispatchPeers");
+    options.remove("allowDshSubDispatch");
+    let Some(roles) = roles else { return };
     for (key, value) in SUPERVISION_FIELDS.into_iter().zip([
         json!(roles.idle_min),
         json!(roles.max_min),
@@ -298,36 +314,33 @@ fn role_options(
         options.insert(key.into(), value);
     }
     if let Some(role) = roles.agents.iter().find(|role| role.id == agent) {
+        options.insert("rolesAuthoritative".into(), json!(true));
         if !resume {
             if !role.model.trim().is_empty() {
                 options.insert("model".into(), json!(role.model.trim()));
             }
-            let efforts = if agent == "dsh" {
-                ["off", "low", "high", "max"]
+            let efforts: &[&str] = if agent == "dsh" {
+                &DSH_PROVIDER_EFFORTS
             } else {
-                ["low", "medium", "high", "xhigh"]
+                &["low", "medium", "high", "xhigh"]
             };
-            if efforts.contains(&role.effort.as_str()) {
+            if efforts.contains(&role.effort.as_str())
+                || agent == "codex" && role.effort == "minimal"
+            {
                 options.insert("effort".into(), json!(role.effort));
             }
         }
         if agent == "codex" {
-            options.remove("serviceTier");
-            if let Some(speed) = role
+            let speed = role
                 .speed
                 .as_deref()
-                .map(|speed| normalize_codex_tier(speed).unwrap_or("default"))
-            {
-                options.insert("serviceTier".into(), json!(speed));
-            }
+                .and_then(normalize_codex_tier)
+                .unwrap_or("default");
+            options.insert("serviceTier".into(), json!(speed));
+            options.insert("speedFromRoles".into(), json!(true));
+            options.remove("speedOverride");
         }
     }
-    let peers: Vec<_> = roles.agents.iter()
-        .filter(|role| roles.allow_sub_dispatch && role.enabled && role.mode == DispatchRoleMode::Auto
-            && role.id != agent && AGENTS.contains(&role.id.as_str()))
-        .map(|role| json!({ "id": role.id, "role": role.role, "name": agent_name(&json!({"agent": role.id})) }))
-        .collect();
-    options.insert("subDispatchPeers".into(), json!(peers));
 }
 
 fn set_status_dir(options: &mut Map<String, Value>) {
@@ -381,46 +394,54 @@ fn check_codex_config(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn depth() -> u32 {
-    std::env::var("MATOU_FOREMAN_DEPTH")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+pub(super) fn require_supervisor() -> Result<()> {
+    ensure!(
+        std::env::var_os("MATOU_FOREMAN_DEPTH")
+            .is_none_or(|depth| depth.is_empty() || depth == "0")
+            && std::env::var_os("MATOU_FOREMAN_PARENT_AGENT")
+                .is_none_or(|parent| parent.is_empty()),
+        "当前会话是 foreman 派出的执行者，禁止再次派活或续跑。"
+    );
+    Ok(())
+}
+
+fn dispatch_roles(store: &Store) -> Result<Option<DispatchRolesConfig>> {
+    require_supervisor()?;
+    let roles = store.role_config();
+    if roles.is_none()
+        && let Some(path) = std::env::var_os("MATOU_FOREMAN_ROLES_FILE")
+    {
+        ensure!(
+            !Path::new(&path).try_exists()?,
+            "无法读取派活设置，已停止派活。"
+        );
+    }
+    Ok(roles)
+}
+
+fn check_target(roles: Option<&DispatchRolesConfig>, agent: &str) -> Result<()> {
+    if let Some(config) = roles {
+        ensure!(
+            config.enabled(agent),
+            "Agent {agent} 未配置或已在 Matou 派活设置中停用，禁止派活。"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
     let dir = store.task_dir(task)?;
     let Arguments {
-        settings,
+        mut settings,
         agent,
         mut values,
     } = parse(args, false)?;
-    let roles = store.role_config();
+    let roles = dispatch_roles(store)?;
     let agent = agent
         .or_else(|| roles.as_ref().map(|config| config.default_agent.clone()))
         .or_else(|| store.legacy_default_agent())
         .unwrap_or_else(|| "codex".into());
-    let role = roles
-        .as_ref()
-        .and_then(|config| config.agents.iter().find(|role| role.id == agent));
-    ensure!(
-        !role.is_some_and(|role| !role.enabled),
-        "Agent {agent} 已在 Matou 派活设置中停用，禁止派活。"
-    );
-    let parent_agent = std::env::var("MATOU_FOREMAN_PARENT_AGENT").unwrap_or_default();
-    let allowed = if let Some(roles) = roles.as_ref() {
-        roles.allow_sub_dispatch
-            && !parent_agent.is_empty()
-            && parent_agent != agent
-            && role.is_some_and(|role| role.mode == DispatchRoleMode::Auto)
-    } else {
-        parent_agent == "codex" && agent == "dsh"
-    };
-    let depth = depth();
-    ensure!(
-        depth == 0 || depth == 1 && allowed,
-        "当前会话是 foreman 派出的执行者，禁止再次派活（防止递归套娃或已关闭二次转包）。"
-    );
+    check_target(roles.as_ref(), &agent)?;
     let cwd = values
         .get("cd")
         .and_then(Value::as_str)
@@ -431,10 +452,21 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
         !dir.join("state.json").exists(),
         "Task {task} already exists; use resume or pick a new name."
     );
-    let explicit_model = values.contains_key("model");
-    let explicit_effort = values.contains_key("effort");
     let mut options = saved_options(store, &agent).values;
     role_options(&agent, roles.as_ref(), &mut options, false);
+    if options.get("rolesAuthoritative") == Some(&Value::Bool(true)) {
+        for (key, flag) in [
+            ("model", "--model"),
+            ("effort", "--effort"),
+            ("speedOverride", "--speed"),
+        ] {
+            if values.remove(key).is_some() {
+                settings.ignored_role_flags.push(flag);
+            }
+        }
+    }
+    let explicit_model = values.contains_key("model");
+    let explicit_effort = values.contains_key("effort");
     options.insert("fullAccess".into(), json!(true));
     options.append(&mut values);
     set_status_dir(&mut options);
@@ -445,15 +477,35 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
     options.insert("gitRoot".into(), json!(git_root(&cwd)));
     let mut state = json!({
         "task": task, "agent": agent, "createdAt": timestamp(), "status": "new", "threadId": null,
-        "pid": null, "turns": [], "options": options, "ownerSession": identify()
+        "pid": null, "turns": [], "options": options, "ownerSession": null
     });
+    if !store.has_override {
+        ensure!(
+            state["options"]["gitRoot"].is_string()
+                || !cwd.ancestors().any(|p| p.join(".git").exists()),
+            "检测到 Git 仓库但无法确定根目录，未写入协作材料"
+        );
+        let root = state["options"]["gitRoot"]
+            .as_str()
+            .map(Path::new)
+            .unwrap_or(&cwd);
+        state["artifactsDir"] = json!(root.join(".agent-foreman").join(task));
+    }
     fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
     let offset = with_lock(&dir, || {
         ensure!(
             !dir.join("state.json").exists(),
             "Task {task} already exists; use resume or pick a new name."
         );
-        launch_turn_locked(store, task, &mut state, &prompt)
+        state["ownerSession"] = json!(current_caller()?);
+        launch_turn_locked(
+            store,
+            task,
+            &mut state,
+            &prompt,
+            &settings.images,
+            &settings.ignored_role_flags,
+        )
     })?;
     follow(store, task, settings, offset)
 }
@@ -464,7 +516,7 @@ pub(super) fn prepare_resume(
     args: &[&str],
 ) -> Result<LaunchSettings> {
     let Arguments {
-        settings,
+        mut settings,
         agent: requested,
         mut values,
     } = parse(args, true)?;
@@ -475,10 +527,17 @@ pub(super) fn prepare_resume(
             .is_none_or(|requested| requested == agent),
         "Task uses --agent {agent}; cannot switch agents on resume."
     );
+    let roles = dispatch_roles(store)?;
+    check_target(roles.as_ref(), &agent)?;
     let options = state["options"]
         .as_object_mut()
         .context("任务缺少运行设置")?;
-    role_options(&agent, store.role_config().as_ref(), options, true);
+    role_options(&agent, roles.as_ref(), options, true);
+    if options.get("speedFromRoles") == Some(&Value::Bool(true))
+        && values.remove("speedOverride").is_some()
+    {
+        settings.ignored_role_flags.push("--speed");
+    }
     let explicit_model = values.contains_key("model");
     let explicit_effort = values.contains_key("effort");
     if explicit_model {
@@ -508,7 +567,9 @@ pub(super) fn prepare_resume(
     } else if agent == "codex" {
         options.insert("refreshModels".into(), json!(true));
     }
-    set_status_dir(options);
+    if !options.contains_key("agentStatusDir") {
+        set_status_dir(options);
+    }
     Ok(settings)
 }
 
@@ -525,15 +586,62 @@ pub(super) fn launch_turn_locked(
     task: &str,
     state: &mut Value,
     prompt: &str,
+    images: &[PathBuf],
+    ignored_role_flags: &[&str],
 ) -> Result<u64> {
     let dir = store.task_dir(task)?;
     if agent_id(state) == "codex" {
         check_codex_config(&dir)?;
     }
-    fs::create_dir_all(dir.join("logs"))?;
+    prepare_materials(&dir, state)?;
     let offset = fs::metadata(dir.join("feed.log"))
         .map(|file| file.len())
         .unwrap_or(0);
+    if turns(state).is_empty() {
+        let notice = match store.document(DispatchDocument::Brief) {
+            Ok(template) => super::field_notice("交代书", &template, prompt),
+            Err(_) => Some("无法读取交代书模板，请核对原始交代。".to_owned()),
+        };
+        if let Some(notice) = notice {
+            feed(&dir, &format!("⚠ {notice}"))?;
+        }
+    }
+    if !ignored_role_flags.is_empty() {
+        let options = &state["options"];
+        let agent = agent_id(state);
+        let model = options["modelRequest"]
+            .as_str()
+            .or_else(|| options["model"].as_str())
+            .unwrap_or_default();
+        let mut specs = Vec::new();
+        if ignored_role_flags.contains(&"--model") {
+            specs.push(format!("模型 {model}"));
+        }
+        if ignored_role_flags.contains(&"--effort") && !effort_is_fixed(agent, model) {
+            let effort = agy_effort_suffix(model)
+                .filter(|_| agent == "agy")
+                .or_else(|| options["effort"].as_str())
+                .unwrap_or_default();
+            specs.push(format!("推理 {}", effort_label_zh(effort)));
+        }
+        if ignored_role_flags.contains(&"--speed") && agent == "codex" {
+            let tier = codex_tier(options);
+            if let Some((_, label)) = speed_options(agent)
+                .iter()
+                .find(|(value, _)| *value == tier)
+            {
+                specs.push(format!("速度 {label}"));
+            }
+        }
+        let mut message = format!(
+            "已忽略 {}：以码头派活设置为准",
+            ignored_role_flags.join("/")
+        );
+        if !specs.is_empty() {
+            message.push_str(&format!("（{}）", specs.join(" · ")));
+        }
+        feed(&dir, &message)?;
+    }
     let now = json!(timestamp());
     for field in ["runStartedAt", "lastActivityAt", "activityAt"] {
         state[field] = now.clone();
@@ -542,6 +650,7 @@ pub(super) fn launch_turn_locked(
         "pid",
         "supervisorPid",
         "nativeSupervisorPid",
+        "finalFeedOffset",
         "endedAt",
         "exitCode",
         "error",
@@ -554,11 +663,15 @@ pub(super) fn launch_turn_locked(
     state["activity"] = json!("启动中");
     state["waitingQuestions"] = json!([]);
     state["waitingQuestionText"] = Value::Null;
-    let prompt_file = dir.join(format!("run-{}.prompt.md", turns(state).len() + 1));
+    let prompt_file = artifact_folder(&dir, state, "briefs")
+        .join(format!("run-{}.prompt.md", turns(state).len() + 1));
     fs::write(&prompt_file, prompt)?;
     state["pendingPrompt"] = json!(prompt_file);
+    state["pendingImages"] = json!(images);
+    clear_watcher(&dir);
     let state_path = dir.join("state.json");
-    write_json(&state_path, state)?;
+    // The standalone runner can start the same name concurrently from another project.
+    super::mail::persist_json(&state_path, state, state["threadId"].is_null())?;
 
     let result = (|| -> Result<()> {
         let log = OpenOptions::new()
@@ -568,10 +681,13 @@ pub(super) fn launch_turn_locked(
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["--mt-foreman", "__supervise", task])
-            .env("FOREMAN_RUN_DIR", &store.root)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        if store.has_override {
+            command.env("FOREMAN_RUN_DIR", &store.root);
+        }
+        remove_card_gateway(&mut command);
         detach(&mut command);
         let mut child = command.spawn().context("无法启动 Foreman 监督进程")?;
         state["supervisorPid"] = json!(child.id());
@@ -658,9 +774,16 @@ fn finish(
     state["pid"] = Value::Null;
     state["waitingQuestions"] = json!([]);
     state["waitingQuestionText"] = Value::Null;
+    state["pendingImages"] = Value::Null;
     state.as_object_mut().unwrap().remove("pendingExternalSend");
 
-    let text = final_text(task, state);
+    let text = final_text(dir, task, state);
+    // A watch can attach between the final append and publication of state.json.
+    state["finalFeedOffset"] = match fs::metadata(dir.join("feed.log")) {
+        Ok(file) => json!(file.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => json!(0),
+        Err(_) => Value::Null,
+    };
     let mut fed = append_raw_feed(dir, &text);
     let mut saved = write_json(&dir.join("state.json"), state);
     // A detached worker may be the only process able to retry a temporarily locked file.
@@ -679,6 +802,22 @@ fn finish(
     saved?;
     fed?;
     publish_status(state);
+    if matches!(status, "completed" | "failed" | "timeout")
+        && watcher_status(dir) == WatcherState::Detached
+    {
+        let round = turns(state).len() as u64;
+        let label = match status {
+            "completed" => "已交付待验收",
+            "timeout" => "超时停下",
+            _ => "运行失败",
+        };
+        let arg = task_argument(task);
+        let msg = format!(
+            "任务 {task} 第 {round} 轮已结束（{label}，当前无 watch 跟踪），请运行 mt-foreman status {arg} 查看并处理"
+        );
+        notify_owner_wakeup(dir, state, round, &msg);
+        clear_watcher(dir);
+    }
     Ok(code)
 }
 
@@ -690,6 +829,7 @@ pub(super) fn stop(store: &Store, task: &str) -> Result<i32> {
     let dir = store.task_dir(task)?;
     let requested = with_lock(&dir, || {
         let mut state = store.load(task)?;
+        super::mail::check_owner(&state)?;
         let supervisor = state["supervisorPid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok());
@@ -754,6 +894,87 @@ fn feed(dir: &Path, message: &str) -> Result<()> {
     append_raw_feed(dir, &format!("{} {message}\n", clock(now_ms())))
 }
 
+// Use Git's own path resolution for linked worktrees and separate git directories.
+fn ignore_materials(root: &Path) -> Result<()> {
+    let tracked = git_command(root)?
+        .args(["ls-files", "--", ".agent-foreman"])
+        .output()?;
+    ensure!(
+        tracked.status.success() && tracked.stdout.is_empty(),
+        "无法确认 .agent-foreman 未被 Git 跟踪"
+    );
+    let ignored = || -> Result<bool> {
+        let result = git_command(root)?
+            .args(["check-ignore", "-q", "--", ".agent-foreman/"])
+            .status()?;
+        ensure!(
+            matches!(result.code(), Some(0 | 1)),
+            "无法核对 Git 忽略规则"
+        );
+        Ok(result.success())
+    };
+    if ignored()? {
+        return Ok(());
+    }
+    let output = git_command(root)?
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .output()?;
+    ensure!(output.status.success(), "无法定位 Git 本地忽略文件");
+    let exclude = root.join(std::str::from_utf8(&output.stdout)?.trim_end());
+    ensure!(!exclude.is_symlink(), "Git 本地忽略文件是符号链接");
+    fs::create_dir_all(exclude.parent().context("缺少 Git 信息目录")?)?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)?
+        .write_all(b"\n/.agent-foreman/\n")?;
+    ensure!(
+        ignored()?,
+        "项目规则阻止了 Git 忽略 .agent-foreman，未写入协作材料"
+    );
+    Ok(())
+}
+
+fn artifact_folder(dir: &Path, state: &Value, kind: &str) -> PathBuf {
+    match state["artifactsDir"].as_str() {
+        Some(root) => Path::new(root).join(kind),
+        None => dir.to_owned(),
+    }
+}
+
+fn prepare_materials(dir: &Path, state: &Value) -> Result<()> {
+    let Some(path) = state["artifactsDir"].as_str() else {
+        return Ok(fs::create_dir_all(dir.join("logs"))?);
+    };
+    let task = Path::new(path);
+    let parent = task.parent().context("缺少协作目录")?;
+    ensure!(
+        !parent.is_symlink() && !task.is_symlink(),
+        "协作目录不能是符号链接：{path}"
+    );
+    if !state["threadId"].is_null() {
+        ensure!(task.is_dir(), "找不到原任务材料，请先恢复目录：{path}");
+    }
+    if let Some(root) = state["options"]["gitRoot"].as_str() {
+        ignore_materials(Path::new(root))?;
+    }
+    if state["threadId"].is_null() {
+        fs::create_dir_all(parent)?;
+        fs::create_dir(task)
+            .with_context(|| format!("无法新建任务目录，已有材料不会覆盖：{path}"))?;
+    }
+    for kind in ["briefs", "logs", "reports"] {
+        let folder = task.join(kind);
+        ensure!(
+            !folder.is_symlink(),
+            "协作目录不能是符号链接：{}",
+            folder.display()
+        );
+        fs::create_dir_all(folder)?;
+    }
+    Ok(())
+}
+
 fn git_root(cwd: &Path) -> Option<PathBuf> {
     let output = git_command(cwd)
         .ok()?
@@ -771,17 +992,16 @@ fn agent_executable(agent: &str, cwd: &Path) -> Result<PathBuf> {
 }
 
 fn agent_executable_with_path(agent: &str, cwd: &Path) -> Result<(PathBuf, Option<OsString>)> {
-    let (key, override_key, fallback) = match agent {
-        "codex" => ("CODEX_BIN", "MATOU_CODEX_COMMAND", "codex"),
-        "dsh" => ("DSH_BIN", "MATOU_DSH_COMMAND", "dsh"),
-        "agy" => ("AGY_BIN", "MATOU_ANTIGRAVITY_COMMAND", "agy"),
+    use matou_native_core::agent_cli::AgentCli;
+    let cli = match agent {
+        "codex" => AgentCli::Codex,
+        "dsh" => AgentCli::Dsh,
+        "agy" => AgentCli::Agy,
         _ => bail!("未知 Agent：{agent}"),
     };
-    let name = std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os(override_key).filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| fallback.into());
+    let (fallback, key, _) = cli.names();
     let environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+    let name = cli.command(&environment);
     let executable = resolve_executable(Path::new(&name), cwd, &environment);
     let resolved = executable.map(|path| (path, None));
     #[cfg(unix)]
@@ -805,6 +1025,12 @@ fn agent_executable_with_path(agent: &str, cwd: &Path) -> Result<(PathBuf, Optio
 }
 
 fn codex_tier(options: &Value) -> &'static str {
+    let configured_tier = options["serviceTier"]
+        .as_str()
+        .and_then(normalize_codex_tier);
+    if options["speedFromRoles"] == true {
+        return configured_tier.unwrap_or("default");
+    }
     options["speedOverride"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -815,11 +1041,7 @@ fn codex_tier(options: &Value) -> &'static str {
                 .and_then(|value| normalize_codex_tier(value.trim()))
                 .filter(|value| *value != "default")
         })
-        .or_else(|| {
-            options["serviceTier"]
-                .as_str()
-                .and_then(normalize_codex_tier)
-        })
+        .or(configured_tier)
         .unwrap_or("default")
 }
 
@@ -835,15 +1057,9 @@ fn configure_dsh(dir: &Path, options: &mut Value) -> Result<()> {
     }
     .to_owned();
     let effort = required_str(options, "effort")?;
-    ensure!(
-        ["off", "low", "high", "max"].contains(&effort),
-        "DSH --effort must be off, low, high or max"
-    );
-    let document = format!(
-        "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: {}\n    reasoningEffort: {}\n- id: bash-sandbox\n  config:\n    timeoutMs: 1800000\n",
-        json!(model),
-        json!(effort)
-    );
+    ensure!(DSH_PROVIDER_EFFORTS.contains(&effort), "Invalid DSH effort");
+    let mut document = dsh::task_patch(&model, effort)?;
+    document.push_str("- id: bash-sandbox\n  config:\n    timeoutMs: 1800000\n");
     fs::write(dsh_patch(dir), document)?;
     options["model"] = json!(model);
     options.as_object_mut().unwrap().remove("modelRequest");
@@ -1036,8 +1252,10 @@ fn configure_codex(
     bin: &Path,
     cwd: &Path,
     stop: &Path,
-    options: &mut Value,
+    state: &mut Value,
 ) -> Result<()> {
+    state.as_object_mut().unwrap().remove("modelNotice");
+    let options = &mut state["options"];
     let effort = required_str(options, "effort")?.to_owned();
     ensure!(
         ["minimal", "low", "medium", "high", "xhigh"].contains(&effort.as_str()),
@@ -1056,12 +1274,14 @@ fn configure_codex(
         .unwrap_or(false);
     let mut lookup = CodexModels::new(store, cwd, Some(bin), Some(stop));
     let mut report = |message: &str| feed(dir, message);
+    let mut models = Vec::new();
     if let Some(request) = request {
         let resolved = lookup.resolve(&request, &effort, refresh, &mut report)?;
         report(&format!(
             "{request} → {}（推理档位 {effort}）",
             resolved.model
         ))?;
+        models = resolved.catalog;
         options["model"] = json!(resolved.model);
         options["modelRequest"] = json!(request);
     }
@@ -1078,7 +1298,38 @@ fn configure_codex(
             Err(_) => report("⚠ 没有可用的 terra 系列模型，本任务不派 terra 子代理")?,
         }
     }
+    if let Some(message) = codex_model_notice(bin, options, &models) {
+        if let Err(error) = feed(dir, &message) {
+            eprintln!("无法写入派活模型提示：{error}");
+        }
+        state["modelNotice"] = json!(message);
+    }
     Ok(())
+}
+
+fn codex_model_notice(bin: &Path, options: &Value, models: &[Value]) -> Option<String> {
+    let roles = std::env::var_os("MATOU_FOREMAN_ROLES_FILE").map(PathBuf::from);
+    let root = roles
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_owned)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".matou")))?;
+    let catalog = DispatchModelCatalog::load(&root);
+    let model = options["model"].as_str()?;
+    let snapshot = catalog.compare_foreman(
+        options["modelRequest"].as_str().unwrap_or(model),
+        options["effort"].as_str()?,
+        model,
+        options["terraModel"].as_str(),
+        bin,
+        models,
+    );
+    if roles.is_some()
+        && let Err(error) = snapshot.save(&root)
+    {
+        eprintln!("无法保存派活模型快照：{error}");
+    }
+    snapshot.feed_notice()
 }
 
 #[derive(Clone)]
@@ -1158,7 +1409,12 @@ impl<'a> CodexModels<'a> {
         let file = self.root.join(".model-resolution.json");
         let cache = read_json(&file).unwrap_or(Value::Null);
         let key = format!("{request}:{effort}");
-        let cached = cached_codex(&cache, &key, request, effort);
+        let source = self
+            .bin
+            .and_then(matou_native_core::agent_cli::executable_id);
+        let same_source = source.as_deref() == cache["entries"][&key]["cli"].as_str();
+        let cached = cached_codex(&cache, &key, request, effort)
+            .filter(|_| self.bin.is_none() || same_source);
         if let Some((resolved, at)) = &cached
             && !refresh
             && (0.0..86_400_000.0).contains(&(now_ms() - at))
@@ -1202,8 +1458,9 @@ impl<'a> CodexModels<'a> {
             .cloned()
             .collect::<Vec<_>>();
         let newer = select_codex(&recent, selected_series, effort).filter(|recent| {
-            codex_series(recent).map(|(_, version)| version)
-                > codex_series(selected).map(|(_, version)| version)
+            source.as_deref() == cache["cli"].as_str()
+                && codex_series(recent).map(|(_, version)| version)
+                    > codex_series(selected).map(|(_, version)| version)
         });
         let model = if let Some(newer) = newer {
             report(&format!(
@@ -1213,8 +1470,7 @@ impl<'a> CodexModels<'a> {
         } else {
             selected
         };
-        let stored_entry =
-            json!({"model": model, "effort": effort, "at": timestamp(), "catalog": models});
+        let stored_entry = json!({"model": model, "effort": effort, "at": timestamp(), "catalog": models, "cli": source});
         let result = fs::create_dir_all(root).map_err(anyhow::Error::from).and_then(|_| with_lock(root, || {
             let previous = read_json(&file).unwrap_or(Value::Null);
             let mut previous_entries = previous["entries"].as_object().cloned().unwrap_or_default();
@@ -1228,6 +1484,7 @@ impl<'a> CodexModels<'a> {
             let now = timestamp();
             let mut seen = previous["recentModels"]
                 .as_array()
+                .filter(|_| source.as_deref() == previous["cli"].as_str())
                 .into_iter()
                 .flatten()
                 .filter_map(|entry| {
@@ -1248,7 +1505,7 @@ impl<'a> CodexModels<'a> {
             previous_entries.insert(key, stored_entry);
             write_json(
                 &file,
-                &json!({"version": 2, "entries": previous_entries, "recentModels": seen.into_values().collect::<Vec<_>>()}),
+                &json!({"version": 2, "cli": source, "entries": previous_entries, "recentModels": seen.into_values().collect::<Vec<_>>()}),
             )
         }));
         if let Err(error) = result {
@@ -1335,8 +1592,10 @@ pub(super) fn models(store: &Store, args: &[&str]) -> Result<i32> {
         "codex" => {}
         _ => bail!("--agent must be codex, dsh or agy"),
     }
+    check_target(dispatch_roles(store)?.as_ref(), agent)?;
     let cwd = std::env::current_dir()?;
-    let mut lookup = CodexModels::new(store, &cwd, None, None);
+    let binary = agent_executable("codex", &cwd).ok();
+    let mut lookup = CodexModels::new(store, &cwd, binary.as_deref(), None);
     let requests = model.map_or_else(|| vec!["best", "sol"], |model| vec![model]);
     let mut report = |message: &str| {
         println!("{message}");
@@ -1366,6 +1625,51 @@ pub(super) fn models(store: &Store, args: &[&str]) -> Result<i32> {
     Ok(0)
 }
 
+// The supervisor can outlive the card. Neither it nor a model listing
+// should inherit the gateway credentials assigned to the main process.
+fn remove_card_gateway(command: &mut Command) {
+    // The supervisor outlives the card process. Its probes and workers must
+    // not retain that run's callback or depend on its Claude role gateway.
+    let profile = crate::native_hooks::PROFILE_ENV;
+    if std::env::var_os(profile).as_deref() == Some(OsStr::new("claude-code"))
+        && std::env::var_os("MATOU_SESSION_ID").is_some()
+    {
+        for name in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            command.env_remove(name);
+        }
+        for (key, _) in std::env::vars_os() {
+            if matou_native_core::provider_launch::is_claude_model_environment(&key) {
+                command.env_remove(key);
+            }
+        }
+    }
+    command
+        .env_remove(profile)
+        .env_remove("MATOU_PROVIDER_HOOK_URL")
+        .env_remove("MATOU_PROVIDER_HOOK_TOKEN");
+    command
+        .env_remove("MATOU_CODEX_ROUTE_KEY")
+        .env_remove("MATOU_DSH_ROUTE_KEY")
+        .env_remove("MATOU_DSH_SUMMARY_KEY");
+    if std::env::var_os("MATOU_AGY_CARD_GATEWAY").is_some() {
+        for name in [
+            "MATOU_AGY_CARD_GATEWAY",
+            "MATOU_AGY_WINDOW_MODEL",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_MODELS",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+        ] {
+            command.env_remove(name);
+        }
+    }
+}
+
 fn capture(bin: &Path, cwd: &Path, args: &[&str], stop: Option<&Path>) -> Result<String> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -1376,6 +1680,7 @@ fn capture(bin: &Path, cwd: &Path, args: &[&str], stop: Option<&Path>) -> Result
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
+    remove_card_gateway(&mut command);
     prepare_worker(&mut command);
     let mut child = Worker::new(command.spawn()?);
     let started = Instant::now();
@@ -1408,12 +1713,12 @@ struct TurnFiles {
 }
 
 impl TurnFiles {
-    fn new(dir: &Path, round: u64) -> Self {
+    fn new(dir: &Path, state: &Value, round: u64) -> Self {
         Self {
-            prompt: dir.join(format!("turn-{round}.prompt.md")),
-            events: dir.join(format!("turn-{round}.events.jsonl")),
-            stderr: dir.join(format!("turn-{round}.stderr.log")),
-            last: dir.join(format!("turn-{round}.last.txt")),
+            prompt: artifact_folder(dir, state, "briefs").join(format!("turn-{round}.prompt.md")),
+            events: artifact_folder(dir, state, "logs").join(format!("turn-{round}.events.jsonl")),
+            stderr: artifact_folder(dir, state, "logs").join(format!("turn-{round}.stderr.log")),
+            last: artifact_folder(dir, state, "reports").join(format!("turn-{round}.last.txt")),
         }
     }
 }
@@ -1463,13 +1768,15 @@ fn worker_command(
     let mut command = Command::new(bin);
     command
         .current_dir(cwd)
-        .env("MATOU_FOREMAN_DEPTH", depth().saturating_add(1).to_string())
+        .env("MATOU_FOREMAN_DEPTH", "1")
         .env("MATOU_FOREMAN_PARENT_AGENT", agent)
         .stdout(Stdio::piped())
         .stderr(File::create(&files.stderr)?);
+    remove_card_gateway(&mut command);
     prepare_worker(&mut command);
     let input = match agent {
         "codex" => {
+            let images = pending_images(state);
             command
                 .args([
                     "exec",
@@ -1481,7 +1788,13 @@ fn worker_command(
                     permission,
                     "-C",
                 ])
-                .arg(cwd)
+                .arg(cwd);
+            if resume.is_none() {
+                for image in &images {
+                    command.arg("-i").arg(image);
+                }
+            }
+            command
                 .args(["-m", model, "-c"])
                 .arg(format!("model_reasoning_effort={}", json!(effort)))
                 .arg("-c")
@@ -1496,9 +1809,13 @@ fn worker_command(
             if options["noProjectDoc"] == true {
                 command.args(["-c", "project_doc_max_bytes=0"]);
             }
-            append_add_dirs(&mut command, options);
+            append_add_dirs(&mut command, state);
             if let Some(thread) = resume {
-                command.args(["resume", thread]);
+                command.arg("resume");
+                for image in &images {
+                    command.arg("-i").arg(image);
+                }
+                command.arg(thread);
             }
             command.arg("-");
             Some(prompt.as_bytes().to_vec())
@@ -1516,7 +1833,7 @@ fn worker_command(
                     "--add-dir",
                 ])
                 .arg(dir);
-            append_add_dirs(&mut command, options);
+            append_add_dirs(&mut command, state);
             if let Some(thread) = resume {
                 command.args(["--session-id", thread]);
             }
@@ -1541,7 +1858,7 @@ fn worker_command(
                     "--add-dir",
                 ])
                 .arg(dir);
-            append_add_dirs(&mut command, options);
+            append_add_dirs(&mut command, state);
             if !full {
                 command.arg("--sandbox");
             }
@@ -1571,15 +1888,67 @@ fn agy_prompt(command: &mut Command, prompt: &str, use_stdin: bool) -> Result<Op
     Ok(Some(line))
 }
 
-fn append_add_dirs(command: &mut Command, options: &Value) {
+fn pending_images(state: &Value) -> Vec<String> {
+    state["pendingImages"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn append_add_dirs(command: &mut Command, state: &Value) {
+    let mut seen = HashSet::new();
+    let mut push = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            command.arg("--add-dir").arg(path);
+        }
+    };
+    if let Some(path) = state["artifactsDir"].as_str() {
+        push(physical_path(Path::new(path)));
+    }
+    let options = &state["options"];
     if let Some(dirs) = options["addDirs"].as_array() {
         for dir in dirs.iter().filter_map(Value::as_str) {
-            command.arg("--add-dir").arg(dir);
+            push(PathBuf::from(dir));
+        }
+    }
+    for image in pending_images(state) {
+        if let Some(parent) = Path::new(&image).parent() {
+            push(physical_path(parent));
         }
     }
 }
 
-fn protocol_footer(store: &Store, dir: &Path, state: &Value) -> String {
+fn protocol_footer(
+    store: &Store,
+    dir: &Path,
+    state: &Value,
+    handbook: &str,
+    round: u64,
+    review: &str,
+) -> String {
+    let dir = materials(dir, state);
+    let prefix = store.command_prefix();
+    let mut text = common_instructions(&prefix, dir, state, handbook, round, review);
+    text.push_str(&agent_instructions(dir, state));
+    text.push_str("- 仅顶层监工可使用 mt-foreman 派活或续跑。需要协作时请向发起方提问。\n");
+    text
+}
+
+fn common_instructions(
+    prefix: &str,
+    dir: &Path,
+    state: &Value,
+    handbook: &str,
+    round: u64,
+    review: &str,
+) -> String {
     let task = state["task"].as_str().unwrap_or_default();
     let argument = task_argument(task);
     let cwd = state["options"]["cd"].as_str().unwrap_or_default();
@@ -1594,38 +1963,67 @@ fn protocol_footer(store: &Store, dir: &Path, state: &Value) -> String {
         format!("（另允许 {}）", extra.join("、"))
     };
     let ask = options["askWaitMin"].as_f64().unwrap_or(10.0);
-    let prefix = store.command_prefix();
-    let question = format!("{prefix}mt-foreman ask {argument} --message \"问题.md\"");
-    let mut text = format!(
+    let question = format!("{prefix}mt-foreman ask {argument}");
+    let transcript = state["ownerSession"]["transcriptPath"]
+        .as_str()
+        .or_else(|| state["transcriptPath"].as_str())
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            format!(
+                "- 交代书是发起方的转述摘要，不是圣旨。涉及产品目标、视觉交互细节、关键取舍或你怀疑交代书漏掉/压缩了用户原意时，运行 `{prefix}mt-foreman transcript {argument}` 直接查看用户原话和主会话讨论脉络（加 `--last N` 或 `--all` 调整范围；原始记录：{path}）。对话里中途被用户否掉的想法以用户后续确认为准。\n"
+            )
+        })
+        .unwrap_or_default();
+    let images = pending_images(state);
+    let images_section = if images.is_empty() {
+        String::new()
+    } else {
+        let list = images
+            .iter()
+            .map(|path| format!("- {path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "\n## 本轮附图\n{list}\n（如当前工具支持多模态看图已直接附带；需要核对原图细节时也可直接读取上述路径。）\n"
+        )
+    };
+    let stage = if state["threadId"].as_str().is_some_and(|id| !id.is_empty()) {
+        "续做，沿用已确认的任务决定"
+    } else {
+        "新会话首次开工"
+    };
+    format!(
         r#"
 
 ---
-## 运行约定（由 Foreman 附加）
-- 你负责把交代目标落地。创意方向、产品取舍和审美以交代为准。影响用户体验、需要新增核心依赖或涉及不可逆迁移的未决事项，先提问。
+## 本轮协作手册（替换之前的手册）
+{handbook}
+{images_section}
+## 码头运行说明
+- 你是协作者，与发起方是并肩同事，共同对用户的原始意图负责。本轮为{stage}。手册不改变用户授权、项目限制和任务目标。
+- 本轮动手前运行 {prefix}mt-foreman guide kickoff {argument} {round}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问或提出异议用下方 ask。
+{review}{transcript}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - 工具刚启动时未出现，等 30 秒再检查。
-- 写入仅限 {cwd}{extra}。不执行 git push。仅在交代明确要求时提交到指定分支。
-- 将背景、可选做法和你的倾向写入 UTF-8 文件「问题.md」，再运行以下命令。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
+- 写入仅限 {cwd}{extra} 和本任务材料目录。不执行 git push。仅在交代明确要求时提交到指定分支。
+- 协作材料放在 {} 下，按需建目录。要点放 notes/，草稿放 drafts/，原型放 mockups/，验证证据放 evidence/，临时文件放 temp/。除非用户另有指定，只有正式交付物才进入项目版本库。
+- 联系发起方（ask）：运行以下命令，从标准输入传入背景、可选做法、你的倾向和理由。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
   {question}
-  遇到可以边做边问的情况，加 --no-wait。
+  不影响后续工作的小问题可以加 --no-wait，边做边等。
 - 每完成一步运行 {prefix}mt-foreman inbox {argument} 查看回答和留言，并向 {} 追加进度。
-- 长命令输出记入 {}。自行做的取舍和原因记入 {}。
-- 到交代规定的关卡就停下。最终回复依次写已完成、产物路径、自检结果、我自己做的决定、未解决问题。
+- 长命令输出记入 {}。不影响外部行为与用户体验的内部实现取舍记入 {}；凡需改变外部行为、用户操作或验收口径的折中，须先阻塞 ask 等发起方确认，未获确认时保留干净现场、带回实测证据即算本轮合格交付，不自行降级凑成品。
+- 到交代规定的关卡就停下。交活前运行 {prefix}mt-foreman guide report {argument} {round} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。
 "#,
+        dir.display(),
         ask + 5.0,
         dir.join("progress.log").display(),
         dir.join("logs").display(),
         dir.join("decisions.md").display()
-    );
-    let mut peers = options["subDispatchPeers"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if !options["subDispatchPeers"].is_array()
-        && agent_id(state) == "codex"
-        && options["allowDshSubDispatch"] != false
-    {
-        peers.push(json!({"id":"dsh", "name":"DSH", "role":"负责前端 UI 设计与实现"}));
-    }
+    )
+}
+
+fn agent_instructions(dir: &Path, state: &Value) -> String {
+    let mut text = String::new();
+    let options = &state["options"];
     let agy_orchestrator = agent_id(state) == "agy"
         && options["model"]
             .as_str()
@@ -1639,36 +2037,70 @@ fn protocol_footer(store: &Store, dir: &Path, state: &Value) -> String {
     } else if !agy_orchestrator {
         text.push_str("- 不要使用 agent-foreman 技能，不派内部子代理。\n");
     }
+    if terra.is_some() || agy_orchestrator {
+        text.push_str(&format!("- 派内部子代理时，交代它先按序读完 {}，遵守原始意图、决定和范围。每完成一步向 {} 记进度，问题交回给你，交回自己做的决定。你先按原始交代复核再整合，逐条注明决定和来源。\n", artifact_folder(dir, state, "briefs").join("run-*.prompt.md").display(), dir.join("progress.log").display()));
+    }
     if agent_id(state) == "agy" {
         text.push_str(
-            "- 通过上面的 ask 命令向人提问。不要使用 ask_question，监工无法在该界面回答。\n",
+            "- 通过上面的 ask 命令向对方提问。不要使用 ask_question，对方无法在该界面回答。\n",
         );
     }
-    if depth() == 0 {
-        for peer in peers {
-            let Some(id) = peer["id"]
-                .as_str()
-                .filter(|id| agent_executable(id, Path::new(cwd)).is_ok())
-            else {
-                continue;
-            };
-            let name = peer["name"].as_str().unwrap_or(id);
-            let role = peer["role"]
-                .as_str()
-                .filter(|role| !role.trim().is_empty())
-                .unwrap_or("按默认职责");
-            let suffix = format!("-{id}-01");
-            let mut peer_task = task
-                .chars()
-                .take(40 - suffix.chars().count())
-                .collect::<String>();
-            peer_task.push_str(&suffix);
-            let peer_task = task_argument(&peer_task);
-            let command = format!(
-                "{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\" --brief \"交代书.md\""
-            );
-            text.push_str(&format!("- {name} 的职责范围（{role}）用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
-        }
+    text
+}
+
+fn review_instructions(entry: &Value) -> String {
+    format!("上轮验收反馈 · {}\n", super::mail::review_text(entry))
+}
+
+// Settings must not resolve executables, probe model catalogs or open a user's runs.
+// Render the same instructions using explicit example values for per-task data.
+pub fn common_example(handbook: &str, ask_wait_min: f64, follow_up: bool) -> String {
+    let mut state = json!({
+        "task": "示例任务",
+        "options": {"cd": "〈工作目录〉", "askWaitMin": ask_wait_min},
+    });
+    let mut review = String::new();
+    if follow_up {
+        state["threadId"] = json!("example");
+        state["transcriptPath"] = json!("〈主会话记录路径〉");
+        state["options"]["addDirs"] = json!(["〈额外授权目录〉"]);
+        review = review_instructions(&json!({"verdict":"rework","text":"〈上轮反馈内容〉"}));
+    }
+    common_instructions(
+        "",
+        Path::new("〈项目根目录〉/.agent-foreman/示例任务"),
+        &state,
+        handbook,
+        if follow_up { 2 } else { 1 },
+        &review,
+    )
+}
+
+pub fn agent_examples() -> String {
+    let mut text = String::new();
+    for (title, agent, options) in [
+        (
+            "Codex · 可用界面操作模型",
+            "codex",
+            json!({"terraModel":"〈界面操作模型〉","effort":"〈推理档位〉"}),
+        ),
+        ("Codex · 无界面操作模型", "codex", json!({})),
+        ("DSH", "dsh", json!({})),
+        (
+            "Antigravity · Orchestrator",
+            "agy",
+            json!({"model":"orchestrator"}),
+        ),
+        ("Antigravity · 其他模型", "agy", json!({})),
+    ] {
+        let state = json!({"agent":agent,"options":options,"artifactsDir":"〈项目根目录〉/.agent-foreman/示例任务"});
+        text.push_str(title);
+        text.push('\n');
+        text.push_str(&agent_instructions(
+            Path::new("〈项目根目录〉/.agent-foreman/示例任务"),
+            &state,
+        ));
+        text.push('\n');
     }
     text
 }
@@ -1737,7 +2169,7 @@ fn run_supervisor(
     let executable = agent_executable_with_path(&agent, &cwd);
     if let Ok((bin, _)) = &executable {
         let result = match agent.as_str() {
-            "codex" => configure_codex(store, dir, bin, &cwd, stop, &mut state["options"]),
+            "codex" => configure_codex(store, dir, bin, &cwd, stop, state),
             "dsh" => configure_dsh(dir, &mut state["options"]),
             "agy" => configure_agy(dir, bin, &cwd, stop, &mut state["options"]),
             _ => unreachable!(),
@@ -1750,18 +2182,49 @@ fn run_supervisor(
         }
     }
     let retries = state["options"]["retries"].as_u64().unwrap_or(3);
+    // A retry belongs to the same assignment, so keep its original review.
+    let review = super::mail::last_review(dir, state)
+        .as_ref()
+        .map(review_instructions)
+        .unwrap_or_default();
     for attempt in 0..=retries {
         if stop.exists() {
             return finish(dir, task, state, "stopped", 5, None);
         }
         let round = turns(state).len() as u64 + 1;
-        let files = TurnFiles::new(dir, round);
+        let files = TurnFiles::new(dir, state, round);
+        // A retry is a new round too. Never replace instructions mid-generation.
+        let handbook = store.document(DispatchDocument::Handbook)?;
+        // Both parties consult the same rules, even after an edit during this round.
+        for (topic, kind) in [
+            ("kickoff", DispatchDocument::Kickoff),
+            ("report", DispatchDocument::Report),
+            ("review", DispatchDocument::Review),
+        ] {
+            fs::write(
+                dir.join(format!("turn-{round}.{topic}.md")),
+                store.document(kind)?,
+            )?;
+        }
+        let revision = format!("{:x}", Sha256::digest(handbook.as_bytes()));
+        if state["handbookRevision"].as_str() != Some(revision.as_str()) {
+            if round > 1 {
+                feed(
+                    dir,
+                    &format!("协作手册已更新，本轮起使用以下全文：\n{handbook}"),
+                )?;
+            }
+            state["handbookRevision"] = json!(revision);
+        }
         let turn_prompt = if attempt == 0 {
-            format!("{prompt}{}", protocol_footer(store, dir, state))
+            format!(
+                "{prompt}{}",
+                protocol_footer(store, dir, state, &handbook, round, &review)
+            )
         } else {
             format!(
                 "上一轮因连接中断或超时没有完成。请先检查工作目录和 progress.log 的现状，不要重做已经完成的部分，然后继续完成下面这条要求：\n\n{prompt}{}",
-                protocol_footer(store, dir, state)
+                protocol_footer(store, dir, state, &handbook, round, &review)
             )
         };
         fs::write(&files.prompt, &turn_prompt)?;
@@ -1770,10 +2233,15 @@ fn run_supervisor(
             .is_some_and(|value| !value.is_empty());
         let cwd_title = if resumed { "接续会话" } else { "新会话" };
         let now = json!(timestamp());
+        let mut turn_entry = json!({"n": round, "resume": resumed, "startedAt": now, "files": files});
+        let turn_images = pending_images(state);
+        if !turn_images.is_empty() {
+            turn_entry["images"] = json!(turn_images);
+        }
         state["turns"]
             .as_array_mut()
             .context("任务轮次记录无效")?
-            .push(json!({"n": round, "resume": resumed, "startedAt": now, "files": files}));
+            .push(turn_entry);
         state["activity"] = json!("启动中");
         state["lastActivityAt"] = now.clone();
         state["activityAt"] = now;
@@ -1821,13 +2289,6 @@ fn run_supervisor(
                 )
             }
         };
-        if result.outcome == Outcome::Completed
-            && !fs::read_to_string(&files.last)
-                .unwrap_or_default()
-                .contains("我自己做的决定")
-        {
-            feed(dir, &format!("⚠ {task} 的回复缺少「我自己做的决定」"))?;
-        }
         let scope = out_of_scope(dir, state, git_before);
         if !scope.is_empty() {
             feed(
@@ -1972,7 +2433,7 @@ fn publish_status(state: &Value) {
     };
     let activity = state["activity"].as_str().unwrap_or("启动中");
     let (status, detail) = match state["status"].as_str() {
-        Some("completed") => ("completed", "本轮完成".into()),
+        Some("completed") => ("completed", "已交付，待验收".into()),
         Some("stopped") => ("stopped", "已手动停止".into()),
         Some("failed") => (
             "error",
@@ -2361,6 +2822,15 @@ fn run_worker(
     let mut activity = LastActivity::new();
     let mut last_mail_scan = None;
     let mut warning = false;
+    let mut max_warned = false;
+    let mut waiting_first_seen: Option<(u64, Instant)> = None;
+    let detached_ask_grace = Duration::from_millis(
+        std::env::var("FOREMAN_DETACHED_ASK_NOTIFY_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(15_000),
+    );
     let mut killed = None;
     let mut dispatch = None;
     let mut closed = false;
@@ -2419,8 +2889,34 @@ fn run_worker(
             if let Some(heartbeat) = heartbeat {
                 activity.observe(heartbeat);
             }
-            if let Some(mtime) = newest_progress(dir) {
+            if let Some(mtime) = newest_progress(materials(dir, state)) {
                 activity.observe(mtime);
+            }
+            if let Some(number) = state["waitingQuestions"].get(0).and_then(Value::as_u64) {
+                let first_seen = match waiting_first_seen {
+                    Some((prev, at)) if prev == number => at,
+                    _ => {
+                        let now = Instant::now();
+                        waiting_first_seen = Some((number, now));
+                        now
+                    }
+                };
+                let should_wake = match watcher_status(dir) {
+                    WatcherState::Attached => false,
+                    WatcherState::Detached => true,
+                    WatcherState::NeverWatched => first_seen.elapsed() >= detached_ask_grace,
+                };
+                if should_wake && mark_mail(state, &format!("wakeup-q-{number}")) {
+                    let arg = task_argument(&task);
+                    let preview = state["waitingQuestionText"].as_str().unwrap_or_default();
+                    let msg = format!(
+                        "任务 {task} 提问 #{number} 正在等你回答（当前无 watch 跟踪）：{preview}。请运行 mt-foreman watch {arg} 或 mt-foreman answer {arg} {number}"
+                    );
+                    notify_owner_wakeup(dir, state, round, &msg);
+                    updated = true;
+                }
+            } else {
+                waiting_first_seen = None;
             }
             last_mail_scan = Some(Instant::now());
         }
@@ -2465,11 +2961,33 @@ fn run_worker(
                     state["warningAt"] = json!(timestamp());
                     updated = true;
                 }
-                if started.elapsed() >= limit {
+                if !max_warned
+                    && limit >= Duration::from_secs(60)
+                    && started.elapsed() >= limit.mul_f64(0.8)
+                {
+                    let elapsed_min = (started.elapsed().as_secs() + 30) / 60;
+                    let current = state["activity"].as_str().unwrap_or("运行中");
                     feed(
                         dir,
                         &format!(
-                            "⏱ {task} 本轮超过 {} 分钟，已停下，等待处理",
+                            "⏱ {task} 已运行约 {elapsed_min} 分钟（单轮上限 {} 分钟，当前：{current}）；如任务量较大可等停下后用 send 续跑或调大 --max-min",
+                            state["options"]["maxMin"]
+                        ),
+                    )?;
+                    max_warned = true;
+                    updated = true;
+                }
+                if started.elapsed() >= limit {
+                    let live_hint = if quiet < Duration::from_secs(60) {
+                        let current = state["activity"].as_str().unwrap_or("运行中");
+                        format!("（停下前仍在活动：{current}）")
+                    } else {
+                        String::new()
+                    };
+                    feed(
+                        dir,
+                        &format!(
+                            "⏱ {task} 本轮超过 {} 分钟{live_hint}，已停下，等待处理",
                             state["options"]["maxMin"]
                         ),
                     )?;
@@ -2582,6 +3100,13 @@ fn newest_progress(dir: &Path) -> Option<SystemTime> {
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
+        // Runner diagnostics must not reset the worker inactivity timeout.
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            !(name.starts_with("turn-")
+                && (name.ends_with(".events.jsonl") || name.ends_with(".stderr.log")))
+        })
         .filter_map(|entry| latest(&entry.path()));
     [latest(&dir.join("progress.log")), latest(&logs)]
         .into_iter()
@@ -2605,7 +3130,8 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
     let mut waiting = Vec::new();
     let mut waiting_text = Value::Null;
     let mut newest = None;
-    for question in numbered_mail(dir, "questions", "q-") {
+    let files = materials(dir, state).to_owned();
+    for question in numbered_mail(&files, "questions", "q-") {
         let Some(number) = question["n"].as_u64() else {
             continue;
         };
@@ -2617,7 +3143,7 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
                 format!(
                     "{}…（完整内容见 {}）",
                     &text[..at],
-                    mailbox_path(dir, "questions", &qid).display()
+                    mailbox_path(&files, "questions", &qid).display()
                 )
             } else {
                 text.to_owned()
@@ -2646,7 +3172,7 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
             )?;
             changed = true;
         }
-        let answered = mailbox_path(dir, "answers", &aid).exists();
+        let answered = mailbox_path(&files, "answers", &aid).exists();
         if answered && mark_mail(state, &aid) {
             feed(dir, &format!("💬 {task} #{number} 已收到回答"))?;
             changed = true;
@@ -2676,7 +3202,7 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
         }
         waiting.push(number);
     }
-    if let Ok(notes) = fs::read_dir(dir.join("notes")) {
+    if let Ok(notes) = fs::read_dir(files.join("notes")) {
         for note in notes.filter_map(Result::ok) {
             let name = note.file_name();
             let Some(name) = name

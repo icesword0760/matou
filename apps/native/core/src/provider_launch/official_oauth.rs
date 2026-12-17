@@ -21,7 +21,7 @@ const SIGN_IN_REQUIRED: &str = "Sign in to the official Claude account before us
 /// stored on disk can refresh during a run.
 #[derive(Clone)]
 pub struct OfficialClaudeOAuth {
-    identity: String,
+    pub(super) identity: String,
     environment: OfficialClaudeEnvironment,
     pub provider_name: String,
 }

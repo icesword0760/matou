@@ -138,7 +138,7 @@ impl ShellOwner {
             return Ok(());
         }
         let desired = ConversationMode::agent_launch_mode(root);
-        if desired == ConversationMode::Conversation && self.fresh_control_session(id)? {
+        if desired == ConversationMode::Conversation && self.fresh_sibling_session(id)? {
             return self.open_promoted_agent_in_conversation(root, id, "default");
         }
         if !self.unified_agent_view() {
@@ -158,7 +158,7 @@ impl ShellOwner {
         }
         if desired == ConversationMode::Terminal
             && matches!(stored.kind.as_str(), "codex" | "claude-code" | "dsh")
-            && self.fresh_control_session(id)?
+            && self.fresh_sibling_session(id)?
         {
             return self.reserve_terminal(root, id, "default", true);
         }

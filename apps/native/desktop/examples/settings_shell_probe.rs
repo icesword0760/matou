@@ -1121,8 +1121,10 @@ mod probe {
         );
     }
 
-    fn verify_provider_editors(cx: &mut AsyncApp) {
-        let (window, sink) = cx.update(|cx| open_window(None, cx)).unwrap();
+    async fn verify_provider_editors(cx: &mut AsyncApp, visible: bool) {
+        let (window, sink) = cx.update(|cx| {
+            open_window(visible.then_some("provider-model-picker"), cx)
+        }).unwrap();
         let api = json!({
             "id": "api", "name": "隔离 API", "cli": "claude-code", "hasApiKey": true,
             "endpoint": "https://api.deepseek.com/anthropic", "model": "saved-model",
@@ -1225,8 +1227,7 @@ mod probe {
             "API Key and its link must share one heading row"
         );
         assert!(view.bounds["key-link"].left() > view.bounds["key-label"].left());
-        text(&view, "model-detail", "Saved name");
-        text(&view, "model-detail", "200,000 tokens");
+        text(&view, "model-window", "200K");
         assert!(!view.bounds.contains_key("mapping-0"));
         assert!(!view.bounds.contains_key("save-switch"));
         text(&view, "recommendations", "默认推荐模型");
@@ -1259,21 +1260,39 @@ mod probe {
         );
         let view = frame(cx);
         text(&view, "option-saved-model", "✓");
+        if visible {
+            capture_visible_window(window.into(), "provider-model-picker", cx).await;
+        }
+        press(window, "cmd-a", cx);
+        press(window, "x", cx);
+        press(window, "escape", cx);
+        let view = frame(cx);
+        text(&view, "model-window", "200K");
+        assert!(!view.bounds.contains_key("option-saved-model"));
+
+        press(window, "cmd-a", cx);
+        press(window, "x", cx);
+        press(window, "enter", cx);
+        let view = frame(cx);
+        assert!(!view.bounds.contains_key("model-window"));
+        assert!(!view.bounds.contains_key("option-saved-model"));
+
         let view = activate(cx, "close");
         text(&view, "confirmation", "有尚未保存的修改");
         activate(cx, "keep-editing");
         focus(cx, "search");
+        press(window, "cmd-a", cx);
         for key in ["u", "n", "i", "q"] {
             press(window, key, cx);
         }
         let view = frame(cx);
         assert!(!view.bounds.contains_key("option-saved-model"));
         text(&view, "option-other-model", "Unique display");
+        press(window, "down", cx);
         press(window, "enter", cx);
         let view = frame(cx);
         assert!(!view.bounds.contains_key("option-other-model"));
-        text(&view, "model-detail", "other-model");
-        text(&view, "model-detail", "512,000 tokens");
+        text(&view, "model-window", "512K");
         text(&view, "model-source", "本次获取");
 
         assert_eq!(view.labels["mapping-1"], "请选择模型");
@@ -1455,7 +1474,7 @@ mod probe {
                     "supportedEfforts": ["low", "high"]}],
             })),
         );
-        text(&frame(cx), "model-detail", "272,000 tokens");
+        text(&frame(cx), "model-window", "272K");
         press(window, "escape", cx);
         let view = activate(cx, "effort-0");
         click(cx, &view, "effort-option-low");
@@ -1860,7 +1879,7 @@ mod probe {
             press(window, "enter", cx);
         };
         check_shell(window, cx, |shell, _| {
-            assert!(shell.probe_subscription_quota("codex").contains("20%"))
+            assert!(shell.probe_subscription_quota("codex").contains("80%"))
         });
         update_shell(window, cx, |shell, _, cx| {
             shell.probe_compaction_mode("custom", cx);
@@ -3395,65 +3414,6 @@ mod probe {
         cx.update(|cx| cx.quit()).unwrap();
     }
 
-    fn open_focused_context_optimizer(
-        window: WindowHandle<Workspace>,
-        agent: &'static str,
-        cx: &mut AsyncApp,
-    ) {
-        use cocoa::{
-            appkit::{NSEvent, NSEventModifierFlags, NSEventType},
-            base::{id, nil},
-            foundation::{NSInteger, NSPoint, NSString},
-        };
-        use objc::{msg_send, sel, sel_impl};
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-        let focus_and_press = |cx: &mut AsyncApp, agent| {
-            let view = window
-                .update(cx, |view, window, cx| {
-                    view.settings_entity()
-                        .unwrap()
-                        .read(cx)
-                        .probe_context_optimizer(cx)
-                        .probe_focus(agent, window);
-                    let RawWindowHandle::AppKit(handle) =
-                        HasWindowHandle::window_handle(window).unwrap().as_raw()
-                    else {
-                        unreachable!("macOS window");
-                    };
-                    handle.ns_view.as_ptr() as id
-                })
-                .unwrap();
-            draw(window, cx);
-            // Route the key through the probe's own AppKit view.
-            unsafe {
-                let native: id = msg_send![view, window];
-                let number: NSInteger = msg_send![native, windowNumber];
-                let enter = NSString::alloc(nil).init_str("\r");
-                let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode_(
-                    nil, NSEventType::NSKeyUp, NSPoint::new(0., 0.), NSEventModifierFlags::empty(),
-                    0., number, nil, enter, enter, false, 36,
-                );
-                let _: () = msg_send![view, keyUp: event];
-                let _: () = msg_send![enter, release];
-            }
-            draw(window, cx);
-        };
-        focus_and_press(cx, None);
-        focus_and_press(cx, Some(agent));
-        window
-            .update(cx, |view, window, cx| {
-                assert!(
-                    view.settings_entity()
-                        .unwrap()
-                        .read(cx)
-                        .probe_context_optimizer(cx)
-                        .probe_agent_focused_with_advanced_open(agent, window)
-                );
-            })
-            .unwrap();
-    }
-
     fn open_official_editor(
         window: WindowHandle<Workspace>,
         sink: &ProbeReceiver,
@@ -3974,8 +3934,7 @@ mod probe {
                     update_shell(window, cx, |shell, window, _| shell.probe_scroll_provider_body(window));
                     let editor = probe_provider_editor(|| draw(window, cx));
                     let model = if id == "kimi" { "kimi-k3[1m]" } else { "glm-5.4[1m]" };
-                    assert!(editor.labels["model-detail"].contains(model));
-                    assert!(editor.labels["model-detail"].contains("1,000,000 tokens"));
+                    assert_eq!(editor.labels["model-window"], "1M");
                     assert_eq!(editor.labels["mapping-0"], model);
                     assert_eq!(editor.labels["context-default-tokens"], "1,000,000 tokens");
                 }
@@ -4142,6 +4101,16 @@ mod probe {
 
     pub(super) fn run() {
         let args = std::env::args().skip(1).collect::<Vec<_>>();
+        if args == ["--model-picker"] {
+            Application::new().with_assets(NativeAssets).run(|cx| {
+                cx.activate(true);
+                cx.spawn(async |cx| {
+                    verify_provider_editors(cx, true).await;
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+            });
+            return;
+        }
         if let Ok(mode) = std::env::var("MATOU_TIER_BADGE_PROBE") {
             Application::new().with_assets(NativeAssets).run(move |cx| {
                 if mode != "verify" {
@@ -4200,9 +4169,6 @@ mod probe {
                                 | "notifications-dark"
                                 | "notifications-disabled"
                                 | "notifications-live"
-                                | "context-optimizer"
-                                | "ctx-opt-focused-light"
-                                | "ctx-opt-focused-dark"
                                 | "provider-editor-official-light"
                                 | "claude-icon-preview"
                                 | "subscription-browser-failure"
@@ -4226,7 +4192,7 @@ mod probe {
                 Some(state.clone())
             }
             _ => panic!(
-                "usage: settings_shell_probe [--visible-state loading|empty|dispatch-light|dispatch-dark|dispatch-narrow|notifications-{{light,dark,disabled,live}}|context-optimizer|ctx-opt-focused-light|ctx-opt-focused-dark|provider-editor-official-light|claude-icon-preview|subscription-browser-failure|provider-{{list,picker,edit,login,cards}}-{{light,dark}}]"
+                "usage: settings_shell_probe [--visible-state loading|empty|dispatch-light|dispatch-dark|dispatch-narrow|notifications-{{light,dark,disabled,live}}|provider-editor-official-light|claude-icon-preview|subscription-browser-failure|provider-{{list,picker,edit,login,cards}}-{{light,dark}}]"
             ),
         };
         Application::new().with_assets(NativeAssets).run(move |cx| {
@@ -4238,87 +4204,6 @@ mod probe {
                 state.starts_with("provider-") && *state != "provider-editor-official-light"
             }) {
                 provider_logo_capture(state, cx);
-            } else if let Some(state @ ("context-optimizer" | "ctx-opt-focused-light" | "ctx-opt-focused-dark")) = state.as_deref() {
-                let focused = state != "context-optimizer";
-                let root = probe_root(state);
-                let savings_disabled = std::env::var_os("MATOU_CONTEXT_OPTIMIZER_EMPTY").is_some();
-                if savings_disabled {
-                    std::fs::write(root.join("context-optimizer.json"), json!({
-                        "version": 1,
-                        "agents": {"claude-code": {
-                            "noiseFilter": false, "readDedup": false, "cliTools": false
-                        }}
-                    }).to_string()).unwrap();
-                }
-                if focused {
-                    let theme = if state == "ctx-opt-focused-dark" { ThemePreference::Dark } else { ThemePreference::Light };
-                    write_theme_preference(&root, theme).unwrap();
-                }
-                let (window, sink) = open_window_sized(
-                    Some(state),
-                    if focused { size(px(1240.), px(1000.)) } else { size(px(1000.), px(780.)) },
-                    cx,
-                );
-                window
-                    .update(cx, |view, window, cx| {
-                        if focused {
-                            view.load_capture_fixture(root, window);
-                        } else {
-                            view.set_locale_data_root(root);
-                        }
-                        view.open_settings(window, cx);
-                    })
-                    .unwrap();
-                cx.activate(true);
-                let capture_name = state.to_owned();
-                cx.spawn(async move |cx| {
-                    request_id(&sink);
-                    assignment_request_id(&sink);
-                    window
-                        .update(cx, |view, window, cx| {
-                            view.settings_entity().unwrap().read(cx).probe_settings_nav_focus(
-                                SettingsPage::ContextOptimizer,
-                                window,
-                            );
-                        })
-                        .unwrap();
-                    draw(window, cx);
-                    press(window, "enter", cx);
-                    let Command::GetContextOptimizerStats { request_id } = business(&sink).unwrap()
-                    else {
-                        panic!("opening the optimizer must request statistics");
-                    };
-                    assert!(business(&sink).is_err());
-                    window
-                        .update(cx, |view, window, cx| {
-                            view.diagnostic_reply_for_probe(
-                                json!({
-                                    "type": "contextOptimizerStatsResult",
-                                    "requestId": request_id,
-                                    "result": {
-                                        "agents": {
-                                            "claude-code": {"bytes7d": if savings_disabled { 0 } else { 131072 },
-                                                "events7d": if savings_disabled { 0 } else { 5 }},
-                                            "antigravity": {"bytes7d": 0, "events7d": 0},
-                                            "codex": {"bytes7d": 0, "events7d": 0},
-                                            "dsh": {"bytes7d": 0, "events7d": 0}
-                                        }
-                                    }
-                                }),
-                                window,
-                                cx,
-                            );
-                        })
-                        .unwrap();
-                    println!("Context optimizer probe: one request, zero savings fixture={savings_disabled}");
-                    if focused {
-                        open_focused_context_optimizer(
-                            window, if savings_disabled { "claude-code" } else { "antigravity" }, cx,
-                        );
-                        capture_visible_window(window.into(), &capture_name, cx).await;
-                    }
-                })
-                .detach();
             } else if state.as_deref() == Some("provider-editor-official-light") {
                 let root = probe_root("provider-editor-official-light");
                 write_theme_preference(&root, ThemePreference::Light).unwrap();
@@ -4436,7 +4321,7 @@ mod probe {
                     verify_dispatch_window(cx);
                     verify_narrow_dispatch_scroll(cx);
                     verify_theme_window(cx);
-                    verify_provider_editors(cx);
+                    verify_provider_editors(cx, false).await;
                     assert!(verify_subscription_window(cx, None).is_none());
                     verify_window(cx);
                     verify_delete_window(cx);

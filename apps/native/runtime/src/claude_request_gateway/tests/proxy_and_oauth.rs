@@ -376,6 +376,203 @@ fn official_gateway(
 }
 
 #[test]
+fn claude_switch_resumes_history_after_quota_and_keeps_auxiliary_receivers() -> Result<()> {
+    use matou_native_core::{
+        provider_config::{AgentTarget, ProviderConfigLocale, ProviderConfigStore},
+        provider_launch::{ClaudeTarget, prepare_managed_claude_launch},
+    };
+    let temp = within_workspace()?;
+    let root = temp.path();
+    write_identity(root, "test-account")?;
+    write_token(root, "fixture-oauth", 0)?;
+    let official = listener()?;
+    let work = listener()?;
+    let search = listener()?;
+    let compact = listener()?;
+    let mut config = compaction_config(
+        work.local_addr()?,
+        search.local_addr()?,
+        &format!("http://{}/compact", compact.local_addr()?),
+    );
+    config["revision"] = json!(9);
+    config["activeProviderIds"]["claude-code"] = json!("sub");
+    let rows = config["providers"]["claude-code"].as_array_mut().unwrap();
+    rows[0]["modelMetadata"] = json!([{"id":"work-sonnet","contextWindow":200000},{"id":"work-haiku","contextWindow":200000}]);
+    rows.push(json!({"id":OFFICIAL_ID,"endpoint":format!("https://{OFFICIAL}"),"model":"opus","builtIn":true}));
+    rows.push(json!({"id":"sub","kind":"subscription","endpoint":"","model":"sub-model","subscription":{"provider":"codex","credentialRef":{"name":"fixture"},"modelMetadata":[{"id":"sub-model","contextWindow":200000}]}}));
+    let shared = matou_native_core::provider_config::claude_reference("codex", "cross");
+    config["providers"]["codex"] = json!([{"id":"cross","name":"Shared","model":"other-client",
+        "endpoint":format!("http://{}/work",work.local_addr()?),"apiKey":"synthetic-shared",
+        "agentCatalogs":{"claude-code":{"protocol":"anthropic-messages","models":[{"id":"shared-model","contextWindow":200000}]}}}]);
+    let mut prefs = compaction_preferences(true, "custom", "follow");
+    prefs["claudeRoleAssignments"] = json!({"opus":{"providerId":OFFICIAL_ID,"model":"opus"},"sonnet":{"providerId":"work","model":"work-sonnet"},"haiku":{"providerId":shared,"model":"shared-model"},"fable":{"providerId":"sub","model":"sub-model"}});
+    persist_compaction(root, &config, &prefs)?;
+    let prefs = read_claude_role_launch_preferences(&rusqlite::Connection::open(
+        root.join("matou.sqlite"),
+    )?);
+    let env = BTreeMap::from([
+        (
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        ),
+        ("CLAUDE_CONFIG_DIR".into(), root.as_os_str().into()),
+        ("MATOU_CLAUDE_DISABLE_KEYCHAIN".into(), "1".into()),
+    ]);
+    let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+    let mut previous = None::<ClaudeGatewayProjection>;
+    for role in ["opus", "sonnet", "haiku", "opus", "fable"] {
+        let a = &prefs.assignments[role];
+        let target = if role == "haiku" {
+            AgentTarget {
+                source: "codex".into(),
+                provider_id: "cross".into(),
+                model: a.model.clone(),
+            }
+        } else {
+            AgentTarget {
+                source: "claude-code".into(),
+                provider_id: a.provider_id.clone(),
+                model: a.model.clone(),
+            }
+        };
+        let mut plan = prepare_managed_claude_launch(
+            root,
+            root,
+            &json!({"providerConfigId":a.provider_id,"model":a.model,"assignedRole":role,"permissionMode":"plan"}),
+            Some(ClaudeTarget::SwitchRole {
+                id: "original",
+                preferences: &prefs,
+                native_catalog: &official_catalog,
+            }),
+            env.clone(),
+            80,
+            24,
+        )?;
+        let projection = plan.gateway.take().context("missing role gateway")?;
+        projection.project_environment(&mut plan.launch, "http://127.0.0.1:1");
+        let alias = format!("matou-role/{role}");
+        assert_eq!(plan.launch.argv[1], alias);
+        assert!(
+            plan.launch
+                .argv
+                .windows(2)
+                .any(|w| w == ["--resume", "original"])
+        );
+        assert!(
+            plan.launch
+                .argv
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "plan"])
+        );
+        assert_eq!(plan.model, a.model);
+        assert_eq!(plan.provider_config_id, a.provider_id);
+        let active = projection
+            .role_target(projection.request_role(&alias).unwrap())
+            .unwrap();
+        assert!(store.claude_switch_capacity(Some(9), &target, active)? >= 100000);
+        if let Some(old) = previous.replace(projection.clone()) {
+            assert_eq!(
+                old.role_target(old.request_role(&alias).unwrap())
+                    .unwrap()
+                    .receiver_digest(),
+                active.receiver_digest()
+            );
+        }
+        if role == "fable" {
+            let required = projection
+                .startup_connections(Some(role))
+                .filter_map(|c| c.subscription.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(required.len(), 1);
+            assert_eq!(required[0].model.as_deref(), Some("sub-model"));
+            assert!(projection.requires_subscription_service());
+            let account = config["providers"]["claude-code"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["id"] == "sub")
+                .unwrap();
+            account["subscription"]["credentialRef"]["name"] = json!("different-account");
+            std::fs::write(root.join("provider-config.json"), config.to_string())?;
+            assert!(
+                store
+                    .claude_switch_capacity(Some(9), &target, active)
+                    .is_err()
+            );
+            break;
+        }
+        assert!(
+            !projection
+                .startup_connections(Some(role))
+                .any(|c| c.subscription.is_some())
+        );
+        assert!(!projection.requires_subscription_service());
+        let gateway = official_gateway(
+            projection.clone(),
+            official.local_addr()?,
+            InterfaceLocale::English,
+            Arc::default(),
+        )?;
+        assert_eq!(
+            gateway.managed_role(&alias),
+            Some((a.provider_id.clone(), a.model.clone()))
+        );
+        let (main, key) = match role {
+            "opus" => (&official, None),
+            "haiku" => (&work, Some("synthetic-shared")),
+            _ => (&work, Some("synthetic-work")),
+        };
+        for (receiver, marker, expected, key, tools) in [
+            (main, "", active.model.as_str(), key, false),
+            (&search, "", "search-model", Some("synthetic-search"), true),
+            (
+                &compact,
+                MANUAL,
+                "claude-compact",
+                Some("synthetic-compact"),
+                true,
+            ),
+        ] {
+            let mut payload = search_payload(json!(alias));
+            if !tools {
+                payload.as_object_mut().unwrap().remove("tools");
+            }
+            let limited = key.is_none();
+            let (rx, tasks) = record(
+                receiver.try_clone()?,
+                1,
+                if limited {
+                    "429 Too Many Requests"
+                } else {
+                    "200 OK"
+                },
+                "",
+                b"fixture",
+            );
+            assert_eq!(
+                exchange(&gateway, MESSAGES, &serde_json::to_vec(&payload)?, marker)?.0,
+                if limited { 429 } else { 200 }
+            );
+            let (_, headers, bytes) = rx.recv_timeout(TIMEOUT)?;
+            let body: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(body["model"], expected);
+            assert_eq!(body["messages"], payload["messages"]);
+            if let Some(key) = key {
+                assert!(!headers.contains_key("authorization"));
+                assert_eq!(headers["x-api-key"], key);
+            } else {
+                assert_eq!(headers["authorization"], "Bearer fixture-oauth");
+                assert!(!headers.contains_key("x-api-key"));
+            }
+            for task in tasks {
+                task.join().unwrap()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn official_oauth_routes_roles_search_and_both_compaction_modes_with_current_tokens() -> Result<()>
 {
     let temp = within_workspace()?;

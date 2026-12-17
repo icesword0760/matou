@@ -6,7 +6,7 @@ use crate::conversation::{ConversationEvent as Event, launch::ConversationLaunch
 pub(super) struct ConversationHud {
     profile: LaunchProfile,
     projection: AgentHudProjection,
-    guard: SessionContextGuard,
+    pub(super) guard: SessionHandoffState,
     git: Option<(PathBuf, Instant, bool)>,
     config: Option<(PathBuf, Instant, Value)>,
     projects: Option<PathBuf>,
@@ -77,7 +77,7 @@ impl ConversationHud {
         Self {
             profile,
             projection,
-            guard: SessionContextGuard::new(provider),
+            guard: SessionHandoffState::new(provider),
             projects,
             ag_config,
             codex,
@@ -97,11 +97,6 @@ impl ConversationHud {
             Event::Ready => {
                 if let Some(gateway) = self.gateway.as_deref() {
                     gateway.bind_usage_identity(identity);
-                }
-            }
-            Event::TurnStarted { .. } => {
-                if let Some(gateway) = self.gateway.as_deref() {
-                    gateway.reset_manual_warm_turn();
                 }
             }
             Event::ContextUsageUpdated { used, size } if *size > 0 => {
@@ -159,42 +154,6 @@ impl ConversationCard {
             && !self.gate.locked()
             && self.ready_generation == Some(self.worker_generation)
             && matches!(self.state, EngineState::Ready { .. })
-    }
-
-    pub(super) fn warm_conversation_cache(
-        &mut self,
-        root: &Path,
-        complete: impl FnOnce(String, Result<WarmCacheOutcome>) + Send + 'static,
-    ) -> Result<()> {
-        ensure!(
-            self.hud_ready() && matches!(self.state, EngineState::Ready { idle: true, .. }),
-            "Only an idle conversation can warm its cache"
-        );
-        let run_id = self
-            .conversation_run_id
-            .clone()
-            .context("No active conversation")?;
-        let source = self.hud.as_mut().context("No conversation HUD")?;
-        let gateway = source
-            .gateway
-            .as_deref()
-            .filter(|g| g.has_warm_snapshot())
-            .context("Manual cache warming isn't supported for this session yet")?;
-        let settings = ContextOptimizerConfig::for_data_root(root)
-            .effective_for(source.guard.provider_id())?;
-        ensure!(
-            settings.enabled && settings.cache_monitor && settings.cache_keepalive,
-            "Manual cache warming is turned off for this agent"
-        );
-        if let Some((sample, key, manual)) = gateway.context_observation() {
-            let (_, used, _) = source.projection.context_metrics(Some(sample));
-            source.guard.observe_usage(Some(sample), used, key, manual);
-        }
-        ensure!(
-            source.guard.can_warm_cache(now() as f64),
-            "Manual cache warming is available when the session's cache is close to expiring"
-        );
-        gateway.warm_cache(move |result| complete(run_id, result))
     }
 
     pub(super) fn conversation_hud(&mut self, root: &Path) -> Option<Value> {
@@ -320,10 +279,9 @@ impl ConversationCard {
                     .collect::<Vec<_>>()
             );
         }
-        let (sample, model_key, manual) = gateway
-            .and_then(Gateway::context_observation)
-            .map(|(sample, key, manual)| (Some(sample), key, manual))
-            .unwrap_or_default();
+        let sample = gateway.and_then(Gateway::context_usage).filter(|sample| {
+            sample.observed_at_ms.is_some_and(|at| source.projection.accepts_request_usage(at))
+        });
         let (percent, used, size) = source.projection.context_metrics(sample);
         if let Some((used, size)) = source
             .context
@@ -337,21 +295,8 @@ impl ConversationCard {
         source
             .guard
             .on_context_percent(hud["contextPercent"].as_f64().or(percent));
-        source.guard.observe_usage(
-            sample.or_else(|| source.projection.usage_sample()),
-            hud["contextUsedTokens"].as_u64().or(used),
-            model_key,
-            manual,
-        );
-        source.guard.set_manual_warm_status(
-            gateway.is_some_and(Gateway::has_warm_snapshot),
-            gateway.map_or(0, Gateway::manual_warm_used_this_turn),
-        );
+        source.guard.set_used_tokens(hud["contextUsedTokens"].as_u64().or(used));
         source.guard.set_active_tool(!source.tools.is_empty());
-        let settings = ContextOptimizerConfig::for_data_root(root)
-            .effective_for(source.guard.provider_id())
-            .unwrap_or_default();
-        hud["contextGuard"] = json!(source.guard.project_hud(time, &settings));
         project_hud_git(&mut hud, Some(cwd.clone()), &mut source.git);
         let mut projection = json!({"hud":hud, "teammates":teammates});
         redact_hud(&mut projection, &source.secrets);

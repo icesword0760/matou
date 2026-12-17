@@ -738,10 +738,23 @@ exec /bin/cat
         "dshSessionSearchResult",
     )?;
     assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+    use matou_native_runtime::project_memory::{Change, Snapshot};
+    let mut memory = Snapshot::load(&options.data_root, &options.shell_home, &options.workspace)?;
+    memory.change(Change::Add("Intro".into(), "DSH_FIXTURE_NOTE".into(), true))?;
+    memory.change(Change::Enable(true))?;
     input(&host, &id, b"dsh --profile dsh-tui\r")?;
+    let system_message = || -> Result<String> {
+        let argv = fs::read_to_string(options.shell_home.join("dsh-argv"))?;
+        assert!(!argv.contains("DSH_FIXTURE_NOTE"));
+        let patch = argv.lines().nth(2).context("missing patch")?;
+        Ok(fs::read_to_string(
+            Path::new(patch).with_file_name("dsh-system-message.md"),
+        )?)
+    };
     let patch_path = options.shell_home.join("dsh-patch");
     let patch = marker(&patch_path, |value| value.contains("runId:"))?;
     let (url, run) = dsh_registration(&patch)?;
+    assert!(system_message()?.contains("DSH_FIXTURE_NOTE"));
     post(&url, &dsh_ready(&run, &options.workspace, "dsh-fresh"))?;
     let fresh = identity(&host, &id, "dsh-fresh")?;
     assert_eq!(
@@ -767,6 +780,7 @@ exec /bin/cat
         value.contains("runId:") && !value.contains(&run)
     })?;
     let (url, run) = dsh_registration(&patch)?;
+    assert!(!system_message()?.contains("DSH_FIXTURE_NOTE"));
     post(&url, &dsh_ready(&run, &options.workspace, "dsh-saved"))?;
     let resumed = identity(&host, &id, "dsh-saved")?;
     assert_eq!(
@@ -778,6 +792,7 @@ exec /bin/cat
         Command::GetAgentHud {
             request_id: 5,
             session_id: id,
+            foreground: false,
         },
         5,
         "agentHudResult",
@@ -946,10 +961,7 @@ exec /bin/cat
     let resumed_cwd = marker(&options.shell_home.join("dsh-cwd"), |value| {
         !value.trim().is_empty()
     })?;
-    assert_eq!(
-        Path::new(resumed_cwd.trim()),
-        linked.canonicalize()?
-    );
+    assert_eq!(Path::new(resumed_cwd.trim()), linked.canonicalize()?);
     let patch = marker(&options.shell_home.join("dsh-patch"), |value| {
         value.contains("runId:")
     })?;
@@ -1629,7 +1641,12 @@ fn codex_fork_leases_roll_back_unbound_checkout_and_retry_bound_checkout_after_r
     graph(&restarted, |graph| {
         node(graph, &managed).is_some_and(|child| child["workStatus"] == "exited")
     })?;
-    send(&restarted, Command::RestartSession { session_id: managed.clone() })?;
+    send(
+        &restarted,
+        Command::RestartSession {
+            session_id: managed.clone(),
+        },
+    )?;
     let args = marker(&fixture.home.join("source-argv"), |args| {
         args.lines().any(|arg| arg == third)
     })?;
@@ -1637,7 +1654,10 @@ fn codex_fork_leases_roll_back_unbound_checkout_and_retry_bound_checkout_after_r
     assert!(!args.lines().any(|arg| arg == "--approve-for-me"));
     let hook = fixture.hook("source")?;
     let cwd = fs::read_to_string(fixture.home.join("source-cwd"))?;
-    post(&hook, &codex_hook("SessionStart", third, Path::new(cwd.trim()), &rollout))?;
+    post(
+        &hook,
+        &codex_hook("SessionStart", third, Path::new(cwd.trim()), &rollout),
+    )?;
     identity(&restarted, &managed, third)?;
     restarted.shutdown()
 }
@@ -1647,7 +1667,10 @@ fn hud_projects_verified_claude_team_context_and_running_tools() -> Result<()> {
     let root = tempfile::tempdir()?;
     let options = options(root.path())?;
     git(&options.workspace, &["init", "-q"])?;
-    fs::write(options.workspace.join("worktree-only.txt"), "fixture change")?;
+    fs::write(
+        options.workspace.join("worktree-only.txt"),
+        "fixture change",
+    )?;
     let claude = root.path().join("claude-fixture");
     let config = root.path().join("claude-config");
     let projects = config.join("projects/project");
@@ -1726,6 +1749,7 @@ exec /bin/cat
             Command::GetAgentHud {
                 request_id,
                 session_id: id.clone(),
+                foreground: false,
             },
             request_id,
             "agentHudResult",
@@ -1737,26 +1761,46 @@ exec /bin/cat
     assert_eq!(hud["hud"]["contextPercent"].as_f64(), Some(21.0));
     assert_eq!(hud["teammates"][0]["teammateId"], "reviewer@team");
     assert_eq!(hud["teammates"][0]["workStatus"], "idle");
-    let guard = &hud["hud"]["contextGuard"];
-    assert!(guard.get("cache").is_none());
-    assert_eq!(
-        *guard,
-        json!({
-            "contextPressure": "normal",
-            "savedNoiseBytes": 0,
-            "handoffReady": guard["handoffReady"]
-        })
-    );
+    assert!(hud["hud"].get("contextGuard").is_none());
+    let capability_reply = reply(
+        &host,
+        Command::GetHandoffCapabilities {
+            request_id: 70,
+            session_id: id.clone(),
+        },
+        70,
+        "handoffCapabilitiesResult",
+    )?;
+    assert!(capability_reply.get("nodes").is_none());
+    let capabilities = &capability_reply["result"];
+    assert_eq!(capabilities["nativeResume"], false);
+    assert!(capabilities["resumeBoundary"].is_null());
+    assert_eq!(capabilities["fullTranscript"], true);
     let brief = result(
         &host,
         Command::GetSessionHandoffBrief {
             request_id: 71,
             session_id: id.clone(),
+            target_kind: None,
+            supplement: None,
         },
         71,
         "sessionHandoffBriefResult",
     )?;
-    assert!(brief["markdown"].as_str().is_some_and(|text| !text.is_empty()));
+    assert!(
+        brief["markdown"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    assert!(
+        brief["coverageNotes"]
+            .as_array()
+            .is_some_and(|notes| notes
+                .iter()
+                .all(|note| note
+                    .as_str()
+                    .is_some_and(|note| brief["markdown"].as_str().unwrap().contains(note))))
+    );
     assert_eq!(
         brief,
         json!({
@@ -1764,9 +1808,52 @@ exec /bin/cat
             "markdown": brief["markdown"],
             "modifiedFiles": ["worktree-only.txt"],
             "logIds": [],
-            "contextPercent": 21.0
+            "contextPercent": 21.0,
+            "sourceKind": "claude-code",
+            "targetKind": "claude-code",
+            "sourceSessionId": id,
+            "providerSessionId": brief["providerSessionId"],
+            "cwd": brief["cwd"],
+            "branch": brief["branch"],
+            "transcriptPath": brief["transcriptPath"],
+            "turnCount": brief["turnCount"],
+            "includedTurns": brief["includedTurns"],
+            "modifiedFileCount": 1,
+            "recentToolCount": 0,
+            "logIdCount": 0,
+            "estimatedChars": brief["estimatedChars"],
+            "sourceBusy": brief["sourceBusy"],
+            "gitSnapshotTimedOut": false,
+            "transcriptUnavailable": brief["transcriptUnavailable"],
+            "redactionCount": brief["redactionCount"],
+            "coverageNotes": brief["coverageNotes"],
+            "warnings": brief["warnings"],
+            "contentMode": "brief",
+            "modifiedFileGroups": [{ "dir": brief["modifiedFileGroups"][0]["dir"], "count": 1 }],
+            "snapshot": brief["snapshot"],
+            "nativeResume": false,
+            "resumeBoundary": null,
+            "briefId": brief["briefId"],
+            "capabilities": brief["capabilities"],
+            "gitUnavailable": false
         })
     );
+    assert!(brief["briefId"].as_str().is_some());
+    assert_eq!(brief["snapshot"]["path"], brief["transcriptPath"]);
+    let fallback_mode = serde_json::from_value::<Command>(json!({
+        "GetSessionHandoffBrief": { "request_id": 72, "session_id": id, "content_mode": "future-mode" }
+    }))?;
+    let unchanged = result(&host, fallback_mode, 72, "sessionHandoffBriefResult")?;
+    assert_eq!(unchanged, brief);
+    let full = serde_json::from_value::<Command>(json!({
+        "GetSessionHandoffBrief": { "request_id": 73, "session_id": id, "content_mode": "full" }
+    }))?;
+    let full = result(&host, full, 73, "sessionHandoffBriefResult")?;
+    assert_eq!(full["contentMode"], "full");
+    assert_ne!(full["briefId"], brief["briefId"]);
+    let markdown = full["markdown"].as_str().unwrap();
+    assert!(markdown.contains("## 完整对话") || markdown.contains("## Full transcript"));
+    assert!(markdown.contains(full["transcriptPath"].as_str().unwrap()));
     post(
         &format!("{url}?kind=statusline"),
         &json!({
@@ -1784,15 +1871,15 @@ exec /bin/cat
             Command::GetAgentHud {
                 request_id,
                 session_id: id.clone(),
+                foreground: false,
             },
             request_id,
             "agentHudResult",
         )?;
-        let cache = &hud["hud"]["contextGuard"]["cache"];
-        if cache["usedTokens"] != 90_000 {
+        if hud["hud"]["contextUsedTokens"] != 90_000 {
             return Ok(None);
         }
-        assert_eq!(cache["manualWarmSupported"], false);
+        assert!(hud["hud"].get("contextGuard").is_none());
         Ok(Some(()))
     })?;
     host.shutdown()

@@ -602,6 +602,11 @@ mod tests {
             environment: Environment::from([("GEMINI_API_KEY".into(), "offline-fixture".into())]),
             mode: LaunchMode::Fresh,
             limitations: Vec::new(),
+            search: None,
+            verify_source: false,
+            preferences: serde_json::Value::Null,
+            profile: None,
+            route: None,
         };
         assert!(Guard::watch(&plan, PermissionMode::Auto).is_none());
         let mut guard = Guard::watch(&plan, PermissionMode::Default).unwrap();

@@ -722,13 +722,16 @@ fn edits_subscription_and_context_mode_without_replacing_the_account() -> Result
     assert_eq!(edited["contextWindowMode"], "maximum");
     // This settings fixture has a stored reference and no credential file.
     // A missing credential must fail the activation without undoing the edit.
+    let activation_error = runtime.reply(5)?["error"].as_str().unwrap().to_owned();
     assert!(
-        runtime.reply(5)?["error"].as_str().is_some_and(|message| {
-            message.contains("Subscription credential is missing or no longer valid")
-        })
+        activation_error.contains("Subscription credential is unavailable"),
+        "{activation_error}"
     );
     let disk: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    assert_eq!(disk["activeProviderIds"][CLAUDE], seed["activeProviderIds"][CLAUDE]);
+    assert_eq!(
+        disk["activeProviderIds"][CLAUDE],
+        seed["activeProviderIds"][CLAUDE]
+    );
     assert_eq!(
         disk["providers"][CLAUDE][2]["subscription"],
         original_account
@@ -751,5 +754,94 @@ fn edits_subscription_and_context_mode_without_replacing_the_account() -> Result
         runtime.reply(6)?["snapshot"]["providers"][CLAUDE][2],
         edited
     );
+    runtime.finish()
+}
+#[test]
+fn allocation_roundtrip_keeps_one_connection_and_independent_agent_defaults() -> Result<()> {
+    let (temp, path) = isolated()?;
+    let mut runtime = RuntimeChild::start(temp.path(), "zh-CN")?;
+    let mut input = api(CLAUDE, "Shared", KEY);
+    let catalog = |protocol: &str| {
+        json!({"protocol":protocol,"models":[
+            {"id":"demo-a","contextWindow":256000},{"id":"demo-b","contextWindow":128000}
+        ]})
+    };
+    input["agentCatalogs"] = json!({
+        "codex":catalog("openai-responses"),"antigravity":catalog("gemini"),
+        "dsh":catalog("openai-completions"),"claude-code":catalog("anthropic-messages")
+    });
+    runtime.send([save(1, input.clone()), get(2)])?;
+    let provider = runtime.reply(1)?["provider"].clone();
+    let id = provider["id"].as_str().context("Missing provider")?;
+    let initial = runtime.reply(2)?;
+    let revision = initial["snapshot"]["revision"].as_u64().unwrap();
+    let target = |model: &str| json!({"source":CLAUDE,"providerId":id,"model":model});
+    let plan = json!({"defaultIndex":1,"rows":[
+        {"target":target("demo-a"),"contextWindow":256000},
+        {"target":target("demo-b"),"contextWindow":128000}
+    ]});
+    let command = |request_id: u64, agent: &str, draft: bool, revision: u64, allocation: Value| {
+        serde_json::from_value::<Command>(json!({"SaveAgentAllocation":{
+            "request_id":request_id,"agent":agent,"draft":draft,"revision":revision,"allocation":allocation
+        }}))
+    };
+    runtime.send([command(3, CODEX, true, revision, plan.clone())?])?;
+    let draft = &runtime.reply(3)?["snapshot"];
+    assert_eq!(
+        draft["agentSettings"][CODEX]["allocationDraft"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(draft["agentSettings"][CODEX]["default"].is_null());
+    runtime.send([command(4, CODEX, false, revision, plan.clone())?])?;
+    assert!(runtime.reply(4)?["error"].is_string());
+    let rev = draft["revision"].as_u64().unwrap();
+    runtime.send([command(5, CODEX, false, rev, plan.clone())?])?;
+    let saved = &runtime.reply(5)?["snapshot"];
+    assert!(saved["agentSettings"][CODEX]["allocationDraft"].is_null());
+    assert_eq!(
+        saved["agentSettings"][CODEX]["default"]["target"],
+        target("demo-b")
+    );
+    let mut other = plan.clone();
+    other["defaultIndex"] = json!(0);
+    runtime.send([
+        command(
+            6,
+            "antigravity",
+            false,
+            saved["revision"].as_u64().unwrap(),
+            other,
+        )?,
+        delete(7, id),
+    ])?;
+    let shared = &runtime.reply(6)?["snapshot"];
+    assert_eq!(
+        shared["agentSettings"]["antigravity"]["default"]["target"],
+        target("demo-a")
+    );
+    assert!(runtime.reply(7)?["error"].is_string());
+    input["id"] = json!(id);
+    input["apiKey"] = json!(QUEUED_KEY);
+    runtime.send([save(8, input)])?;
+    assert_eq!(runtime.reply(8)?["provider"]["id"], id);
+    runtime.finish()?;
+    let persisted = fs::read_to_string(path)?;
+    assert_eq!(persisted.matches(QUEUED_KEY).count(), 1);
+    assert!(!persisted.contains(KEY));
+    let mut runtime = RuntimeChild::start(temp.path(), "zh-CN")?;
+    runtime.send([get(9)])?;
+    let current = &runtime.reply(9)?["snapshot"];
+    assert_eq!(
+        current["agentSettings"][CODEX]["allocation"]["defaultIndex"],
+        1
+    );
+    assert_eq!(
+        current["agentSettings"]["antigravity"]["allocation"]["defaultIndex"],
+        0
+    );
+    assert_eq!(current["providers"][CLAUDE].as_array().unwrap().len(), 2);
     runtime.finish()
 }

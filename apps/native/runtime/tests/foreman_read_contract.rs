@@ -168,11 +168,11 @@ fn commands_work_with_empty_path_and_the_legacy_home_layout() {
         );
     }
 
-    assert!(fixture.invoke(&["guide"], 0).contains("## 派活颗粒度"));
+    assert!(fixture.invoke(&["guide"], 0).contains("共同目标"));
     assert!(
         fixture
             .invoke(&["guide", "brief"], 0)
-            .contains("一句话说清要交付什么")
+            .contains("一句话说明交付结果。保留五个栏名")
     );
     assert!(
         fixture
@@ -188,6 +188,23 @@ fn commands_work_with_empty_path_and_the_legacy_home_layout() {
     assert!(fixture.invoke(&["--help"], 0).contains("mt-foreman watch"));
     assert!(fixture.invoke(&["guide", "nonexistent"], 1).is_empty());
     assert!(fixture.invoke(&["status", "../outside"], 1).is_empty());
+}
+
+#[test]
+fn pending_report_uses_round_headings_and_distinguishes_empty_from_none() {
+    let fixture = Fixture::legacy();
+    let dir = fixture.runs.join(COMPLETED);
+    let state = read_json(&dir.join("state.json"));
+    let reply = Path::new(state["turns"][1]["files"]["last"].as_str().unwrap());
+    let template = dir.join("turn-2.report.md");
+    let watch = || fixture.invoke(&["watch", COMPLETED], 0);
+    fs::write(&template, "## 产物\n## 证据\n## 遗留").unwrap();
+    fs::write(reply, "**产物**：\n## 遗留\n无").unwrap();
+    assert!(watch().contains("可能漏填或留空：产物、证据。"));
+    fs::write(reply, "产物：文件\n证据：截图\n遗留：无").unwrap();
+    assert!(!watch().contains("可能漏填"));
+    fs::write(template, "请用一段话说明结果。").unwrap();
+    assert!(watch().contains("请按原文逐项核对"));
 }
 
 #[test]
@@ -268,7 +285,7 @@ fn reads_legacy_history_and_owner_notifications_without_rewriting() {
     );
     let watch = fixture.invoke(&["watch", COMPLETED], 0);
     assert!(watch.contains("第 2 轮由 测试调用会话 拉起（所有者处于等待输入，未注入）"));
-    assert!(watch.contains("本轮完成（第 2 轮，用时 1分15秒）"));
+    assert!(watch.contains("已交付，待验收（第 2 轮，用时 1分15秒）"));
     assert!(watch.contains("Codex 回复"));
     assert!(watch.contains("已完成两项夹具检查。"));
     assert_eq!(
@@ -298,7 +315,7 @@ fn watch_uses_mailbox_before_stale_waiting_state_and_preserves_timeouts() {
     assert!(asking.contains("正在等你回答 #1：选择测试模式？"));
     assert!(asking.contains("Foreman 中文目录 with spaces"));
     assert!(asking.contains("q-1.json"));
-    assert!(asking.contains("mt-foreman answer B-等待回答 1 --message \"回答.md\""));
+    assert!(asking.contains("mt-foreman answer B-等待回答 1"));
     assert!(!asking.contains("这是已脱敏的第二行"));
 
     let answers = fixture.runs.join(WAITING).join("answers");
@@ -375,4 +392,139 @@ fn orphaned_old_task_is_reported_without_rewriting_or_creating_files() {
         assert_eq!(fs::read(fixture.state_path(RUNNING)).unwrap(), before);
         assert!(!fixture.runs.join(RUNNING).join("supervisor.log").exists());
     }
+}
+
+#[test]
+fn transcript_subcommand_extracts_clean_owner_dialogue_and_supports_last_and_all() {
+    let fixture = Fixture::legacy();
+    let transcript = fixture.base.join("owner-session.jsonl");
+    let rows = [
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"image","source":{"type":"file","path":"/tmp/mockup-ref.png"}},
+            {"type":"text","text":"请完整还原这个布局，不要删字段"}
+        ]}}),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"thinking","thinking":"hidden chain"},
+            {"type":"tool_use","id":"t1","name":"Read","input":{}},
+            {"type":"text","text":"明白，我会附上原图路径。"}
+        ]}}),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t1","content":"huge-tool-blob-noise"}
+        ]}}),
+        json!({"type":"user","message":{"role":"user","content":"另外不要用硬校验，只提供工具，api_key=sk-secret-999"}}),
+        json!({"type":"assistant","message":{"role":"assistant","content":"收到，只提供工具由 agent 主动调用。"}}),
+    ];
+    fs::write(
+        &transcript,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    fixture.update_state(COMPLETED, |state| {
+        state["ownerSession"] = json!({
+            "ref": "session:owner",
+            "title": "主会话",
+            "transcriptPath": transcript,
+        });
+    });
+
+    let full = fixture.invoke(&["transcript", COMPLETED], 0);
+    assert!(full.contains("[附图: /tmp/mockup-ref.png]"), "{full}");
+    assert!(full.contains("请完整还原这个布局，不要删字段"), "{full}");
+    assert!(full.contains("另外不要用硬校验，只提供工具"), "{full}");
+    assert!(full.contains("[REDACTED]"), "{full}");
+    assert!(!full.contains("sk-secret-999"), "{full}");
+    assert!(!full.contains("huge-tool-blob-noise"), "{full}");
+    assert!(!full.contains("hidden chain"), "{full}");
+
+    let last_one = fixture.invoke(&["transcript", COMPLETED, "--last", "1"], 0);
+    assert!(last_one.contains("另外不要用硬校验，只提供工具"), "{last_one}");
+    assert!(!last_one.contains("请完整还原这个布局"), "{last_one}");
+
+    let missing = fixture.command().args(["transcript", FAILED]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+}
+
+#[test]
+fn delivery_surfaces_worker_decisions_and_blind_verification_before_self_report() {
+    let fixture = Fixture::legacy();
+
+    let guide = fixture.invoke(&["guide"], 0);
+    assert!(guide.contains("先派只读调研摸清事实"), "{guide}");
+    let brief = fixture.invoke(&["guide", "brief"], 0);
+    assert!(brief.contains("本单目标应只定为摸底验证"), "{brief}");
+    let kickoff = fixture.invoke(&["guide", "kickoff"], 0);
+    assert!(kickoff.contains("与完成编码同属合格交付"), "{kickoff}");
+
+    // Without decisions.md: reminder precedes self-report, no decisions header noise.
+    let watch_plain = fixture.invoke(&["watch", COMPLETED], 0);
+    assert!(!watch_plain.contains("协作者记录的内部取舍"), "{watch_plain}");
+    let reminder_idx = watch_plain
+        .find("💡 验收提醒：先对照用户原意与基准核查真实产物")
+        .expect("pending review reminder");
+    let reply_idx = watch_plain.find("--- Codex 回复 ---").expect("codex reply");
+    assert!(reminder_idx < reply_idx, "{watch_plain}");
+
+    let status_plain = fixture.invoke(&["status", COMPLETED], 0);
+    let (json_plain, _) = status_plain.split_once("\n--- last message ---\n").unwrap();
+    let parsed_plain: Value = serde_json::from_str(json_plain).unwrap();
+    assert!(parsed_plain.get("decisions").is_none(), "{parsed_plain}");
+
+    // With artifactsDir/decisions.md: surfaced in both status JSON and watch before self-report.
+    let artifacts = fixture.base.join("artifacts-completed");
+    fs::create_dir_all(&artifacts).unwrap();
+    fs::write(
+        artifacts.join("decisions.md"),
+        "- 缓存键改用规范化绝对路径，不影响外部行为。\n",
+    )
+    .unwrap();
+    fixture.update_state(COMPLETED, |state| {
+        state["artifactsDir"] = json!(artifacts);
+    });
+
+    let watch_with_decisions = fixture.invoke(&["watch", COMPLETED], 0);
+    let dec_idx = watch_with_decisions
+        .find("--- 协作者记录的内部取舍（")
+        .expect("decisions header");
+    let rem_idx = watch_with_decisions
+        .find("💡 验收提醒：先对照用户原意与基准核查真实产物")
+        .expect("reminder");
+    let rep_idx = watch_with_decisions
+        .find("--- Codex 回复 ---")
+        .expect("reply");
+    assert!(
+        watch_with_decisions.contains("缓存键改用规范化绝对路径"),
+        "{watch_with_decisions}"
+    );
+    assert!(
+        dec_idx < rem_idx && rem_idx < rep_idx,
+        "{watch_with_decisions}"
+    );
+
+    let status_with_decisions = fixture.invoke(&["status", COMPLETED], 0);
+    let (json_dec, _) = status_with_decisions
+        .split_once("\n--- last message ---\n")
+        .unwrap();
+    let parsed_dec: Value = serde_json::from_str(json_dec).unwrap();
+    assert_eq!(
+        parsed_dec["decisions"],
+        "- 缓存键改用规范化绝对路径，不影响外部行为。"
+    );
+
+    // Once reviewed, pending-review reminder and decisions block do not clutter completed view.
+    let reviews_dir = artifacts.join("reviews");
+    fs::create_dir_all(&reviews_dir).unwrap();
+    write_json(
+        &reviews_dir.join("turn-2.json"),
+        &json!({ "round": 2, "verdict": "accept", "text": "实物核验通过" }),
+    );
+    let watch_reviewed = fixture.invoke(&["watch", COMPLETED], 0);
+    assert!(watch_reviewed.contains("实物核验通过"), "{watch_reviewed}");
+    assert!(!watch_reviewed.contains("💡 验收提醒"), "{watch_reviewed}");
+    assert!(
+        !watch_reviewed.contains("协作者记录的内部取舍"),
+        "{watch_reviewed}"
+    );
 }

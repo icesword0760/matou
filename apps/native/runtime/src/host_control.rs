@@ -109,6 +109,19 @@ pub(crate) struct RunControl {
 }
 
 impl RunControl {
+    pub(crate) fn bind_memory(&self, run: &str, grant: crate::project_memory::Grant) {
+        if let Some(cap) = self
+            .tokens
+            .records
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.run_id == run)
+        {
+            cap.memory = Some(grant);
+        }
+    }
+
     pub(crate) fn inject(
         &self,
         launch: &mut ShellLaunch,
@@ -205,6 +218,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MANAGED_SCOPES: &[&str] = &[
     "host.identify",
+    "memory.read",
     "host.list",
     "terminal.read-current",
     "terminal.read-history",
@@ -235,6 +249,7 @@ const OTHER_METHODS: &[&str] = &[
 ];
 
 struct Capability {
+    memory: Option<crate::project_memory::Grant>,
     digest: [u8; 32],
     run_id: String,
     session_id: String,
@@ -280,6 +295,7 @@ impl Tokens {
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("generate control capability"))?;
         let token = URL_SAFE_NO_PAD.encode(bytes);
         let mut capability = Capability {
+            memory: None,
             digest: Sha256::digest(token.as_bytes()).into(),
             run_id: run_id.into(),
             session_id: session_id.into(),
@@ -890,6 +906,7 @@ impl TerminalWrite {
 pub(crate) enum RescueDelivery {
     Delivered,
     ClipboardFallback,
+    NotSent,
 }
 
 enum RescuePromptState {
@@ -914,9 +931,23 @@ pub(crate) struct RescuePrompt {
     pub(crate) markdown: String,
     deadline: Instant,
     state: RescuePromptState,
+    native: bool,
+    yielded_to_user: bool,
+    waited_for_codex_trust: bool,
 }
 
 impl RescuePrompt {
+    pub(crate) fn native(
+        owner: &mut ShellOwner,
+        session: String,
+        text: String,
+        now: i64,
+    ) -> Result<Self> {
+        let mut prompt = Self::new(owner, session, text, now)?;
+        prompt.native = true;
+        Ok(prompt)
+    }
+
     pub(crate) fn new(
         owner: &mut ShellOwner,
         session: String,
@@ -927,10 +958,10 @@ impl RescuePrompt {
         let existing = prompt_receipt(owner.control_storage(), &command_id)
             .map_err(|error| anyhow::anyhow!("{}", error.message))?;
         let state = if let Some(existing) = existing {
-            RescuePromptState::Replayed(if existing == "completed" {
-                RescueDelivery::Delivered
-            } else {
-                RescueDelivery::ClipboardFallback
+            RescuePromptState::Replayed(match existing.as_str() {
+                "completed" => RescueDelivery::Delivered,
+                "unsent" => RescueDelivery::NotSent,
+                _ => RescueDelivery::ClipboardFallback,
             })
         } else {
             let command = CommandMetadata {
@@ -950,11 +981,18 @@ impl RescuePrompt {
             markdown,
             deadline: Instant::now() + Duration::from_secs(20),
             state,
+            native: false,
+            yielded_to_user: false,
+            waited_for_codex_trust: false,
         })
     }
 
     pub(crate) fn needs_launch(&self) -> bool {
         matches!(self.state, RescuePromptState::Waiting)
+    }
+
+    pub(crate) fn may_retry_launch(&self) -> bool {
+        self.needs_launch() && !self.yielded_to_user
     }
 
     pub(crate) fn poll(
@@ -967,12 +1005,35 @@ impl RescuePrompt {
         if let RescuePromptState::Replayed(delivery) = self.state {
             return Some(delivery);
         }
-        let completed = if launch_failed || tick >= self.deadline {
+        if self.native && self.needs_launch() && !launch_failed && !self.yielded_to_user {
+            if owner.codex_handoff_waiting_for_trust(&self.session) {
+                self.waited_for_codex_trust = true;
+                return None;
+            }
+            if self.waited_for_codex_trust {
+                self.waited_for_codex_trust = false;
+                self.deadline = tick + Duration::from_secs(20);
+            }
+        }
+        let completed = if launch_failed || self.yielded_to_user || tick >= self.deadline {
             false
         } else {
             self.advance(owner)?
         };
-        let receipt = if completed { "completed" } else { "uncertain" };
+        let unsent = self.native
+            && (matches!(
+                self.state,
+                RescuePromptState::Waiting | RescuePromptState::ReadingModes { .. }
+            ) || (self.yielded_to_user
+                && owner.is_codex_handoff_run(&self.session)
+                && matches!(&self.state, RescuePromptState::Writing(write) if matches!(write.step, InputStep::Body(_)))));
+        let receipt = if completed {
+            "completed"
+        } else if unsent {
+            "unsent"
+        } else {
+            "uncertain"
+        };
         let saved = set_prompt_receipt(
             owner.control_storage(),
             &format!("host-rescue-prompt:{}", self.session),
@@ -981,6 +1042,8 @@ impl RescuePrompt {
         );
         let delivery = if completed && saved.is_ok() {
             RescueDelivery::Delivered
+        } else if unsent && saved.is_ok() {
+            RescueDelivery::NotSent
         } else {
             RescueDelivery::ClipboardFallback
         };
@@ -989,13 +1052,16 @@ impl RescuePrompt {
     }
 
     pub(crate) fn yield_to_user_input(&mut self) {
+        self.yielded_to_user = true;
         self.deadline = Instant::now();
     }
 
     fn advance(&mut self, owner: &ShellOwner) -> Option<bool> {
         match &mut self.state {
             RescuePromptState::Waiting => {
-                let run = owner.rescue_terminal(&self.session)?.to_owned();
+                let run = owner
+                    .rescue_terminal(&self.session, self.native)?
+                    .to_owned();
                 let (reply, result) = mpsc::channel();
                 if owner
                     .send(&self.session, crate::worker::WorkerCommand::View { reply })
@@ -1007,12 +1073,21 @@ impl RescuePrompt {
             }
             RescuePromptState::ReadingModes { run, result } => match result.try_recv() {
                 Ok(Ok((_, modes)))
-                    if owner.rescue_terminal(&self.session) == Some(run.as_str()) =>
+                    if owner.rescue_terminal(&self.session, self.native) == Some(run.as_str()) =>
                 {
+                    if self.native
+                        && ((!modes.bracketed_paste && self.markdown.contains('\n'))
+                            || self
+                                .markdown
+                                .chars()
+                                .any(|ch| ch.is_control() && ch != '\n'))
+                    {
+                        return Some(false);
+                    }
                     self.state = RescuePromptState::Writing(TerminalWrite {
                         run: run.clone(),
                         submit: true,
-                        mode: None,
+                        mode: self.native.then_some(InputMode::Auto),
                         origin: InputOrigin::System,
                         step: InputStep::Body(rescue_prompt_bytes(
                             &self.markdown,
@@ -1024,9 +1099,27 @@ impl RescuePrompt {
                 _ => return Some(false),
             },
             RescuePromptState::Writing(write) => {
+                let codex_handoff = self.native && owner.is_codex_handoff_run(&self.session);
+                if codex_handoff
+                    && owner.rescue_terminal(&self.session, true) != Some(write.run.as_str())
+                {
+                    return Some(false);
+                }
+                let awaiting_body = matches!(write.step, InputStep::Acknowledge(_, true));
                 match write.advance_write(owner, &self.session, |_| Ok(())) {
                     Ok(false) => {}
                     Ok(true) => return Some(true),
+                    Err(error)
+                        if codex_handoff
+                            && awaiting_body
+                            && matches!(
+                                error.code,
+                                "PENDING_USER_INPUT" | "PENDING_INPUT_UNRELIABLE"
+                            ) =>
+                    {
+                        self.state = RescuePromptState::Waiting;
+                        return Some(false);
+                    }
                     Err(_) => return Some(false),
                 }
             }
@@ -1693,9 +1786,20 @@ impl ControlServer {
                 struct Identified<'a> {
                     caller: Caller,
                     target: &'a Target,
+                    #[serde(rename = "transcriptPath", skip_serializing_if = "Option::is_none")]
+                    transcript_path: Option<PathBuf>,
                 }
                 let target = Selector::SelfTarget.resolve(&targets, &caller)?;
-                serialize_ok(&request.id, Identified { caller, target }).map(Reply::Ready)
+                let transcript_path = owner.session_transcript_path(&target.session_id);
+                serialize_ok(
+                    &request.id,
+                    Identified {
+                        caller,
+                        target,
+                        transcript_path,
+                    },
+                )
+                .map(Reply::Ready)
             }
             Action::List(scope) => {
                 #[derive(Serialize)]
@@ -1999,7 +2103,34 @@ fn enqueue(
     sender: &SyncSender<Pending>,
     response_written: Arc<AtomicBool>,
 ) -> WireResult<Vec<u8>> {
-    state.authorize(&request.digest, request.method, request.deadline)?;
+    let caller = state.authorize(&request.digest, request.method, request.deadline)?;
+    if request.method == "memory.read" {
+        let fields = object(request.params)?;
+        let id = fields
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                fields.len() == 1 && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .ok_or(Fault::new(INVALID, "expected a memory ID"))?;
+        let grant = state
+            .tokens
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r.run_id == caller.run_id
+                    && r.session_id == caller.session_id
+                    && bool::from(r.digest.ct_eq(&request.digest))
+            })
+            .and_then(|r| r.memory.clone());
+        let text = grant
+            .and_then(|g| g.read(id))
+            .ok_or(Fault::new("CAPABILITY_DENIED", "memory unavailable"))?;
+        state.authorize(&request.digest, request.method, request.deadline)?;
+        return serialize_ok(request.id, json!({"text":text}));
+    }
     let action = Action::parse(request.method, request.params)?;
     let (reply, response) = mpsc::sync_channel(1);
     let pending = Pending {
@@ -4687,6 +4818,56 @@ fn set_prompt_receipt(
             "INTERNAL_ERROR",
             "first prompt reservation disappeared",
         ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn project_memory_control_round_trip() -> Result<()> {
+    use crate::project_memory::{Change, Grant, Snapshot};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = ControlServer::listen(
+        root,
+        "memory",
+        Connection::open_in_memory()?,
+        now_ms,
+        IDLE_TIMEOUT,
+    )?;
+    let runs = server.runs();
+    let mut s = Snapshot::load(root, root, root)?;
+    s.change(Change::Add("title".into(), "fixture text".into(), false))?;
+    s.change(Change::Enable(true))?;
+    let id = s.items[0].id.clone();
+    let invoke = |token: &str, id: &str| {
+        let mut out = Vec::new();
+        let code = crate::mt_cli::run_with(
+            &["memory".into(), "read".into(), id.into()],
+            || {
+                (
+                    Some(runs.endpoint.clone().into_os_string()),
+                    Some(token.into()),
+                )
+            },
+            &mut out,
+            &mut Vec::new(),
+        );
+        (code, String::from_utf8(out).unwrap())
+    };
+    for target in ["codex", "claude-code", "antigravity", "dsh"] {
+        let token = runs
+            .tokens
+            .issue(target, "session", MANAGED_SCOPES, i64::MAX)?;
+        assert_ne!(invoke(&token, &id).0, 0);
+        runs.bind_memory(target, Grant::new(root, root, root, root, target).unwrap());
+        let (code, text) = invoke(&token, &id);
+        assert_eq!(code, 0);
+        assert_eq!(text.trim(), "fixture text");
+        assert_ne!(invoke(&token, "../private").0, 0);
+        assert_ne!(invoke(&token, &"0".repeat(32)).0, 0);
+        runs.revoke(target);
+        assert_ne!(invoke(&token, &id).0, 0);
     }
     Ok(())
 }

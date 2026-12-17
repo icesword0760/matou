@@ -230,6 +230,7 @@ fn check_team_hud(window: Handle, sink: &crate::runtime_bridge::ProbeReceiver, c
             Command::GetAgentHud {
                 session_id,
                 request_id,
+                ..
             } if session_id == A => Some(request_id),
             _ => None,
         })
@@ -934,6 +935,7 @@ async fn check_new_card_reveal(
                 Command::RescueSessionWithHandoff {
                     request_id,
                     session_id,
+                    ..
                 } if session_id == A => Some(request_id),
                 _ => None,
             })

@@ -1,4 +1,12 @@
 //! The V1 provider configuration file shared with the existing runtime.
+mod agy_catalog;
+mod agents;
+mod dsh_standard;
+pub use dsh_standard::{standard_summary,verify_standard_summary};
+pub use agents::{chat_fallback,verify_dsh_models,CODEX_SUBSCRIPTION,codex_subscription_catalog};
+pub(crate) use agents::project_claude;
+pub use agents::{claude_reference,dsh_summary_config,verify_dsh_summary_patch};
+pub use agents::{AgentChoice, AgentRoute, AgentTarget, CODEX_EFFORTS, antigravity_efforts, codex_compaction_endpoint};
 mod format;
 mod models;
 
@@ -146,6 +154,7 @@ pub struct ProviderConfigStore {
     locale: ProviderConfigLocale,
     new_id: Box<dyn Fn() -> Uuid + Send + Sync>,
     now: Box<dyn Fn() -> SystemTime + Send + Sync>,
+    agy_profile: Option<PathBuf>,
     writes: Mutex<()>,
     subscription_status: Mutex<BTreeMap<String, SubscriptionAccountIdentity>>,
 }
@@ -167,6 +176,7 @@ impl ProviderConfigStore {
             locale,
             new_id: Box::new(new_id),
             now: Box::new(now),
+            agy_profile: None,
             writes: Mutex::new(()),
             subscription_status: Mutex::default(),
         }
@@ -360,7 +370,11 @@ impl ProviderConfigStore {
             .map_err(|_| anyhow::anyhow!("Provider configuration write lock failed"))?;
         let previous = self.read_bytes()?;
         let mut state = self.decode(previous.as_deref())?;
+        let catalog = self.agy_profile.as_ref().map(|_| agy_catalog::inputs(&state));
         let mut public = apply(&mut state)?;
+        if let Some(before) = catalog {
+            self.check_catalog_change(&before, &state)?;
+        }
         let id = public["id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
@@ -496,9 +510,16 @@ impl ProviderConfigStore {
         } else if !same_endpoint || !same_key {
             row.shift_remove("modelMetadata");
         }
+        agents::update_catalogs(&mut row, input, same_endpoint)?;
         let row = Value::Object(row);
         let public = view(&row)?;
         replace_row(list, row);
+        agents::validate_references(
+            state,
+            cli,
+            public["id"].as_str().context("Missing provider ID")?,
+            same_endpoint,
+        )?;
         bump_revision(state);
         Ok(public)
     }
@@ -604,6 +625,15 @@ impl ProviderConfigStore {
     ) -> Result<Value> {
         self.mutate(|state| {
             let cli = self.cli(cli)?;
+            ensure!(
+                !agents::referenced(state, cli, id),
+                "Provider is referenced by agent settings"
+            );
+            ensure!(
+                cli != "codex"
+                    || state["activeProviderIds"]["claude-code"] != claude_reference(cli, id),
+                "Provider is active in Claude assignments"
+            );
             let provider = state["providers"][cli]
                 .as_array()
                 .unwrap()
@@ -652,7 +682,9 @@ impl ProviderConfigStore {
         let _guard = self.writes.lock().unwrap();
         let previous = self.read_bytes()?;
         let mut state = self.decode(previous.as_deref())?;
-        let provider = list_mut(&mut state, CLIS[0])
+        let mut available = state.clone();
+        agents::project_claude_catalog(&mut available)?;
+        let provider = list_mut(&mut available, CLIS[0])
             .iter()
             .find(|provider| provider["id"] == id)
             .context(self.locale.text(NOT_FOUND))?;
@@ -932,7 +964,11 @@ impl ProviderConfigStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Provider configuration write lock failed"))?;
         let mut state = self.read()?;
+        let previous = self.agy_profile.as_ref().map(|_| agy_catalog::inputs(&state));
         let result = operation(&mut state)?;
+        if let Some(old) = previous {
+            self.check_catalog_change(&old, &state)?;
+        }
         self.write(&state)?;
         Ok(result)
     }
@@ -983,7 +1019,13 @@ impl ProviderConfigStore {
                     }
                 }
             }
-            if !list.iter().any(|row| row.get("id") == active.as_ref()) {
+            if !list.iter().any(|row| row.get("id") == active.as_ref())
+                && !(cli == "claude-code"
+                    && active
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("matou-shared-")))
+            {
                 active = list[0].get("id").cloned();
                 let ids = state["activeProviderIds"].as_object_mut().unwrap();
                 if let Some(id) = active {
@@ -1234,6 +1276,14 @@ fn subscription_max_effort(subscription: &Value, model: &Value) -> bool {
 }
 
 fn snapshot(state: &Value) -> Result<Value> {
+    let mut available;
+    let state=if CLIS.iter().any(|cli|state["providers"][cli].as_array().is_some_and(|rows|rows.iter().any(|r|r["agentCatalogs"]["claude-code"].is_object() || chat_fallback(r,"claude-code").is_some()))) {
+        available=state.clone();
+        agents::project_claude_catalog(&mut available)?;
+        &available
+    } else {
+        state
+    };
     let mut result = Map::new();
     if let Some(revision) = state.get("revision") {
         result.insert("revision".into(), redact(revision));
@@ -1253,6 +1303,9 @@ fn snapshot(state: &Value) -> Result<Value> {
         providers.insert(cli.into(), Value::Array(views));
     }
     result.insert("providers".into(), Value::Object(providers));
+    if let Some(settings) = state.get("agentSettings") {
+        result.insert("agentSettings".into(), agents::public_settings(settings));
+    }
     Ok(Value::Object(result))
 }
 
@@ -1272,7 +1325,11 @@ fn redact(value: &Value) -> Value {
 
 fn view(row: &Value) -> Result<Value> {
     let mut public = Map::new();
-    copy_strings(&mut public, row, &["id", "cli", "name", "endpoint"]);
+    copy_strings(
+        &mut public,
+        row,
+        &["id", "cli", "name", "endpoint", "sharedProviderId"],
+    );
     public.insert(
         "model".into(),
         json!(
@@ -1283,6 +1340,9 @@ fn view(row: &Value) -> Result<Value> {
         ),
     );
     copy_present(&mut public, row, &["modelMetadata"]);
+    if let Some(catalogs) = row.get("agentCatalogs") {
+        public.insert("agentCatalogs".into(), agents::public_catalogs(catalogs));
+    }
     if let Some(tokens) = custom_context_window(&row[CONTEXT_WINDOW]) {
         public.insert(CONTEXT_WINDOW.into(), json!(tokens));
     }

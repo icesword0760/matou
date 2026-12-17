@@ -123,7 +123,13 @@ Different coding agents shine at different jobs — let Claude Code plan and ver
 
 Matou builds native dispatch (`mt-foreman`) directly into the runtime with zero external Node scripts required:
 
-- **Unified Settings → Dispatch panel**: Configure **Codex**, **DSH**, and **Antigravity** on a single screen — activation mode (default worker / auto by specialty / on-demand), default model, reasoning effort, specialty notes, and cross-agent delegation rules.
+- **Settings → Dispatch → Agents & models** lets you configure **Codex**, **DSH**, and **Antigravity** on a single screen — activation mode (default worker / auto by specialty / on-demand), default model, reasoning effort, specialty notes, and cross-agent delegation rules.
+- **Switch DSH providers for dispatch.** After configuring a provider in DSH, click **Refresh local models**. Search for the provider or model in the DSH default model picker, choose the entry under the intended provider, and save. New assignments use that provider. Existing official selections keep using the official API. Chat model choices are independent.
+- **Settings → Dispatch → Handbook** lets you edit and reset shared principles, kickoff and communication rules, and review rules separately for all projects. Each round keeps its own copy for both parties. Changes apply to active tasks from the next round.
+- **Settings → Dispatch → Templates** lets you edit, preview and restore the brief and delivery report independently. Expand the brief’s attachment note to see when Matou includes the conversation path and review feedback. Fill every field, using “None” where inapplicable. A saved brief template applies to future briefs. The collaborator and reviewer use the report template saved at the start of their round. Personal settings stay separate from the standalone skill. The runner flags missing or empty sections it recognizes in the initial brief and each report. The lead checks free-form text and evidence.
+- **Settings → Dispatch → Guides → Reference** shows the bundled skill’s guidance on task sizing, review, parallel work, merging, commands and troubleshooting.
+- **Settings → Dispatch → Guides → Instructions** previews first-run and follow-up instructions using saved principles and wait times. Separate tabs show agent-specific rules and delegation conditions. Expand the handbook to see the full prompt or select Edit principles to change the source. Sample paths and feedback keep real conversations private.
+- **Delivery and review**. The lead checks the result and fills evidence gaps before accepting it. `mt-foreman review` records acceptance, rework, or a pending user decision without calling a model. Follow-up turns include the feedback.
 - **Cross-agent sub-delegation with no artificial concurrency cap**: Optionally allow an executing agent to delegate sub-tasks matching another enabled specialist's niche, and run as many parallel delegated workers as your workflow needs.
 - **Full live visibility**: Every running delegated task appears as a live card in the footer **Agents** popover showing the agent, task name, model, and effort level — with interactive Q&A, resume-from-checkpoint, and completion notifications.
 
@@ -247,7 +253,7 @@ Use `--target x86_64-apple-darwin` on Intel Macs, or `python` with `x86_64-pc-wi
 | `pnpm router:build` | Build the patched Go model router sidecar |
 | `pnpm package:mac` | Package signed macOS DMG and ZIP releases |
 | `pnpm package:win --model-router <dir>` | Build Windows x64 / ARM64 installer or portable ZIP |
-| `pnpm install:mac --source <abs-path.app>` | Safely update `/Applications/码头.app` after quitting Matou |
+| `pnpm install:mac --source <abs-path.app> [--no-backup]` | Update `/Applications/码头.app` after quitting Matou. Use `--no-backup` to skip the old ZIP and automatic rollback |
 
 See the [release guide](docs/release/cloud-updates.md) for signing and update feed configuration.
 

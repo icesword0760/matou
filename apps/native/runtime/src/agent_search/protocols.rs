@@ -1,0 +1,330 @@
+use super::*;
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const FAILED: StatusCode = StatusCode::BAD_GATEWAY;
+fn single(v: &Value) -> Option<&Value> {
+    match v.as_array()?.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+fn query_text(v: &Value) -> Option<&str> {
+    v.as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 8192)
+}
+fn source(v: &Value) -> Option<&str> {
+    let raw = v.as_str()?;
+    let url = url::Url::parse(raw).ok()?;
+    let public_host = match url.host()? {
+        url::Host::Domain(host) => {
+            let host = host.trim_end_matches('.');
+            host.contains('.')
+                && !host.ends_with(".localhost")
+                && !host.ends_with(".local")
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        }
+        url::Host::Ipv4(ip) => {
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast())
+        }
+        url::Host::Ipv6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.to_ipv4().is_some())
+        }
+    };
+    (public_host
+        && (raw.starts_with("https://") || raw.starts_with("http://"))
+        && !raw.contains('\\')
+        && !raw.chars().any(char::is_whitespace)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !raw.chars().any(char::is_control))
+    .then_some(raw)
+}
+fn user_text<'a>(array: &'a Value, parts: &str) -> Option<&'a str> {
+    let turn = single(array)?;
+    if turn["role"] != "user" {
+        return None;
+    }
+    query_text(&single(&turn[parts])?["text"])
+}
+pub(super) fn gemini_query(data: &Value, effort: Option<&str>) -> Option<Value> {
+    let tool = single(&data["tools"])?;
+    if tool.as_object()?.len() != 1 || !tool["googleSearch"].is_object() {
+        return None;
+    }
+    let q = user_text(&data["contents"], "parts")?;
+    let mut request =
+        json!({"contents":[{"role":"user","parts":[{"text":q}]}],"tools":[{"googleSearch":{}}]});
+    if let Some(level) = effort {
+        request["generationConfig"] =
+            json!({"thinkingConfig":{"thinkingLevel":level.to_ascii_uppercase()}});
+    }
+    Some(request)
+}
+pub(super) fn citations(result: &Value) -> Option<String> {
+    if !result["error"].is_null() || result.get("status").is_some_and(|s| s != "completed") {
+        return None;
+    }
+    let mut searched = false;
+    let mut texts = Vec::new();
+    let mut links = Vec::new();
+    for item in result["output"].as_array()? {
+        if item["type"] == "web_search_call" {
+            if item["status"] != "completed" {
+                return None;
+            }
+            searched = true;
+            continue;
+        }
+        if !searched || item["type"] != "message" {
+            continue;
+        }
+        if item.get("status").is_some_and(|s| s != "completed")
+            || item.get("role").is_some_and(|r| r != "assistant")
+        {
+            return None;
+        }
+        for part in item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["type"] == "output_text")
+        {
+            let Some(text) = part["text"].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            texts.push(text);
+            for annotation in part["annotations"].as_array().into_iter().flatten() {
+                if annotation["type"] == "url_citation" {
+                    let url = source(&annotation["url"])?;
+                    if !links.contains(&url) {
+                        links.push(url);
+                    }
+                }
+            }
+        }
+    }
+    (!links.is_empty()).then(|| format!("{}\n\nSources:\n{}", texts.join("\n"), links.join("\n")))
+}
+fn verified_gemini(result: &Value) -> bool {
+    let Some(c) = single(&result["candidates"]) else {
+        return false;
+    };
+    let grounding = &c["groundingMetadata"];
+    result["error"].is_null()
+        && c["finishReason"] == "STOP"
+        && result["promptFeedback"]["blockReason"].is_null()
+        && c["content"]["parts"].as_array().is_some_and(|parts| {
+            parts.iter().any(|p| {
+                p["thought"] != true && p["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+        && grounding["webSearchQueries"]
+            .as_array()
+            .is_some_and(|qs| qs.iter().any(|q| query_text(q).is_some()))
+        && grounding["groundingChunks"]
+            .as_array()
+            .is_some_and(|chunks| {
+                !chunks.is_empty() && chunks.iter().all(|c| source(&c["web"]["uri"]).is_some())
+            })
+}
+fn verified_messages(result: &Value) -> bool {
+    let Some(parts) = result["content"].as_array() else {
+        return false;
+    };
+    if !result["error"].is_null() || result["stop_reason"] != "end_turn" {
+        return false;
+    }
+    let mut pending = std::collections::BTreeSet::new();
+    let mut found = false;
+    for p in parts {
+        if p["type"] == "server_tool_use" && p["name"] == "web_search" {
+            let Some(id) = query_text(&p["id"]) else {
+                return false;
+            };
+            if !pending.insert(id) {
+                return false;
+            }
+        } else if p["type"] == "web_search_tool_result" {
+            let Some(id) = query_text(&p["tool_use_id"]) else {
+                return false;
+            };
+            let Some(rows) = p["content"].as_array() else {
+                return false;
+            };
+            if !pending.remove(id)
+                || rows
+                    .iter()
+                    .any(|row| row["type"] != "web_search_result" || source(&row["url"]).is_none())
+            {
+                return false;
+            }
+            found |= !rows.is_empty();
+        }
+    }
+    found && pending.is_empty()
+}
+impl State {
+    pub(super) async fn gemini(
+        &self,
+        main: &Destination,
+        uri: &Uri,
+        data: Value,
+        raw: Bytes,
+    ) -> Result<Reply, StatusCode> {
+        let path = uri.path_and_query().ok_or(BAD)?.as_str();
+        let generate = main.gemini_path("generateContent").ok_or(BAD)?;
+        let stream = main
+            .gemini_path("streamGenerateContent?alt=sse")
+            .ok_or(BAD)?;
+        if path != generate && path != stream {
+            return Err(BAD);
+        }
+        let tools = data["tools"].as_array();
+        if tools.is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|t| t.get("googleSearch").is_some() || t.get("google_search").is_some())
+        }) {
+            if path != generate {
+                return Err(BAD);
+            }
+            let request = gemini_query(&data, self.effort.as_deref()).ok_or(BAD)?;
+            let result = match self
+                .query(
+                    &self.search.gemini_path("generateContent").ok_or(BAD)?,
+                    request,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return Ok(e.reply()),
+            };
+            if !verified_gemini(&result) {
+                return Ok(SearchError::Unverified.reply());
+            }
+            return Ok(reply(StatusCode::OK, result));
+        }
+        // Main and compaction requests stream back unchanged. A failed search never
+        // enters this branch, even when the search server rejects the requested level.
+        let (body, driver) = timeout(Duration::from_secs(300), self.post(main, path, raw))
+            .await
+            .ok()
+            .flatten()
+            .ok_or(FAILED)?;
+        if !body.status().is_success() {
+            return Err(FAILED);
+        }
+        let body = body.into_body();
+        let mut response = Response::new(
+            Limited::new(body, LIMIT)
+                .map_frame(move |mut frame| {
+                    let _keep = &driver;
+                    if let Some(t) = frame.trailers_mut() {
+                        t.clear();
+                    }
+                    frame
+                })
+                .boxed_unsync(),
+        );
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static(if path == stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            }),
+        );
+        Ok(response)
+    }
+    pub(super) async fn messages(&self, data: Value) -> Result<Reply, StatusCode> {
+        let q = user_text(&data["messages"], "content").ok_or(BAD)?;
+        let tool = single(&data["tools"]).ok_or(BAD)?;
+        if data["model"] != self.search.model
+            || tool["type"] != "web_search_20250305"
+            || tool["name"] != "web_search"
+            || data["thinking"]["type"] != "disabled"
+        {
+            return Err(BAD);
+        }
+        let request = json!({"model":self.search.model,"max_tokens":data["max_tokens"].as_u64().ok_or(BAD)?,"messages":[{"role":"user","content":[{"type":"text","text":q}]}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":tool["max_uses"].as_u64().ok_or(BAD)?}],"thinking":{"type":"disabled"}});
+        let result = match self.query("/messages", request).await {
+            Ok(v) => v,
+            Err(e) => return Ok(e.reply()),
+        };
+        if !verified_messages(&result) {
+            return Ok(SearchError::Unverified.reply());
+        }
+        Ok(reply(StatusCode::OK, result))
+    }
+    pub(super) async fn mcp(&self, data: Value) -> Result<Reply, StatusCode> {
+        if data["jsonrpc"] != "2.0" {
+            return Err(BAD);
+        }
+        let id = &data["id"];
+        let params = &data["params"];
+        let result = match data["method"].as_str().ok_or(BAD)? {
+            name if name.starts_with("notifications/") && id.is_null() => {
+                return Ok(reply(StatusCode::ACCEPTED, Value::Null));
+            }
+            _ if !id.is_number() && !id.is_string() => return Err(BAD),
+            "initialize" => {
+                json!({"protocolVersion":params["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"matou-web","version":"1.0"}})
+            }
+            "ping" => json!({}),
+            "tools/list" => {
+                json!({"tools":[{"name":"search_web","description":"Search the public web for current information. Send only a concise public query, never private context. Cite the returned source URLs.","inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":8192}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}]})
+            }
+            "tools/call"
+                if params["name"] == "search_web"
+                    && params["arguments"]
+                        .as_object()
+                        .is_some_and(|a| a.len() == 1) =>
+            {
+                let q = query_text(&params["arguments"]["query"]).ok_or(BAD)?;
+                let mut request = json!({"model":self.search.model,"input":q,"tools":[{"type":"web_search"}],"tool_choice":"required","store":false});
+                if let Some(level) = &self.effort {
+                    request["reasoning"] = json!({"effort":level});
+                }
+                match self
+                    .query("/responses", request)
+                    .await
+                    .and_then(|v| citations(&v).ok_or(SearchError::Unverified))
+                {
+                    Ok(answer) => {
+                        json!({"isError":false,"content":[{"type":"text","text":answer}]})
+                    }
+                    Err(e) => {
+                        let (code, message) = e.detail();
+                        json!({"isError":true,"content":[{"type":"text","text":format!("{code}: {message}")}]})
+                    }
+                }
+            }
+            _ => {
+                return Ok(reply(
+                    StatusCode::OK,
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported method"}}),
+                ));
+            }
+        };
+        Ok(reply(
+            StatusCode::OK,
+            json!({"jsonrpc":"2.0","id":id,"result":result}),
+        ))
+    }
+}

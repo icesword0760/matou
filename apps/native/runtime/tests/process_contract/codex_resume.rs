@@ -1417,7 +1417,16 @@ fn assert_permission_argv(home: &Path, expected: &[&str]) -> Result<()> {
             .context("Codex agent status override")?,
     )?;
     assert!(status_dir.is_absolute() && status_dir.is_dir());
-    assert_eq!(&argv[hook + 4..], ["resume", UUID]);
+    let roles = status_dir
+        .parent()
+        .and_then(Path::parent)
+        .context("Codex data root")?
+        .join("dispatch-roles.json");
+    let roles_arg = format!(
+        "shell_environment_policy.set.MATOU_FOREMAN_ROLES_FILE={}",
+        json!(roles)
+    );
+    assert_eq!(&argv[hook + 4..], ["-c", &roles_arg, "resume", UUID]);
     assert_eq!(
         fs::read_to_string(home.join("environment"))?.lines().nth(2),
         Some("https://api.openai.com/v1")
@@ -1462,7 +1471,11 @@ fn codex_fresh_permission_restart_confirms_without_a_session_start() -> Result<(
 
 #[test]
 fn codex_permission_switches_keep_card_uuid_and_retire_each_replaced_run() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    // Leave room for the UTF-8 data directory and control/runtime.sock in sockaddr_un.
+    let root = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(5)
+        .tempdir()?;
     let (mut child, home, rollout, db) = establish(root.path())?;
     let session = child.session.clone();
     let binding = codex_binding(&db, &session)?.unwrap();
@@ -2444,5 +2457,127 @@ fn codex_catalog_missing_selection_and_failed_respawn_recover_without_new_uuid()
         "early exit 23 used the shared failure state; explicit Retry confirmed the same binding and UUID"
     );
     shutdown(child)?;
+    Ok(())
+}
+
+#[test]
+fn shared_main_codex_cold_resume_keeps_route_effort_and_window() -> Result<()> {
+    use matou_native_core::provider_config::{
+        AgentChoice, AgentTarget, ProviderConfigLocale, ProviderConfigStore,
+    };
+    let root = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(5)
+        .tempdir()?;
+    let home = root.path().join("isolated Codex home");
+    fs::create_dir(&home)?;
+    let fixture = root.path().join("fixture Codex");
+    fs::write(&fixture, include_bytes!("../fixtures/codex-launch.sh"))?;
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700))?;
+    let mut child = spawn(root.path())?;
+    child.hello()?;
+    let store = ProviderConfigStore::new(&child.data, ProviderConfigLocale::En);
+    let saved=store.upsert(&json!({"cli":"claude-code","name":"Shared","model":"legacy",
+        "endpoint":"http://127.0.0.1:4321/v1","apiKey":"fixture-only",
+        "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":"shared-main","contextWindow":128000}]}}}))?;
+    let choice = AgentChoice {
+        target: AgentTarget {
+            source: "claude-code".into(),
+            provider_id: saved["id"].as_str().unwrap().into(),
+            model: "shared-main".into(),
+        },
+        effort: Some("high".into()),
+        context_window: Some(64000),
+        compaction_effort: None,
+        compact_at: None,
+        compaction: None,
+    };
+    store.save_agent_choice("codex", false, Some(&choice))?;
+    child.input("codex --dangerously-bypass-approvals-and-sandbox")?;
+    first_screen(&mut child, &home, None, true)?;
+    let rollout = material(&home, UUID)?;
+    assert_eq!(
+        post_hook(&current_hook_url(&home)?, started(UUID, &rollout))?,
+        200
+    );
+    confirmed(&mut child, UUID)?;
+    let db = open_data(&child)?;
+    let session = child.session.clone();
+    let first = codex_binding(&db, &session)?.unwrap();
+    assert_eq!(first.metadata["providerSource"], "claude-code");
+    assert_eq!(first.metadata["providerConfigId"], saved["id"]);
+    assert!(!first.metadata.to_string().contains("fixture-only"));
+    let check = || -> Result<()> {
+        let raw = fs::read_to_string(home.join("argv"))?;
+        assert!(!raw.contains("fixture-only"));
+        assert!(raw.contains("base_url=\"http://127.0.0.1:4321/v1\""));
+        assert!(
+            raw.contains("wire_api=\"responses\"") && raw.contains("requires_openai_auth=false")
+        );
+        assert!(raw.contains("model_context_window=64000"));
+        assert!(raw.contains("model_reasoning_effort=\"high\""));
+        assert!(raw.contains("--model\0shared-main\0"));
+        assert_eq!(fs::read_to_string(home.join("route-confirmed"))?, "yes");
+        Ok(())
+    };
+    check()?;
+    store.save_agent_choice("codex", false, None)?;
+    shutdown(child)?;
+    let mut child = spawn(root.path())?;
+    child.connect()?;
+    assert_eq!(child.session, session);
+    first_screen(&mut child, &home, Some(UUID), true)?;
+    check()?;
+    assert_eq!(
+        post_hook(&current_hook_url(&home)?, started(UUID, &rollout))?,
+        200
+    );
+    confirmed(&mut child, UUID)?;
+    assert_eq!(codex_binding(&db, &session)?.unwrap().id, first.id);
+    shutdown(child)
+}
+
+#[test]
+fn isolated_pid_before_fresh_and_bound_permission_restart() -> Result<()> {
+    for bound in [false, true] {
+        let root = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(5)
+            .tempdir()?;
+        let (mut child, db) = if bound {
+            let (child, _, _, db) = establish(root.path())?;
+            (child, db)
+        } else {
+            let home = root.path().join("isolated Codex home");
+            fs::create_dir(&home)?;
+            let fixture = root.path().join("fixture Codex");
+            fs::write(&fixture, include_bytes!("../fixtures/codex-launch.sh"))?;
+            fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700))?;
+            let mut child = spawn(root.path())?;
+            child.hello()?;
+            child.input("codex")?;
+            first_screen(&mut child, &home, None, false)?;
+            let db = open_data(&child)?;
+            (child, db)
+        };
+        let before = list_runs(&db, &child.session)?
+            .pop()
+            .context("initial run")?;
+        let old = ObservedFixturePid::live(before.pid.context("fixture PID")?.try_into()?)?;
+        if bound {
+            set_permission(&mut child, "askForApproval")?;
+            child.frame(|_, screen, _| screen_has_line(screen, "FIXTURE CODEX RESUME"))?;
+        } else {
+            set_permission(&mut child, "fullAccess")?;
+            assert_fresh_permission_confirmed(&mut child, "fullAccess")?;
+        }
+        let after = list_runs(&db, &child.session)?
+            .pop()
+            .context("replacement")?;
+        assert_ne!(before.pid, after.pid);
+        assert_eq!(after.ordinal, before.ordinal + 1);
+        old.expect_esrch()?;
+        shutdown(child)?;
+    }
     Ok(())
 }

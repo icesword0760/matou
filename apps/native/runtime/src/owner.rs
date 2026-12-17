@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -23,8 +22,8 @@ use restore_gate::RestoreGate;
 use anyhow::{Context, Result, ensure};
 use matou_native_core::{
     backup::{BackupService, CLEAN_EXIT_BACKUP_TIMEOUT},
-    context_optimizer_config::{ContextOptimizerConfig, ContextOptimizerSnapshot},
     dispatch_roles::{DispatchRolesStore, format_roles_markdown},
+    fork_source::{self, ForkBinding},
     git_repo::{self, Head},
     hierarchy::{
         self, HierarchyIds, HierarchyResult, Scene, Session as StoredSession, Task, Workspace,
@@ -62,7 +61,7 @@ use crate::{
     antigravity_launch::{
         self, LaunchMode as AntigravityMode, PermissionMode as AntigravityPermission,
     },
-    claude_request_gateway::{Gateway, ProxyEnvironment, WarmCacheOutcome},
+    claude_request_gateway::{Gateway, ProxyEnvironment},
     codex_events::{self, title as codex_title},
     codex_fork::{
         CodexForkAuthority, CodexForkCandidate, CodexForkHook, CodexForkSettings, CodexForkSource,
@@ -70,7 +69,10 @@ use crate::{
     },
     codex_launch::CodexLaunch,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::{CardCacheHeat, HandoffBrief, SessionContextGuard, rescue},
+    handoff::{
+        HandoffBrief, HandoffCapabilities, HandoffContentMode, HandoffOptions, SessionHandoffState,
+        git_context as rescue,
+    },
     derived::{CwdTracker, WorkStatusTracker, terminal_summary_lines, utf16_tail},
     dsh_catalog::{self, DshSessionCatalog},
     dsh_events::{DshEventOutcome, DshEvents, DshWorkStatus},
@@ -114,6 +116,9 @@ const PROVIDER_IDLE_RECOVERY: Duration = Duration::from_secs(15);
 const DSH_EXIT_BEFORE_READY: &str = "DSH exited before confirming the restored session";
 
 pub(crate) struct DshLaunch {
+    pub search: Option<matou_native_core::provider_config::AgentRoute>,
+    pub switch: bool,
+    pub route: Option<matou_native_core::provider_config::AgentRoute>,
     pub plan: DshLaunchPlan,
     pub config_dump: String,
     pub catalog_root: Option<PathBuf>,
@@ -134,7 +139,14 @@ impl DshObservation {
     }
 }
 
+mod agy_auto;
+
 struct AntigravityObservation {
+    auto: agy_auto::Turn,
+    verify_source: bool,
+    live_route: Option<(String, String, u64)>,
+    official_window: Option<u64>,
+    oauth_candidate: Option<String>,
     run: antigravity_events::Run,
     binding: Option<String>,
     catalog_root: PathBuf,
@@ -148,11 +160,16 @@ struct AntigravityObservation {
 
 enum SpecialLaunch {
     Antigravity {
+        verify_source: bool,
+        official_window: Option<u64>,
+        oauth_candidate: Option<String>,
         mode: AntigravityMode,
         permission: AntigravityPermission,
         binding: Option<String>,
     },
     Dsh {
+        route_patch: Option<String>,
+        switch: bool,
         config_dump: String,
         catalog_root: Option<PathBuf>,
         binding: Option<ProviderBinding>,
@@ -163,6 +180,40 @@ enum SpecialLaunch {
         key: String,
         authority: CodexForkAuthority,
     },
+}
+
+fn claude_status_version_supported(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| {
+        part.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| (!digits.is_empty()).then(|| digits.parse::<u32>().ok()))
+            .flatten()
+    });
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    (major, minor, patch) >= (2, 1, 337)
+}
+
+fn claude_status_usage(body: &Value) -> Option<u64> {
+    if !body["version"]
+        .as_str()
+        .is_some_and(claude_status_version_supported)
+    {
+        return None;
+    }
+    let usage = &body["context_window"]["current_usage"];
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .into_iter()
+    .try_fold(0u64, |sum, key| sum.checked_add(usage[key].as_u64()?))
+    .filter(|n| *n > 0)
 }
 
 struct RunningShell {
@@ -196,6 +247,8 @@ struct RunningShell {
     cwd_capture: Option<(Instant, bool)>,
     hook: Option<RunHook>,
     gateway: Option<Gateway>,
+    codex_router: Option<crate::codex_launch::compaction::Router>,
+    search_router: Option<crate::agent_search::Router>,
 }
 
 impl RunningShell {
@@ -217,7 +270,10 @@ impl RunningShell {
     }
 }
 
+mod codex_model;
+
 struct RunHook {
+    codex_model: Option<codex_model::Live>,
     _registration: Registration,
     profile: LaunchProfile,
     codex: Option<codex_events::Run>,
@@ -225,13 +281,18 @@ struct RunHook {
     launch_metadata: Value,
     claude_catalog_load: bool,
     secrets: Vec<String>,
-    uses_gateway: bool,
+    direct_footer_source: Option<crate::subscription_footer::Source>,
     default_claude_login: bool,
     deadline: Option<Instant>,
     last_observation: Option<Observation>,
     claude_continuation_sources: HashSet<String>,
     claude_model_statusline: Option<(String, ClaudeModelSelection)>,
     claude_has_model_switch_hook: bool,
+    claude_verified_start: Option<String>,
+    claude_priced: Option<u64>,
+    claude_switch: bool,
+    claude_pending_start: Option<Observation>,
+    claude_pending_status: Option<Observation>,
     pending_claude_model: Option<ClaudeModelSelection>,
     idle_while_running_since: Option<Instant>,
     last_submission: Option<Instant>,
@@ -241,15 +302,12 @@ struct RunHook {
     reported_missing: bool,
     pending_startup_observations: Vec<(Scope, Observation, Instant)>,
     hud: AgentHudProjection,
-    context_guard: SessionContextGuard,
-    context_card_alert: Option<&'static str>,
-    cache_heat: Option<CardCacheHeat>,
+    context_guard: SessionHandoffState,
     rescue_ready: bool,
     context_session_ended: bool,
     dsh_compacted_percent: Option<f64>,
     codex_context_tools: Vec<RunningTool>,
     codex_context_last_tool: Option<ToolActivity>,
-    optimizer_data_root: PathBuf,
     codex_context_percent: Option<f64>,
     gateway_context: Option<Arc<Mutex<(Option<u64>, Option<u64>)>>>,
     external_agents: Option<(PathBuf, ExternalAgents)>,
@@ -259,7 +317,12 @@ struct RunHook {
     dsh: Option<DshObservation>,
     antigravity: Option<AntigravityObservation>,
     dsh_pending: Vec<(Scope, Value)>,
+    dsh_switch: bool,
+    dsh_standard: bool,
+    standard_pending: Option<Instant>,
+    dsh_usage: Option<(String, u64, Instant)>,
     fork: Option<(String, CodexForkAuthority)>,
+    codex_handoff: Option<CodexHandoffStartup>,
     codex_fork_ready: bool,
     dsh_status: Option<DshWorkStatus>,
     claude_projects: Option<PathBuf>,
@@ -270,6 +333,57 @@ struct RunHook {
     claude_transcript_poll: Option<Instant>,
     claude_observed_title: Option<String>,
     permission_identity_error: Option<String>,
+}
+
+#[derive(Default)]
+struct CodexHandoffStartup {
+    output_tail: String,
+    waiting_for_trust: bool,
+    rollout_hint: Option<(String, Instant)>,
+    confirmed: bool,
+}
+
+impl CodexHandoffStartup {
+    fn observe_output(&mut self, data: &str) -> bool {
+        if self.confirmed {
+            return false;
+        }
+        static TITLE_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"\x1b\](?:0|2);([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{4,12})(?:\.\.\.|…)?(?:\x07|\x1b\\)",
+            ).expect("Codex terminal title pattern")
+        });
+        static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("terminal CSI pattern")
+        });
+        let recent = &mut self.output_tail;
+        recent.push_str(data);
+        let keep = recent.ceil_char_boundary(recent.len().saturating_sub(8192));
+        recent.drain(..keep);
+        if let Some(capture) = TITLE_ID.captures(recent) {
+            let prefix = &capture[1];
+            if self.rollout_hint.as_ref().is_none_or(|(previous, _)| previous != prefix) {
+                self.rollout_hint = Some((prefix.to_owned(), Instant::now()));
+            }
+            recent.clear();
+            return std::mem::take(&mut self.waiting_for_trust);
+        }
+        if self.waiting_for_trust {
+            return false;
+        }
+        let plain = ANSI.replace_all(recent, "");
+        let compact = plain
+            .split(|ch: char| ch.is_control() || ch.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("trustthisfolder?")
+            && compact.contains("trustandcontinue")
+            && (compact.contains("openrestricted") || compact.contains("backtoagentcommandcenter"))
+        {
+            self.waiting_for_trust = true;
+        }
+        false
+    }
 }
 
 impl RunHook {
@@ -283,36 +397,10 @@ impl RunHook {
         &mut self,
         gateway: Option<&Gateway>,
     ) -> (Option<f64>, Option<u64>, Option<u64>) {
-        let request = gateway
-            .and_then(Gateway::context_observation)
-            .filter(|(sample, _, _)| {
-                sample
-                    .observed_at_ms
-                    .is_some_and(|at| self.hud.accepts_request_usage(at))
-            });
-        let (sample, route_key, manual_warm) = request
-            .map(|(sample, key, manual)| (Some(sample), key, manual))
-            .unwrap_or_default();
-        let usage = sample.or_else(|| {
-            let mut fallback = self.hud.usage_sample()?;
-            fallback.estimated_cache_ttl_sec = match (gateway, self.profile) {
-                (Some(gateway), _) => {
-                    let model = self
-                        .hud
-                        .raw_model_candidates()
-                        .0
-                        .or(self.launch_metadata["model"].as_str());
-                    gateway.fallback_estimated_cache_ttl(model)
-                }
-                (None, LaunchProfile::ClaudeCode)
-                    if self.default_claude_login && !self.uses_gateway =>
-                {
-                    Some(300)
-                }
-                (None, LaunchProfile::Antigravity) => Some(900),
-                _ => None,
-            };
-            Some(fallback)
+        let sample = gateway.and_then(Gateway::context_usage).filter(|sample| {
+            sample
+                .observed_at_ms
+                .is_some_and(|at| self.hud.accepts_request_usage(at))
         });
         let (percent, used, window) = self.hud.context_metrics(sample);
         let mut percent = self.codex_context_percent.or(percent);
@@ -323,28 +411,7 @@ impl RunHook {
                 None => {}
             }
         }
-        let model_key = if gateway.is_some() {
-            route_key
-        } else {
-            let (model, label) = self.hud.raw_model_candidates();
-            model
-                .or(label)
-                .or(self.launch_metadata["model"].as_str())
-                .map(|model| {
-                    let mut key = DefaultHasher::new();
-                    model.hash(&mut key);
-                    self.launch_metadata["providerConfigId"]
-                        .as_str()
-                        .hash(&mut key);
-                    key.finish()
-                })
-        };
-        self.context_guard
-            .observe_usage(usage, used, model_key, manual_warm);
-        self.context_guard.set_manual_warm_status(
-            gateway.is_some_and(Gateway::has_warm_snapshot),
-            gateway.map_or(0, Gateway::manual_warm_used_this_turn),
-        );
+        self.context_guard.set_used_tokens(used);
         if self.context_guard.context_percent() != percent {
             self.context_guard.on_context_percent(percent);
         }
@@ -458,27 +525,6 @@ impl RunHook {
         }
     }
 
-    fn build_handoff(
-        &self,
-        session_id: &str,
-        title: &str,
-        cwd: &str,
-        git_files: &[String],
-    ) -> HandoffBrief {
-        let locale = sessions::current_interface_locale(sessions::read_locale_preference(
-            &self.optimizer_data_root,
-        ));
-        let log_ids = rescue::recent_log_ids(&self.optimizer_data_root, session_id);
-        self.context_guard.build_handoff_with_observations(
-            Some(title),
-            Some(cwd),
-            locale,
-            git_files,
-            &log_ids,
-            &self.secrets,
-        )
-    }
-
     fn remember_claude_transcript(&mut self, payload: &Value) {
         let identity = self
             .last_observation
@@ -556,13 +602,11 @@ impl RunHook {
         let requested = explicit
             .then(|| payload["requested_model"].as_str())
             .flatten();
+        let accepted = !explicit
+            || (matches!(payload["source"].as_str(), Some("picker" | "command"))
+                && requested != Some("opusplan"));
         if explicit {
             self.claude_has_model_switch_hook = true;
-            if !matches!(payload["source"].as_str(), Some("picker" | "command"))
-                || requested == Some("opusplan")
-            {
-                return false;
-            }
         } else if self.claude_has_model_switch_hook || self.launch_metadata["model"] == "opusplan" {
             return self.pending_claude_model.is_some();
         }
@@ -600,13 +644,18 @@ impl RunHook {
         let Some(selection) = selection else {
             return false;
         };
-        if !explicit {
-            let previous = self
-                .claude_model_statusline
-                .replace((selector.into(), selection.clone()));
-            if previous.is_none_or(|(_, previous)| previous == selection) {
-                return self.pending_claude_model.is_some();
-            }
+        // Track the live selector from both the status line and the explicit
+        // switch event. Newer CLIs stop reporting model changes through the
+        // status line once PostModelSwitch is installed, so leaving this to
+        // the status-line fallback alone would keep the previous tier forever.
+        let previous = self
+            .claude_model_statusline
+            .replace((selector.into(), selection.clone()));
+        if !explicit && previous.is_none_or(|(_, previous)| previous == selection) {
+            return self.pending_claude_model.is_some();
+        }
+        if !accepted {
+            return false;
         }
         self.pending_claude_model = Some(selection);
         true
@@ -2615,6 +2664,9 @@ pub struct ShellOwner {
     hook_server: Option<ProviderHookServer>,
     codex_titles: codex_title::Reader,
     codex_hud: codex_events::HudReader,
+    footer_usage: crate::subscription_footer::Cache,
+    pub(crate) prepared_memory: Option<crate::project_memory::Grant>,
+    pub(crate) memory_hint: Option<(usize, usize)>,
     run_control: Option<RunControl>,
     control_bin: Option<PathBuf>,
     closing: bool,
@@ -2632,6 +2684,336 @@ pub struct ShellOwner {
     next_context_reminder_poll: Instant,
     context_cards_changed: bool,
     handoff_sources: HashMap<String, HandoffSource>,
+    pub(crate) handoff_previews: HandoffPreviews,
+    pub(crate) handoff_operations: HashMap<String, HandoffOperation>,
+}
+
+const HANDOFF_PREVIEW_TTL: Duration = Duration::from_secs(600);
+const HANDOFF_PREVIEW_COUNT: usize = 24;
+const HANDOFF_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandoffPreviewKey {
+    pub session_id: String,
+    pub target_kind: Option<String>,
+    pub supplement: Option<String>,
+    pub content_mode: HandoffContentMode,
+    pub locale: sessions::InterfaceLocale,
+}
+
+impl HandoffPreviewKey {
+    pub fn new(
+        session_id: &str,
+        target_kind: Option<&str>,
+        supplement: Option<&str>,
+        content_mode: HandoffContentMode,
+        data_root: &Path,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            target_kind: target_kind.map(|kind| kind.trim().to_ascii_lowercase()),
+            supplement: supplement
+                .map(crate::handoff::canonical_text)
+                .filter(|text| !text.trim().is_empty()),
+            content_mode,
+            locale: sessions::current_interface_locale(sessions::read_locale_preference(data_root)),
+        }
+    }
+}
+
+struct HandoffPreview {
+    brief: HandoffBrief,
+    key: HandoffPreviewKey,
+    created_at: Instant,
+    bytes: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct HandoffPreviews {
+    entries: VecDeque<HandoffPreview>,
+    removed: VecDeque<(String, &'static str)>,
+    bytes: usize,
+}
+
+impl HandoffPreviews {
+    fn remove(&mut self, index: usize, reason: &'static str) {
+        let old = self.entries.remove(index).expect("preview index was found");
+        self.bytes -= old.bytes;
+        if let Some(id) = old.brief.brief_id {
+            self.removed.push_back((id, reason));
+            if self.removed.len() > HANDOFF_PREVIEW_COUNT * 2 {
+                self.removed.pop_front();
+            }
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        for index in (0..self.entries.len()).rev() {
+            if now.saturating_duration_since(self.entries[index].created_at) >= HANDOFF_PREVIEW_TTL
+            {
+                self.remove(index, "preview-expired");
+            }
+        }
+    }
+
+    pub fn by_key(&mut self, key: &HandoffPreviewKey, now: Instant) -> Option<HandoffBrief> {
+        self.expire(now);
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(index)?;
+        let brief = entry.brief.clone();
+        self.entries.push_back(entry);
+        Some(brief)
+    }
+
+    pub fn by_id(
+        &mut self,
+        id: &str,
+        key: &HandoffPreviewKey,
+        now: Instant,
+    ) -> std::result::Result<HandoffBrief, &'static str> {
+        self.expire(now);
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.brief.brief_id.as_deref() == Some(id))
+        {
+            if &self.entries[index].key != key {
+                return Err("preview-inputs-changed");
+            }
+            let entry = self.entries.remove(index).expect("preview index was found");
+            let brief = entry.brief.clone();
+            self.entries.push_back(entry);
+            return Ok(brief);
+        }
+        Err(self
+            .removed
+            .iter()
+            .find_map(|(removed, reason)| (removed == id).then_some(*reason))
+            .unwrap_or("preview-not-found"))
+    }
+
+    pub fn insert(
+        &mut self,
+        key: HandoffPreviewKey,
+        mut brief: HandoffBrief,
+        now: Instant,
+    ) -> HandoffBrief {
+        if let Some(existing) = self.by_key(&key, now) {
+            return existing;
+        }
+        brief.brief_id = None;
+        let id = Uuid::new_v4().to_string();
+        let bytes = crate::host::handoff_brief_value(&key.session_id, &brief)
+            .to_string()
+            .len()
+            + key.supplement.as_ref().map_or(0, String::len)
+            + key.session_id.len()
+            + key.target_kind.as_ref().map_or(0, String::len)
+            + brief
+                .recent_tools
+                .iter()
+                .map(|tool| tool.tool_name.len() + tool.target.as_ref().map_or(0, String::len))
+                .sum::<usize>()
+            + id.len();
+        if bytes > HANDOFF_PREVIEW_BYTES {
+            return brief;
+        }
+        while self.entries.len() >= HANDOFF_PREVIEW_COUNT
+            || self.bytes + bytes > HANDOFF_PREVIEW_BYTES
+        {
+            self.remove(0, "preview-evicted");
+        }
+        brief.brief_id = Some(id);
+        self.entries.push_back(HandoffPreview {
+            brief: brief.clone(),
+            key,
+            created_at: now,
+            bytes,
+        });
+        self.bytes += bytes;
+        brief
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum HandoffPhase {
+    Previewed,
+    CardCreated,
+    Delivering,
+    Delivered,
+    NotSent,
+    Uncertain,
+    Failed,
+}
+
+pub(crate) struct HandoffOperation {
+    pub request_hash: String,
+    pub brief_id: Option<String>,
+    pub phase: HandoffPhase,
+    pub target_session_id: Option<String>,
+    pub created_at: Instant,
+}
+
+pub(crate) const HANDOFF_FORK_KEY_PREFIX: &str = "handoff:";
+pub(crate) const HANDOFF_FORK_COMMAND: &str = "hierarchy.fork-session.handoff";
+
+#[derive(Clone)]
+pub(crate) struct HandoffSnapshot {
+    pub(crate) key: HandoffPreviewKey,
+    pub(crate) title: String,
+    pub(crate) cwd: String,
+    pub(crate) context_guard: SessionHandoffState,
+    pub(crate) secrets: Vec<String>,
+    pub(crate) provider_session_id: Option<String>,
+    pub(crate) transcript_path: Option<PathBuf>,
+    pub(crate) source_busy: bool,
+    pub(crate) capabilities: HandoffCapabilities,
+}
+
+#[derive(Default)]
+struct HandoffGit {
+    root: PathBuf,
+    files: Vec<String>,
+    branch: Option<String>,
+    renames: usize,
+}
+
+fn handoff_git(cwd: &Path) -> Result<HandoffGit> {
+    let output = git_repo::git_command(cwd)?
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    ensure!(output.status.success(), "Git worktree is unavailable");
+    let root =
+        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end_matches(['\n', '\r']));
+    let status = git_repo::git_command(cwd)?
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ])
+        .output()?;
+    ensure!(status.status.success(), "Git status is unavailable");
+    let mut snapshot = HandoffGit {
+        root,
+        ..Default::default()
+    };
+    let mut rows = status.stdout.split(|byte| *byte == 0);
+    while let Some(row) = rows.next() {
+        let fields = match row.first() {
+            Some(b'1') => 9,
+            Some(b'2') => 10,
+            Some(b'u') => 11,
+            Some(b'?') => 2,
+            _ => {
+                if let Some(branch) = row.strip_prefix(b"# branch.head ")
+                    && branch != b"(detached)"
+                {
+                    snapshot.branch = Some(String::from_utf8_lossy(branch).into_owned());
+                }
+                continue;
+            }
+        };
+        if let Some(path) = row.splitn(fields, |byte| *byte == b' ').nth(fields - 1) {
+            let path = snapshot.root.join(String::from_utf8_lossy(path).as_ref());
+            snapshot.files.push(rescue::display_path(cwd, &path));
+        }
+        if row[0] == b'2'
+            && let Some(path) = rows.next()
+        {
+            snapshot.renames += usize::from(
+                row.split(|byte| *byte == b' ')
+                    .nth(8)
+                    .is_some_and(|score| score.starts_with(b"R")),
+            );
+            let path = snapshot.root.join(String::from_utf8_lossy(path).as_ref());
+            snapshot.files.push(rescue::display_path(cwd, &path));
+        }
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn build_handoff_from_snapshot(snapshot: HandoffSnapshot) -> HandoffBrief {
+    let (send, receive) = mpsc::channel();
+    let cwd = PathBuf::from(&snapshot.cwd);
+    let worker = std::thread::Builder::new()
+        .name("context-handoff-git".into())
+        .spawn(move || {
+            let _ = send.send(handoff_git(&cwd));
+        });
+    let (git, timed_out, unavailable) = if worker.is_ok() {
+        match receive.recv_timeout(Duration::from_millis(400)) {
+            Ok(Ok(git)) => (git, false, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => (HandoffGit::default(), true, false),
+            _ => (HandoffGit::default(), false, true),
+        }
+    } else {
+        (HandoffGit::default(), false, true)
+    };
+    let options = HandoffOptions {
+        source_session_id: Some(&snapshot.key.session_id),
+        target_kind: snapshot.key.target_kind.as_deref(),
+        supplement: snapshot.key.supplement.as_deref(),
+        provider_session_id: snapshot.provider_session_id.as_deref(),
+        transcript_path: snapshot.transcript_path.as_deref(),
+        branch: git.branch.as_deref(),
+        source_busy: snapshot.source_busy,
+        git_snapshot_timed_out: timed_out,
+        git_unavailable: unavailable,
+        worktree_root: (!git.root.as_os_str().is_empty()).then_some(git.root.as_path()),
+        git_rename_count: git.renames,
+        content_mode: snapshot.key.content_mode,
+    };
+    let mut brief = snapshot.context_guard.build_handoff_with_options(
+        Some(&snapshot.title),
+        Some(&snapshot.cwd),
+        snapshot.key.locale,
+        &git.files,
+        &[],
+        &snapshot.secrets,
+        &options,
+    );
+    brief.capabilities.native_resume_reason = snapshot.capabilities.native_resume_reason;
+    brief
+}
+
+fn source_busy_for_state(
+    work_status: Option<&str>,
+    session_ended: bool,
+    active_tool: bool,
+    task_status: TaskStatus,
+) -> bool {
+    if session_ended {
+        return false;
+    }
+    match work_status {
+        Some("starting") => true,
+        Some("running") => active_tool || task_status == TaskStatus::Running,
+        _ => false,
+    }
+}
+
+fn antigravity_transcript_candidate(
+    root: &Path,
+    identity: &str,
+    explicit: Option<&Path>,
+) -> Option<PathBuf> {
+    let relative = crate::antigravity_catalog::transcript_path(identity)?;
+    let root = root.canonicalize().ok()?;
+    let candidate = explicit
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.join(&relative));
+    if candidate.exists() {
+        let canonical = candidate.canonicalize().ok()?;
+        canonical.starts_with(&root).then_some(canonical)
+    } else {
+        let allowed = root.join(relative);
+        candidate.starts_with(allowed.parent()?).then_some(candidate)
+    }
 }
 
 struct CatalogExit {
@@ -2660,6 +3042,49 @@ impl CatalogExit {
             self.time,
         )
         .map_err(|error| anyhow::anyhow!("{CATALOG_EXIT_NOT_SAVED}: {error:#}"))
+    }
+}
+
+fn parse_handoff_profile(kind: &str) -> Result<LaunchProfile> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "claude-code" => Ok(LaunchProfile::ClaudeCode),
+        "codex" => Ok(LaunchProfile::Codex),
+        "antigravity" => Ok(LaunchProfile::Antigravity),
+        "dsh" => Ok(LaunchProfile::Dsh),
+        _ => anyhow::bail!("Unsupported handoff target agent"),
+    }
+}
+
+// Only the permission setting crosses providers. Model, credentials and
+// conversation identity belong to the target's own launch configuration.
+fn handoff_permission(
+    source: LaunchProfile,
+    target: LaunchProfile,
+    mode: &str,
+) -> Option<&'static str> {
+    use LaunchProfile::{Antigravity, ClaudeCode, Codex, Dsh, Shell};
+    if matches!(source, Dsh | Shell) || matches!(target, Dsh | Shell) {
+        return None;
+    }
+    let mode = crate::host::normalize_provider_permission(source, mode)?;
+    if source == target {
+        return Some(mode);
+    }
+    // Columns: Claude Code, Codex, Antigravity. The highest modes differ in
+    // sandbox scope, but intentionally map to the highest target mode.
+    let (claude, codex, agy) = match mode {
+        "bypassPermissions" | "fullAccess" | "turbo" => ("bypassPermissions", "fullAccess", "turbo"),
+        "plan" | "readOnly" | "dontAsk" => ("plan", "readOnly", "plan"),
+        "auto" | "approveForMe" => ("acceptEdits", "approveForMe", "auto"),
+        "acceptEdits" | "askForApproval" => ("acceptEdits", "askForApproval", "acceptEdits"),
+        "manual" | "ask" | "default" => ("manual", "readOnly", "ask"),
+        _ => return None,
+    };
+    match target {
+        ClaudeCode => Some(claude),
+        Codex => Some(codex),
+        Antigravity => Some(agy),
+        Dsh | Shell => None,
     }
 }
 
@@ -2732,6 +3157,9 @@ impl ShellOwner {
             hook_server: None,
             codex_titles: codex_title::Reader::default(),
             codex_hud: codex_events::HudReader::default(),
+            footer_usage: Default::default(),
+            prepared_memory: None,
+            memory_hint: None,
             run_control: None,
             control_bin: None,
             closing: false,
@@ -2748,6 +3176,8 @@ impl ShellOwner {
             next_context_reminder_poll: Instant::now(),
             context_cards_changed: false,
             handoff_sources: HashMap::new(),
+            handoff_previews: HandoffPreviews::default(),
+            handoff_operations: HashMap::new(),
         };
         let runs = {
             let mut query = owner.connection.prepare("SELECT id FROM session_runs WHERE status IN ('starting','running') AND runtime_generation <> ? ORDER BY started_at")?;
@@ -3010,7 +3440,7 @@ impl ShellOwner {
                 // clean quit with no draft. Check before legacy empty-history
                 // fallbacks, which deliberately discard the resume target.
                 let fresh_control =
-                    !record.requires_verified_restore() && self.fresh_control_session(card_id)?;
+                    !record.requires_verified_restore() && self.fresh_sibling_session(card_id)?;
                 // A create-session permission seed has no native identity, history
                 // or permission receipt. Never treat a real binding this way.
                 let options_only = fresh_control
@@ -4327,6 +4757,16 @@ impl ShellOwner {
         let record = self
             .pending_codex_fork(session_id)?
             .context("Codex Fork intent unavailable")?;
+        let handoff = record.submission_key.starts_with(HANDOFF_FORK_KEY_PREFIX);
+        if handoff {
+            let binding = self
+                .native_handoff_source_for_submission(&record.source_session_id, "codex")?
+                .map_err(|reason| anyhow::anyhow!("Codex handoff cannot fork the source: {reason}"))?;
+            ensure!(
+                binding.provider_session_id == record.source_provider_session_id,
+                "The Codex handoff source conversation changed"
+            );
+        }
         let identity = ForkIdentity {
             operation_id: record.operation_id,
             submission_key: record.submission_key.clone(),
@@ -4392,6 +4832,7 @@ impl ShellOwner {
         }
 
         let environment = self.launch_environment();
+        let access = self.codex_subscription_access();
         let commit = std::cell::RefCell::new((&mut self.connection, &mut self.pending));
         let save = |stage, lease: &ForkLease, binding: Option<&WorktreeBinding>| -> Result<()> {
             let stage = match stage {
@@ -4423,7 +4864,7 @@ impl ShellOwner {
             .codex_forks
             .get_mut(&record.submission_key)
             .context("Codex Fork intent lost")?
-            .begin(
+            .begin_with_access(
                 continuing,
                 CodexForkSettings {
                     data_root,
@@ -4431,6 +4872,7 @@ impl ShellOwner {
                     cols: terminal.cols,
                     rows: terminal.rows,
                 },
+                access.as_ref(),
                 |stage, lease| save(stage, lease, None),
                 |binding, _| {
                     self.fork_setup
@@ -4440,6 +4882,15 @@ impl ShellOwner {
                 |binding, lease| save(ForkStage::RestoringProvider, lease, Some(binding)),
             )?;
         let mut launch = prepared.launch;
+        if handoff {
+            // Recent Codex builds defer SessionStart until the first user turn.
+            // Its terminal title identifies the thread before that first turn.
+            let fork = launch.argv.len() - 2;
+            launch.argv.splice(
+                fork..fork,
+                ["-c".into(), r#"tui.terminal_title=["thread-id"]"#.into()],
+            );
+        }
         let stored = self
             .session(session_id)?
             .context("Codex Fork child unavailable")?;
@@ -4448,16 +4899,26 @@ impl ShellOwner {
             "Codex Fork checkout differs from the persisted environment"
         );
         launch.cwd = PathBuf::from(&stored.cwd);
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "codex", "cwd": launch.cwd, "permissionMode": prepared.permission_mode,
         });
+        let key = if let Some(binding) = prepared.agent_binding {
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .extend(binding.as_object().unwrap().clone());
+            "MATOU_CODEX_ROUTE_KEY"
+        } else {
+            "OPENAI_API_KEY"
+        };
         let secrets = launch
             .env
-            .get(std::ffi::OsStr::new("OPENAI_API_KEY"))
+            .get(std::ffi::OsStr::new(key))
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .into_iter()
+            .chain(prepared.search.as_ref().map(|s| s.token()))
             .collect();
         let authority = prepared.authority;
         let key = record.submission_key;
@@ -4486,19 +4947,24 @@ impl ShellOwner {
         {
             intent.fail(&authority, error, |_| Ok(()))?;
         }
+        if result.is_ok() && let Some(shell) = self.shells.get_mut(session_id) {
+            shell.search_router = prepared.search;
+            shell.codex_router = prepared.router;
+        }
         if let Some(warning) = prepared.permission_warning {
             diagnostic(&mut self.pending, session_id, warning.into());
         }
         result
     }
 
-    pub(crate) fn fresh_control_session(&self, session_id: &str) -> Result<bool> {
+    pub(crate) fn fresh_sibling_session(&self, session_id: &str) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM domain_events AS event
              JOIN command_deduplication AS command ON command.command_id = event.command_id
              JOIN sessions AS session ON session.id = event.session_id
              WHERE session.id = ? AND session.status = 'created' AND session.archived_at IS NULL
-               AND event.event_type = 'session.created' AND command.command_type IN ('structure.create.session', 'hierarchy.create-agent-sibling')
+               AND event.event_type = 'session.created'
+               AND command.command_type IN ('structure.create.session', 'hierarchy.rescue-session', 'hierarchy.create-agent-sibling')
                AND NOT EXISTS (SELECT 1 FROM session_runs WHERE session_id = session.id))",
             [session_id], |row| row.get(0),
         )?)
@@ -4678,15 +5144,20 @@ impl ShellOwner {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(test)]
     pub(crate) fn agent_hud(&mut self, session_id: &str, data_root: &Path) -> Result<Value> {
+        self.agent_hud_for_window(session_id, data_root, false)
+    }
+
+    pub(crate) fn agent_hud_for_window(
+        &mut self,
+        session_id: &str,
+        data_root: &Path,
+        foreground: bool,
+    ) -> Result<Value> {
         if let Some(card) = self.conversation_cards.get_mut(session_id) {
             return Ok(card.conversation_hud(data_root).unwrap_or(Value::Null));
         }
-        let saved_noise_bytes = self
-            .hook_server
-            .as_ref()
-            .map(|server| server.saved_noise_bytes(session_id))
-            .unwrap_or(0);
         let Some(shell) = self
             .shells
             .get_mut(session_id)
@@ -4729,18 +5200,18 @@ impl ShellOwner {
             .unwrap_or_default();
         let (context_percent, context_used, context_window) =
             hook.observe_context_usage(shell.gateway.as_ref());
-        hook.context_guard.set_saved_noise_bytes(saved_noise_bytes);
-        let optimizer_settings = ContextOptimizerConfig::for_data_root(data_root)
-            .effective_for(hook.context_guard.provider_id())
-            .unwrap_or_default();
-        hook.hud
-            .set_context_guard(hook.context_guard.project_hud(time, &optimizer_settings));
         let mut hud = json!(hook.hud.snapshot_with_agents(time, agents));
         if let Some(gateway) = shell.gateway.as_ref() {
             let (model_id, model_label) = hook.hud.raw_model_candidates();
+            if let Some(source) = model_id.and_then(|id| gateway.footer_usage_source(id)) {
+                hud["subscriptionRemaining"] = self.footer_usage.read(source, foreground);
+            }
             if let Some(resolved) = gateway.resolve_hud_model(model_id, model_label) {
                 hud["model"] = json!(resolved);
             }
+        }
+        if let Some(source) = hook.direct_footer_source.clone() {
+            hud["subscriptionRemaining"] = self.footer_usage.read(source, foreground);
         }
         if let Some(percent) = context_percent {
             hud["contextPercent"] = json!(percent.round());
@@ -4750,9 +5221,7 @@ impl ShellOwner {
         if let Some(window) = context_window {
             hud["contextWindowSize"] = json!(window);
         }
-        if optimizer_settings.enabled
-            && optimizer_settings.cache_monitor
-            && let Some(used) = context_used
+        if let Some(used) = context_used
             && context_window.is_some()
         {
             hud["contextUsedTokens"] = json!(used);
@@ -4785,20 +5254,350 @@ impl ShellOwner {
     pub fn session_handoff_brief(
         &self,
         session_id: &str,
-        _data_root: &Path,
+        data_root: &Path,
     ) -> Option<HandoffBrief> {
+        self.session_handoff_brief_with_options(session_id, data_root, None, None)
+    }
+
+    fn handoff_transcript(
+        &self,
+        session_id: &str,
+        hook: &RunHook,
+    ) -> (Option<String>, Option<PathBuf>) {
+        let provider_session_id = hook
+            .last_observation
+            .as_ref()
+            .and_then(|observation| observation.identity.clone())
+            .or_else(|| match hook.profile {
+                LaunchProfile::ClaudeCode => self
+                    .claude_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Codex => self
+                    .codex_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Antigravity => self
+                    .antigravity_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Dsh => self
+                    .dsh_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Shell => None,
+            });
+        let transcript_path = match hook.profile {
+            LaunchProfile::ClaudeCode => hook.claude_transcript.clone(),
+            LaunchProfile::Codex => hook.codex.as_ref().and_then(|run| run.transcript_path()),
+            LaunchProfile::Antigravity => hook
+                .antigravity
+                .as_ref()
+                .and_then(Self::antigravity_transcript_for_session),
+            LaunchProfile::Dsh => provider_session_id.as_deref().and_then(|id| {
+                self.dsh_session_root
+                    .clone()
+                    .or_else(crate::dsh_catalog::default_session_root)
+                    .and_then(|root| crate::dsh_catalog::transcript_for_session(&root, id))
+            }),
+            LaunchProfile::Shell => None,
+        };
+        (provider_session_id, transcript_path)
+    }
+
+    /// The agent's own conversation file, so a colleague it dispatches work to can consult it.
+    pub(crate) fn session_transcript_path(&self, session_id: &str) -> Option<PathBuf> {
+        let hook = self.shells.get(session_id)?.hook.as_ref()?;
+        self.handoff_transcript(session_id, hook).1
+    }
+
+    pub(crate) fn handoff_in_main_window(&self, session_id: &str) -> Result<bool> {
+        Ok(!self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_mounts WHERE session_id = ? AND scene_window_id IS NOT NULL)",
+            [session_id], |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    pub(crate) fn handoff_capabilities(&self, session_id: &str) -> Result<HandoffCapabilities> {
+        ensure!(
+            self.handoff_in_main_window(session_id)?,
+            "Handoff is available in the main window"
+        );
+        let path = self
+            .shells
+            .get(session_id)
+            .and_then(|shell| shell.hook.as_ref())
+            .and_then(|hook| self.handoff_transcript(session_id, hook).1);
+        self.handoff_capabilities_for_path(session_id, path.as_deref())
+    }
+
+    fn handoff_capabilities_for_path(
+        &self,
+        session_id: &str,
+        path: Option<&Path>,
+    ) -> Result<HandoffCapabilities> {
+        let mut capabilities = HandoffCapabilities::for_path(path);
+        let source = self.native_handoff_source(session_id, None)?;
+        capabilities.native_resume = source.is_ok();
+        capabilities.native_resume_reason = source.err();
+        Ok(capabilities)
+    }
+
+    fn native_handoff_source(
+        &self,
+        session_id: &str,
+        target: Option<&str>,
+    ) -> Result<std::result::Result<ForkBinding, &'static str>> {
+        let Some((kind, cwd, status, binding)) =
+            fork_source::current(&self.connection, session_id)?
+        else {
+            return Ok(Err("source-unavailable"));
+        };
+        if !matches!(kind.as_str(), "claude-code" | "codex") {
+            return Ok(Err("unsupported-provider"));
+        }
+        if target.is_some_and(|target| target != kind) {
+            return Ok(Err("handoff-brief-only"));
+        }
+        let live = self.shells.get(session_id).filter(|shell| !shell.ended);
+        let pending_fork = if kind == "codex" {
+            self.pending_codex_fork(session_id)?.is_some()
+        } else {
+            self.pending_claude_fork(session_id)?.is_some()
+        };
+        if pending_fork
+            || binding
+                .as_ref()
+                .is_some_and(|binding| binding.restore_state == "restoring")
+            || live.is_some_and(|shell| shell.provider_startup_pending || shell.retiring)
+        {
+            return Ok(Err("restoring"));
+        }
+        if matches!(status.as_str(), "starting" | "running" | "needs-input") {
+            return Ok(Err("source-busy"));
+        }
+        let Some(binding) = binding else {
+            return Ok(Err("no-fork-binding"));
+        };
+        if fork_source::disabled_reason(&kind, &status, Some(&binding)).is_some()
+            || !Path::new(&cwd).is_dir()
+        {
+            return Ok(Err("source-not-ready"));
+        }
+        if let Some(shell) = live {
+            let Some(hook) = &shell.hook else {
+                return Ok(Err("source-boundary-unknown"));
+            };
+            if shell.worker.is_finished()
+                || hook
+                    .last_observation
+                    .as_ref()
+                    .and_then(|event| event.identity.as_deref())
+                    != Some(binding.provider_session_id.as_str())
+            {
+                return Ok(Err("source-boundary-unknown"));
+            }
+            let hud = hook.hud.snapshot(now() as f64);
+            if hook.context_guard.has_active_tool()
+                || RunHook::awaiting_user(hook.context_tools(&hud))
+                || matches!(
+                    hud.task_status,
+                    TaskStatus::Running | TaskStatus::NeedsInput
+                )
+            {
+                return Ok(Err("source-busy"));
+            }
+        }
+        if !matches!(status.as_str(), "idle" | "exited" | "interrupted" | "error") {
+            return Ok(Err("source-boundary-unknown"));
+        }
+        if kind == "codex" {
+            let history_available = if let Some(shell) = live {
+                shell
+                    .hook
+                    .as_ref()
+                    .and_then(|hook| hook.codex.as_ref())
+                    .and_then(|codex| codex.transcript_path())
+                    .is_some_and(|path| path.is_file())
+            } else {
+                self.codex_session_root().is_some_and(|root| {
+                    crate::codex_catalog::Catalog::new(Some(root))
+                        .load(&cwd, &binding.provider_session_id)
+                        .is_ok()
+                })
+            };
+            if !history_available {
+                return Ok(Err("source-not-ready"));
+            }
+        }
+        Ok(Ok(binding))
+    }
+
+    pub(crate) fn native_handoff_source_for_submission(
+        &mut self,
+        session_id: &str,
+        target: &str,
+    ) -> Result<std::result::Result<ForkBinding, &'static str>> {
+        self.flush_handoff_source_hooks(session_id, target);
+        self.native_handoff_source(session_id, Some(target))
+    }
+
+    pub(crate) fn prepare_session_handoff(
+        &self,
+        key: HandoffPreviewKey,
+    ) -> Option<HandoffSnapshot> {
+        let session_id = &key.session_id;
         let shell = self.shells.get(session_id)?;
         let hook = shell.hook.as_ref()?;
         let session = self.session(session_id).ok().flatten()?;
-        let title = session.provider_title.as_deref().unwrap_or(&session.title);
-        let files = rescue::start_git_snapshot(PathBuf::from(&shell.cwd))
-            .ok()
-            .and_then(|result| result.recv_timeout(Duration::from_millis(400)).ok())
-            .unwrap_or_default();
-        Some(hook.build_handoff(session_id, title, &shell.cwd, &files))
+        if session.kind == LaunchProfile::Shell.kind()
+            || !self.handoff_in_main_window(session_id).ok()?
+        {
+            return None;
+        }
+        let (provider_session_id, transcript_path) = self.handoff_transcript(session_id, hook);
+        let capabilities = self
+            .handoff_capabilities_for_path(session_id, transcript_path.as_deref())
+            .ok()?;
+        let source_busy = self.session_source_busy(session_id, hook);
+        Some(HandoffSnapshot {
+            key,
+            title: session.provider_title.unwrap_or(session.title),
+            cwd: shell.cwd.clone(),
+            context_guard: hook.context_guard.clone(),
+            secrets: hook.secrets.clone(),
+            provider_session_id,
+            transcript_path,
+            source_busy,
+            capabilities,
+        })
     }
 
-    pub(crate) fn rescue_terminal(&self, session_id: &str) -> Option<&str> {
+    pub fn session_handoff_brief_with_options(
+        &self,
+        session_id: &str,
+        data_root: &Path,
+        target_kind: Option<&str>,
+        supplement: Option<&str>,
+    ) -> Option<HandoffBrief> {
+        self.prepare_session_handoff(HandoffPreviewKey::new(
+            session_id,
+            target_kind,
+            supplement,
+            HandoffContentMode::Brief,
+            data_root,
+        ))
+        .map(build_handoff_from_snapshot)
+    }
+
+    pub(crate) fn handoff_creation_receipt(
+        &self,
+        command: &CommandMetadata,
+    ) -> Result<Option<(Value, Option<String>)>> {
+        let stored: Option<(String, String)> = self.connection.query_row(
+            "SELECT request_hash, response_json FROM command_deduplication WHERE command_id = ?",
+            [&command.command_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        stored
+            .map(|(hash, response)| {
+                let (inputs, brief_id) = hash.split_once(':').unwrap_or((&hash, ""));
+                let submitted_inputs = command.request_hash.split(':').next().unwrap_or_default();
+                ensure!(
+                    inputs == submitted_inputs,
+                    "Handoff operation ID was used with different inputs"
+                );
+                let response: Value = serde_json::from_str(&response)?;
+                let created = if command.command_type == HANDOFF_FORK_COMMAND {
+                    hierarchy::read_created_path(
+                        &self.connection,
+                        response["sessionId"].as_str().context("Handoff fork has no session ID")?,
+                    )?
+                } else {
+                    response["created"].clone()
+                };
+                Ok((created, (!brief_id.is_empty()).then(|| brief_id.into())))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn handoff_in_canvas(&self, session_id: &str, scene_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM session_mounts WHERE session_id = ? AND scene_id = ?
+                AND scene_node_id IS NOT NULL AND scene_window_id IS NULL
+            )",
+            [session_id, scene_id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    pub(crate) fn handoff_delivery_receipt(&self, session_id: &str) -> Result<HandoffPhase> {
+        let state: Option<String> = self.connection.query_row(
+            "SELECT json_extract(response_json, '$') FROM command_deduplication WHERE command_id = ?",
+            [format!("host-rescue-prompt:{session_id}")], |row| row.get(0),
+        ).optional()?;
+        Ok(match state.as_deref() {
+            None => HandoffPhase::CardCreated,
+            Some("completed") => HandoffPhase::Delivered,
+            Some("unsent") => HandoffPhase::NotSent,
+            // A previous owner may have written part or all of the prompt.
+            Some(_) => HandoffPhase::Uncertain,
+        })
+    }
+
+    /// Only called for a failed launch while the prompt was still waiting.
+    /// Removing that reservation lets a retry use the same card and preview.
+    pub(crate) fn release_unsent_handoff(&self, session_id: &str) -> Result<bool> {
+        Ok(self.connection.execute(
+            "DELETE FROM command_deduplication WHERE command_id = ?
+             AND command_type = 'rescue.prompt.delivery' AND response_json IN (?, ?)",
+            params![
+                format!("host-rescue-prompt:{session_id}"),
+                json!("uncertain").to_string(),
+                json!("unsent").to_string()
+            ],
+        )? == 1)
+    }
+
+    pub(crate) fn handoff_fork_state(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self.connection.query_row(
+            "SELECT state FROM session_fork_intents WHERE session_id = ?
+             AND source_provider IN ('claude-code', 'codex')
+             AND substr(submission_key, 1, length(?2)) = ?2",
+            params![session_id, HANDOFF_FORK_KEY_PREFIX], |row| row.get(0),
+        ).optional()?)
+    }
+
+    fn session_source_busy(&self, session_id: &str, hook: &RunHook) -> bool {
+        let status = self
+            .connection
+            .query_row(
+                "SELECT work_status FROM sessions WHERE id = ? AND archived_at IS NULL",
+                [session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        source_busy_for_state(
+            status.as_deref(),
+            hook.context_session_ended,
+            hook.context_guard.has_active_tool(),
+            hook.hud
+                .snapshot(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0., |elapsed| elapsed.as_millis() as f64),
+                )
+                .task_status,
+        )
+    }
+
+    pub(crate) fn rescue_terminal(&self, session_id: &str, native: bool) -> Option<&str> {
         let shell = self.shells.get(session_id)?;
         let hook = shell.hook.as_ref()?;
         if !shell.emitted_output
@@ -4807,6 +5606,25 @@ impl ShellOwner {
             || shell.worker.is_finished()
         {
             return None;
+        }
+        if native {
+            let confirmed = match hook.profile {
+                LaunchProfile::ClaudeCode => hook.resume.as_ref().is_some_and(|resume| {
+                    resume.binding_id.is_none()
+                        && resume.expected_id.is_some()
+                        && resume.rebuild_parent.is_none()
+                }),
+                LaunchProfile::Codex => {
+                    hook.codex_handoff
+                        .as_ref()
+                        .is_some_and(|startup| startup.confirmed)
+                        && !hook.context_session_ended
+                }
+                _ => false,
+            };
+            if !confirmed {
+                return None;
+            }
         }
         self.control_terminal(session_id).map(|(run, _)| run)
     }
@@ -4896,33 +5714,94 @@ impl ShellOwner {
         )
     }
 
+    pub(crate) fn codex_handoff_waiting_for_trust(&self, session_id: &str) -> bool {
+        self.shells.get(session_id).is_some_and(|shell| {
+            !shell.ended
+                && !shell.retiring
+                && !shell.worker.is_finished()
+                && shell.hook.as_ref().is_some_and(|hook| {
+                    hook.codex_handoff
+                        .as_ref()
+                        .is_some_and(|startup| startup.waiting_for_trust)
+                })
+        })
+    }
+
+    pub(crate) fn is_codex_handoff_run(&self, session_id: &str) -> bool {
+        self.shells
+            .get(session_id)
+            .and_then(|shell| shell.hook.as_ref())
+            .is_some_and(|hook| hook.codex_handoff.is_some())
+    }
+
+    pub(crate) fn create_rescue_sibling(
+        &mut self,
+        command: &CommandMetadata,
+        input: &canvas::CreateShellSiblingInput,
+        ids: &canvas::CanvasIds,
+        messages: &canvas::CanvasMessages<'_>,
+        target_kind: Option<&str>,
+    ) -> Result<Value> {
+        let session = self
+            .session(&input.source_session_id)?
+            .filter(|s| s.archived_at.is_none())
+            .context("Session does not exist")?;
+        let source_kind = match session.kind.as_str() {
+            "claude-code" => LaunchProfile::ClaudeCode,
+            "codex" => LaunchProfile::Codex,
+            "antigravity" => LaunchProfile::Antigravity,
+            "dsh" => LaunchProfile::Dsh,
+            _ => anyhow::bail!("No handoff for a Shell session"),
+        };
+        let kind = target_kind.map_or(Ok(source_kind), parse_handoff_profile)?;
+        // Resolve at creation, not preview time. Retries reuse the created card.
+        let source = &input.source_session_id;
+        self.flush_handoff_source_hooks(source, source_kind.kind());
+        let binding = self.environment_provider_binding(source, source_kind.kind())?;
+        let mode = binding
+            .as_ref()
+            .filter(|binding| binding.resumable)
+            .and_then(|binding| binding.metadata["permissionMode"].as_str())
+            .or_else(|| self.fresh_provider_permission(source))
+            .or_else(|| {
+                // A new Claude card can be handed off before its first identity hook.
+                let hook = self.shells.get(source)?.hook.as_ref()?;
+                if source_kind != LaunchProfile::ClaudeCode || hook.profile != source_kind
+                    || hook.last_observation.is_some()
+                {
+                    return None;
+                }
+                hook.launch_metadata["permissionMode"].as_str()
+            });
+        let profile = canvas::SessionSiblingProfile {
+            kind,
+            cwd: Some(&session.cwd),
+            initial_options: mode.and_then(|mode| handoff_permission(source_kind, kind, mode))
+                .map(|mode| canvas::SiblingStart::Options(json!({"permissionMode": mode}))),
+        };
+        canvas::create_session_sibling(
+            &mut self.connection,
+            command,
+            input,
+            ids,
+            messages,
+            input.now,
+            &profile,
+        )
+    }
+
     pub fn session(&self, id: &str) -> Result<Option<StoredSession>> {
         sessions::get_session(&self.connection, id)
     }
     pub fn runs(&self, id: &str) -> Result<Vec<SessionRun>> {
         sessions::list_runs(&self.connection, id)
     }
-    pub(crate) fn handoff_source(
-        &mut self,
-        session_id: &str,
-        brief: &HandoffBrief,
-    ) -> HandoffSource {
-        let (percent, used) = self
-            .shells
-            .get_mut(session_id)
-            .and_then(|shell| {
-                let (percent, used, _) = shell
-                    .hook
-                    .as_mut()?
-                    .observe_context_usage(shell.gateway.as_ref());
-                Some((percent, used))
-            })
-            .unwrap_or_default();
+    pub(crate) fn handoff_source(session_id: &str, brief: &HandoffBrief) -> HandoffSource {
         HandoffSource {
             source_session_id: session_id.to_owned(),
             source_title: brief.session_name.clone().unwrap_or_default(),
-            source_used_tokens: used,
-            source_context_percent: percent.or(brief.context_percent),
+            source_used_tokens: brief.source_used_tokens,
+            source_context_percent: brief.context_percent,
         }
     }
 
@@ -4932,72 +5811,7 @@ impl ShellOwner {
     }
 
     pub(crate) fn context_user_submitted(&mut self, session_id: &str) {
-        if let Some(gateway) = self
-            .shells
-            .get(session_id)
-            .and_then(|shell| shell.gateway.as_ref())
-        {
-            gateway.reset_manual_warm_turn();
-        }
         self.context_cards_changed |= self.handoff_sources.remove(session_id).is_some();
-    }
-
-    pub(crate) fn warm_session_cache(
-        &mut self,
-        data_root: &Path,
-        session_id: &str,
-        complete: impl FnOnce(String, Result<WarmCacheOutcome>) + Send + 'static,
-    ) -> Result<()> {
-        if let Some(card) = self.conversation_cards.get_mut(session_id) {
-            return card.warm_conversation_cache(data_root, complete);
-        }
-        let shell = self
-            .shells
-            .get_mut(session_id)
-            .filter(|shell| !shell.ended && !shell.retiring && !shell.worker.is_finished())
-            .context("There is no active session to warm")?;
-        let hook = shell
-            .hook
-            .as_mut()
-            .context("Manual cache warming isn't supported for this session")?;
-        let gateway = shell
-            .gateway
-            .as_ref()
-            .filter(|gateway| gateway.has_warm_snapshot())
-            .context("Manual cache warming isn't supported for this session yet")?;
-        let settings = ContextOptimizerConfig::for_data_root(&hook.optimizer_data_root)
-            .effective_for(hook.context_guard.provider_id())?;
-        ensure!(
-            settings.enabled && settings.cache_monitor && settings.cache_keepalive,
-            "Manual cache warming is turned off for this agent"
-        );
-        hook.observe_context_usage(Some(gateway));
-        ensure!(
-            hook.context_guard.can_warm_cache(now() as f64),
-            "Manual cache warming is available when the session's cache is close to expiring"
-        );
-        let run_id = shell.run_id.clone();
-        gateway.warm_cache(move |result| complete(run_id, result))
-    }
-
-    pub(crate) fn finish_session_cache_warm(&mut self, session_id: &str, run_id: &str) -> bool {
-        if let Some(card) = self.conversation_cards.get(session_id) {
-            return card.conversation_run_id.as_deref() == Some(run_id) && card.hud_ready();
-        }
-        let Some(shell) = self.shells.get_mut(session_id).filter(|shell| {
-            shell.run_id == run_id && !shell.ended && !shell.retiring && !shell.worker.is_finished()
-        }) else {
-            return false;
-        };
-        if let Some(hook) = shell.hook.as_mut() {
-            hook.observe_context_usage(shell.gateway.as_ref());
-            if let Ok(settings) = ContextOptimizerConfig::for_data_root(&hook.optimizer_data_root)
-                .effective_for(hook.context_guard.provider_id())
-            {
-                hook.cache_heat = hook.context_guard.card_cache_heat(now() as f64, &settings);
-            }
-        }
-        true
     }
 
     pub fn graph(&self, scene_id: &str, window_id: Option<&str>) -> Result<Value> {
@@ -5010,21 +5824,6 @@ impl ShellOwner {
                 if let Some(id) = node["sessionId"].as_str().map(str::to_owned) {
                     if let Some(source) = self.handoff_sources.get(&id) {
                         node["handoffSource"] = json!(source);
-                    }
-                    if let Some(hook) = self
-                        .shells
-                        .get(&id)
-                        .filter(|shell| {
-                            !shell.ended && !shell.retiring && !shell.worker.is_finished()
-                        })
-                        .and_then(|shell| shell.hook.as_ref())
-                    {
-                        if let Some(alert) = hook.context_card_alert {
-                            node["contextCardAlert"] = json!(alert);
-                        }
-                        if let Some(heat) = &hook.cache_heat {
-                            node["cacheHeat"] = json!(heat);
-                        }
                     }
                 }
                 if node["environment"]["kind"] == "worktree"
@@ -5539,7 +6338,10 @@ impl ShellOwner {
         ids: &canvas::CanvasIds,
         messages: &canvas::CanvasMessages<'_>,
     ) -> Result<Value> {
-        self.flush_claude_hooks(&input.source_session_id);
+        // The native handoff checks idle status after flushing and before this transaction.
+        if command.command_type != HANDOFF_FORK_COMMAND {
+            self.flush_claude_hooks(&input.source_session_id);
+        }
         canvas::create_fork_child(
             &mut self.connection,
             command,
@@ -5705,6 +6507,8 @@ impl ShellOwner {
                 }
                 shell.retiring = true;
                 shell.gateway.take();
+                shell.codex_router.take();
+                shell.search_router.take();
                 shell.hook = None;
                 shell.cwd_capture = None;
                 // Keep the run registered until its final exit record is handled.
@@ -5762,6 +6566,14 @@ impl ShellOwner {
         self.shells
             .get(session_id)
             .is_some_and(|shell| shell.retiring)
+    }
+
+    pub(crate) fn has_agent_run(&self, session_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_runs WHERE session_id=? AND profile <> 'shell')",
+            [session_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn has_shell_run(&self, session_id: &str) -> Result<bool> {
@@ -6114,6 +6926,30 @@ impl ShellOwner {
         run_id: Option<&str>,
         events: &mut Vec<OwnerEvent>,
     ) -> Result<bool> {
+        self.commit_claude_restore_issue(session_id, change, run_id, events, None)
+    }
+
+    pub(crate) fn fail_claude_with_issue(
+        &mut self,
+        session_id: &str,
+        change: ClaudeRestore<'_>,
+        issue: Option<&Value>,
+    ) -> Result<bool> {
+        let mut events = Vec::new();
+        let changed =
+            self.commit_claude_restore_issue(session_id, change, None, &mut events, issue)?;
+        self.pending.extend(events);
+        Ok(changed)
+    }
+
+    fn commit_claude_restore_issue(
+        &mut self,
+        session_id: &str,
+        change: ClaudeRestore<'_>,
+        run_id: Option<&str>,
+        events: &mut Vec<OwnerEvent>,
+        issue: Option<&Value>,
+    ) -> Result<bool> {
         let (result, mismatch) = match change {
             ClaudeRestore::Begin(_) => ("restoring", false),
             ClaudeRestore::Fail { error, .. } | ClaudeRestore::FailToStart { error, .. } => (
@@ -6125,11 +6961,12 @@ impl ShellOwner {
             ClaudeRestore::Ready { .. } => unreachable!(),
         };
         let id = (self.next_id)();
-        let Some(commit) = sessions::change_claude_restore(
+        let Some(commit) = sessions::change_claude_restore_with_issue(
             &mut self.connection,
             &command(id.clone(), "session.restore-state-changed", id),
             session_id,
             change,
+            issue,
             now(),
         )?
         else {
@@ -6525,11 +7362,15 @@ impl ShellOwner {
     }
 
     fn flush_claude_hooks(&mut self, session_id: &str) {
+        self.flush_handoff_source_hooks(session_id, "claude-code");
+    }
+
+    fn flush_handoff_source_hooks(&mut self, session_id: &str, provider: &str) {
         if !self
             .shells
             .get(session_id)
             .and_then(|shell| shell.hook.as_ref())
-            .is_some_and(|hook| hook.profile == LaunchProfile::ClaudeCode)
+            .is_some_and(|hook| hook.profile.kind() == provider)
         {
             return;
         }
@@ -6642,12 +7483,17 @@ impl ShellOwner {
         terminal: matou_native_terminal::TerminalOptions,
         plan: impl Into<PreparedClaudeLaunch>,
         binding: Option<&ClaudeBinding>,
+        switching: bool,
     ) -> Result<String> {
         let plan = plan.into();
-        let resume = ResumeMonitor::for_permission_respawn(
+        let mut resume = ResumeMonitor::for_permission_respawn(
             binding,
             plan.launch.permission_mode == "bypassPermissions",
         );
+        if switching {
+            ensure!(binding.is_some() && plan.launch.gateway.is_some(), "Missing Claude switch route");
+            resume.stop_trust();
+        }
         self.launch_claude_with_monitor(
             session_id.to_owned(),
             terminal,
@@ -6656,6 +7502,13 @@ impl ShellOwner {
             binding.and_then(|binding| binding.metadata.get("spawnRevision")),
             LaunchActivity::Record,
         )?;
+        if switching {
+            self.shells
+                .get_mut(session_id)
+                .and_then(|s| s.hook.as_mut())
+                .context("Missing Claude switch observer")?
+                .claude_switch = true;
+        }
         Ok(self.shells[session_id].run_id.clone())
     }
 
@@ -7005,13 +7858,7 @@ impl ShellOwner {
                 None
             } else {
                 // A transcript may appear while the ordinary resume starts.
-                let subscriptions =
-                    plan.subscriptions
-                        .as_ref()
-                        .map(|subscriptions| SessionSubscriptions {
-                            service: subscriptions.service.clone(),
-                            targets: subscriptions.targets.clone(),
-                        });
+                let subscriptions = plan.subscriptions.as_ref().map(SessionSubscriptions::fork);
                 Some(ClaudeForkRebuild {
                     parent,
                     child: child.clone(),
@@ -7061,6 +7908,15 @@ impl ShellOwner {
         Ok(shell.run_id.clone())
     }
 
+    pub(crate) fn codex_subscription_access(
+        &self,
+    ) -> Option<crate::codex_launch::compaction::SubscriptionAccess> {
+        Some(crate::codex_launch::compaction::SubscriptionAccess {
+            service: self.subscriptions.clone()?,
+            blocked: self.blocked_gateway_families.clone(),
+        })
+    }
+
     pub(crate) fn launch_codex(
         &mut self,
         session_id: &str,
@@ -7073,7 +7929,7 @@ impl ShellOwner {
         let mut launch = plan.launch;
         launch.cols = terminal.cols;
         launch.rows = terminal.rows;
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "codex",
             "providerConfigId": plan.provider_config_id,
             "model": plan.model,
@@ -7081,13 +7937,23 @@ impl ShellOwner {
             "permissionMode": plan.permission_mode,
             "cwd": launch.cwd,
         });
+        let key = if let Some(binding) = plan.agent_binding {
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .extend(binding.as_object().unwrap().clone());
+            "MATOU_CODEX_ROUTE_KEY"
+        } else {
+            "OPENAI_API_KEY"
+        };
         let secrets = launch
             .env
-            .get(std::ffi::OsStr::new("OPENAI_API_KEY"))
+            .get(std::ffi::OsStr::new(key))
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .into_iter()
+            .chain(plan.search.as_ref().map(|s| s.token()))
             .collect();
         self.launch_run(
             SessionOptions {
@@ -7110,6 +7976,8 @@ impl ShellOwner {
             diagnostic(&mut self.pending, session_id, warning.into());
         }
         let shell = self.shells.get_mut(session_id).unwrap();
+        shell.codex_router = plan.router;
+        shell.search_router = plan.search;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -7126,6 +7994,26 @@ impl ShellOwner {
             .pending_claude_fork(&session_id)?
             .filter(|fork| fork.source_id == source_id)
             .context("Fork launch no longer owns its pending operation")?;
+        let handoff_source: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT source_session_id FROM session_fork_intents
+             WHERE session_id = ? AND substr(submission_key, 1, length(?2)) = ?2",
+                params![session_id, HANDOFF_FORK_KEY_PREFIX],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(source) = handoff_source {
+            let binding = self
+                .native_handoff_source_for_submission(&source, "claude-code")?
+                .map_err(|reason| {
+                    anyhow::anyhow!("Claude handoff cannot fork the source: {reason}")
+                })?;
+            ensure!(
+                binding.provider_session_id == source_id,
+                "Claude handoff source changed"
+            );
+        }
         self.verify_fork_source(&fork)?;
         let monitor = ResumeMonitor::for_id(source_id);
         self.launch_claude_with_monitor(
@@ -7156,7 +8044,7 @@ impl ShellOwner {
         launch.cols = terminal.cols;
         launch.rows = terminal.rows;
         if let Some(gateway) = &plan.gateway
-            && gateway.subscription_providers().next().is_some()
+            && gateway.requires_subscription_service()
         {
             ensure!(
                 subscriptions.is_some(),
@@ -7249,7 +8137,10 @@ impl ShellOwner {
         activity: LaunchActivity,
     ) -> Result<String> {
         let DshLaunch {
-            plan,
+            search,
+            switch,
+            route,
+            mut plan,
             config_dump,
             catalog_root,
             environment_handoff,
@@ -7276,10 +8167,41 @@ impl ShellOwner {
             ensure!(self.launching_dsh.is_none(), "Missing original DSH session");
             None
         };
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "dsh", "cwd": plan.cwd,
+            "dshProfile": plan.argv[0].to_str(),
+            "dshProfileHash": dsh_launch::profile_hash(&config_dump),
             "spawnRevision": binding.as_ref().and_then(|binding| binding.metadata.get("spawnRevision")),
         });
+        let mut secrets = Vec::new();
+        let mut route_patch = None;
+        let mut search_router = None;
+        if let Some(route) = route {
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .extend(route.binding().as_object().unwrap().clone());
+            let mut patch = dsh_launch::model_patch(&config_dump, &route)?;
+            if let Some(search) = search {
+                let router = crate::agent_search::dsh(&search, &config_dump, &mut metadata, &mut patch, &mut plan.environment)?;
+                secrets.push(router.token());
+                search_router = Some(router);
+            }
+            route_patch = Some(patch);
+            plan.environment
+                .insert("MATOU_DSH_ROUTE_KEY".into(), route.api_key.clone().into());
+            if let Some(summary) = route.compaction
+                && (summary.target.source != route.target.source
+                    || summary.target.provider_id != route.target.provider_id)
+            {
+                plan.environment.insert(
+                    "MATOU_DSH_SUMMARY_KEY".into(),
+                    summary.api_key.clone().into(),
+                );
+                secrets.push(summary.api_key);
+            }
+            secrets.push(route.api_key);
+        }
         self.launch_run(
             SessionOptions {
                 session_id: session_id.to_owned(),
@@ -7302,9 +8224,11 @@ impl ShellOwner {
             },
             false,
             "",
-            Some((metadata, Vec::new(), None, None, None, None)),
+            Some((metadata, secrets, None, None, None, None)),
             None,
             Some(SpecialLaunch::Dsh {
+                switch,
+                route_patch,
                 config_dump,
                 catalog_root,
                 binding,
@@ -7314,8 +8238,151 @@ impl ShellOwner {
             activity,
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
+        shell.search_router = search_router;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
+    }
+
+    pub(crate) fn model_card_status(&self, session: &str) -> Result<(String, String)> {
+        let shell = self
+            .shells
+            .get(session)
+            .filter(|s| !s.retiring && !s.ended && !s.provider_startup_pending)
+            .context("No active model session")?;
+        let status = self.connection.query_row(
+            "SELECT work_status FROM sessions WHERE id = ? AND archived_at IS NULL",
+            [session],
+            |row| row.get(0),
+        )?;
+        Ok((shell.run_id.clone(), status))
+    }
+
+    pub(crate) fn claude_live_role(
+        &self,
+        session: &str,
+        run: &str,
+        id: &str,
+    ) -> Option<(String, String, String)> {
+        let shell = self.shells.get(session)?;
+        let hook = shell.hook.as_ref()?;
+        if shell.run_id != run
+            || shell.retiring
+            || shell.ended
+            || shell.provider_startup_pending
+            || hook.context_session_ended
+            || hook.claude_verified_start.as_deref() != Some(id)
+            || hook.last_observation.as_ref()?.identity.as_deref()? != id
+        {
+            return None;
+        }
+        let selector = &hook.claude_model_statusline.as_ref()?.0;
+        let (provider, model) = shell.gateway.as_ref()?.managed_role(selector)?;
+        Some((
+            selector.strip_prefix("matou-role/")?.into(),
+            safe_hook_text(&provider, &hook.secrets)?.into(),
+            safe_hook_text(&model, &hook.secrets)?.into(),
+        ))
+    }
+
+    pub(crate) fn claude_switch_snapshot(
+        &self,
+        session: &str,
+        run: &str,
+        id: &str,
+    ) -> Option<(
+        u64,
+        Arc<matou_native_core::provider_launch::ClaudeGatewayProjection>,
+    )> {
+        self.claude_live_role(session, run, id)?;
+        let shell = self.shells.get(session)?;
+        let hook = shell.hook.as_ref()?;
+        if hook.deadline.is_some() || hook.launch_metadata["permissionMode"] == "bypassPermissions"
+        {
+            return None;
+        }
+        let gateway = shell.gateway.as_ref()?;
+        let reported = hook
+            .hud
+            .context_metrics(gateway.context_usage())
+            .1
+            .unwrap_or(0);
+        Some((
+            reported.max(hook.claude_priced?),
+            gateway.switch_projection()?,
+        ))
+    }
+
+    pub(crate) fn dsh_switch_usage(
+        &self,
+        session: &str,
+        run: &str,
+        binding: &ProviderBinding,
+    ) -> Result<u64> {
+        let id = &binding.provider_session_id;
+        self.shells
+            .get(session)
+            .filter(|s| s.run_id == run && !s.retiring && !s.ended && !s.provider_startup_pending)
+            .and_then(|s| s.hook.as_ref())
+            .filter(|h| {
+                h.deadline.is_none()
+                    && h.standard_pending.is_none()
+                    && (!binding.metadata["agentCompaction"].is_object() || h.dsh_standard)
+                    && [
+                        "model",
+                        "providerSource",
+                        "providerConfigId",
+                        "agentEndpointHash",
+                        "agentEffort",
+                        "agentContextWindow",
+                        "agentCompaction",
+                        "agentViaChat", "agentCompactionViaChat", "agentCompactionHash",
+                        "agentCompactionEffort",
+                        "agentWebSearch",
+                        "agentWebSearchHash",
+                        "agentWebSearchEffort",
+                    ]
+                    .iter()
+                    .all(|key| h.launch_metadata[*key] == binding.metadata[*key])
+            })
+            .and_then(|h| h.dsh_usage.as_ref())
+            .filter(|(session_id, _, at)| session_id == id && at.elapsed() < Duration::from_secs(3))
+            .map(|(_, used, _)| *used)
+            .context("DSH selection or capacity unconfirmed")
+    }
+
+    pub(crate) fn agy_transport(
+        &self,
+        session: &str,
+        run: &str,
+        id: &str,
+        model: &str,
+        hash: &str,
+    ) -> Option<u64> {
+        let shell = self.shells.get(session)?;
+        let agy = shell.hook.as_ref()?.antigravity.as_ref()?;
+        let (actual, endpoint, window) = agy.live_route.as_ref()?;
+        (shell.run_id == run
+            && agy.run.conversation_id() == Some(id)
+            && actual == model
+            && endpoint == hash)
+            .then_some(*window)
+    }
+
+    pub(crate) fn antigravity_switch_usage(&self, session: &str, run: &str) -> Result<u64> {
+        let shell = self
+            .shells
+            .get(session)
+            .filter(|s| s.run_id == run && !s.retiring && !s.ended)
+            .context("Stale session run")?;
+        let hook = shell
+            .hook
+            .as_ref()
+            .filter(|h| h.antigravity.is_some())
+            .context("Not an Antigravity card")?;
+        hook.hud
+            .context_usage()
+            .0
+            .context("Current context usage unknown")
     }
 
     pub(crate) fn launch_antigravity(
@@ -7373,11 +8440,44 @@ impl ShellOwner {
                 .then(|| ag_handoff::Guard::watch(&plan, permission)).flatten();
             (plan, permission, guard)
         };
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "antigravity", "cwd": plan.cwd,
             "permissionMode": permission.as_str(),
             "spawnRevision": binding.as_ref().and_then(|binding| binding.metadata.get("spawnRevision")),
         });
+        let mut secrets = Vec::new();
+        if let Some((target, hash, effort)) = plan.route {
+            metadata["agentEffort"] = json!(effort);
+            metadata["providerConfigId"] = json!(target.provider_id);
+            metadata["providerSource"] = json!(target.source);
+            metadata["agentEndpointHash"] = json!(hash);
+            metadata["expectedModel"] = json!(target.model);
+            if let Some(key) =
+                antigravity_launch::env_value(&plan.environment, "AGY_LLM_GATEWAY_API_KEY")
+                    .and_then(|k| k.to_str())
+            {
+                secrets.push(key.to_owned());
+            }
+        }
+        for key in [
+            "agentContextWindow",
+            "agentSharedWindow",
+            "agentWindows",
+            "agentOfficial",
+            "agentOAuthIdentity",
+            "agentAutoCompaction",
+            "agentSummaryCapacity",
+            "agentCompaction",
+            "agentCompactionEffort",
+            "agentViaChat", "agentCompactionViaChat", "agentCompactionHash",
+            "agentWebSearch",
+            "agentWebSearchEffort",
+            "agentWebSearchHash",
+        ] {
+            if let Some(v) = plan.preferences.get(key) {
+                metadata[key] = v.clone();
+            }
+        }
         self.launch_run(
             SessionOptions {
                 session_id: session_id.to_owned(),
@@ -7400,10 +8500,15 @@ impl ShellOwner {
             },
             false,
             "",
-            Some((metadata, Vec::new(), None, None, None, None)),
+            Some((metadata, secrets, None, None, None, None)),
             None,
             Some(SpecialLaunch::Antigravity {
                 mode: plan.mode,
+                verify_source: plan.verify_source,
+                oauth_candidate: plan.preferences["oauthCandidate"].as_str().map(str::to_owned),
+                official_window: binding.as_ref()
+                    .and_then(|b| antigravity_launch::official_binding(&b.metadata))
+                    .map(|(_, window)| window),
                 permission,
                 binding: binding.map(|binding| binding.id),
             }),
@@ -7411,6 +8516,7 @@ impl ShellOwner {
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
         shell.ag_guard = guard;
+        shell.search_router = plan.search;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -7570,13 +8676,21 @@ impl ShellOwner {
             .chain(&options.launch.env)
             .filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value.to_str()?.to_owned())))
             .collect();
-        let egress_families = launch_egress_families(
-            profile,
-            &launch_environment,
-            provider
+        let egress_families = if profile == LaunchProfile::Codex
+            && provider
                 .as_ref()
-                .and_then(|p| p.3.as_ref().map(|(projection, _)| projection)),
-        );
+                .is_some_and(|p| p.0["providerSource"] == "codex-subscription")
+        {
+            vec![Family::ChatgptSubscription]
+        } else {
+            launch_egress_families(
+                profile,
+                &launch_environment,
+                provider
+                    .as_ref()
+                    .and_then(|p| p.3.as_ref().map(|(projection, _)| projection)),
+            )
+        };
         for &family in &egress_families {
             self.egress
                 .assert_target_allowed(Some(family))
@@ -7593,6 +8707,8 @@ impl ShellOwner {
                 control.revoke(&previous.run_id);
             }
             previous.gateway.take();
+            previous.codex_router.take();
+            previous.search_router.take();
             previous.worker.shutdown()?;
         }
         let stored = self
@@ -7638,7 +8754,10 @@ impl ShellOwner {
             Some(SpecialLaunch::CodexFork { authority, .. }) => authority.run_id.to_string(),
             _ => (self.next_id)(),
         };
+        let mut memory = None;
         let mut permission_starting = false;
+        let mut dsh_switch = false;
+        let mut dsh_standard = false;
         let mut gateway = None;
         let mut conversation_backfill = self.switch_terminal_backfill.take();
         let switch_backfill = conversation_backfill.is_some();
@@ -7670,6 +8789,13 @@ impl ShellOwner {
                     ),
                 );
             let resume = resume.or_else(|| {
+                // A model switch authorizes only the restart. Do not schedule
+                // terminal keystrokes for a trust prompt on either destination.
+                if profile == LaunchProfile::Antigravity
+                    && launch_metadata["expectedModel"].is_string()
+                {
+                    return None;
+                }
                 matches!(
                     profile,
                     LaunchProfile::ClaudeCode | LaunchProfile::Antigravity
@@ -7768,6 +8894,9 @@ impl ShellOwner {
                 let plan = Arc::new(plan);
                 let context = Arc::new(Mutex::new(hud.context_usage()));
                 let read_context = Arc::clone(&context);
+                let locale = sessions::current_interface_locale(sessions::read_locale_preference(
+                    &options.launch.data_root,
+                ));
                 let listener = Gateway::start_with_context(
                     Arc::clone(&plan),
                     refresh.map(|context| (context, options.launch.data_root.clone())),
@@ -7776,16 +8905,14 @@ impl ShellOwner {
                     })),
                     subscriptions,
                     Arc::clone(&self.blocked_gateway_families),
-                    sessions::current_interface_locale(sessions::read_locale_preference(
-                        &options.launch.data_root,
-                    )),
+                    locale,
                     ProxyEnvironment::capture(&options.launch.inherited_env, &options.launch.env),
                 )?;
                 gateway_context = Some(context);
                 let env = plan.project_environment(&mut options.launch, listener.base_url());
                 secrets.push(listener.base_url().to_owned());
                 gateway = Some(listener);
-                Some((env, plan.model_picker(), subscription_settings))
+                Some((env, plan.model_picker(locale), subscription_settings))
             } else {
                 None
             };
@@ -7802,6 +8929,28 @@ impl ShellOwner {
                     .unwrap_or_default();
                 format_roles_markdown(&config)
             });
+            self.memory_hint = None;
+            if let Some(grant) = self.prepared_memory.take()
+                && foreman_available
+                && expected_id.is_none()
+                && fork_source_id.is_none()
+                && !permission_starting
+                && !self.has_agent_run(&session_id).unwrap_or(true)
+                && !matches!(
+                    &special,
+                    Some(
+                        SpecialLaunch::Dsh {
+                            binding: Some(_),
+                            ..
+                        } | SpecialLaunch::CodexFork { .. }
+                    )
+                )
+                && let Ok(Some(workspace)) = self.session_workspace(&session_id)
+                && let Ok(root) = self.workspace_path_target(&workspace)
+                && grant.current(profile.kind(), Path::new(&root), &options.launch.cwd)
+            {
+                memory = Some(grant);
+            }
             let mut registration = self
                 .register_hook(
                     &mut options,
@@ -7812,12 +8961,25 @@ impl ShellOwner {
                     roles_markdown.as_deref(),
                 )
                 .context(HookSetup)?;
+            if let Some(grant) = &memory {
+                registration.memory(grant.clone());
+            }
+            if profile == LaunchProfile::ClaudeCode {
+                set_var(
+                    &mut options.launch.env,
+                    "MATOU_MEMORY_STARTUP".into(),
+                    if memory.is_some() { "1" } else { "0" }.into(),
+                );
+            }
             let mut dsh = None;
             let mut antigravity = None;
             let mut antigravity_config = Vec::new();
             let mut fork = None;
             match special {
                 Some(SpecialLaunch::Antigravity {
+                    verify_source,
+                    official_window,
+                    oauth_candidate,
                     mode,
                     permission,
                     binding,
@@ -7866,6 +9028,11 @@ impl ShellOwner {
                         .context("Prepare Antigravity session settings")?;
                     options.launch.env.extend(run_environment);
                     antigravity = Some(AntigravityObservation {
+                        auto: Default::default(),
+                        verify_source,
+                        live_route: None,
+                        official_window,
+                        oauth_candidate,
                         run: antigravity_events::Run::new(&run_id, mode.clone(), permission),
                         binding,
                         catalog_root,
@@ -7878,6 +9045,8 @@ impl ShellOwner {
                     });
                 }
                 Some(SpecialLaunch::Dsh {
+                    switch,
+                    route_patch,
                     config_dump,
                     catalog_root,
                     binding,
@@ -7891,6 +9060,32 @@ impl ShellOwner {
                         foreman_available,
                         roles_markdown.as_deref(),
                     )?;
+                    if switch {
+                        let id = &binding
+                            .as_ref()
+                            .context("Missing DSH binding")?
+                            .provider_session_id;
+                        let patch_text = std::fs::read_to_string(&patch)?;
+                        let updated = dsh_launch::switch_patch(&patch_text, id, &launch_metadata)?;
+                        std::fs::write(&patch, updated)?;
+                        dsh_switch = true;
+                    }
+                    if let Some(document) = route_patch {
+                        use std::io::Write;
+                        if document.lines().any(|l| l == "- id: preset-standard") {
+                            // A switch must satisfy both the model-selection and
+                            // standard summary checks before identity is committed.
+                            let observer = std::fs::read_to_string(&patch)?;
+                            let checked =
+                                dsh_launch::require_standard(&observer, &launch_metadata)?;
+                            std::fs::write(&patch, checked)?;
+                            dsh_standard = true;
+                        }
+                        std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&patch)?
+                            .write_all(document.as_bytes())?;
+                    }
                     let expected = binding
                         .as_ref()
                         .map(|binding| binding.provider_session_id.as_str());
@@ -7919,7 +9114,7 @@ impl ShellOwner {
                         resume_session_id: expected,
                         inherited_environment: std::mem::take(&mut options.launch.env),
                         run_environment: Default::default(),
-                    })?;
+                    })?.select_profile(launch_metadata["dshProfile"].as_str().context("Missing DSH profile")?)?;
                     options.launch.argv = os_arguments(plan.argv)?;
                     options.launch.env = plan.environment;
                 }
@@ -8043,6 +9238,8 @@ impl ShellOwner {
                 );
             }
             Some(RunHook {
+                codex_model: (profile == LaunchProfile::Codex && options.launch.argv.iter().any(|arg|arg == crate::codex_launch::MODEL_TITLE))
+                    .then(codex_model::Live::default),
                 _registration: registration,
                 profile,
                 codex_resume,
@@ -8051,13 +9248,20 @@ impl ShellOwner {
                 launch_metadata,
                 claude_catalog_load: false,
                 secrets,
-                uses_gateway: gateway.is_some(),
+                direct_footer_source: (profile == LaunchProfile::ClaudeCode && gateway.is_none())
+                    .then(|| crate::subscription_footer::Source::direct(&options.launch))
+                    .flatten(),
                 default_claude_login,
                 deadline,
                 last_observation: None,
                 claude_continuation_sources: HashSet::new(),
                 claude_model_statusline: None,
                 claude_has_model_switch_hook: false,
+                claude_verified_start: None,
+                claude_priced: None,
+                claude_switch: false,
+                claude_pending_start: None,
+                claude_pending_status: None,
                 pending_claude_model: None,
                 idle_while_running_since: None,
                 last_submission: None,
@@ -8067,15 +9271,12 @@ impl ShellOwner {
                 reported_missing: false,
                 pending_startup_observations: Vec::new(),
                 hud,
-                context_guard: SessionContextGuard::new(hud_provider),
-                context_card_alert: None,
-                cache_heat: None,
+                context_guard: SessionHandoffState::new(hud_provider),
                 rescue_ready: false,
                 context_session_ended: false,
                 dsh_compacted_percent: None,
                 codex_context_tools: Vec::new(),
                 codex_context_last_tool: None,
-                optimizer_data_root: options.launch.data_root.clone(),
                 codex_context_percent: None,
                 gateway_context,
                 external_agents: agent_status_directory
@@ -8094,6 +9295,14 @@ impl ShellOwner {
                 dsh,
                 antigravity,
                 dsh_pending: Vec::new(),
+                dsh_switch,
+                dsh_usage: None,
+                dsh_standard,
+                standard_pending: dsh_standard.then(|| Instant::now() + identity_wait),
+                codex_handoff: fork
+                    .as_ref()
+                    .filter(|(key, _)| key.starts_with(HANDOFF_FORK_KEY_PREFIX))
+                    .map(|_| CodexHandoffStartup::default()),
                 fork,
                 codex_fork_ready: false,
                 dsh_status: None,
@@ -8128,6 +9337,11 @@ impl ShellOwner {
         if let Some(control) = &self.run_control {
             match control.inject(&mut options.launch, &session_id, &run_id) {
                 Ok(()) => {
+                    if let Some(mut grant) = memory {
+                        self.memory_hint = Some(grant.counts);
+                        grant.payload = String::new();
+                        control.bind_memory(&run_id, grant);
+                    }
                     if let Some(bin) = &self.control_bin {
                         let launch = &mut options.launch;
                         let path = get_var(&launch.env, "PATH")
@@ -8294,6 +9508,8 @@ impl ShellOwner {
                 cwd_capture: None,
                 hook,
                 gateway,
+                codex_router: None,
+                search_router: None,
             },
         );
         self.pending.push(OwnerEvent::Domain(commit));
@@ -8407,6 +9623,14 @@ impl ShellOwner {
                 ),
             "Card is unavailable while changing modes"
         );
+        if matches!(&command,WorkerCommand::Write{..}|WorkerCommand::WriteShellInput{..}|WorkerCommand::WriteControlInput{..}){
+            if let Some(agy) = self.shells.get(session_id).and_then(|s| s.hook.as_ref())
+                .and_then(|hook| hook.antigravity.as_ref())
+            {
+                agy.auto.input(&command);
+            }
+            ensure!(!self.shells.get(session_id).and_then(|s|s.hook.as_ref()).is_some_and(|h|h.standard_pending.is_some()),"DSH startup pending");
+        }
         let shell = self
             .shells
             .get(session_id)
@@ -8511,13 +9735,15 @@ impl ShellOwner {
             .iter_mut()
             .filter_map(|(id, shell)| {
                 if shell.ended
-                    || !(shell.retiring || shell.gateway.is_some())
+                    || !(shell.retiring || shell.gateway.is_some() || shell.codex_router.is_some() || shell.search_router.is_some())
                     || !shell.worker.is_finished()
                 {
                     return None;
                 }
                 // A failed worker may finish without recording SavedExit.
                 shell.gateway.take();
+                shell.codex_router.take();
+                shell.search_router.take();
                 shell.retiring.then(|| id.clone())
             })
             .collect();
@@ -8605,8 +9831,6 @@ impl ShellOwner {
         self.next_context_reminder_poll = tick + Duration::from_secs(1);
         let time = now();
         let mut idle_sessions = Vec::new();
-        let mut settings_by_root: HashMap<PathBuf, Option<ContextOptimizerSnapshot>> =
-            HashMap::new();
         for (session_id, shell) in &mut self.shells {
             if shell.ended
                 || shell.retiring
@@ -8647,25 +9871,6 @@ impl ShellOwner {
             } else {
                 hook.idle_while_running_since = None;
             }
-            let root = hook.optimizer_data_root.clone();
-            let Some(settings) = settings_by_root
-                .entry(root.clone())
-                .or_insert_with(|| ContextOptimizerConfig::for_data_root(&root).snapshot().ok())
-                .as_ref()
-                .and_then(|snapshot| {
-                    snapshot
-                        .agents
-                        .get(hook.context_guard.provider_id())
-                        .map(|entry| &entry.settings)
-                })
-            else {
-                continue;
-            };
-            if !settings.enabled || !settings.cache_monitor {
-                self.context_cards_changed |= hook.context_card_alert.take().is_some();
-                self.context_cards_changed |= hook.cache_heat.take().is_some();
-                continue;
-            }
             let Some(work_status) = work_status else {
                 continue;
             };
@@ -8676,48 +9881,6 @@ impl ShellOwner {
                 &work_status,
                 &snapshot,
             );
-            let card_alert = hook
-                .context_guard
-                .has_critical_context()
-                .then_some("critical");
-            self.context_cards_changed |= hook.context_card_alert != card_alert;
-            hook.context_card_alert = card_alert;
-            let cache_heat = hook.context_guard.card_cache_heat(time as f64, settings);
-            self.context_cards_changed |= hook.cache_heat != cache_heat;
-            hook.cache_heat = cache_heat;
-            let reminders: Vec<_> = hook
-                .context_guard
-                .pending_reminders(time as f64, settings)
-                .collect();
-            if reminders.is_empty() {
-                continue;
-            }
-            let locale =
-                sessions::current_interface_locale(sessions::read_locale_preference(&root));
-            for reminder in reminders {
-                let id = (self.next_id)();
-                let mut notification = reminder.notification(locale);
-                // The guard deduplicates cache deadlines. Distinct cache cycles
-                // can occur inside the UI cooldown.
-                notification["cooldownKey"] = json!(id);
-                match sessions::publish_provider_notification(
-                    &mut self.connection,
-                    &command(id.clone(), "agent.notification.publish", id),
-                    session_id,
-                    &shell.run_id,
-                    &self.generation,
-                    hook.context_guard.provider_id(),
-                    notification,
-                    time,
-                ) {
-                    Ok(commit) if commit.result["published"] == true => {
-                        hook.context_guard.mark_reminded(reminder);
-                        events.push(OwnerEvent::Domain(commit));
-                    }
-                    Ok(_) => {}
-                    Err(error) => diagnostic(events, session_id, format!("{error:#}")),
-                }
-            }
         }
         for session_id in idle_sessions {
             if let Err(error) = self.set_work_status(&session_id, events, |current| {
@@ -8828,6 +9991,9 @@ impl ShellOwner {
             .iter_mut()
             .filter_map(|(id, shell)| {
                 let hook = shell.hook.as_mut()?;
+                if !shell.retiring && hook.standard_pending.is_some_and(|at| at <= Instant::now()) {
+                    return Some(id.clone());
+                }
                 if shell.ended
                     || shell.retiring
                     || !hook
@@ -8866,6 +10032,8 @@ impl ShellOwner {
         // Transcript reads can see output from hooks still queued in the next batch.
         self.poll_claude_transcripts(events, hooks_drained);
         self.poll_codex_titles(events);
+        self.poll_codex_handoff_identities(events);
+        self.poll_codex_switches(events);
         self.poll_antigravity_titles(events);
         self.poll_antigravity_transcripts();
         let expired_codex_forks = self
@@ -8875,6 +10043,7 @@ impl ShellOwner {
                 let hook = shell.hook.as_ref()?;
                 (!shell.ended
                     && !shell.retiring
+                    && !hook.codex_handoff.as_ref().is_some_and(|startup| startup.waiting_for_trust)
                     && hook
                         .deadline
                         .is_some_and(|deadline| deadline <= Instant::now()))
@@ -9097,6 +10266,103 @@ impl ShellOwner {
         }
         let time = now();
         let first = agy.run.conversation_id().is_none() || shell.ag_guard.as_ref().is_some_and(|g| !g.admitted);
+        let live = (|| {
+            let data = payload
+                .get("data")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            let model = data["model"]["id"].as_str()?;
+            let digest = payload["matouAgyTransport"].as_str()?;
+            let digest = match &shell.search_router {
+                Some(router) => router.upstream_hash(digest)?,
+                None => digest,
+            };
+            let window = data["context_window"]["context_window_size"].as_u64()?;
+            (source == antigravity_events::Source::Statusline
+                && data["version"] == crate::antigravity_launch::VERIFIED_AGY
+                && data["product"] == "antigravity"
+                && data["session_id"].is_string()
+                && data["session_id"] == data["conversation_id"]
+                && data["cwd"] == shell.cwd
+                && window > 0)
+                .then(|| (model.to_owned(), digest.to_owned(), window))
+        })();
+        // A resume hook can echo the previous model. Wait for the live
+        // status line before mutating the durable binding or publishing Ready.
+        // Native /model changes a model name, never a gateway. Do not
+        // persist a foreign model under the old gateway or accept more input.
+        if !first
+            && source == antigravity_events::Source::Statusline
+            && hook.launch_metadata["agentSharedWindow"].is_number()
+            && let Some(expected) = hook.launch_metadata["expectedModel"].as_str()
+        {
+            let data = payload
+                .get("data")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            if data["conversation_id"].as_str() == agy.run.conversation_id()
+                && data["session_id"] == data["conversation_id"]
+                && data["cwd"] == shell.cwd
+                && data["product"] == "antigravity"
+                && data["model"]["id"]
+                    .as_str()
+                    .is_some_and(|actual| actual != expected)
+            {
+                let reason = "Antigravity gateway model changed outside Matou. Resume the card and use the model menu.";
+                diagnostic(events, &scope.session_id, reason.into());
+                self.park_antigravity_restore(&scope, reason, events);
+                return;
+            }
+        }
+        if first && let Some(expected) = hook.launch_metadata["expectedModel"].as_str() {
+            let data = payload
+                .get("data")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            if source != antigravity_events::Source::Statusline {
+                return;
+            }
+            let Some(reported) = data["model"]["id"]
+                .as_str()
+                .or_else(|| data["model"].as_str())
+            else {
+                return;
+            };
+            let mut ids = [
+                "session_id",
+                "sessionId",
+                "conversationId",
+                "conversation_id",
+            ]
+            .iter()
+            .filter_map(|name| data[*name].as_str())
+            .filter(|id| !id.is_empty());
+            let Some(id) = ids.next() else {
+                return;
+            };
+            if reported != expected
+                || ids.any(|other| other != id)
+                || (agy.verify_source
+                    && !live.as_ref().is_some_and(|(_, hash, window)| {
+                        hook.launch_metadata["agentEndpointHash"] == *hash
+                            && hook.launch_metadata["agentSharedWindow"].as_u64().is_none_or(|n| n == *window)
+                            && (hook.launch_metadata["providerSource"] != antigravity_launch::OAUTH
+                                || agy.official_window == Some(*window))
+                    }))
+            {
+                if agy.binding.is_none() && agy.verify_source {
+                    diagnostic(events, &scope.session_id, "Antigravity model or window was not confirmed".into());
+                    self.retire_sessions(std::slice::from_ref(&scope.session_id));
+                } else if agy.binding.is_some() {
+                    self.park_antigravity_restore(
+                        &scope,
+                        "Antigravity model was not confirmed",
+                        events,
+                    );
+                }
+                return;
+            }
+        }
         let update = match agy.run.ingest(&scope.run_id, source, &payload, time) {
             AntigravityOutcome::Ignored => return,
             AntigravityOutcome::SendForkCommand => {
@@ -9125,6 +10391,16 @@ impl ShellOwner {
             }
             AntigravityOutcome::Observed(update) => update,
         };
+        if source == antigravity_events::Source::Statusline {
+            agy.live_route = live;
+        }
+        agy.auto.observe(
+            &update,
+            &agy.run,
+            agy.live_route.is_some(),
+            hook.launch_metadata["agentSummaryCapacity"].as_u64(),
+            received_at,
+        );
         let mut observed_settings = None;
         if let Some(guard) = &mut shell.ag_guard {
             if source == antigravity_events::Source::Statusline {
@@ -9149,6 +10425,20 @@ impl ShellOwner {
             if let Some(settings) = observation {
                 observed.insert("restore_baseline".into(), json!(settings));
             }
+            // Pin the first verified pair. A later statusline cannot change
+            // the return destination or enlarge the saved official window.
+            if agy.official_window.is_none()
+                && let Some(digest) = hook.launch_metadata["agentOAuthIdentity"].as_str().or(agy.oauth_candidate.as_deref())
+                && source == antigravity_events::Source::Statusline
+                && let Some((model, hash, window)) = &agy.live_route
+                && identity.model == Some(model.as_str())
+                && safe_hook_text(model, &hook.secrets) == Some(model.as_str())
+                && hash == &antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL)
+            {
+                observed.insert("agentOAuthIdentity".into(), json!(digest));
+                observed.insert("agentOfficialRoot".into(),json!(antigravity_launch::endpoint_hash(&agy.catalog_root.to_string_lossy())));
+                observed.insert("agentOfficial".into(), json!({"model": model, "contextWindow": window}));
+            }
             observed.insert("cwd".into(), json!(shell.cwd));
             if let Some(model) = identity
                 .model
@@ -9163,6 +10453,30 @@ impl ShellOwner {
                 observed.insert("canFork".into(), json!(true));
             }
             let id = (self.next_id)();
+            for key in [
+                "providerSource",
+                "agentEndpointHash",
+                "agentEffort",
+                "agentContextWindow",
+                "agentSharedWindow",
+                "agentWindows",
+                "agentOfficial",
+                "agentOAuthIdentity",
+                "agentAutoCompaction",
+                "agentCompaction",
+                "agentCompactionEffort",
+                "agentViaChat", "agentCompactionViaChat", "agentCompactionHash",
+                "agentWebSearch",
+                "agentWebSearchEffort",
+                "agentWebSearchHash",
+            ] {
+                if let Some(value) = hook.launch_metadata.get(key) {
+                    observed.insert(key.into(), value.clone());
+                }
+            }
+            let observed_window = observed
+                .get("agentOfficial")
+                .and_then(|v| v["contextWindow"].as_u64());
             let commit = sessions::record_antigravity_identity(
                 &mut self.connection,
                 &command(id.clone(), "provider-hook.identity", id.clone()),
@@ -9190,6 +10504,7 @@ impl ShellOwner {
                         guard.admitted = true;
                         shell.handoff_settings = observed_settings;
                     }
+                    agy.official_window = agy.official_window.or(observed_window);
                     agy.binding = None;
                     agy.fork_pending = false;
                     hook.hud.set_resumable(true);
@@ -9330,13 +10645,9 @@ impl ShellOwner {
             let Some(identity) = agy.run.conversation_id() else {
                 continue;
             };
-            let Some(relative) = crate::antigravity_catalog::transcript_path(identity) else {
+            let Some(path) = Self::antigravity_transcript_for_session(agy) else {
                 continue;
             };
-            let path = agy
-                .transcript_path
-                .clone()
-                .unwrap_or_else(|| agy.catalog_root.join(relative));
             let more = agy
                 .transcript
                 .poll(&agy.catalog_root, &path, identity, |row| {
@@ -9350,6 +10661,15 @@ impl ShellOwner {
                     Duration::from_secs(1)
                 };
         }
+    }
+
+    fn antigravity_transcript_for_session(agy: &AntigravityObservation) -> Option<PathBuf> {
+        let identity = agy.run.conversation_id()?;
+        antigravity_transcript_candidate(
+            &agy.catalog_root,
+            identity,
+            agy.transcript_path.as_deref(),
+        )
     }
 
     fn poll_antigravity_titles(&mut self, events: &mut Vec<OwnerEvent>) {
@@ -9486,6 +10806,9 @@ impl ShellOwner {
         let Some(observer) = &mut hook.dsh else {
             return;
         };
+        if hook.standard_pending.is_some() && payload["event_type"] != "ready" {
+            return;
+        }
         let update = match observer.observe(&scope.run_id, payload) {
             DshEventOutcome::Observed(update) => update,
             DshEventOutcome::Ignored => return,
@@ -9500,6 +10823,58 @@ impl ShellOwner {
         };
         let event = payload["event_type"].as_str();
         let data = &payload["event_data"];
+        if event == Some("ready") || event == Some("model/selection") {
+            let hud = &payload["hud"];
+            let matches = event == Some("ready")
+                && payload["ready"] == true
+                && payload["persisted"] == true
+                && payload["selectable"] == true
+                && payload["cwd"]
+                    .as_str()
+                    .is_some_and(|cwd| Path::new(cwd) == Path::new(&shell.cwd))
+                && dsh_launch::matches_selection(&hook.launch_metadata, hud);
+            if hook.dsh_standard && event == Some("ready") {
+                if payload["standardVerified"] != true
+                    || payload["ready"] != true
+                    || (hook.standard_pending.is_some()
+                        && !dsh_launch::matches_selection(&hook.launch_metadata, hud))
+                {
+                    diagnostic(
+                        events,
+                        &scope.session_id,
+                        "DSH standard compaction could not be confirmed".into(),
+                    );
+                    self.park_dsh_run(
+                        &scope.session_id,
+                        "DSH standard compaction unavailable",
+                        events,
+                    );
+                    return;
+                }
+                hook.standard_pending = None;
+            }
+            hook.dsh_usage = payload["switchTokens"]
+                .as_u64()
+                .filter(|n| {
+                    matches
+                        && *n > 0
+                        && hud["contextWindowSize"].as_u64().is_some_and(|w| {
+                            *n < w
+                                && hook.launch_metadata["agentContextWindow"]
+                                    .as_u64()
+                                    .is_none_or(|size| size == w)
+                        })
+                })
+                .map(|n| (update.session_id.to_owned(), n, Instant::now()));
+            if hook.dsh_switch
+                && hook.deadline.is_some()
+                && event == Some("ready")
+                && (!matches || hook.dsh_usage.is_none() || payload["switchApplied"] != true)
+            {
+                self.park_dsh_run(&scope.session_id, "DSH model recovery unconfirmed", events);
+                return;
+            }
+        }
         let mut saved_settings = None;
         if let Some(guard) = &mut hook._registration.dsh_guard
             && let Some(snapshot) = guard.observe(&scope.run_id, payload) {
@@ -9557,7 +10932,11 @@ impl ShellOwner {
                     provider_session_id: identity.session_id,
                     expected_id: expected,
                     launch_metadata: &hook.launch_metadata,
-                    observed_metadata: saved_settings.as_ref().unwrap_or(&Value::Null),
+                    observed_metadata: if hook.dsh_switch && expected.is_some() {
+                        &hook.launch_metadata
+                    } else {
+                        saved_settings.as_ref().unwrap_or(&Value::Null)
+                    },
                     event_name: "ready",
                     first_for_run: hook.deadline.is_some(),
                 },
@@ -9815,11 +11194,74 @@ impl ShellOwner {
             return;
         };
         if hook.codex.is_some() {
+            // A delayed startup hook cannot settle a pending model switch.
+            if hook.codex_model.as_ref().is_some_and(|live|live.pending) {return}
             self.apply_codex_hook(scope, observation, received_at, events);
             return;
         }
         if hook.permission_identity_error.is_some() {
             return;
+        }
+        if hook.claude_switch && shell.gateway.is_none() {
+            hook.permission_identity_error = Some("Claude gateway missing".into());
+            return;
+        }
+        if hook.profile == LaunchProfile::ClaudeCode
+            && let Some(gateway) = shell.gateway.as_ref()
+        {
+            if observation.event == "SessionStart" {
+                let body = observation.hud_payload.as_ref().unwrap_or(&Value::Null);
+                let matched = body["matouGatewayDigest"]
+                    == antigravity_launch::endpoint_hash(gateway.base_url())
+                    && matches!(body["source"].as_str(), Some("startup" | "resume"))
+                    && body["cwd"]
+                        .as_str()
+                        .is_some_and(|cwd| Path::new(cwd) == Path::new(&shell.cwd));
+                hook.claude_verified_start = observation.identity.clone().filter(|_| matched);
+                hook.claude_priced = None;
+            }
+            // SessionStart has no effective model. Hold it until the matching
+            // main status line arrives, in either order, before committing.
+            if hook.claude_switch && hook.last_observation.is_none() {
+                if observation.identity != scope.expected_id || scope.expected_id.is_none() {
+                    hook.permission_identity_error = Some("Claude session changed".into());
+                    return;
+                }
+                if observation.statusline {
+                    hook.claude_pending_status = Some(observation);
+                } else if observation.event == "SessionStart" {
+                    hook.claude_pending_start = Some(observation);
+                } else {
+                    return;
+                }
+                let (Some(start), Some(status)) =
+                    (&hook.claude_pending_start, &hook.claude_pending_status)
+                else {
+                    return;
+                };
+                let id = scope.expected_id.as_deref().unwrap();
+                let body = status.hud_payload.as_ref().unwrap_or(&Value::Null);
+                let model = status.model.as_deref().unwrap_or("");
+                let valid = hook.claude_verified_start.as_deref() == Some(id)
+                    && start.hud_payload.as_ref().is_some_and(|p| {
+                        p["source"] == "resume" && p["transcript_path"] == body["transcript_path"]
+                    })
+                    && hook.main_claude_model_payload(id, body)
+                    && claude_status_usage(body).is_some()
+                    && hook.launch_metadata["assignedRole"].as_str()
+                        == model.strip_prefix("matou-role/")
+                    && gateway
+                        .managed_role(model)
+                        .is_some_and(|(provider, actual)| {
+                            hook.launch_metadata["providerConfigId"] == provider
+                                && hook.launch_metadata["model"] == actual
+                        });
+                if !valid {
+                    hook.permission_identity_error = Some("Claude route readback mismatch".into());
+                    return;
+                }
+                observation = hook.claude_pending_start.take().unwrap();
+            }
         }
         if observation.event == "PostModelSwitch" && shell.provider_startup_pending {
             hook.pending_startup_observations
@@ -9836,8 +11278,22 @@ impl ShellOwner {
                 && let Some(mut payload) = observation.hud_payload.take()
             {
                 let identity = observation.identity.as_deref().unwrap_or_default().trim();
-                let save_selection = hook.profile == LaunchProfile::ClaudeCode
+                if observation.statusline
+                    && hook.profile == LaunchProfile::ClaudeCode
                     && hook.main_claude_model_payload(identity, &payload)
+                {
+                    hook.claude_priced = observation.model.as_deref()
+                        .filter(|id| id.starts_with("matou-role/"))
+                        .and_then(|id| shell.gateway.as_ref()?.managed_role(id))
+                        .and_then(|_| claude_status_usage(&payload));
+                }
+                let main_payload = hook.profile == LaunchProfile::ClaudeCode
+                    && hook.main_claude_model_payload(identity, &payload);
+                let previous_selector = hook
+                    .claude_model_statusline
+                    .as_ref()
+                    .map(|(selector, _)| selector.clone());
+                let save_selection = main_payload
                     && hook.observe_claude_model(&observation, &payload, shell.gateway.as_ref());
                 if observation.statusline {
                     if let Some(data) = payload.as_object_mut() {
@@ -9847,6 +11303,21 @@ impl ShellOwner {
                     hook.remember_claude_transcript(&payload);
                     hook.hud.ingest_provider(&payload, now() as f64);
                     hook.sync_gateway_context();
+                } else if main_payload
+                    && previous_selector
+                        != hook
+                            .claude_model_statusline
+                            .as_ref()
+                            .map(|(selector, _)| selector.clone())
+                {
+                    // PostModelSwitch carries no status line. Apply its model
+                    // to the HUD immediately instead of waiting for the next
+                    // status line, which may not arrive while the card is idle.
+                    if let Some(model) = observation.model.as_deref() {
+                        hook.hud
+                            .ingest_provider(&json!({"model":{"id":model}}), now() as f64);
+                        hook.sync_gateway_context();
+                    }
                 }
                 if save_selection && let Some(selected) = hook.pending_claude_model.as_ref() {
                     let id = (self.next_id)();
@@ -10153,6 +11624,12 @@ impl ShellOwner {
                 hook.claude_model_statusline = None;
                 hook.claude_has_model_switch_hook = false;
                 hook.pending_claude_model = None;
+                if let Some(status) = hook.claude_pending_status.take()
+                    && let Some(body) = status.hud_payload.as_ref()
+                {
+                    hook.claude_priced = claude_status_usage(body);
+                    hook.observe_claude_model(&status, body, shell.gateway.as_ref());
+                }
                 if let Some(gateway) = &shell.gateway
                     && let Some(identity) = hook
                         .last_observation
@@ -10432,6 +11909,22 @@ impl ShellOwner {
                 .unwrap_or_else(|| Path::new(""));
             let header = codex_fork_header(&rollout.1);
             if let Some(header) = &header {
+                if hook.codex_handoff.is_some()
+                    && let Some(parent) = header["forked_from_id"].as_str()
+                    && !canvas::native_codex_fork(&self.connection, &scope.session_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|fork| fork.source_provider_session_id.eq_ignore_ascii_case(parent))
+                {
+                    self.fail_codex_fork_run(
+                        &scope.session_id,
+                        &key,
+                        &authority,
+                        "Codex Fork rollout does not match the handoff source",
+                        events,
+                    );
+                    return;
+                }
                 let candidate = CodexForkCandidate {
                     provider_session_id: header["id"].as_str().unwrap_or_default(),
                     forked_from_id: header["forked_from_id"].as_str().unwrap_or_default(),
@@ -10452,10 +11945,13 @@ impl ShellOwner {
                 |binding, authority| {
                     let token = authority.lease.token.to_string();
                     let lease = native_fork_lease(&authority.lease, &token, &scope.generation)?;
-                    let metadata = json!({
+                    let mut metadata = json!({
                         "providerConfigId": binding.provider_config_id, "model": binding.model,
                         "reasoningEffort": binding.reasoning_effort, "permissionMode": binding.permission_mode, "cwd": binding.cwd,
                     });
+                    if hook.launch_metadata["providerSource"].is_string() {
+                        metadata.as_object_mut().unwrap().extend(hook.launch_metadata.as_object().unwrap().clone());
+                    }
                     commit = Some(sessions::record_codex_fork_identity(
                         &mut self.connection,
                         &command(id.clone(), "provider-hook.codex-fork", id.clone()),
@@ -10486,6 +11982,12 @@ impl ShellOwner {
                     codex.confirm(Some(rollout), identity_text.clone());
                     hook.deadline = None;
                     hook.fork = None;
+                    if let Some(startup) = &mut hook.codex_handoff {
+                        *startup = CodexHandoffStartup { confirmed: true, ..Default::default() };
+                        hook.rescue_ready = shell.emitted_output
+                            && !shell.provider_startup_pending
+                            && !shell.worker.is_finished();
+                    }
                     observation.identity = Some(identity_text);
                     if let Some(raw) = observation.hud_payload.take() {
                         hook.hud.ingest_provider(&raw, now() as f64);
@@ -10524,11 +12026,30 @@ impl ShellOwner {
             .codex_resume
             .as_ref()
             .map(|resume| resume.provider_session_id.as_str());
-        let observed = observation
+        let mut observed = observation
             .model
             .as_deref()
             .and_then(|model| safe_hook_text(model, &hook.secrets))
             .map_or_else(|| json!({}), |model| json!({"model": model}));
+        // Launch metadata only fills missing fields on resume. Once the title and
+        // rollout confirm the switch, commit the new primary as an observation
+        // so cold resume cannot combine a new model with the previous budget.
+        if expected.is_some()
+            && hook.launch_metadata["providerSource"].is_string()
+            && observed["model"].is_string()
+            && observed["model"] == hook.launch_metadata["model"]
+        {
+            for key in [
+                "providerSource",
+                "agentEndpointHash",
+                "agentViaChat",
+                "agentEffort",
+                "agentContextWindow",
+                "reasoningEffort",
+            ] {
+                observed[key] = hook.launch_metadata[key].clone();
+            }
+        }
         let id = (self.next_id)();
         let commit = sessions::record_codex_identity(
             &mut self.connection,
@@ -10744,6 +12265,100 @@ impl ShellOwner {
         if let Some((id, run, watch)) = next {
             self.codex_titles
                 .submit(watch.request(id.clone(), run.clone(), now));
+        }
+    }
+
+    fn poll_codex_handoff_identities(&mut self, events: &mut Vec<OwnerEvent>) {
+        let tick = Instant::now();
+        let mut ready = Vec::new();
+        for (session_id, shell) in &mut self.shells {
+            if shell.ended
+                || shell.retiring
+                || shell.provider_startup_pending
+                || shell.worker.is_finished()
+            {
+                continue;
+            }
+            let Some(hook) = &mut shell.hook else {
+                continue;
+            };
+            let Some((key, authority)) = &hook.fork else {
+                continue;
+            };
+            let Some((prefix, next_poll)) = hook
+                .codex_handoff
+                .as_mut()
+                .and_then(|startup| startup.rollout_hint.as_mut())
+            else {
+                continue;
+            };
+            if tick < *next_poll {
+                continue;
+            }
+            *next_poll = tick + Duration::from_secs(1);
+            let Some(home) = hook.codex.as_ref().and_then(|codex| codex.home()) else {
+                continue;
+            };
+            let Some((identity, path)) = codex_rollout_for_title(home, prefix, false) else {
+                continue;
+            };
+            let Some(header) = std::fs::File::open(&path)
+                .ok()
+                .and_then(|file| codex_fork_header(&file))
+            else {
+                continue;
+            };
+            let Some(cwd) = header["cwd"].as_str() else {
+                continue;
+            };
+            let Some(created_at) = timestamp_ms(&header["timestamp"]) else {
+                continue;
+            };
+            let candidate = CodexForkCandidate {
+                provider_session_id: header["id"].as_str().unwrap_or_default(),
+                forked_from_id: header["forked_from_id"].as_str().unwrap_or_default(),
+                cwd: Path::new(cwd),
+                created_at_ms: created_at as u64,
+            };
+            // The title belongs to this PTY. The active fork lease must also
+            // corroborate the child UUID, parent, directory and creation time.
+            if self
+                .codex_forks
+                .get_mut(key)
+                .and_then(|intent| intent.discover_candidate(authority, &[candidate]))
+                != Some(identity)
+            {
+                continue;
+            }
+            let scope = Scope {
+                profile: LaunchProfile::Codex,
+                session_id: session_id.clone(),
+                run_id: shell.run_id.clone(),
+                generation: self.generation.clone(),
+                expected_id: None,
+                fork_source_id: None,
+            };
+            let payload = json!({"transcript_path": path});
+            // This is the same start confirmation the hook would provide.
+            // Codex may defer that hook until the first prompt is submitted.
+            let observation = Observation {
+                event: "SessionStart",
+                identity: Some(identity.to_string()),
+                model: None,
+                permission_mode: None,
+                cwd: Some(cwd.to_owned()),
+                notification: None,
+                codex: Some(codex_events::Hook::parse(
+                    payload.as_object().unwrap(),
+                    "SessionStart",
+                )),
+                hud_payload: None,
+                statusline: false,
+            };
+            ready.push((scope, observation));
+        }
+        for (scope, observation) in ready {
+            self.apply_hook_at(scope, observation, tick, events);
         }
     }
 
@@ -11142,6 +12757,22 @@ impl ShellOwner {
         let shell = self.shells.get_mut(id).expect("registered session output");
         shell.emitted_output = true;
         shell.last_output = Some(Instant::now());
+        if let Some(live) = shell.hook.as_mut().and_then(|h| h.codex_model.as_mut()) {
+            live.ingest(data);
+        }
+        if let Some(hook) = &mut shell.hook
+            && let Some(startup) = &mut hook.codex_handoff
+        {
+            if startup.observe_output(data) {
+                hook.deadline = Some(Instant::now() + FORK_IDENTITY_WAIT);
+            }
+            if startup.confirmed
+                && !shell.provider_startup_pending
+                && !shell.worker.is_finished()
+            {
+                hook.rescue_ready = true;
+            }
+        }
         #[cfg(any(unix, windows))]
         if !self.closing
             && let Some(input) = shell.alias_preheat.take()
@@ -11376,6 +13007,8 @@ impl ShellOwner {
         }
         self.egress.unregister_session(id, now() as u64);
         shell.gateway.take();
+        shell.codex_router.take();
+        shell.search_router.take();
         let mut hook = shell.hook.take();
         self.egress_membership_changed |= hook
             .as_ref()
@@ -11683,6 +13316,8 @@ impl ShellOwner {
                 control.revoke(&shell.run_id);
             }
             shell.gateway.take();
+            shell.codex_router.take();
+            shell.search_router.take();
             if !shell.promotion_verified() {
                 shell.hook = None;
             }
@@ -12084,6 +13719,50 @@ fn codex_fork_header(file: &std::fs::File) -> Option<Value> {
         .ok()?;
     let row: Value = serde_json::from_str(&line).ok()?;
     (row["type"] == "session_meta").then(|| row["payload"].clone())
+}
+
+fn codex_rollout_for_title(home: &Path, prefix: &str, strict: bool) -> Option<(Uuid, PathBuf)> {
+    let home = home.canonicalize().ok()?;
+    let sessions = home.join("sessions").canonicalize().ok()?;
+    if !sessions.starts_with(home) {
+        return None;
+    }
+    let mut directories = vec![sessions];
+    let mut matched = None;
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            if strict { return None; }
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                if strict { return None; }
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                if strict { return None; }
+                continue;
+            };
+            if strict && kind.is_symlink() { return None; }
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+                && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+                && stem.starts_with("rollout-")
+                && let Some(suffix) = stem.get(stem.len().saturating_sub(36)..)
+                && suffix.starts_with(prefix)
+                && let Ok(identity) = Uuid::parse_str(suffix)
+            {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some((identity, path));
+            }
+        }
+    }
+    matched
 }
 
 fn os_arguments(argv: Vec<std::ffi::OsString>) -> Result<Vec<String>> {
@@ -12907,6 +14586,52 @@ mod egress_settings_tests {
     use super::*;
     use crate::egress_probe::{EgressRule, Exit, HostPair, HostSample};
     use matou_native_core::startup::{self, BootstrapResult};
+
+    #[test]
+    fn idle_live_sessions_are_not_reported_as_busy() {
+        assert!(!source_busy_for_state(
+            Some("running"),
+            false,
+            false,
+            TaskStatus::Idle
+        ));
+        assert!(source_busy_for_state(
+            Some("running"),
+            false,
+            true,
+            TaskStatus::Idle
+        ));
+        assert!(source_busy_for_state(
+            Some("running"),
+            false,
+            false,
+            TaskStatus::Running
+        ));
+        assert!(!source_busy_for_state(
+            Some("running"),
+            true,
+            true,
+            TaskStatus::Running
+        ));
+    }
+
+    #[test]
+    fn antigravity_handoff_uses_the_same_safe_default_path_as_hud() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("antigravity");
+        let transcript = root.join("brain/conversation-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        assert_eq!(
+            antigravity_transcript_candidate(&root, "conversation-1", None).unwrap(),
+            transcript.canonicalize().unwrap()
+        );
+        let outside = temp.path().join("outside.jsonl");
+        std::fs::write(&outside, "{}\n").unwrap();
+        assert!(
+            antigravity_transcript_candidate(&root, "conversation-1", Some(&outside)).is_none()
+        );
+    }
 
     fn open(root: &Path, prepare: impl FnOnce(&Connection) -> Result<()>) -> Result<ShellOwner> {
         let BootstrapResult::Writable {
@@ -14388,7 +16113,6 @@ mod provider_tests {
         assert!(
             matches!(events.last(), Some(OwnerEvent::ProviderIdentity(value)) if value["reason"] == "retired-run")
         );
-        let config = ContextOptimizerConfig::for_data_root(root.path());
         let at = now() - 270_000;
         let payload = json!({
             "session_id": "current-id", "timestamp": at, "context_window":{
@@ -14402,57 +16126,9 @@ mod provider_tests {
         statusline.statusline = true;
         statusline.hud_payload = Some(payload);
         owner.apply_hook(current.clone(), statusline, &mut events);
-        let poll_reminders = |owner: &mut ShellOwner| {
-            owner.next_context_reminder_poll = Instant::now();
-            let mut events = Vec::new();
-            owner.poll_context_reminders(&mut events);
-            events
-                .into_iter()
-                .filter_map(|event| match event {
-                    OwnerEvent::Domain(commit) => Some(commit.result["agentNotification"].clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        config.set_agent_settings(
-            "claude-code",
-            matou_native_core::context_optimizer_config::AgentOptimizerSettings {
-                enabled: false,
-                cache_expiry_notify: true,
-                ..Default::default()
-            },
-        )?;
-        assert!(poll_reminders(&mut owner).is_empty());
-        assert!(owner.agent_hud(session, root.path())?["hud"]["contextGuard"].is_null());
-        config.set_agent_settings(
-            "claude-code",
-            matou_native_core::context_optimizer_config::AgentOptimizerSettings::default(),
-        )?;
-        assert!(poll_reminders(&mut owner).is_empty());
-        assert_eq!(notification_count(&owner)?, previous_notifications + 1);
         let hud = owner.agent_hud(session, root.path())?;
         assert_eq!(hud["hud"]["contextPercent"], 88.0);
-        assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "critical");
-        assert_eq!(hud["hud"]["contextGuard"]["handoffReady"], true);
-
-        config.set_agent_settings(
-            "claude-code",
-            matou_native_core::context_optimizer_config::AgentOptimizerSettings {
-                cache_expiry_notify: true,
-                ..Default::default()
-            },
-        )?;
-        let notices = poll_reminders(&mut owner);
-        assert_eq!(notices.len(), 1);
-        let notice = &notices[0];
-        assert_eq!(notice["eventType"], "context-cache-expiry");
-        assert_eq!(notice["sessionId"], session);
-        assert_eq!(notice["taskId"], "task");
-        assert_eq!(notice["workspaceId"], "workspace");
-        let hud = owner.agent_hud(session, root.path())?;
         assert_eq!(hud["hud"]["contextUsedTokens"], 175000);
-        assert_eq!(hud["hud"]["contextGuard"]["cache"]["timing"], "estimate");
-        assert!(poll_reminders(&mut owner).is_empty());
 
         let compact = json!({
             "session_id": "current-id", "hook_event_name": "SessionStart",
@@ -14465,12 +16141,8 @@ mod provider_tests {
         };
         owner.apply_hook(current.clone(), complete(), &mut events);
         owner.apply_hook(current.clone(), complete(), &mut events);
-        let hud = owner.agent_hud(session, root.path())?;
-        assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "normal");
-        assert!(hud["hud"]["contextGuard"]["cache"].is_null());
-        assert!(poll_reminders(&mut owner).is_empty());
         let after_context_reminders = notification_count(&owner)?;
-        assert_eq!(after_context_reminders, previous_notifications + 2);
+        assert_eq!(after_context_reminders, previous_notifications + 1);
 
         owner.retire_sessions(&[session.into()]);
         owner.apply_hook(current, stop("current-id"), &mut events);
@@ -14659,6 +16331,19 @@ mod provider_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-#[path = "context_guard/rescue_tests.rs"]
-mod context_rescue_tests;
+#[cfg(test)]
+mod status_version_tests {
+    use super::*;
+
+    #[test]
+    fn claude_status_versions_cover_supported_builds() {
+        assert!(claude_status_version_supported("2.1.346"));
+        assert!(claude_status_version_supported("2.1.337"));
+        assert!(claude_status_version_supported("2.1.337 (Claude Code)"));
+        assert!(claude_status_version_supported("2.2.0"));
+        assert!(!claude_status_version_supported("2.1.336"));
+        assert!(!claude_status_version_supported("2.0.99"));
+        assert!(!claude_status_version_supported("1.9.9"));
+        assert!(!claude_status_version_supported("unknown"));
+    }
+}

@@ -61,9 +61,9 @@ fn claude_session_start_runs_with_an_empty_path_on_all_lifecycle_sources() -> Re
         ));
         assert!(context.contains("不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活"));
         assert!(context.contains("mt-foreman roles"));
+        assert!(context.contains("mt-foreman owned"));
         assert!(context.contains("用户保存的角色"));
         assert!(context.contains("反重力）**（默认兜底主力"));
-        assert!(context.contains("mt ctx resume"));
     }
 
     let output = hook(&root, b"{}", true)?;
@@ -72,28 +72,14 @@ fn claude_session_start_runs_with_an_empty_path_on_all_lifecycle_sources() -> Re
         .unwrap();
     assert!(!context.contains("mt-foreman"));
     assert!(!context.contains("用户保存的角色"));
-    assert!(context.contains("mt ctx resume"));
 
     fs::write(root.join("dispatch-roles.json"), "{bad")?;
-    fs::write(
-        root.join("context-optimizer.json"),
-        r#"{"agents":{"claude-code":{"cliTools":false}}}"#,
-    )?;
     let output = hook(&root, b"malformed input", false)?;
     let context = output["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
     assert!(context.contains("默认兜底主力"));
     assert!(!context.contains("用户保存的角色"));
-    assert!(!context.contains("mt ctx resume"));
-    fs::write(root.join("context-optimizer.json"), "{broken")?;
-    let output = hook(&root, b"{}", false)?;
-    assert!(
-        !output["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap()
-            .contains("mt ctx resume")
-    );
     Ok(())
 }
 
@@ -255,66 +241,5 @@ fn antigravity_native_hook_forwards_a_tool_payload_without_external_commands() -
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(result.stdout, decision);
     worker.join().unwrap()?;
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn antigravity_context_command_runs_through_windows_shell_with_spaced_paths() -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::time::Instant;
-
-    use matou_native_core::{
-        context_optimizer_config::{AgentOptimizerSettings, ContextOptimizerConfig},
-        pty::LaunchProfile,
-    };
-    use matou_native_runtime::context_guard::interceptor::HookInterceptor;
-
-    let directory = tempfile::tempdir()?;
-    let data_root = directory.path().join("验收 数据");
-    let bin = directory.path().join("工具 路径");
-    fs::create_dir_all(&data_root)?;
-    fs::create_dir_all(&bin)?;
-    fs::write(
-        bin.join("npm.cmd"),
-        b"@echo off\r\necho %*\r\nexit /b 17\r\n",
-    )?;
-    ContextOptimizerConfig::for_data_root(&data_root).set_agent_settings(
-        "antigravity",
-        AgentOptimizerSettings {
-            noise_filter: true,
-            ..Default::default()
-        },
-    )?;
-    let evaluation = HookInterceptor::new().evaluate_hook(
-        &data_root,
-        LaunchProfile::Antigravity,
-        "会话 标识",
-        &json!({"hookEventName":"PreToolUse", "toolCall":{"name":"run_command", "args":{
-            "CommandLine":"npm test -- --runInBand", "WaitMsBeforeAsync":5000
-        }}}),
-        Instant::now() + Duration::from_secs(2),
-    );
-    let reply: Value = serde_json::from_str(&evaluation.response_json)?;
-    let test_binary = std::env::current_exe()?;
-    let prefix = format!(r#""{}" --mt "#, test_binary.display());
-    let wrapped = reply["overwrite"]["CommandLine"]
-        .as_str()
-        .and_then(|line| line.strip_prefix(&prefix))
-        .expect("hook must wrap the command using the native runtime entry");
-    // The integration test owns the process calling evaluate_hook. Replace its
-    // executable prefix with the actual Runtime while keeping the emitted args.
-    let runtime = runtime_binary();
-    let output = Command::new("cmd.exe")
-        .args(["/d", "/s", "/c"])
-        .raw_arg(format!(r#"""{}" --mt {wrapped}""#, runtime.display()))
-        .current_dir(directory.path())
-        .env("PATH", bin)
-        .output()?;
-    assert_eq!(output.status.code(), Some(17), "{output:?}");
-    assert_eq!(
-        String::from_utf8(output.stdout)?.trim(),
-        "test -- --runInBand"
-    );
     Ok(())
 }

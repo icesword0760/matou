@@ -1,4 +1,5 @@
 use super::*;
+use conversation::composer::handoff::HandoffSnapshot;
 use conversation::ProviderId::{Antigravity, Claude, Codex, Dsh};
 use conversation::composer::handoff::Evidence::{Known, Unsupported};
 use conversation::composer::{control::*, handoff::*, operation::Progress};

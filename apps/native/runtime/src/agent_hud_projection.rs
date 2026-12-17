@@ -10,7 +10,6 @@ use serde_json::Value;
 use crate::{
     antigravity_events,
     antigravity_launch::PermissionMode as AntigravityPermission,
-    context_guard::ContextGuardHudSummary,
     provider_hook::{HookNotification, nonempty, one_line},
 };
 
@@ -95,17 +94,6 @@ impl ContextTokens {
                     + self.cache_read_input.unwrap_or_default(),
             )
         })
-    }
-
-    pub(crate) fn has_cache_activity(self) -> bool {
-        self.cache_read_input.unwrap_or_default() > 0.
-            || self.cache_creation_input.unwrap_or_default() > 0.
-    }
-
-    pub(crate) fn cache_hit_ratio(self) -> Option<f64> {
-        let read = self.cache_read_input?;
-        let prompt = self.input? + self.cache_creation_input.unwrap_or_default() + read;
-        (prompt > 0.).then(|| read / prompt * 100.)
     }
 
     fn same_prompt(self, other: Self) -> bool {
@@ -305,8 +293,6 @@ pub struct HudSnapshot {
     pub hook_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_server_names: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_guard: Option<ContextGuardHudSummary>,
 }
 
 pub struct AgentHudProjection {
@@ -374,7 +360,6 @@ impl AgentHudProjection {
                 config_counts: None,
                 hook_names: None,
                 mcp_server_names: None,
-                context_guard: None,
             },
             context_tokens: None,
             context_used_tokens: None,
@@ -573,10 +558,6 @@ impl AgentHudProjection {
         self.hud.config_counts = Some(counts);
         self.hud.hook_names = Some(hook_names);
         self.hud.mcp_server_names = Some(mcp_server_names);
-    }
-
-    pub fn set_context_guard(&mut self, summary: Option<ContextGuardHudSummary>) {
-        self.hud.context_guard = summary;
     }
 
     pub(crate) fn cwd(&self) -> Option<&str> {
@@ -858,6 +839,11 @@ impl AgentHudProjection {
         }
         if let Some(reported_id) = first_text(model, &["id", "modelId"]).or_else(|| nonempty(model))
         {
+            if self.hud.provider == HudProvider::ClaudeCode
+                && self.model_id.as_deref().is_some_and(|previous| previous != reported_id)
+            {
+                self.clear_status_context();
+            }
             self.model_id = Some(reported_id.to_owned());
         }
         let base_model = if self.hud.provider == HudProvider::Codex || antigravity {
@@ -891,6 +877,14 @@ impl AgentHudProjection {
         }
     }
 
+    fn clear_status_context(&mut self) {
+        self.hud.context_percent = None;
+        self.context_used_tokens = None;
+        self.context_tokens = None;
+        self.status_usage_at = None;
+        self.status_context_at = None;
+    }
+
     fn observe_context(&mut self, payload: &Value, now_ms: f64) {
         if let Some(window) = first_value(payload, &["context_window", "contextWindow"], |value| {
             value.is_object().then_some(value)
@@ -901,11 +895,33 @@ impl AgentHudProjection {
                 Value::as_f64,
             );
             if let Some(size) = size.filter(|size| *size > 0.) {
+                if self.hud.provider == HudProvider::ClaudeCode
+                    && self.hud.context_window_size.is_some_and(|previous| previous != size)
+                {
+                    self.clear_status_context();
+                }
                 self.hud.context_window_size = Some(size);
             }
             let usage = first_value(window, &["current_usage", "currentUsage"], |value| {
                 value.is_object().then_some(value)
             });
+            let reported_percent = first_value(
+                window,
+                &["used_percentage", "usedPercentage"],
+                Value::as_f64,
+            )
+            .filter(|percent| *percent >= 0.);
+            // Claude can send a rounded zero before it has a usage sample.
+            // Keep the last measurement and its original observation time.
+            if self.hud.provider == HudProvider::ClaudeCode
+                && reported_percent == Some(0.)
+                && usage.is_none()
+                && ["current_usage", "currentUsage"]
+                    .iter()
+                    .any(|key| window.get(*key).is_some_and(Value::is_null))
+            {
+                return;
+            }
             let tokens = usage.and_then(ContextTokens::from_usage);
             let usage_at = timestamp_ms(&payload["timestamp"]);
             let null_usage = [
@@ -920,12 +936,6 @@ impl AgentHudProjection {
                 self.context_tokens = tokens;
                 self.status_usage_at = usage_at;
             }
-            let reported_percent = first_value(
-                window,
-                &["used_percentage", "usedPercentage"],
-                Value::as_f64,
-            )
-            .filter(|percent| *percent >= 0.);
             let used_tokens = usage.and_then(sum_usage_tokens).or_else(|| {
                 let size = self.hud.context_window_size?;
                 let percent = reported_percent.filter(|percent| *percent >= 0.)?;
@@ -1359,7 +1369,10 @@ fn quota_label(key: &str) -> String {
     key.to_owned()
 }
 
-fn match_antigravity_quota(windows: &[UsageWindow], model: Option<&str>) -> Vec<UsageWindow> {
+pub(crate) fn match_antigravity_quota(
+    windows: &[UsageWindow],
+    model: Option<&str>,
+) -> Vec<UsageWindow> {
     let Some(model) = model else {
         return windows.to_vec();
     };
@@ -2493,8 +2506,44 @@ mod tests {
         );
         assert_eq!(
             observe(json!({"context_window": {"used_percentage": 0, "current_usage": null}})),
-            (Some(0.), size, None)
+            (None, size, None)
         );
+    }
+
+    #[test]
+    fn claude_pending_zero_preserves_only_a_current_measurement() {
+        let mut hud = AgentHudProjection::new("session", HudProvider::ClaudeCode, 1.);
+        let pending = json!({"model":{"id":"a"},"context_window":{
+            "context_window_size":1000000,"used_percentage":0,"current_usage":null}});
+        hud.ingest_provider(&pending, 10.);
+        assert_eq!(hud.context_metrics(None), (None, None, Some(1_000_000)));
+        let mut measured = pending.clone();
+        measured["context_window"]["current_usage"] = json!({"input_tokens":200000});
+        measured["context_window"]["used_percentage"] = json!(20);
+        hud.ingest_provider(&measured, 20.);
+        hud.ingest_provider(&pending, 30.);
+        assert_eq!(hud.context_metrics(None), (Some(20.), Some(200_000), Some(1_000_000)));
+        let mut switched = pending.clone();
+        switched["model"]["id"] = json!("b");
+        hud.ingest_provider(&switched, 40.);
+        assert_eq!(hud.context_metrics(None).0, None);
+        hud.ingest_provider(&measured, 50.);
+        let mut resized = pending.clone();
+        resized["context_window"]["context_window_size"] = json!(200000);
+        hud.ingest_provider(&resized, 60.);
+        assert_eq!(hud.context_metrics(None), (None, None, Some(200_000)));
+        hud.ingest_provider(&measured, 70.);
+        assert!(hud.complete_claude_compaction(
+            &json!({"hook_event_name":"SessionStart","source":"compact","prompt_id":"turn"}), 80.
+        ));
+        hud.ingest_provider(&pending, 90.);
+        assert_eq!(hud.context_metrics(None).0, None);
+        measured["context_window"]["current_usage"] = json!({"input_tokens":100});
+        measured["context_window"]["used_percentage"] = json!(0);
+        hud.ingest_provider(&measured, 100.);
+        let (percent, used, _) = hud.context_metrics(None);
+        assert_eq!(used, Some(100));
+        assert_eq!(percent.unwrap().round(), 0.);
     }
 
     #[test]

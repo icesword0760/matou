@@ -1,4 +1,43 @@
+use super::footer_controls::{
+    HandoffContentMode, HandoffMemory, HandoffMenu, HandoffOperation, HandoffPhase, HandoffSnapshot,
+};
 use super::*;
+
+pub(super) fn handoff_reason<'a>(locale: InterfaceLocale, reason: &'a str) -> &'a str {
+    match reason {
+        "preview-expired" => locale.text("预览已过期。", "The preview expired."),
+        "preview-evicted" | "preview-not-found" => locale.text(
+            "原预览已失效。",
+            "The previous preview is no longer available.",
+        ),
+        "preview-inputs-changed" => locale.text("交接选项已变化。", "The handoff options changed."),
+        "source-busy" => locale.text("原卡正在工作或等待输入。", "The original card is working or waiting for input."),
+        "restoring" => locale.text("原卡正在恢复会话。", "The original card is restoring its conversation."),
+        "no-fork-binding" => locale.text("原卡还没有可续接的会话。", "The original card has no conversation to resume yet."),
+        "source-not-ready" => locale.text("原卡暂时无法分出新会话。", "The original card cannot fork its conversation right now."),
+        "source-boundary-unknown" => locale.text("暂时无法确认续接边界。", "The fork point cannot be confirmed right now."),
+        "handoff-brief-only" => locale.text("当前只能用交接单。", "This handoff requires a brief."),
+        "source-unavailable" | "Source card has no canvas" => locale.text("原卡已归档或不在当前画布。", "The original card was archived or moved."),
+        "preview-too-large" => locale.text(
+            "交接单过大，无法锁定预览。",
+            "The brief is too large to hold a preview.",
+        ),
+        "Handoff is available in the main window" => {
+            locale.text("请在主窗口交接。", "Open handoff in the main window.")
+        }
+        "The source canvas changed. Open the handoff again" => locale.text(
+            "原卡所在画布已变化，请回到原卡重新打开交接。",
+            "The source canvas changed. Reopen handoff from the original card.",
+        ),
+        "Session does not exist" => locale.text(
+            "原卡已归档或不在当前画布。",
+            "The source card was archived or moved to another canvas.",
+        ),
+        _ => reason,
+    }
+}
+
+const CONTEXT_RESCUE_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[path = "footer_claude_accounts.rs"]
 mod footer_claude_accounts;
@@ -2145,7 +2184,6 @@ impl Workspace {
         self.wiring.banners.remove(id);
         self.dismissed_handoff_source.remove(id);
         self.context_pack_open.remove(id);
-        self.cache_warm_feedback.remove(id);
     }
 
     fn reap_detached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2737,7 +2775,7 @@ impl Workspace {
         self.wiring.request_sequence
     }
 
-    fn wiring_send_error(&self, error: &crate::runtime_bridge::SendError) -> String {
+    pub(super) fn wiring_send_error(&self, error: &crate::runtime_bridge::SendError) -> String {
         if matches!(error, crate::runtime_bridge::SendError::StorageReadOnly) {
             self.locale
                 .text(
@@ -2875,7 +2913,30 @@ impl Workspace {
         self.wiring.hud.clear();
         self.cancel_new_card_reveal();
         self.context_rescue_requests.clear();
-        self.cache_warm_feedback.clear();
+        let interrupted = self.locale.text(
+            "运行时连接已中断，请核对目标卡。",
+            "The runtime disconnected. Check the target card.",
+        );
+        let retire = |handoff: &mut HandoffMenu| {
+            handoff.clear_brief_request();
+            handoff.capability_request = None;
+            if let Some(operation) = &mut handoff.operation
+                && operation.request_id.take().is_some()
+            {
+                operation.phase = HandoffPhase::Uncertain;
+                handoff.error = Some(interrupted.to_owned());
+            }
+        };
+        for handoff in self
+            .footer_popovers
+            .values_mut()
+            .filter_map(|popup| popup.handoff.as_mut())
+        {
+            retire(handoff);
+        }
+        for handoff in cx.default_global::<HandoffMemory>().parked.values_mut() {
+            retire(handoff);
+        }
         self.context_pack_open.clear();
     }
 
@@ -2998,6 +3059,11 @@ impl Workspace {
             if state.request.is_some() || state.refresh_at.is_some_and(|at| now < at) {
                 continue;
             }
+            let foreground = if let Some(child) = self.wiring.children.get(&session_id) {
+                child.window.is_active(cx).unwrap_or(false)
+            } else {
+                self.main_window_active && self.level_focus() == Some(session_id.as_str())
+            };
             let request_id = self.next_wiring_request();
             if self
                 .commands
@@ -3006,6 +3072,7 @@ impl Workspace {
                     Command::GetAgentHud {
                         request_id,
                         session_id: session_id.clone(),
+                        foreground,
                     },
                 )
                 .is_ok()
@@ -3017,59 +3084,17 @@ impl Workspace {
         }
     }
 
-    pub(super) fn request_cache_warm(&mut self, session: &str, cx: &mut Context<Self>) {
-        if matches!(
-            self.cache_warm_feedback.get(session),
-            Some(CacheWarmFeedback::Pending(_))
-        ) {
-            return;
-        }
-        let request_id = self.next_wiring_request();
-        let sent = self
-            .commands
-            .send_at(
-                self.runtime_generation,
-                Command::WarmSessionCache {
-                    request_id,
-                    session_id: session.to_owned(),
-                },
-            )
-            .is_ok();
-        if sent {
-            self.cache_warm_feedback
-                .insert(session.to_owned(), CacheWarmFeedback::Pending(request_id));
-            let session = session.to_owned();
-            cx.spawn(async move |this, cx| {
-                // Give the gateway's 20-second deadline time to reach the window.
-                cx.background_executor().timer(Duration::from_secs(24)).await;
-                let _ = this.update(cx, |this, cx| {
-                    if matches!(this.cache_warm_feedback.get(&session), Some(CacheWarmFeedback::Pending(id)) if *id == request_id) {
-                        let detail = this.locale.text("续温暂未确认，请查看当前缓存状态。", "Cache refresh was not confirmed. Check the current cache status.");
-                        this.cache_warm_feedback.insert(session, CacheWarmFeedback::Finished {
-                            refreshed: false, detail: Some(detail.into()), used: false,
-                        });
-                        cx.notify();
-                    }
-                });
-            }).detach();
-        } else {
-            let detail = self.locale.text(
-                "运行时未就绪，暂时无法续温。",
-                "Runtime not ready. Cache warming is temporarily unavailable.",
-            );
-            self.cache_warm_feedback.insert(
-                session.to_owned(),
-                CacheWarmFeedback::Finished {
-                    refreshed: false,
-                    detail: Some(detail.into()),
-                    used: false,
-                },
-            );
-        }
-        cx.notify();
+    pub(super) fn request_context_rescue(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.request_context_rescue_with_handoff(session, None, None, cx);
     }
 
-    pub(super) fn request_context_rescue(&mut self, session: &str, cx: &mut Context<Self>) {
+    pub(super) fn request_context_rescue_with_handoff(
+        &mut self,
+        session: &str,
+        target_kind: Option<&str>,
+        supplement: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.context_rescue_requests.contains_key(session) {
             return;
         }
@@ -3081,6 +3106,8 @@ impl Workspace {
                 Command::RescueSessionWithHandoff {
                     request_id,
                     session_id: session.to_owned(),
+                    target_kind: target_kind.map(str::to_owned),
+                    supplement,
                 },
             )
             .is_ok()
@@ -3095,6 +3122,30 @@ impl Workspace {
                     }),
                 },
             );
+            let session = session.to_owned();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(CONTEXT_RESCUE_TIMEOUT)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let expired = this
+                        .context_rescue_requests
+                        .get(&session)
+                        .is_some_and(|request| request.request_id == request_id);
+                    if expired {
+                        this.context_rescue_requests.remove(&session);
+                        this.show_error_toast(
+                            this.locale.text(
+                                "交接等待超时，请重试。",
+                                "Handoff timed out. Try again.",
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             cx.notify();
         } else {
             self.show_error_toast(
@@ -3167,27 +3218,414 @@ impl Workspace {
         }
     }
 
-    pub(super) fn request_session_handoff(&mut self, session_id: String, cx: &mut Context<Self>) {
-        let request_id = self.next_wiring_request();
-        if self
-            .commands
-            .send_at(
-                self.runtime_generation,
-                Command::GetSessionHandoffBrief {
-                    request_id,
-                    session_id,
-                },
-            )
-            .is_err()
+    pub(super) fn submit_footer_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = self.footer_popovers.get(&window.window_handle()) else {
+            return;
+        };
+        if self.context_rescue_requests.contains_key(&popup.session) {
+            return;
+        }
+        let Some(handoff) = popup
+            .handoff
+            .as_ref()
+            .filter(|handoff| handoff.can_submit())
+        else {
+            return;
+        };
+        let Some(inputs) = handoff.inputs(self.locale, self.runtime_generation, cx) else {
+            return;
+        };
+        let retry_card = handoff
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.phase == HandoffPhase::CardCreated);
+        let native_resume = handoff.native_resume();
+        // A created card can only recover using the original ID, even if its
+        // preview has expired. The runtime looks up the receipt before delivery.
+        let snapshot = if retry_card {
+            handoff.brief_snapshot.as_ref()
+        } else {
+            handoff.matching_snapshot(&inputs)
+        };
+        let (inputs, brief_id) = if native_resume {
+            (handoff.operation.as_ref().map_or(inputs, |op| op.inputs.clone()), None)
+        } else {
+            let Some((snapshot, brief_id)) =
+                snapshot.and_then(|snapshot| Some((snapshot, snapshot.brief_id()?)))
+            else {
+                return;
+            };
+            (snapshot.inputs.clone(), Some(brief_id.to_owned()))
+        };
+        let session_id = popup.session.clone();
+        if !retry_card && let Some(reason) = self.handoff_block_reason(&session_id, handoff, window)
         {
-            self.show_error_toast(
-                self.locale.text(
-                    "无法生成交接摘要：运行时未就绪",
-                    "Runtime unavailable for handoff brief",
-                ),
+            if let Some(handoff) = self.handoff_menu_mut(window) {
+                handoff.error = Some(reason.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let origin_canvas_id = handoff.origin_canvas_id.clone();
+        // The runtime already exposes a UUID factory for durable request IDs.
+        let operation_id = handoff.operation.as_ref().map_or_else(
+            matou_native_runtime::host::database_recovery_request_id,
+            |operation| operation.id.clone(),
+        );
+        let target = handoff.operation.as_ref().and_then(|op| op.target.clone());
+        let request_id = self.next_wiring_request();
+        let send = self.commands.send_at(
+            self.runtime_generation,
+            Command::SubmitHandoffPreview {
+                request_id,
+                session_id,
+                target_kind: Some(inputs.target_kind.clone()),
+                supplement: inputs.supplement.clone(),
+                content_mode: if native_resume {
+                    HandoffContentMode::Brief
+                } else {
+                    inputs.content_mode
+                },
+                resume_native: native_resume,
+                brief_id,
+                operation_id: Some(operation_id.clone()),
+                origin_canvas_id,
+            },
+        );
+        let error = send.err().map(|error| self.wiring_send_error(&error));
+        let sent = error.is_none();
+        let handoff = self
+            .handoff_menu_mut(window)
+            .expect("handoff was open at submission");
+        handoff.error = error;
+        handoff.operation = Some(HandoffOperation {
+            id: operation_id,
+            request_id: sent.then_some(request_id),
+            phase: if sent {
+                HandoffPhase::Submitting
+            } else if retry_card {
+                HandoffPhase::CardCreated
+            } else {
+                HandoffPhase::Failed
+            },
+            target,
+            native_resume,
+            inputs,
+        });
+        handoff.supplement.update(cx, |editor, cx| {
+            editor.set_document_read_only(sent || retry_card, cx)
+        });
+        if sent {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(CONTEXT_RESCUE_TIMEOUT).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let message = this.locale.text(
+                        "等待送达确认超时。若已显示目标卡，请打开核对。",
+                        "Delivery confirmation timed out. Open the target card to check if it is available.",
+                    ).to_owned();
+                    if let Some(handoff) = this.handoff_for_operation_reply(request_id, window, cx)
+                        && let Some(operation) = &mut handoff.operation
+                        && matches!(operation.phase, HandoffPhase::Submitting | HandoffPhase::Delivering)
+                        && !operation.waits_for_codex_startup()
+                    {
+                        // Keep the request match so a late receipt can still resolve the uncertainty.
+                        operation.phase = HandoffPhase::Uncertain;
+                        handoff.error = Some(message);
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+        cx.notify();
+    }
+
+    fn handoff_for_operation_reply<'a>(
+        &'a mut self,
+        request_id: u64,
+        window: &Window,
+        cx: &'a mut App,
+    ) -> Option<&'a mut HandoffMenu> {
+        let matches = |handoff: &HandoffMenu| {
+            handoff
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.request_id == Some(request_id))
+        };
+        if self.handoff_menu(window).is_some_and(matches) {
+            return self.handoff_menu_mut(window);
+        }
+        let handle = window.window_handle();
+        cx.default_global::<HandoffMemory>()
+            .parked
+            .iter_mut()
+            .find(|((window, _), handoff)| *window == handle && matches(handoff))
+            .map(|(_, handoff)| handoff)
+    }
+
+    pub(super) fn open_handoff_target(
+        &mut self,
+        (scene, session): &(String, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.send_card_focus(scene, session, cx) {
+            self.dismiss_footer_popover(window, cx);
+            self.refresh_level(cx);
+            self.sync_terminal_input(window, cx);
+            if let Some(terminal) = self.terminals.get(session) {
+                terminal.read(cx).focus.focus(window);
+            }
+        }
+    }
+
+    fn receive_footer_handoff_preview(
+        &mut self,
+        request_id: u64,
+        reply: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.locale;
+        let generation = self.runtime_generation;
+        let error = self.wiring_reply_error(reply);
+        let Some(popup) = self.footer_popovers.get_mut(&window.window_handle()) else {
+            return;
+        };
+        let Some(handoff) = popup.handoff.as_mut().filter(|handoff| {
+            handoff
+                .brief_request
+                .as_ref()
+                .is_some_and(|request| request.id == request_id)
+        }) else {
+            return;
+        };
+        let request = handoff.brief_request.take().unwrap();
+        handoff.brief_timeout = None;
+        if handoff.inputs(locale, generation, cx).as_ref() != Some(&request.inputs) {
+            cx.notify();
+            return;
+        }
+        if let Some(error) = error {
+            handoff.error = Some(handoff_reason(locale, &error).to_owned());
+            cx.notify();
+            return;
+        }
+        let brief = &reply["result"];
+        if brief["sessionId"].as_str() != Some(popup.session.as_str())
+            || brief["targetKind"].as_str() != Some(request.inputs.target_kind.as_str())
+        {
+            handoff.error = Some(
+                locale
+                    .text(
+                        "无法读取原卡的交接内容，请重新预览。",
+                        "Could not read the source card. Preview again.",
+                    )
+                    .to_owned(),
+            );
+            if request.copy_id.is_some() {
+                handoff.needs_confirmation = true;
+            }
+            cx.notify();
+            return;
+        }
+        if brief["capabilities"].is_object() && handoff.update_brief_capabilities(&brief["capabilities"])
+        {
+            self.schedule_footer_handoff_brief(window, cx);
+            return;
+        }
+        let expected_mode = serde_json::json!(request.inputs.content_mode);
+        if brief["contentMode"] != expected_mode || !brief["markdown"].is_string() {
+            handoff.needs_confirmation = true;
+            handoff.error = Some(
+                locale
+                    .text(
+                        "交接内容已变更，请重新预览。",
+                        "The handoff changed. Preview again.",
+                    )
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(copy_id) = request.copy_id {
+            let original = handoff.matching_snapshot(&request.inputs);
+            let validated = original.is_some_and(|snapshot| {
+                snapshot.brief_id() == Some(copy_id.as_str())
+                    && brief["briefId"].as_str() == Some(copy_id.as_str())
+                    && snapshot.brief["markdown"] == brief["markdown"]
+            });
+            if validated {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    brief["markdown"].as_str().unwrap().to_owned(),
+                ));
+                self.show_toast(
+                    locale.text("已复制脱敏交接单", "Redacted handoff brief copied"),
+                    cx,
+                );
+                return;
+            }
+            handoff.needs_confirmation = true;
+            handoff.preview_open = true;
+            handoff.error = Some(
+                locale
+                    .text(
+                        "现场已更新，请重新预览。",
+                        "The snapshot changed. Preview again.",
+                    )
+                    .into(),
+            );
+            // Keep the originally submitted snapshot for recovery on its existing card.
+            if handoff.editing_locked() {
+                cx.notify();
+                return;
+            }
+        }
+        if !brief["briefId"].is_string() {
+            handoff.error = Some(locale.text(
+                "交接单过大，无法锁定预览。请缩小交接范围后重新预览。",
+                "The brief is too large to hold a preview. Choose a smaller scope and preview again.",
+            ).into());
+        }
+        handoff.brief_snapshot = Some(HandoffSnapshot::new(request.inputs, brief.clone()));
+        cx.notify();
+    }
+
+    fn receive_footer_handoff_operation(
+        &mut self,
+        request_id: u64,
+        reply: &Value,
+        created: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = &reply["result"];
+        let locale = self.locale;
+        let error = self.wiring_reply_error(reply);
+        let active = self.handoff_menu(window).is_some_and(|handoff| {
+            handoff
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.request_id == Some(request_id))
+        });
+        let Some(handoff) = self.handoff_for_operation_reply(request_id, window, cx) else {
+            return false;
+        };
+        let operation = handoff.operation.as_mut().unwrap();
+        if error.is_none() && result["operationId"].as_str() != Some(operation.id.as_str()) {
+            // Missing or wrong identity cannot advance an in-flight operation.
+            return true;
+        }
+        if let Some((scene, session)) = result["sceneId"].as_str().zip(result["sessionId"].as_str())
+        {
+            operation.target = Some((scene.to_owned(), session.to_owned()));
+        }
+        if created || result["phase"] == "delivering" {
+            if operation.phase != HandoffPhase::Uncertain {
+                operation.phase = HandoffPhase::Delivering;
+            }
+            cx.notify();
+            return true;
+        }
+        if result["phase"] == "delivered"
+            && let Some(target) = operation.target.clone()
+        {
+            let editor = handoff.supplement.clone();
+            operation.request_id = None;
+            // Remove the completed draft before moving focus. A normal close
+            // would park it and offer a second handoff for the same click.
+            if active {
+                self.footer_popovers.remove(&window.window_handle());
+                if self.active_scene_id() == Some(target.0.as_str()) {
+                    self.open_handoff_target(&target, window, cx);
+                }
+            } else {
+                cx.default_global::<HandoffMemory>()
+                    .parked
+                    .retain(|_, draft| draft.supplement != editor);
+            }
+            self.show_toast(
+                if result["nativeResume"] == true {
+                    locale.text("已续原会话，首轮已发送", "Conversation resumed and first message sent")
+                } else {
+                    locale.text("交接单已送达目标卡", "Handoff delivered to the target card")
+                },
                 cx,
             );
+            cx.notify();
+            return true;
         }
+        operation.request_id = None;
+        let raw_reason = result["reason"].as_str().or(error.as_deref());
+        if result["nativeResumeFallback"] == true {
+            operation.phase = HandoffPhase::Previewed;
+            operation.native_resume = false;
+            let mut inputs = operation.inputs.clone();
+            inputs.content_mode = HandoffContentMode::Brief;
+            handoff.capabilities["nativeResume"] = Value::Bool(false);
+            handoff.capabilities["nativeResumeReason"] = result["reason"].clone();
+            handoff.content_mode = HandoffContentMode::Brief;
+            handoff.clear_brief_request();
+            handoff.needs_confirmation = true;
+            handoff.preview_open = true;
+            let preview = &result["preview"];
+            handoff.brief_snapshot = (preview["briefId"].is_string() && preview["markdown"].is_string())
+                .then(|| HandoffSnapshot::new(inputs, preview.clone()));
+            handoff.error = raw_reason.map(|reason| handoff_reason(locale, reason).to_owned());
+        } else if result["refreshed"] == true || result["phase"] == "previewed" {
+            let previous = handoff.brief_snapshot.take();
+            let inputs = previous.as_ref().map(|snapshot| snapshot.inputs.clone());
+            operation.phase = HandoffPhase::Previewed;
+            handoff.clear_brief_request();
+            handoff.needs_confirmation = true;
+            handoff.preview_open = true;
+            handoff.error = Some(
+                locale
+                    .text(
+                        "现场已更新，请重新预览。",
+                        "The snapshot changed. Preview again.",
+                    )
+                    .into(),
+            );
+            if let Some(reason) = raw_reason {
+                handoff.error.as_mut().unwrap().push_str(&format!(
+                    "
+{}",
+                    handoff_reason(locale, reason)
+                ));
+            }
+            let preview = &result["preview"];
+            let fell_back = preview["capabilities"].is_object()
+                && handoff.update_brief_capabilities(&preview["capabilities"]);
+            if fell_back {
+                handoff.operation = None;
+            }
+            handoff.brief_snapshot = inputs
+                .filter(|inputs| {
+                    !fell_back
+                        && preview["briefId"].is_string()
+                        && preview["markdown"].is_string()
+                        && previous.as_ref().is_some_and(|snapshot| {
+                            preview["sessionId"] == snapshot.brief["sessionId"]
+                        })
+                        && preview["targetKind"].as_str() == Some(inputs.target_kind.as_str())
+                        && preview["contentMode"] == serde_json::json!(inputs.content_mode)
+                })
+                .map(|inputs| HandoffSnapshot::new(inputs, preview.clone()));
+        } else {
+            operation.phase = match result["phase"].as_str() {
+                Some("cardCreated") => HandoffPhase::CardCreated,
+                Some("notSent") => HandoffPhase::NotSent,
+                Some("failed") => HandoffPhase::Failed,
+                _ if error.is_some() && operation.target.is_none() => HandoffPhase::Failed,
+                _ => HandoffPhase::Uncertain,
+            };
+            handoff.error = raw_reason.map(|reason| handoff_reason(locale, reason).to_owned());
+        }
+        let locked = handoff.editing_locked();
+        let editor = handoff.supplement.clone();
+        editor.update(cx, |editor, cx| editor.set_document_read_only(locked, cx));
+        cx.notify();
+        true
     }
 
     pub(super) fn live_agent_hud(&self, id: &str) -> Option<&Value> {
@@ -3290,99 +3728,54 @@ impl Workspace {
             self.receive_claude_accounts(request_id, reply, cx);
         }
         self.receive_footer_diagnostics(kind, request_id, reply, cx);
-        if kind == "warmSessionCacheResult" {
-            let session = self
-                .cache_warm_feedback
-                .iter()
-                .find_map(|(session, feedback)| {
-                    matches!(feedback, CacheWarmFeedback::Pending(id) if *id == request_id)
-                        .then(|| session.clone())
-                });
-            if let Some(session) = session {
-                let result = &reply["result"];
-                self.cache_warm_feedback.insert(
-                    session.clone(),
-                    CacheWarmFeedback::Finished {
-                        refreshed: result["refreshed"] == true
-                            && result["cacheReadTokens"]
-                                .as_u64()
-                                .is_some_and(|tokens| tokens > 0),
-                        detail: self.wiring_reply_error(reply),
-                        used: result["usedThisTurn"].as_u64().is_some_and(|used| used > 0),
-                    },
-                );
-                if let Some(hud) = self.wiring.hud.get_mut(&session) {
-                    hud.request = None;
-                    hud.refresh_at = None;
-                }
-                self.refresh_live_wiring(cx);
-                cx.notify();
+        if kind == "rescueSessionCreated" {
+            if !self.receive_footer_handoff_operation(request_id, reply, true, window, cx) {
+                self.receive_context_rescue_created(request_id, &reply["result"], window, cx);
             }
             return;
         }
-        if kind == "rescueSessionCreated" {
-            self.receive_context_rescue_created(request_id, &reply["result"], window, cx);
-            return;
-        }
         if kind == "rescueSessionWithHandoffResult" {
-            // A result from an older Runtime can still supply the ID.
+            if self.receive_footer_handoff_operation(request_id, reply, false, window, cx) {
+                return;
+            }
+            // The separate context-rescue entry has no preview UI.
             self.receive_context_rescue_created(request_id, &reply["result"], window, cx);
             let count = self.context_rescue_requests.len();
             self.context_rescue_requests
                 .retain(|_, request| request.request_id != request_id);
-            if count == self.context_rescue_requests.len() {
-                return;
-            }
-            let result = &reply["result"];
-            if let Some(error) = self.wiring_reply_error(reply) {
-                self.show_error_toast(error, cx);
-            } else if result["sessionId"].is_string() {
-                if result["delivery"] == "clipboard_fallback"
-                    && let Some(markdown) = result["markdown"].as_str()
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(markdown.to_owned()));
+            if count != self.context_rescue_requests.len() {
+                if let Some(error) = self.wiring_reply_error(reply) {
+                    self.show_error_toast(error, cx);
+                } else if reply["result"]["delivery"] == "clipboard_fallback" {
                     self.show_toast(
                         self.locale.text(
-                            "新会话已创建，交接摘要已复制到剪贴板，可直接粘贴",
-                            "New session created. Handoff brief copied and ready to paste.",
+                            "新卡已创建，请打开目标卡核对交接是否送达。",
+                            "A new card was created. Open it to check delivery.",
                         ),
                         cx,
                     );
                 }
-            } else {
-                self.show_toast(
-                    self.locale.text(
-                        "当前会话暂无可交接进度",
-                        "No handoff progress recorded for this session yet",
-                    ),
-                    cx,
-                );
+                cx.notify();
+            }
+            return;
+        }
+        if kind == "handoffCapabilitiesResult" {
+            let Some(handoff) = self
+                .handoff_menu_mut(window)
+                .filter(|handoff| handoff.capability_request == Some(request_id))
+            else {
+                return;
+            };
+            handoff.capability_request = None;
+            let capabilities = &reply["result"];
+            if capabilities.is_object() && handoff.update_capabilities(capabilities) {
+                self.schedule_footer_handoff_brief(window, cx);
             }
             cx.notify();
             return;
         }
         if kind == "sessionHandoffBriefResult" {
-            if let Some(markdown) = reply["result"]["markdown"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-            {
-                cx.write_to_clipboard(ClipboardItem::new_string(markdown.to_owned()));
-                self.show_toast(
-                    self.locale.text(
-                        "已复制交接摘要，可直接粘贴到新会话继续",
-                        "Handoff brief copied — paste into a new session to continue",
-                    ),
-                    cx,
-                );
-            } else {
-                self.show_toast(
-                    self.locale.text(
-                        "当前会话暂无可交接进度",
-                        "No handoff progress recorded for this session yet",
-                    ),
-                    cx,
-                );
-            }
+            self.receive_footer_handoff_preview(request_id, reply, window, cx);
             return;
         }
         if kind == "agentHudResult"
@@ -3395,15 +3788,6 @@ impl Workspace {
             state.request = None;
             state.result = reply["result"].clone();
             let target = id.clone();
-            let cache = &state.result["hud"]["contextGuard"]["cache"];
-            if cache["manualWarmUsedThisTurn"] == 0
-                && matches!(
-                    self.cache_warm_feedback.get(&target),
-                    Some(CacheWarmFeedback::Finished { used: true, .. })
-                )
-            {
-                self.cache_warm_feedback.remove(&target);
-            }
             let canvas = state.canvas.take();
             let interval = Duration::from_secs(2);
             let refresh_at = self.motion_clock.elapsed() + interval;

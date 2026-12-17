@@ -13,6 +13,38 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DispatchDocument {
+    Handbook,
+    Brief,
+    Report,
+    Kickoff,
+    Review,
+}
+
+impl DispatchDocument {
+    pub fn default_text(self) -> &'static str {
+        // The installed skill and the settings editor must ship the same templates.
+        match self {
+            Self::Handbook => include_str!("dispatch-handbook.md"),
+            Self::Brief => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/brief-template.md"),
+            Self::Kickoff => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/kickoff.md"),
+            Self::Review => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/review.md"),
+            Self::Report => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/report-template.md"),
+        }
+    }
+
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Handbook => "dispatch-handbook.md",
+            Self::Brief => "dispatch-brief-template.md",
+            Self::Kickoff => "dispatch-kickoff.md",
+            Self::Review => "dispatch-review.md",
+            Self::Report => "dispatch-report-template.md",
+        }
+    }
+}
+
 pub const ROLES_FILENAME: &str = "dispatch-roles.json";
 pub const BUILTIN_AGENTS: [&str; 3] = ["codex", "dsh", "agy"];
 pub const ROLE_MAX_CHARS: usize = 2000;
@@ -21,10 +53,11 @@ pub const CODEX_MODELS: [&str; 5] = ["sol", "best", "astra", "terra", "luna"];
 pub const CODEX_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 pub const CODEX_SPEEDS: [&str; 3] = ["default", "fast", "ultrafast"];
 
-pub const DSH_MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-pro"];
+pub const DSH_PROVIDER_EFFORTS: [&str; 8] = [
+    "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 pub const DSH_EFFORTS: [&str; 4] = ["off", "low", "high", "max"];
 
-pub const AGY_MODELS: [&str; 4] = ["gemini-pro-orchestrator", "hydrogen", "argon", "carbon"];
 pub const AGY_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +116,7 @@ impl Default for DispatchRolesConfig {
     fn default() -> Self {
         Self {
             version: 1,
-            allow_sub_dispatch: true,
+            allow_sub_dispatch: false,
             default_agent: "codex".into(),
             idle_min: 10.,
             max_min: 45.,
@@ -97,7 +130,7 @@ impl Default for DispatchRolesConfig {
 pub fn default_role_text(id: &str) -> &'static str {
     match id {
         "codex" => {
-            "方案定好后的一切落地：细节设计、编码与测试、重构、源码阅读与调研、图片/媒体生成、数据处理与打包；电脑界面操作（含 Blender）自动派 terra 最新版子代理完成。"
+            "方案定好后的一切落地：细节设计、编码与测试、重构、源码阅读与调研、图片/媒体生成、数据处理与打包；电脑界面操作（含 Blender）自动派 terra 最新版子代理完成；原定方案现场受阻时带证据回报发起方拍板，不替用户改产品交互或验收口径。"
         }
         "dsh" => {
             "前端 UI 设计与界面代码实现：页面和组件的视觉设计、布局、样式、交互外观，以及将其落地为前端界面代码。"
@@ -197,23 +230,15 @@ pub fn effort_is_fixed(id: &str, model: &str) -> bool {
     id == "agy" && model.to_ascii_lowercase().contains("orchestrator")
 }
 
-fn valid_model(id: &str, value: &str) -> bool {
+fn valid_model(value: &str) -> bool {
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_whitespace) {
-        return false;
-    }
-    match id {
-        "codex" => CODEX_MODELS.contains(&trimmed) || !trimmed.is_empty(),
-        "dsh" => DSH_MODELS.contains(&trimmed) || !trimmed.is_empty(),
-        "agy" => AGY_MODELS.contains(&trimmed) || !trimmed.is_empty(),
-        _ => true,
-    }
+    !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_whitespace)
 }
 
 fn valid_effort(id: &str, value: &str) -> bool {
     match id {
         "codex" => CODEX_EFFORTS.contains(&value) || ["none", "minimal", "max"].contains(&value),
-        "dsh" => DSH_EFFORTS.contains(&value),
+        "dsh" => DSH_PROVIDER_EFFORTS.contains(&value),
         "agy" => AGY_EFFORTS.contains(&value),
         _ => !value.is_empty(),
     }
@@ -235,7 +260,7 @@ fn normalize_config(mut input: DispatchRolesConfig) -> DispatchRolesConfig {
             .iter()
             .find(|candidate| candidate.id == default_agent.id)
         {
-            let model = if valid_model(&default_agent.id, &existing.model) {
+            let model = if valid_model(&existing.model) {
                 existing.model.trim().to_owned()
             } else {
                 default_agent.model
@@ -301,18 +326,8 @@ impl DispatchRolesConfig {
         }
     }
 
-    /// Eligible recipients across all enabled senders. A named-only agent
-    /// may send work to an auto-dispatch peer when explicitly selected.
-    pub fn sub_dispatch_targets(&self) -> impl Iterator<Item = &AgentRoleConfig> {
-        let has_peer = self
-            .agents
-            .iter()
-            .filter(|agent| agent.enabled)
-            .nth(1)
-            .is_some();
-        self.agents
-            .iter()
-            .filter(move |agent| has_peer && agent.enabled && agent.mode == DispatchRoleMode::Auto)
+    pub fn enabled(&self, id: &str) -> bool {
+        self.agents.iter().any(|role| role.id == id && role.enabled)
     }
 }
 
@@ -401,21 +416,9 @@ pub fn format_roles_markdown(config: &DispatchRolesConfig) -> String {
     if !disabled.is_empty() {
         lines.push(format!("- **已停用（禁止派活）**：{}", disabled.join("、")));
     }
-    let auto_names = config
-        .sub_dispatch_targets()
-        .map(|agent| agent_display_name(&agent.id))
-        .collect::<Vec<_>>();
-    let policy = if !config.allow_sub_dispatch {
-        "已关闭（所有执行者禁止二次转包，只允许顶层监工派活；Orchestrator 模型内部自带的并行子代理不受影响）".to_owned()
-    } else if auto_names.is_empty() {
-        "当前无可转派协作者（需至少启用两个执行者且目标协作者处于「按职责自动派」，当前仅由顶层监工直接派活）".to_owned()
-    } else {
-        format!(
-            "允许当前执行者遇到其他「启用 + 按职责自动派」协作者（{}）职责范围内的子任务时，跨执行者转派 1 层子任务",
-            auto_names.join("、")
-        )
-    };
+    let policy = "已关闭（所有执行者禁止二次转包，只允许顶层监工派活；Orchestrator 模型内部自带的并行子代理不受影响）";
     lines.push(format!("- **二次转包策略**：{policy}"));
+    lines.push("- 派活时不要显式传 `--speed`、`--model` 或 `--effort`。这些默认值由 `mt-foreman` 在派活时从本设置读取，改设置后对新派活立即生效。".into());
     lines.join("\n")
 }
 
@@ -486,6 +489,29 @@ impl DispatchRolesStore {
         &self.path
     }
 
+    pub fn document(&self, kind: DispatchDocument) -> io::Result<String> {
+        match fs::read_to_string(self.path.with_file_name(kind.filename())) {
+            Ok(text) if !text.trim().is_empty() => Ok(text),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "Empty dispatch document")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(kind.default_text().into()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_document(&self, kind: DispatchDocument, text: &str) -> io::Result<()> {
+        let path = self.path.with_file_name(kind.filename());
+        if text.trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty dispatch document"));
+        }
+        if text == kind.default_text() {
+            return match fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+        }
+        write_dispatch_file(&path, text)
+    }
+
     pub fn snapshot(&self) -> io::Result<DispatchRolesSnapshot> {
         let fallback = DispatchRolesSnapshot {
             exists: false,
@@ -502,9 +528,6 @@ impl DispatchRolesStore {
             _ => return Ok(fallback),
         };
         let mut config = normalize_config(parsed);
-        if !has_enabled_agent(&config) {
-            config.agents[0].enabled = true;
-        }
         config.normalize_default_agent();
         let defaults = DispatchRolesConfig::default();
         if !(1. ..=60.).contains(&config.idle_min) {
@@ -562,10 +585,14 @@ impl DispatchRolesStore {
 }
 
 pub(crate) fn write_dispatch_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
+    write_dispatch_file(path, &body)
+}
+
+fn write_dispatch_file(path: &Path, body: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
     let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let mut options = OpenOptions::new();
@@ -597,7 +624,7 @@ mod tests {
         let store = DispatchRolesStore::for_data_root(root.path());
         let initial = store.snapshot().unwrap();
         assert!(!initial.exists);
-        assert!(initial.config.allow_sub_dispatch);
+        assert!(!initial.config.allow_sub_dispatch);
         assert_eq!(initial.config.agents.len(), 3);
         assert_eq!(initial.config.agents[0].id, "codex");
         assert_eq!(initial.config.agents[0].speed.as_deref(), Some("default"));
@@ -704,7 +731,7 @@ mod tests {
         fs::write(store.path(), legacy.to_string()).unwrap();
         let recovered = store.snapshot().unwrap().config;
         assert_eq!(recovered.default_agent, "codex");
-        assert!(recovered.agents[0].enabled);
+        assert!(recovered.agents.iter().all(|agent| !agent.enabled));
     }
 
     #[test]
@@ -763,7 +790,8 @@ mod tests {
                 "- **Codex**（按职责自动派 | 模型: sol · 推理: 高 · 速度: 超快）：编码\n",
                 "- **Antigravity（反重力）**（默认兜底主力 | 模型: gemini-4-neon-xhigh · 推理: 超高）：执行\n",
                 "- **已停用（禁止派活）**：DSH\n",
-                "- **二次转包策略**：允许当前执行者遇到其他「启用 + 按职责自动派」协作者（Codex、Antigravity（反重力））职责范围内的子任务时，跨执行者转派 1 层子任务",
+                "- **二次转包策略**：已关闭（所有执行者禁止二次转包，只允许顶层监工派活；Orchestrator 模型内部自带的并行子代理不受影响）\n",
+                "- 派活时不要显式传 `--speed`、`--model` 或 `--effort`。这些默认值由 `mt-foreman` 在派活时从本设置读取，改设置后对新派活立即生效。",
             )
         );
         config.agents[2].model = "gemini-pro-orchestrator-neon".into();
@@ -791,22 +819,11 @@ mod tests {
     }
 
     #[test]
-    fn named_only_sender_can_delegate_to_the_only_auto_peer() {
+    fn legacy_sub_dispatch_flag_cannot_authorize_workers() {
         let mut config = DispatchRolesConfig::default();
-        config.default_agent = "dsh".into();
+        config.allow_sub_dispatch = true;
         config.agents[0].mode = DispatchRoleMode::Explicit;
-        config.agents[2].enabled = false;
-        assert_eq!(
-            config
-                .sub_dispatch_targets()
-                .map(|agent| agent.id.as_str())
-                .collect::<Vec<_>>(),
-            ["dsh"]
-        );
-        assert!(format_roles_markdown(&config).contains("协作者（DSH）职责范围内的子任务"));
-        config.agents[0].enabled = false;
-        assert!(config.sub_dispatch_targets().next().is_none());
-        assert!(format_roles_markdown(&config).contains("当前无可转派协作者"));
+        assert!(format_roles_markdown(&config).contains("只允许顶层监工派活"));
     }
 
     #[test]

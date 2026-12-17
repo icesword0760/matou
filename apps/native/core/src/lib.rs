@@ -1,8 +1,8 @@
 pub mod account_store;
+pub mod agent_cli;
 pub mod backup;
 pub mod claude_role_budget;
 pub mod codex_access;
-pub mod context_optimizer_config;
 pub mod database_recovery;
 pub mod dispatch_config;
 pub mod dispatch_model_catalog;

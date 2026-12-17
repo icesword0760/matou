@@ -1,0 +1,1308 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>码头底栏整合方案对比 · Mockup</title>
+<style>
+  :root {
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+    --page: #eef1f6;
+    --panel: #ffffff;
+    --canvas: #eaedf2;
+    --footer-bg: #ffffff;
+    --footer-line: #e8e8e8;
+    --footer-text: #606572;
+    --footer-divider: #e2e5ea;
+    --footer-crumb: rgba(0, 0, 0, .68);
+    --footer-crumb-count: rgba(0, 0, 0, .38);
+    --footer-crumb-hover: rgba(0, 0, 0, .06);
+    --footer-model: #2f7dd4;
+    --footer-account: #546e90;
+    --footer-git: #ff6b35;
+    --footer-bp: #ff6b35;
+    --footer-agent: #2f7dd4;
+
+    --fg: #1f2328;
+    --muted: #57606a;
+    --faint: #8c959f;
+    --line: #dfe4ec;
+    --pill-bg: #f4f6f9;
+    --pill-border: #e2e6ee;
+    --pill-hover: rgba(31, 35, 40, .06);
+
+    --green-bg: #e8f6ec;
+    --green-border: #cdebd5;
+    --green-fg: #1b7f40;
+    --green-dot: #22c55e;
+
+    --amber-bg: #fff4df;
+    --amber-border: #f3d7a0;
+    --amber-fg: #9a5b06;
+
+    --red-bg: #ffebe9;
+    --red-border: #f7c3be;
+    --red-fg: #cf222e;
+
+    --blue-bg: #eaf2fd;
+    --blue-fg: #2b6cc4;
+
+    --tooltip-bg: #1e222a;
+    --tooltip-fg: #f3f6fb;
+    --pop-bg: #ffffff;
+    --pop-shadow: 0 18px 44px -14px rgba(22, 32, 45, .28), 0 2px 8px rgba(22, 32, 45, .08);
+    --card-shadow: 0 1px 2px rgba(22, 32, 45, .05), 0 12px 32px -24px rgba(22, 32, 45, .28);
+  }
+
+  :root[data-theme="dark"] {
+    --page: #0c0e12;
+    --panel: #16191f;
+    --canvas: #111317;
+    --footer-bg: #151515;
+    --footer-line: #262626;
+    --footer-text: #8b949e;
+    --footer-divider: #262b33;
+    --footer-crumb: rgba(255, 255, 255, .74);
+    --footer-crumb-count: rgba(255, 255, 255, .42);
+    --footer-crumb-hover: rgba(255, 255, 255, .08);
+    --footer-model: #79c0ff;
+    --footer-account: #8b949e;
+    --footer-git: #ff7b47;
+    --footer-bp: #ff7b47;
+    --footer-agent: #79c0ff;
+
+    --fg: #e6ebf3;
+    --muted: #9aa3ae;
+    --faint: #6e7681;
+    --line: #2a2f37;
+    --pill-bg: #1e2229;
+    --pill-border: #2e343e;
+    --pill-hover: rgba(255, 255, 255, .08);
+
+    --green-bg: rgba(63, 185, 80, .14);
+    --green-border: rgba(63, 185, 80, .28);
+    --green-fg: #7ee787;
+    --green-dot: #3fb950;
+
+    --amber-bg: rgba(227, 179, 65, .14);
+    --amber-border: rgba(227, 179, 65, .3);
+    --amber-fg: #e3b341;
+
+    --red-bg: rgba(248, 81, 73, .15);
+    --red-border: rgba(248, 81, 73, .32);
+    --red-fg: #ff7b72;
+
+    --blue-bg: rgba(121, 192, 255, .14);
+    --blue-fg: #79c0ff;
+
+    --tooltip-bg: #262b34;
+    --tooltip-fg: #f0f4f8;
+    --pop-bg: #1c2026;
+    --pop-shadow: 0 22px 54px -16px rgba(0, 0, 0, .75), 0 0 0 1px rgba(255, 255, 255, .06);
+    --card-shadow: 0 12px 32px -20px rgba(0, 0, 0, .75);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--page);
+    color: var(--fg);
+    font-family: var(--font-ui);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 1420px;
+    margin: 0 auto;
+    padding: 20px 24px 72px;
+  }
+
+  /* 顶部控制栏 */
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .header h1 {
+    margin: 0 0 4px;
+    font-size: 19px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .header p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  .toolbar {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 16px;
+    margin-bottom: 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px 20px;
+    box-shadow: var(--card-shadow);
+    position: sticky;
+    top: 10px;
+    z-index: 40;
+  }
+  .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .ctrl-label {
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--pill-bg);
+    border: 1px solid var(--pill-border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 11.5px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all .12s ease;
+  }
+  .seg button:hover { color: var(--fg); }
+  .seg button.active {
+    background: var(--panel);
+    color: var(--fg);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  }
+  .slider-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  input[type="range"] {
+    width: 130px;
+    accent-color: var(--blue-fg);
+    cursor: pointer;
+  }
+  .px-readout {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--fg);
+    min-width: 48px;
+    font-weight: 600;
+  }
+
+  /* 方案卡片 */
+  .plan-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .plan-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px 18px 18px;
+    box-shadow: var(--card-shadow);
+  }
+  .plan-card.recommended {
+    border-color: var(--blue-fg);
+    box-shadow: 0 0 0 1px rgba(43, 108, 196, .16), var(--card-shadow);
+  }
+  .plan-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .plan-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .plan-badge {
+    font-size: 11px;
+    font-weight: 650;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--pill-bg);
+    color: var(--muted);
+    border: 1px solid var(--pill-border);
+  }
+  .plan-badge.rec {
+    background: var(--blue-bg);
+    color: var(--blue-fg);
+    border-color: transparent;
+  }
+  .plan-badge.warn {
+    background: var(--red-bg);
+    color: var(--red-fg);
+    border-color: transparent;
+  }
+  .plan-name {
+    font-size: 14.5px;
+    font-weight: 650;
+  }
+  .plan-desc {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 2px 0 0;
+  }
+  .plan-metrics {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .metric-pill {
+    font-family: var(--font-mono);
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--pill-bg);
+    color: var(--muted);
+    border: 1px solid var(--pill-border);
+  }
+  .metric-pill.ok { background: var(--green-bg); color: var(--green-fg); border-color: var(--green-border); }
+  .metric-pill.bad { background: var(--red-bg); color: var(--red-fg); border-color: var(--red-border); }
+
+  /* 模拟窗口壳 */
+  .window-stage {
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .mock-window {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--canvas);
+    overflow: visible;
+    position: relative;
+  }
+  .mock-canvas-preview {
+    height: 44px;
+    padding: 8px 14px 0;
+    display: flex;
+    gap: 10px;
+    overflow: hidden;
+    border-radius: 9px 9px 0 0;
+  }
+  .mini-card {
+    flex: 1;
+    background: var(--footer-bg);
+    border: 1px solid var(--line);
+    border-bottom: 0;
+    border-radius: 8px 8px 0 0;
+    padding: 7px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    opacity: .92;
+  }
+  .mini-card .mc-left { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--fg); }
+  .mini-card .mc-tag { font-size: 9.5px; font-weight: 500; padding: 1px 6px; border-radius: 99px; background: var(--amber-bg); color: var(--amber-fg); }
+  .mini-card .mc-prompt { font-family: var(--font-mono); font-size: 10.5px; color: var(--faint); }
+
+  /* 38px 真实底栏 */
+  .footer-bar {
+    height: 38px;
+    background: var(--footer-bg);
+    border-top: 1px solid var(--footer-line);
+    border-radius: 0 0 9px 9px;
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    gap: 8px;
+    font-size: 10.5px;
+    color: var(--footer-text);
+    position: relative;
+    user-select: none;
+  }
+  .footer-bar.legacy {
+    padding: 0 20px;
+  }
+
+  /* 左区面包屑 */
+  .f-crumb {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    flex: 0 1 auto;
+    height: 26px;
+    padding: 0 6px;
+    border-radius: 6px;
+    color: var(--footer-crumb);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background .12s;
+  }
+  .f-crumb:hover { background: var(--footer-crumb-hover); }
+  .f-crumb .arrow { margin-right: 5px; font-size: 12.5px; flex: none; }
+  .f-crumb .label {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .f-crumb .count {
+    flex: none;
+    margin-left: 4px;
+    color: var(--footer-crumb-count);
+    white-space: nowrap;
+  }
+
+  .f-vdiv {
+    width: 1px;
+    height: 12px;
+    background: var(--footer-divider);
+    flex: none;
+  }
+
+  /* 中间与右区 */
+  .f-status {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .f-primary {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+  }
+  .f-primary.legacy-clip {
+    position: relative;
+  }
+  .f-fixed {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .f-fixed.legacy-gaps {
+    gap: 8px;
+  }
+
+  /* 通用小按钮/芯片 */
+  .f-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 5px;
+    border-radius: 5px;
+    white-space: nowrap;
+    flex: none;
+    cursor: pointer;
+    transition: background .12s, color .12s;
+    position: relative;
+  }
+  .f-item:hover { background: var(--pill-hover); }
+  .f-item.bp { color: var(--footer-bp); font-weight: 650; }
+  .f-item.model { color: var(--footer-model); font-weight: 550; }
+  .f-item.doc {
+    color: var(--muted);
+    background: var(--pill-bg);
+    border: 1px solid var(--pill-border);
+    font-family: var(--font-mono);
+    font-size: 9.8px;
+    padding: 0 6px;
+  }
+  .f-item.agent { color: var(--footer-agent); font-weight: 550; gap: 3px; font-variant-numeric: tabular-nums; }
+  .f-item.quota {
+    color: var(--footer-text);
+    font-family: var(--font-mono);
+    font-size: 10px;
+  }
+  .quota-bar {
+    width: 26px;
+    height: 4px;
+    border-radius: 99px;
+    background: var(--pill-border);
+    overflow: hidden;
+    display: inline-block;
+  }
+  .quota-bar > i { display: block; height: 100%; width: 34%; background: var(--footer-model); border-radius: 99px; }
+
+  /* 上下文圆环 */
+  .ctx-ring {
+    width: 12px;
+    height: 12px;
+    flex: none;
+    display: inline-block;
+  }
+  .f-item.ctx { font-variant-numeric: tabular-nums; font-weight: 550; color: var(--fg); }
+  .f-item.ctx.danger { color: var(--red-fg); }
+
+  /* 缓存胶囊 */
+  .cache-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--green-bg);
+    border: 1px solid var(--green-border);
+    color: var(--green-fg);
+    font-weight: 550;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex: none;
+    cursor: pointer;
+    position: relative;
+  }
+  .cache-pill.cold {
+    background: var(--red-bg);
+    border-color: var(--red-border);
+    color: var(--red-fg);
+  }
+  .cache-pill.warn {
+    background: var(--amber-bg);
+    border-color: var(--amber-border);
+    color: var(--amber-fg);
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 99px;
+    display: inline-block;
+    flex: none;
+  }
+  .dot.green { background: var(--green-dot); }
+  .dot.red { background: var(--red-fg); }
+  .dot.amber { background: var(--amber-fg); }
+
+  /* 方案 B：合体胶囊 */
+  .combo-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 23px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--pill-bg);
+    border: 1px solid var(--pill-border);
+    color: var(--fg);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex: none;
+    cursor: pointer;
+    position: relative;
+    transition: border-color .12s, background .12s;
+  }
+  .combo-pill:hover { border-color: var(--faint); }
+  .combo-pill.alert {
+    background: var(--red-bg);
+    border-color: var(--red-border);
+    color: var(--red-fg);
+  }
+  .combo-sep {
+    color: var(--faint);
+    opacity: .6;
+    font-size: 9px;
+  }
+  .combo-cache-txt {
+    color: var(--green-fg);
+    font-weight: 550;
+  }
+  .combo-pill.alert .combo-cache-txt { color: var(--red-fg); }
+
+  /* 方案 B：右区环境·出口·账户紧致组 */
+  .infra-group {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 3px;
+    gap: 1px;
+    border-radius: 7px;
+    background: var(--pill-bg);
+    border: 1px solid var(--pill-border);
+    flex: none;
+  }
+  .infra-group .ig-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 5px;
+    color: var(--footer-account);
+    cursor: pointer;
+    position: relative;
+    white-space: nowrap;
+  }
+  .infra-group .ig-btn:hover { background: var(--pill-hover); color: var(--fg); }
+  .infra-group .ig-btn.alert-egress {
+    background: var(--red-bg);
+    color: var(--red-fg);
+    font-weight: 600;
+  }
+  .infra-group .ig-div {
+    width: 1px;
+    height: 10px;
+    background: var(--line);
+    margin: 0 1px;
+  }
+
+  /* 方案 C：右侧聚合抽屉触发器 */
+  .drawer-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 7px;
+    background: var(--pill-bg);
+    border: 1px solid var(--pill-border);
+    color: var(--muted);
+    cursor: pointer;
+    position: relative;
+    flex: none;
+  }
+  .drawer-trigger:hover { background: var(--pill-hover); color: var(--fg); }
+  .drawer-trigger.has-alert {
+    border-color: var(--red-border);
+    background: var(--red-bg);
+    color: var(--red-fg);
+  }
+  .floating-alert {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    background: var(--red-bg);
+    border: 1px solid var(--red-border);
+    color: var(--red-fg);
+    font-weight: 600;
+    cursor: pointer;
+    flex: none;
+  }
+
+  /* Git 分支 */
+  .f-git {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 22px;
+    padding: 0 4px;
+    border-radius: 5px;
+    color: var(--footer-git);
+    cursor: pointer;
+    min-width: 0;
+    flex: 0 1 auto;
+    position: relative;
+  }
+  .f-git:hover { background: var(--pill-hover); }
+  .f-git .git-txt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: block;
+  }
+
+  /* 现状痛点标注 */
+  .pain-deadgap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 18px;
+    border: 1px dashed var(--red-fg);
+    border-radius: 4px;
+    background: var(--red-bg);
+    color: var(--red-fg);
+    font-size: 8.5px;
+    font-family: var(--font-mono);
+    flex: none;
+  }
+  .pain-clip {
+    position: relative;
+    padding-right: 4px;
+    background: linear-gradient(90deg, transparent 50%, var(--red-bg) 100%);
+    border-right: 2px solid var(--red-fg);
+  }
+
+  /* 原版账户按钮 */
+  .legacy-account {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    color: var(--footer-account);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .legacy-account:hover { background: var(--pill-hover); }
+
+  /* Tooltip */
+  [data-tip] { position: relative; }
+  [data-tip]:hover::after {
+    content: attr(data-tip);
+    position: absolute;
+    bottom: calc(100% + 7px);
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--tooltip-bg);
+    color: var(--tooltip-fg);
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.35;
+    padding: 5px 9px;
+    border-radius: 6px;
+    white-space: nowrap;
+    z-index: 60;
+    pointer-events: none;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, .25);
+  }
+
+  /* 交互弹窗 */
+  .mock-popover {
+    position: absolute;
+    bottom: 44px;
+    right: 14px;
+    width: 280px;
+    background: var(--pop-bg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 14px;
+    box-shadow: var(--pop-shadow);
+    z-index: 50;
+    font-size: 12px;
+    color: var(--fg);
+    display: none;
+  }
+  .mock-popover.open { display: block; }
+  .pop-title {
+    font-weight: 650;
+    font-size: 12.5px;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 0;
+    border-top: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .pop-row b { color: var(--fg); font-weight: 600; }
+  .pop-close {
+    border: 0;
+    background: transparent;
+    color: var(--faint);
+    cursor: pointer;
+    font-size: 13px;
+    padding: 0 4px;
+  }
+
+  .plan-notes {
+    margin-top: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .plan-notes span::before {
+    content: "• ";
+    color: var(--faint);
+  }
+  .hint-bar {
+    margin-top: 18px;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1>码头底栏整合方案对比</h1>
+      <p>拖动窗口宽度、切换满载 / 告警场景，并把鼠标悬停在 <b>模型短名 / Git 分支 / 子代理</b> 或点击胶囊试试交互手感。</p>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <div class="ctrl-group">
+      <span class="ctrl-label">窗口宽度</span>
+      <div class="seg" id="width-presets">
+        <button data-w="860">偏窄 860</button>
+        <button data-w="1060" class="active">截图同款 1060</button>
+        <button data-w="1300">宽屏 1300</button>
+      </div>
+      <div class="slider-wrap">
+        <input id="width-slider" type="range" min="740" max="1360" step="10" value="1060">
+        <span class="px-readout" id="width-val">1060px</span>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">测试场景</span>
+      <div class="seg" id="scene-seg">
+        <button data-scene="shot" class="active">截图同款</button>
+        <button data-scene="heavy">满载地狱</button>
+        <button data-scene="alert">告警态</button>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">Git 截断</span>
+      <div class="seg" id="git-seg">
+        <button data-git="start">保留开头</button>
+        <button data-git="strip" class="active">去前缀</button>
+        <button data-git="middle">保留头尾</button>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">方案 B 缓存显示</span>
+      <div class="seg" id="cache-seg">
+        <button data-cache="ttl" class="active">剩几分钟 11m</button>
+        <button data-cache="hit">命中率 99%</button>
+        <button data-cache="both">双指标 99%·11m</button>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">主题</span>
+      <div class="seg" id="theme-seg">
+        <button data-theme="light" class="active">浅色</button>
+        <button data-theme="dark">深色</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="plan-stack" id="plans"></div>
+
+  <div class="hint-bar">
+    提示：把鼠标悬停在 <b>Neon</b>、<b>Git 分支</b>、<b>子代理图标</b> 上可看完整信息；点击方案 B 的合体胶囊 / 右侧环境组、方案 C 的聚合抽屉可预览弹窗。
+  </div>
+</div>
+
+<script>
+const state = {
+  width: 1060,
+  scene: 'shot',   // shot | heavy | alert
+  gitMode: 'strip', // start | strip | middle
+  cacheMode: 'ttl', // ttl | hit | both
+  theme: 'light',
+  openPopover: null // { plan, kind }
+};
+
+const FULL_BRANCH = 'codex/default-ink-and-cream-theme';
+const FULL_MODEL_TIP = '当前模型：Mt-Opus/Gemini 4 Neon (High) · 1M context';
+const FULL_CRUMB = '修改灯光的每个效果的交互';
+
+function formatBranch(mode) {
+  if (mode === 'strip') {
+    return 'default-ink-and-cream-theme';
+  }
+  if (mode === 'middle') {
+    return 'codex/…cream';
+  }
+  return FULL_BRANCH;
+}
+
+function ctxRingSvg(pct, danger) {
+  const r = 4.6;
+  const c = 2 * Math.PI * r;
+  const off = c * (1 - pct / 100);
+  const stroke = danger ? 'var(--red-fg)' : '#58a6ff';
+  return `<svg class="ctx-ring" viewBox="0 0 12 12">
+    <circle cx="6" cy="6" r="${r}" fill="none" stroke="var(--line)" stroke-width="1.6"/>
+    <circle cx="6" cy="6" r="${r}" fill="none" stroke="${stroke}" stroke-width="1.6"
+      stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"
+      transform="rotate(-90 6 6)" stroke-linecap="round"/>
+  </svg>`;
+}
+
+const ICON_MONITOR = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>`;
+const ICON_USER = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="5.2" r="2.6"/><path d="M3 13.5c.8-2.4 2.7-3.5 5-3.5s4.2 1.1 5 3.5"/></svg>`;
+const ICON_GIT = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="5" cy="3.5" r="1.8"/><circle cx="5" cy="12.5" r="1.8"/><circle cx="11.5" cy="6.5" r="1.8"/><path d="M5 5.3v5.4M11.5 8.3c0 2-1.8 2.8-6.5 2.8"/></svg>`;
+const ICON_BOT = `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2.2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>`;
+const ICON_MORE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></svg>`;
+
+function getSceneData() {
+  if (state.scene === 'heavy') {
+    return {
+      pct: 62,
+      dangerCtx: false,
+      cacheCold: false,
+      egressAlert: false,
+      showDoc: true,
+      showModel: true,
+      showQuota: true,
+      agents: 2,
+      cacheHit: '99.3%',
+      cacheHitShort: '99%',
+      cacheTtl: '~11m',
+      cacheTtlShort: '11m'
+    };
+  }
+  if (state.scene === 'alert') {
+    return {
+      pct: 88,
+      dangerCtx: true,
+      cacheCold: true,
+      egressAlert: true,
+      showDoc: false,
+      showModel: true,
+      showQuota: false,
+      agents: 1,
+      cacheHit: '已冷',
+      cacheHitShort: '已冷',
+      cacheTtl: '',
+      cacheTtlShort: '已冷'
+    };
+  }
+  return {
+    pct: 45,
+    dangerCtx: false,
+    cacheCold: false,
+    egressAlert: false,
+    showDoc: false,
+    showModel: true,
+    showQuota: false,
+    agents: 1,
+    cacheHit: '99.3%',
+    cacheHitShort: '99%',
+    cacheTtl: '~11m',
+    cacheTtlShort: '11m'
+  };
+}
+
+function popoverHtml(planKey) {
+  if (!state.openPopover || state.openPopover.plan !== planKey) return '';
+  const kind = state.openPopover.kind;
+  const closeBtn = `<button class="pop-close" onclick="closePop(event)">✕</button>`;
+  if (kind === 'combo-ctx') {
+    return `<div class="mock-popover open" style="left: 260px; right: auto;">
+      <div class="pop-title"><span>上下文与缓存</span>${closeBtn}</div>
+      <div class="pop-row"><span>上下文占用</span><b>45% · 90K / 200K</b></div>
+      <div class="pop-row"><span>Prompt 缓存命中</span><b style="color:var(--green-fg)">99.3% · 剩余 ~11m</b></div>
+      <div class="pop-row"><span>当前模型</span><b>Mt-Opus/Gemini 4 Neon (High)</b></div>
+      <div class="pop-row"><span>操作</span><b style="color:var(--blue-fg)">立即保活 / 查看多卡雷达</b></div>
+    </div>`;
+  }
+  if (kind === 'env') {
+    return `<div class="mock-popover open">
+      <div class="pop-title"><span>运行环境</span>${closeBtn}</div>
+      <div class="pop-row"><span>模式</span><b>本机终端 (macOS)</b></div>
+      <div class="pop-row"><span>工作目录</span><b>…/AIProjects/matou</b></div>
+    </div>`;
+  }
+  if (kind === 'egress') {
+    return `<div class="mock-popover open">
+      <div class="pop-title"><span>网络出口检测</span>${closeBtn}</div>
+      <div class="pop-row"><span>当前出口</span><b>🇺🇸 美国 · 稳定</b></div>
+      <div class="pop-row"><span>风控状态</span><b style="color:var(--green-fg)">正常放行</b></div>
+    </div>`;
+  }
+  if (kind === 'account') {
+    return `<div class="mock-popover open">
+      <div class="pop-title"><span>Claude 账户切换</span>${closeBtn}</div>
+      <div class="pop-row"><span>当前默认</span><b>gmail (Pro)</b></div>
+      <div class="pop-row"><span>备用账户</span><b>work-team</b></div>
+    </div>`;
+  }
+  if (kind === 'drawer') {
+    return `<div class="mock-popover open" style="width:300px">
+      <div class="pop-title"><span>环境与会话明细</span>${closeBtn}</div>
+      <div class="pop-row"><span>运行环境</span><b>🖥️ 本机 macOS</b></div>
+      <div class="pop-row"><span>网络出口</span><b>🇺🇸 美国 · 绿灯正常</b></div>
+      <div class="pop-row"><span>项目指令</span><b>CLAUDE.md（点击编辑）</b></div>
+      <div class="pop-row"><span>5h / 7d 配额</span><b>34% · 充足</b></div>
+      <div class="pop-row"><span>子代理</span><b>1 个运行中（sol）</b></div>
+    </div>`;
+  }
+  return '';
+}
+
+function renderLegacy(d) {
+  const crumbMax = Math.round(state.width * 0.25);
+  return `
+  <div class="footer-bar legacy" data-plan="legacy">
+    <div class="f-crumb" style="max-width:${crumbMax}px" data-tip="返回父会话：${FULL_CRUMB}">
+      <span class="arrow">←</span>
+      <span class="label">${FULL_CRUMB} 的子会话</span>
+      <span class="count">· 2 个会话</span>
+    </div>
+    <div class="f-vdiv"></div>
+    <div class="f-status">
+      <div class="f-primary legacy-clip">
+        ${d.showDoc ? `<span class="f-item doc">CLAUDE.md</span>` : ''}
+        <span class="f-item bp">BP</span>
+        ${d.showModel ? `<span class="f-item model" style="max-width:165px;overflow:hidden;text-overflow:ellipsis;" data-tip="${FULL_MODEL_TIP}">Mt-Opus/Gemini 4 Neon</span>` : ''}
+        <span class="f-item ctx ${d.dangerCtx ? 'danger' : ''}">${ctxRingSvg(d.pct, d.dangerCtx)} ${d.pct}%</span>
+        <span class="cache-pill ${d.cacheCold ? 'cold' : ''}">
+          <span class="dot ${d.cacheCold ? 'red' : 'green'}"></span>
+          ${d.cacheCold ? '缓存已冷 ▾' : `缓存 ${d.cacheHit} · ${d.cacheTtl} ▾`}
+        </span>
+        <span class="f-item agent pain-clip" data-tip="现状：中间区溢出时直接把字从中间裁断">${d.agents} Agents</span>
+        ${d.showQuota ? `<span class="f-item quota"><span class="quota-bar"><i></i></span> 34%</span>` : ''}
+      </div>
+      <div class="f-fixed legacy-gaps">
+        <span class="f-git" style="max-width:150px" data-tip="${FULL_BRANCH}（现状上限 150px，太宽）">
+          <span class="git-txt">${FULL_BRANCH}</span>
+        </span>
+        <span class="f-item" data-tip="运行环境：本机">${ICON_MONITOR}</span>
+        <span class="f-item ${d.egressAlert ? 'floating-alert' : ''}" data-tip="网络出口">${d.egressAlert ? '⚠ 出口冻结' : '🇺🇸 <span class="dot green"></span>'}</span>
+        <span class="pain-deadgap" data-tip="账户按钮左侧多余的 ml(8)+px(8) 叠在容器 gap 上，白白浪费约 28px">28px</span>
+        <span class="legacy-account">${ICON_USER} gmail <span class="dot amber"></span> ⌃</span>
+        <span class="f-item">${ICON_MORE}</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderPlanA(d) {
+  const crumbMax = Math.min(185, Math.round(state.width * 0.19));
+  const branchText = formatBranch(state.gitMode);
+  return `
+  <div class="footer-bar" data-plan="A">
+    <div class="f-crumb" style="max-width:${crumbMax}px" data-tip="返回父会话：${FULL_CRUMB}（2 个子会话）">
+      <span class="arrow">←</span>
+      <span class="label">${FULL_CRUMB}</span>
+      <span class="count">· 2</span>
+    </div>
+    <div class="f-vdiv"></div>
+    <div class="f-status">
+      <div class="f-primary">
+        ${d.showDoc ? `<span class="f-item doc" data-tip="打开项目指令 CLAUDE.md">CLAUDE.md</span>` : ''}
+        <span class="f-item bp" data-tip="权限模式：bypassPermissions">BP</span>
+        ${d.showModel ? `<span class="f-item model" data-tip="${FULL_MODEL_TIP}">Neon</span>` : ''}
+        <span class="f-item ctx ${d.dangerCtx ? 'danger' : ''}" data-tip="上下文使用率 ${d.pct}%">${ctxRingSvg(d.pct, d.dangerCtx)} ${d.pct}%</span>
+        <span class="cache-pill ${d.cacheCold ? 'cold' : ''}" data-tip="缓存命中 ${d.cacheHit} · 剩余 ${d.cacheTtl || '已过期'}（点击开面板）">
+          <span class="dot ${d.cacheCold ? 'red' : 'green'}"></span>
+          ${d.cacheCold ? '已冷' : `${d.cacheHitShort}·${d.cacheTtlShort}`}
+        </span>
+        <span class="f-item agent" data-tip="${d.agents} 个子代理运行中：sol (Codex)">${ICON_BOT}<span>${d.agents}</span></span>
+        ${d.showQuota ? `<span class="f-item quota" data-tip="5h 配额已用 34%"><span class="quota-bar"><i></i></span> 34%</span>` : ''}
+      </div>
+      <div class="f-fixed">
+        <span class="f-git" style="max-width:94px" data-tip="Git 分支：${FULL_BRANCH}">
+          ${ICON_GIT}<span class="git-txt">${branchText}</span>
+        </span>
+        <span class="f-item" data-tip="运行环境：本机">${ICON_MONITOR}</span>
+        <span class="f-item ${d.egressAlert ? 'floating-alert' : ''}" data-tip="网络出口：美国 正常">${d.egressAlert ? '⚠ 冻结' : '🇺🇸 <span class="dot green"></span>'}</span>
+        <span class="f-item" style="color:var(--footer-account)" data-tip="切换 Claude 账户：gmail">${ICON_USER} gmail <span class="dot amber"></span></span>
+        <span class="f-item" data-tip="会话统计明细">${ICON_MORE}</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderPlanB(d) {
+  const crumbMax = Math.min(180, Math.round(state.width * 0.18));
+  const branchText = formatBranch(state.gitMode);
+  let cachePart = '';
+  if (d.cacheCold) {
+    cachePart = `<span class="dot red"></span><span class="combo-cache-txt">已冷</span>`;
+  } else if (state.cacheMode === 'hit') {
+    cachePart = `<span class="dot green"></span><span class="combo-cache-txt">${d.cacheHitShort}</span>`;
+  } else if (state.cacheMode === 'both') {
+    cachePart = `<span class="dot green"></span><span class="combo-cache-txt">${d.cacheHitShort}·${d.cacheTtlShort}</span>`;
+  } else {
+    cachePart = `<span class="dot green"></span><span class="combo-cache-txt">${d.cacheTtlShort}</span>`;
+  }
+  const comboAlert = d.dangerCtx || d.cacheCold;
+  return `
+  <div class="footer-bar" data-plan="B">
+    <div class="f-crumb" style="max-width:${crumbMax}px" data-tip="返回父会话：${FULL_CRUMB}（2 个子会话）">
+      <span class="arrow">←</span>
+      <span class="label">${FULL_CRUMB}</span>
+      <span class="count">· 2</span>
+    </div>
+    <div class="f-vdiv"></div>
+    <div class="f-status">
+      <div class="f-primary">
+        ${d.showDoc ? `<span class="f-item doc" data-tip="打开项目指令 CLAUDE.md">CLAUDE.md</span>` : ''}
+        <span class="f-item bp" data-tip="权限模式：bypassPermissions">BP</span>
+        ${d.showModel ? `<span class="f-item model" data-tip="${FULL_MODEL_TIP}">Neon</span>` : ''}
+        <span class="combo-pill ${comboAlert ? 'alert' : ''}" onclick="togglePop('B','combo-ctx',event)" data-tip="上下文 ${d.pct}% · 缓存 ${d.cacheHit} ${d.cacheTtl}（点击展开详情与雷达）">
+          ${ctxRingSvg(d.pct, d.dangerCtx)}
+          <span>${d.pct}%</span>
+          <span class="combo-sep">·</span>
+          ${cachePart}
+        </span>
+        <span class="f-item agent" data-tip="${d.agents} 个子代理运行中：sol (Codex)">${ICON_BOT}<span>${d.agents}</span></span>
+        ${d.showQuota ? `<span class="f-item quota" data-tip="5h 配额已用 34%"><span class="quota-bar"><i></i></span> 34%</span>` : ''}
+      </div>
+      <div class="f-fixed">
+        <span class="f-git" style="max-width:94px" data-tip="Git 分支：${FULL_BRANCH}">
+          ${ICON_GIT}<span class="git-txt">${branchText}</span>
+        </span>
+        <div class="infra-group">
+          <span class="ig-btn" onclick="togglePop('B','env',event)" data-tip="运行环境：本机（点击切换）">${ICON_MONITOR}</span>
+          <span class="ig-div"></span>
+          <span class="ig-btn ${d.egressAlert ? 'alert-egress' : ''}" onclick="togglePop('B','egress',event)" data-tip="网络出口：美国（点击查看检测）">${d.egressAlert ? '⚠ 出口冻结' : '🇺🇸 <span class="dot green"></span>'}</span>
+          <span class="ig-div"></span>
+          <span class="ig-btn" onclick="togglePop('B','account',event)" data-tip="Claude 账户：gmail（点击切换）">${ICON_USER} gmail <span class="dot amber"></span></span>
+        </div>
+        <span class="f-item" data-tip="会话统计与更多">${ICON_MORE}</span>
+      </div>
+    </div>
+    ${popoverHtml('B')}
+  </div>`;
+}
+
+function renderPlanC(d) {
+  const crumbMax = Math.min(180, Math.round(state.width * 0.18));
+  const branchText = formatBranch(state.gitMode);
+  return `
+  <div class="footer-bar" data-plan="C">
+    <div class="f-crumb" style="max-width:${crumbMax}px" data-tip="返回父会话：${FULL_CRUMB}（2 个子会话）">
+      <span class="arrow">←</span>
+      <span class="label">${FULL_CRUMB}</span>
+      <span class="count">· 2</span>
+    </div>
+    <div class="f-vdiv"></div>
+    <div class="f-status">
+      <div class="f-primary">
+        <span class="f-item bp" data-tip="权限模式：bypassPermissions">BP</span>
+        ${d.showModel ? `<span class="f-item model" data-tip="${FULL_MODEL_TIP}">Neon</span>` : ''}
+        <span class="f-item ctx ${d.dangerCtx ? 'danger' : ''}" data-tip="上下文 ${d.pct}%">${ctxRingSvg(d.pct, d.dangerCtx)} ${d.pct}%</span>
+        <span class="cache-pill ${d.cacheCold ? 'cold' : ''}" data-tip="缓存 ${d.cacheHit} · 剩余 ${d.cacheTtl || '已过期'}">
+          <span class="dot ${d.cacheCold ? 'red' : 'green'}"></span>
+          ${d.cacheCold ? '缓存已冷' : d.cacheTtlShort}
+        </span>
+        ${state.scene !== 'shot' || d.agents > 0 ? `<span class="f-item agent" data-tip="有子代理运行时才浮出来，空闲自动隐藏">${ICON_BOT}<span>${d.agents}</span></span>` : ''}
+        ${d.egressAlert ? `<span class="floating-alert" onclick="togglePop('C','drawer',event)">⚠ 出口冻结</span>` : ''}
+      </div>
+      <div class="f-fixed">
+        <span class="f-git" style="max-width:94px" data-tip="Git 分支：${FULL_BRANCH}">
+          ${ICON_GIT}<span class="git-txt">${branchText}</span>
+        </span>
+        <span class="f-item" style="color:var(--footer-account)" onclick="togglePop('C','account',event)" data-tip="Claude 账户：gmail">${ICON_USER} gmail <span class="dot amber"></span></span>
+        <span class="drawer-trigger ${d.egressAlert ? 'has-alert' : ''}" onclick="togglePop('C','drawer',event)" data-tip="点击打开：环境 / 出口 / CLAUDE.md / 配额 / 统计">
+          ${ICON_MONITOR}
+          <span>🇺🇸</span>
+          <span class="dot ${d.egressAlert ? 'red' : 'green'}"></span>
+          ${ICON_MORE}
+        </span>
+      </div>
+    </div>
+    ${popoverHtml('C')}
+  </div>`;
+}
+
+const PLANS = [
+  {
+    key: 'legacy',
+    badge: '现状对照',
+    badgeClass: 'warn',
+    title: '当前线上底栏（痛点复现）',
+    desc: '红标处：中间区塞不下直接把 1 Agents 裁成 1 Ag；🇺🇸 右侧有 28px 死白；Git 上限 150px；映射模型带 Mt-Opus/ 全称。',
+    notes: [
+      '满载场景下，模型名 + 缓存胶囊 + 150px 分支直接挤爆',
+      '右侧 4 个基础设施按钮间距不统一，最宽处空出 28px'
+    ],
+    render: renderLegacy
+  },
+  {
+    key: 'A',
+    badge: '方案 A',
+    badgeClass: '',
+    title: '原位精瘦版（不合并按钮，纯挤水分）',
+    desc: '每个入口原地不动，只去掉 28px 死白、模型改短名 Neon、Git 收紧到 ~94px、缓存压成 ● 99%·11m、子代理改线性机器人图标 + 数字。',
+    notes: [
+      '零学习成本，每个按钮位置和点法完全不变',
+      '缺点：底栏仍有 11+ 个独立小件，◯45% 与 ●99% 两个百分号相邻略易混'
+    ],
+    render: renderPlanA
+  },
+  {
+    key: 'B',
+    badge: '方案 B · 推荐',
+    badgeClass: 'rec',
+    recommended: true,
+    title: '语义 3 组节奏块（合体胶囊 + 环境紧致组）',
+    desc: '把上下文和缓存合并成 [◯45% · ●11m] 胶囊，把 [🖥️ 🇺🇸● gmail] 收成一组紧致环境块（各自仍独立可点）。',
+    notes: [
+      '彻底消除两个百分号打架，视觉从 12 个散点降成 5 组节奏块',
+      '点击 [◯45% · ●11m] 或右侧环境组里的任意图标，都能直接弹出对应面板'
+    ],
+    render: renderPlanB
+  },
+  {
+    key: 'C',
+    badge: '方案 C',
+    badgeClass: '',
+    title: '常态极简 + 右侧环境抽屉（最抗膨胀）',
+    desc: '常态只留最高频 6 样，把环境/出口/CLAUDE.md/配额/统计收进最右 [🖥️ 🇺🇸● ···]；出异常才自动浮出红色徽章。',
+    notes: [
+      '空间余量最大，860px 窄屏 + 满载也游刃有余',
+      '切到「告警态」可看到 ⚠ 出口冻结 自动浮出；缺点是动态显隐略影响肌肉记忆'
+    ],
+    render: renderPlanC
+  }
+];
+
+function renderAll() {
+  const d = getSceneData();
+  const root = document.getElementById('plans');
+  root.innerHTML = PLANS.map(p => `
+    <section class="plan-card ${p.recommended ? 'recommended' : ''}">
+      <div class="plan-head">
+        <div>
+          <div class="plan-title-row">
+            <span class="plan-badge ${p.badgeClass}">${p.badge}</span>
+            <span class="plan-name">${p.title}</span>
+          </div>
+          <p class="plan-desc">${p.desc}</p>
+        </div>
+        <div class="plan-metrics">
+          <span class="metric-pill" id="metric-${p.key}">测算中…</span>
+        </div>
+      </div>
+      <div class="window-stage">
+        <div class="mock-window" style="width:${state.width}px">
+          <div class="mock-canvas-preview">
+            <div class="mini-card">
+              <span class="mc-left">✴ 外壳 <span class="mc-tag">共享工作目录</span></span>
+              <span class="mc-prompt">&gt; bypass permissions on</span>
+            </div>
+            <div class="mini-card">
+              <span class="mc-left">✴ 颜色</span>
+              <span class="mc-prompt">&gt; bypass permissions on</span>
+            </div>
+          </div>
+          ${p.render(d)}
+        </div>
+      </div>
+      <div class="plan-notes">
+        ${p.notes.map(n => `<span>${n}</span>`).join('')}
+      </div>
+    </section>
+  `).join('');
+
+  requestAnimationFrame(measureBreathingRoom);
+}
+
+function measureBreathingRoom() {
+  PLANS.forEach(p => {
+    const bar = document.querySelector(`.footer-bar[data-plan="${p.key}"]`);
+    const pill = document.getElementById(`metric-${p.key}`);
+    if (!bar || !pill) return;
+    const status = bar.querySelector('.f-status');
+    const primary = bar.querySelector('.f-primary');
+    const fixed = bar.querySelector('.f-fixed');
+    const primaryNatural = primary.scrollWidth;
+    const fixedW = fixed.getBoundingClientRect().width;
+    const statusW = status.getBoundingClientRect().width;
+    const free = Math.round(statusW - primaryNatural - fixedW - 8);
+    if (free < 0) {
+      pill.className = 'metric-pill bad';
+      pill.textContent = `溢出 ${Math.abs(free)}px（已裁字）`;
+    } else if (free < 36) {
+      pill.className = 'metric-pill';
+      pill.textContent = `呼吸余量 +${free}px（偏紧）`;
+    } else {
+      pill.className = 'metric-pill ok';
+      pill.textContent = `呼吸余量 +${free}px`;
+    }
+  });
+}
+
+window.togglePop = function(plan, kind, ev) {
+  ev.stopPropagation();
+  if (state.openPopover && state.openPopover.plan === plan && state.openPopover.kind === kind) {
+    state.openPopover = null;
+  } else {
+    state.openPopover = { plan, kind };
+  }
+  renderAll();
+};
+
+window.closePop = function(ev) {
+  ev.stopPropagation();
+  state.openPopover = null;
+  renderAll();
+};
+
+document.addEventListener('click', () => {
+  if (state.openPopover) {
+    state.openPopover = null;
+    renderAll();
+  }
+});
+
+function bindSeg(id, key, after) {
+  const el = document.getElementById(id);
+  el.addEventListener('click', e => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    el.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const val = Object.values(btn.dataset)[0];
+    state[key] = key === 'width' ? Number(val) : val;
+    if (after) after(state[key]);
+    renderAll();
+  });
+}
+
+bindSeg('width-presets', 'width', w => {
+  document.getElementById('width-slider').value = w;
+  document.getElementById('width-val').textContent = `${w}px`;
+});
+bindSeg('scene-seg', 'scene');
+bindSeg('git-seg', 'gitMode');
+bindSeg('cache-seg', 'cacheMode');
+bindSeg('theme-seg', 'theme', t => {
+  document.documentElement.setAttribute('data-theme', t);
+});
+
+document.getElementById('width-slider').addEventListener('input', e => {
+  state.width = Number(e.target.value);
+  document.getElementById('width-val').textContent = `${state.width}px`;
+  document.querySelectorAll('#width-presets button').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.w) === state.width);
+  });
+  renderAll();
+});
+
+renderAll();
+</script>
+</body>
+</html>

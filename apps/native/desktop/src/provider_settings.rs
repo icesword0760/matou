@@ -90,6 +90,7 @@ pub(crate) struct ProviderDraft {
     pub(crate) has_api_key: bool,
     pub(crate) original_endpoint: String,
     pub(crate) model_metadata: Value,
+    pub(crate) catalog_patch: Option<Value>,
 }
 
 impl ProviderDraft {
@@ -428,6 +429,9 @@ impl ProviderDraft {
             input["kind"] = json!("subscription");
             return input;
         }
+        if let Some(catalogs) = &self.catalog_patch {
+            input["agentCatalogs"] = catalogs.clone();
+        }
         input["endpoint"] = json!(self.endpoint.trim());
         input["model"] = json!(if model.is_empty() {
             "__cli_default__"
@@ -489,6 +493,7 @@ fn key_valid(key: &str) -> bool {
 }
 
 pub(crate) enum ProviderUpdate {
+    AllocationSaved(String),
     None,
     Saved(Option<String>),
     SaveFailed(String),
@@ -499,6 +504,9 @@ pub(crate) enum ProviderUpdate {
 }
 
 enum Operation {
+    CheckDsh(InterfaceLocale, Value),
+    Agent(InterfaceLocale),
+    CommitAllocation(InterfaceLocale, String),
     Load,
     Save { use_for_all: bool },
     Delete,
@@ -537,6 +545,9 @@ pub(crate) struct ProviderSettings {
     pending: Option<Pending>,
     pending_fetch: Option<(u64, u64)>,
     providers: Vec<Value>,
+    pub(crate) shared: Vec<Value>,
+    pub(crate) agents: Value,
+    pub(crate) dsh_checked: Option<Value>,
     active_id: Option<String>,
     load_error: Option<String>,
     loaded: bool,
@@ -561,6 +572,9 @@ impl ProviderSettings {
             pending: None,
             pending_fetch: None,
             providers: Vec::new(),
+            shared: Vec::new(),
+            agents: Value::Null,
+            dsh_checked: None,
             active_id: None,
             load_error: None,
             loaded: false,
@@ -989,7 +1003,7 @@ impl ProviderSettings {
         !self.loaded && self.is_reading()
     }
 
-    fn is_reading(&self) -> bool {
+    pub(crate) fn is_reading(&self) -> bool {
         matches!(
             self.pending.as_ref().map(|p| &p.operation),
             Some(Operation::Load)
@@ -1023,7 +1037,7 @@ impl ProviderSettings {
     pub(crate) fn saving(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|pending| matches!(pending.operation, Operation::Save { .. }))
+            .is_some_and(|pending| matches!(pending.operation, Operation::Save { .. } | Operation::Agent(_) | Operation::CommitAllocation(..) | Operation::CheckDsh(..)))
             || self.subscription_request.is_some_and(|(_, operation)| {
                 matches!(operation, SubscriptionOperation::Commit { .. })
             })
@@ -1099,16 +1113,94 @@ impl ProviderSettings {
         self.pending_fetch = None;
     }
 
-    pub(crate) fn delete(&mut self, id: &str) -> bool {
-        if self.pending.is_some() || self.custom_provider(Some(id)).is_none() {
+    pub(crate) fn delete(&mut self, cli: &str, id: &str) -> bool {
+        if self.pending.is_some()
+            || !(self
+                .shared
+                .iter()
+                .any(|row| row["id"] == id && row["cli"] == cli)
+                || cli == CLI && self.custom_provider(Some(id)).is_some())
+        {
             return false;
         }
         self.dismiss_notice();
         self.send(Operation::Delete, |request_id| Command::DeleteProvider {
             request_id,
-            cli: CLI.to_owned(),
+            cli: cli.to_owned(),
             id: id.to_owned(),
         })
+    }
+
+    pub(crate) fn check_dsh(&mut self, locale: InterfaceLocale, value: Value) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.dismiss_notice();
+        let operation = Operation::CheckDsh(locale, value.clone());
+        if let Ok(choice) = serde_json::from_value(value.clone())
+            && self.send(operation, |request_id| Command::CheckDshCompaction {
+                request_id,
+                choice,
+            })
+        {
+            return;
+        }
+        self.fail(Operation::CheckDsh(locale, value), None);
+    }
+
+    pub(crate) fn edit_allocation(
+        &mut self, locale: InterfaceLocale, agent: &str, draft: bool, allocation: Option<Value>,
+    ) {
+        let revision = self.revision;
+        let command = |request_id| Command::SaveAgentAllocation {
+            request_id, agent: agent.into(), draft, revision, allocation,
+        };
+        if draft {
+            self.agent_request(locale, command);
+        } else if self.pending.is_none() {
+            self.dismiss_notice();
+            if !self.send(Operation::CommitAllocation(locale, agent.to_owned()), command) {
+                self.fail(Operation::Agent(locale), None);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_choice(
+        &mut self,
+        locale: InterfaceLocale,
+        agent: &str,
+        draft: bool,
+        value: Value,
+    ) {
+        let Ok(choice) = serde_json::from_value(value) else {
+            self.fail(Operation::Agent(locale), None);
+            return;
+        };
+        self.agent_request(locale, |request_id| Command::SaveAgentChoice {
+            request_id,
+            agent: agent.into(),
+            draft,
+            choice,
+        });
+    }
+
+    pub(crate) fn edit_catalog(&mut self, locale: InterfaceLocale, mut input: Value) {
+        input["revision"] = json!(self.revision);
+        self.agent_request(locale, |request_id| Command::SaveProvider {
+            request_id,
+            input,
+        });
+    }
+
+    fn agent_request(&mut self, locale: InterfaceLocale, command: impl FnOnce(u64) -> Command) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.dismiss_notice();
+        if !self.send(Operation::Agent(locale), command) {
+            self.fail(Operation::Agent(locale), None);
+        }
     }
 
     fn send(&mut self, operation: Operation, command: impl FnOnce(u64) -> Command) -> bool {
@@ -1201,6 +1293,22 @@ impl ProviderSettings {
         }
         let Pending { operation, .. } = self.pending.take().unwrap();
         match (operation, reply.result) {
+            (Operation::CheckDsh(_, choice), ProviderSettingsResult::Accepted(true)) => {
+                self.dsh_checked = Some(choice);
+                ProviderUpdate::None
+            }
+            (Operation::CommitAllocation(locale, agent), ProviderSettingsResult::Snapshot(snapshot)) => {
+                if !self.accept_snapshot(snapshot) {
+                    return self.fail(Operation::Agent(locale), None);
+                }
+                ProviderUpdate::AllocationSaved(agent)
+            }
+            (Operation::Agent(locale), ProviderSettingsResult::Snapshot(snapshot)) => {
+                if !self.accept_snapshot(snapshot) {
+                    return self.fail(Operation::Agent(locale), None);
+                }
+                ProviderUpdate::None
+            }
             (Operation::Load, ProviderSettingsResult::Snapshot(snapshot)) => {
                 if !self.accept_snapshot(snapshot) {
                     self.load_error = Some(LOAD_FAILED.into());
@@ -1276,6 +1384,39 @@ impl ProviderSettings {
 
     fn fail(&mut self, operation: Operation, message: Option<String>) -> ProviderUpdate {
         match operation {
+            Operation::CheckDsh(locale, _) => {
+                self.dsh_checked = None;
+                let reason = message.unwrap_or_default();
+                let text = if reason.contains("preset") || reason.contains("disabled") {
+                    locale.text("当前预设接管了压缩，或已停用顶层插件。已保留原配置。","The preset owns compaction or the plugin is disabled. Existing settings were preserved.").to_owned()
+                } else if reason.contains("Insufficient") {
+                    locale
+                        .text(
+                            "模型窗口不足以容纳压缩预留量。",
+                            "The context window is too small for the compaction reserve.",
+                        )
+                        .into()
+                } else if reason.is_empty() {
+                    locale
+                        .text("请检查 DSH 连接。", "Check the DSH connection.")
+                        .into()
+                } else {
+                    reason
+                };
+                self.notice = Some((
+                    locale
+                        .text("无法指定压缩模型", "Separate compaction unavailable")
+                        .into(),
+                    text,
+                    true,
+                ));
+                ProviderUpdate::None
+            }
+            Operation::Agent(locale) | Operation::CommitAllocation(locale, _) => {
+                self.notice=Some((locale.text("更改未保存","Changes were not saved").into(),
+                    message.unwrap_or_else(||locale.text("请检查连接和模型设置。","Check the connection and model settings.").into()),true));
+                ProviderUpdate::None
+            }
             Operation::Load => {
                 self.load_error = Some(message.unwrap_or_else(|| LOAD_FAILED.into()));
                 ProviderUpdate::None
@@ -1314,10 +1455,18 @@ impl ProviderSettings {
 
     fn accept_snapshot(&mut self, mut snapshot: Value) -> bool {
         let revision = snapshot["revision"].as_u64().unwrap_or(self.revision);
+        let shared = [CLI,"codex"].into_iter()
+            .flat_map(|group|snapshot["providers"][group].as_array().into_iter().flatten())
+            .filter(|row|row["builtIn"]!=true && row["kind"]!="subscription"
+                && row.get("sharedProviderId").is_none())
+            .cloned().collect();
+        self.dsh_checked=None;
+        self.agents = snapshot["agentSettings"].take();
         let Some(rows) = snapshot["providers"][CLI].as_array_mut() else {
             return false;
         };
         self.revision = revision;
+        self.shared = shared;
         self.providers = std::mem::take(rows);
         self.subscription_accounts.retain(|id, details| {
             self.providers
@@ -1334,10 +1483,21 @@ impl ProviderSettings {
     }
 
     fn project_save(&mut self, provider: &Value) {
+        self.revision = self.revision.saturating_add(1);
+        if provider["builtIn"] != true && provider["kind"] != "subscription" {
+            if let Some(row) = self
+                .shared
+                .iter_mut()
+                .find(|r| r["cli"] == provider["cli"] && r["id"] == provider["id"])
+            {
+                *row = provider.clone();
+            } else {
+                self.shared.push(provider.clone());
+            }
+        }
         if provider["cli"] == "codex" {
             return;
         }
-        self.revision = self.revision.saturating_add(1);
         if let Some(row) = self
             .providers
             .iter_mut()
@@ -1419,6 +1579,58 @@ impl Drop for ProviderSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_settings_keep_shared_rows_separate_from_derived_assignment_rows() {
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        commands.set_test_connection(1, ConnectionPhase::Ready);
+        let mut settings = ProviderSettings::new(commands);
+        let target = json!({"source":"codex","providerId":"original","model":"selected"});
+        let mut snapshot = json!({"revision":7,"providers":{
+            "claude-code":[{"id":"official","builtIn":true},{"id":"derived","sharedProviderId":"original"}],
+            "codex":[{"cli":"codex","id":"original"},{"id":"login","kind":"subscription"}]},
+            "agentSettings":{"codex":{"default":{"target":target}}}});
+        assert!(settings.accept_snapshot(snapshot.clone()));
+        assert_eq!(settings.shared.len(), 1);
+        assert_eq!(settings.shared[0]["id"], "original");
+        assert_eq!(settings.providers()[1]["id"], "derived");
+        settings.edit_catalog(
+            InterfaceLocale::English,
+            json!({"cli":"codex","id":"original",
+            "agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[]}}}),
+        );
+        let Command::SaveProvider { request_id, input } = drain().pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(input["revision"], 7);
+        assert!(input.get("apiKey").is_none());
+        snapshot["revision"] = 8.into();
+        settings.receive(ProviderSettingsReply {
+            request_id,
+            result: ProviderSettingsResult::Snapshot(snapshot.clone()),
+        });
+        let draft = json!({"target":target,"effort":"medium"});
+        settings.edit_choice(InterfaceLocale::English, "dsh", true, draft.clone());
+        let Command::SaveAgentChoice {
+            request_id,
+            agent,
+            draft: pending,
+            choice,
+        } = drain().pop().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(agent, "dsh");
+        assert!(pending);
+        assert_eq!(json!(choice), draft);
+        snapshot["agentSettings"]["dsh"]["draft"] = draft.clone();
+        settings.receive(ProviderSettingsReply {
+            request_id,
+            result: ProviderSettingsResult::Snapshot(snapshot),
+        });
+        assert_eq!(settings.agents["dsh"]["draft"], draft);
+        assert_eq!(settings.agents["codex"]["default"]["target"], target);
+    }
 
     #[test]
     fn minimax_mapping_uses_catalog_efforts_when_present() {

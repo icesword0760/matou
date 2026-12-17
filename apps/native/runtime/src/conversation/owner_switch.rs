@@ -851,7 +851,7 @@ impl ShellOwner {
                     |row| row.get::<_, bool>(0),
                 )?;
             return Ok(record.identity.is_none()
-                && (untouched || self.fresh_control_session(id)?)
+                && (untouched || self.fresh_sibling_session(id)?)
                 && !self.conversation_cards.contains_key(id));
         };
         if !self.restore_verification_v1

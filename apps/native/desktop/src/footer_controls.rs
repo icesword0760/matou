@@ -2,11 +2,17 @@
 // Frozen references: hud/GitControlMenu.tsx, hud/EnvironmentControlMenu.tsx,
 // and TerminalHud.tsx (QuotaDetailWindows).
 use super::*;
+#[path = "footer_models.rs"]
+mod footer_models;
+pub(super) use footer_models::ModelFeedback;
 use crate::terminal_surface::session_history_seam::local_time::local_date_time_with_year;
 use matou_native_core::git_repo::{GIT_NOT_INSTALLED, GitStatusDetail, LocalBranch};
 use matou_native_runtime::claude_accounts::ClaudeAccountsState;
+pub(super) use matou_native_runtime::handoff::HandoffContentMode;
 use matou_native_runtime::host::{GitFailure, GitReply};
 use std::collections::BTreeMap;
+
+const HANDOFF_BRIEF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 const GIT_INSTALL_URL: &str = if cfg!(windows) {
     "https://git-scm.com/install/windows"
@@ -16,24 +22,217 @@ const GIT_INSTALL_URL: &str = if cfg!(windows) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FooterMenu {
+    Model,
     Git,
     Environment,
     Quota,
     Stats,
-    Cache,
+    Handoff,
 }
 
 impl FooterMenu {
     fn id(self) -> &'static str {
         match self {
+            Self::Model => "footer-model",
             Self::Git => "footer-git",
             Self::Environment => "footer-environment",
             Self::Quota => "footer-quota",
             Self::Stats => "footer-stats",
-            Self::Cache => "footer-cache",
+            Self::Handoff => "footer-handoff",
         }
     }
 }
+
+pub(super) struct HandoffMenu {
+    pub(super) source_kind: String,
+    pub(super) target_kind: String,
+    pub(super) supplement: Entity<RenameInput>,
+    pub(super) content_mode: HandoffContentMode,
+    pub(super) capabilities: Value,
+    pub(super) capability_request: Option<u64>,
+    pub(super) mode_fell_back: bool,
+    pub(super) origin_canvas_id: Option<String>,
+    pub(super) brief_request: Option<HandoffBriefRequest>,
+    pub(super) brief_snapshot: Option<HandoffSnapshot>,
+    brief_debounce: Option<gpui::Task<()>>,
+    pub(super) brief_timeout: Option<gpui::Task<()>>,
+    pub(super) operation: Option<HandoffOperation>,
+    pub(super) needs_confirmation: bool,
+    pub(super) error: Option<String>,
+    pub(super) target_menu: Option<usize>,
+    pub(super) preview_open: bool,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct HandoffInputs {
+    pub(super) target_kind: String,
+    pub(super) supplement: Option<String>,
+    pub(super) content_mode: HandoffContentMode,
+    pub(super) locale: InterfaceLocale,
+    pub(super) generation: u64,
+}
+
+pub(super) struct HandoffBriefRequest {
+    pub(super) id: u64,
+    pub(super) inputs: HandoffInputs,
+    // Only set by the explicit copy action. A cache miss may return a different ID.
+    pub(super) copy_id: Option<String>,
+}
+
+pub(super) struct HandoffSnapshot {
+    pub(super) inputs: HandoffInputs,
+    pub(super) brief: Value,
+    received_at: std::time::Instant,
+}
+
+impl HandoffSnapshot {
+    pub(super) fn new(inputs: HandoffInputs, brief: Value) -> Self {
+        Self {
+            inputs,
+            brief,
+            received_at: std::time::Instant::now(),
+        }
+    }
+
+    pub(super) fn brief_id(&self) -> Option<&str> {
+        self.brief["briefId"].as_str()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandoffPhase {
+    Previewed,
+    Submitting,
+    Delivering,
+    CardCreated,
+    NotSent,
+    Uncertain,
+    Failed,
+}
+
+pub(super) struct HandoffOperation {
+    pub(super) id: String,
+    pub(super) request_id: Option<u64>,
+    pub(super) phase: HandoffPhase,
+    pub(super) target: Option<(String, String)>,
+    pub(super) native_resume: bool,
+    pub(super) inputs: HandoffInputs,
+}
+
+impl HandoffOperation {
+    pub(super) fn waits_for_codex_startup(&self) -> bool {
+        self.native_resume && self.inputs.target_kind == "codex" && self.target.is_some()
+    }
+}
+
+impl HandoffMenu {
+    pub(super) fn native_resume(&self) -> bool {
+        self.operation.as_ref().map_or_else(
+            || {
+                self.target_kind == self.source_kind
+                    && matches!(self.target_kind.as_str(), "claude-code" | "codex")
+                    && self.capabilities["nativeResume"] == true
+            },
+            |op| op.native_resume,
+        )
+    }
+
+    pub(super) fn inputs(
+        &self,
+        locale: InterfaceLocale,
+        generation: u64,
+        cx: &App,
+    ) -> Option<HandoffInputs> {
+        let editor = self.supplement.read(cx);
+        (!editor.composing()).then(|| HandoffInputs {
+            target_kind: self.target_kind.clone(),
+            supplement: (!editor.text.trim().is_empty()).then(|| editor.text.clone()),
+            content_mode: self.content_mode,
+            locale,
+            generation,
+        })
+    }
+
+    pub(super) fn matching_snapshot(&self, inputs: &HandoffInputs) -> Option<&HandoffSnapshot> {
+        self.brief_snapshot.as_ref().filter(|snapshot| {
+            &snapshot.inputs == inputs
+                && snapshot.received_at.elapsed() < Duration::from_secs(600)
+                && snapshot.brief_id().is_some()
+                && snapshot.brief["markdown"].as_str().is_some()
+        })
+    }
+
+    pub(super) fn editing_locked(&self) -> bool {
+        self.operation.as_ref().is_some_and(|operation| {
+            !matches!(
+                operation.phase,
+                HandoffPhase::Previewed | HandoffPhase::Failed
+            )
+        })
+    }
+
+    pub(super) fn can_submit(&self) -> bool {
+        !self.needs_confirmation
+            && self.brief_request.is_none()
+            && self.operation.as_ref().is_none_or(|operation| {
+                matches!(
+                    operation.phase,
+                    HandoffPhase::Previewed | HandoffPhase::Failed | HandoffPhase::CardCreated
+                )
+            })
+    }
+
+    pub(super) fn can_copy(&self) -> bool {
+        !self.needs_confirmation
+            && self.brief_request.is_none()
+            && self.operation.as_ref().is_none_or(|operation| {
+                !matches!(
+                    operation.phase,
+                    HandoffPhase::Submitting | HandoffPhase::Delivering
+                )
+            })
+    }
+
+    pub(super) fn update_capabilities(&mut self, capabilities: &Value) -> bool {
+        let was_native = self.native_resume();
+        self.capabilities = capabilities.clone();
+        if !self.native_resume()
+            && (was_native
+                || (self.content_mode == HandoffContentMode::Full
+                    && capabilities["fullTranscript"] == false))
+            && !self.editing_locked()
+        {
+            self.mode_fell_back = !was_native;
+            self.content_mode = HandoffContentMode::Brief;
+            true
+        } else {
+            was_native != self.native_resume()
+        }
+    }
+
+    pub(super) fn update_brief_capabilities(&mut self, capabilities: &Value) -> bool {
+        let mut current = self.capabilities.clone();
+        current["fullTranscript"] = capabilities["fullTranscript"].clone();
+        current["fullTranscriptReason"] = capabilities["fullTranscriptReason"].clone();
+        self.update_capabilities(&current)
+    }
+
+    pub(super) fn clear_brief_request(&mut self) {
+        self.brief_request = None;
+        self.brief_timeout = None;
+        self.brief_debounce = None;
+    }
+}
+
+// Keep unfinished handoffs when the user switches cards or closes the overlay.
+// Only the main window owns a draft. Nothing is saved to user settings.
+#[derive(Default)]
+pub(super) struct HandoffMemory {
+    pub(super) mode: HandoffContentMode,
+    pub(super) parked: HashMap<(AnyWindowHandle, String), HandoffMenu>,
+}
+impl gpui::Global for HandoffMemory {}
 
 struct QuotaSlot {
     usage: codex_hud::UsageWindow,
@@ -56,7 +255,7 @@ fn claude_quota_slots(
                     || locale.text("暂无重置时间", "Reset time unavailable").into(),
                     |text| format!("{} {text}", locale.text("距离重置", "resets in")),
                 );
-                let tooltip = format!("{} usage: {}% · {reset}", usage.label, usage.percent);
+                let tooltip = format!("{} {} {} · {reset}", locale.text("剩余", "Left"), usage.label, crate::ui_text::remaining_percent(100. - usage.percent));
                 QuotaSlot { usage, tooltip }
             })
             .collect();
@@ -95,9 +294,9 @@ fn claude_quota_slots(
         .into_iter()
         .filter_map(|(label, window)| {
             let window = window.as_ref().filter(|window| window.used.is_finite())?;
-            let percent = window.used.round();
+            let percent = window.used.clamp(0., 100.);
             let (reset, detail) = claude_quota_reset(window.reset_timestamp(), now, locale);
-            let mut tooltip = format!("{prefix} · {label} usage: {percent}% · {detail}");
+            let mut tooltip = format!("{prefix} · {} {label} {} · {detail}", locale.text("剩余", "Left"), crate::ui_text::remaining_percent(100. - percent));
             if let Some(problem) = problem {
                 tooltip.push_str(" · ");
                 tooltip.push_str(problem);
@@ -160,12 +359,14 @@ fn claude_quota_reset(
 pub(super) struct FooterPopover {
     pub(super) session: String,
     pub(super) menu: FooterMenu,
+    model_choice: Option<Value>,
     cwd: Option<PathBuf>,
     request: Option<u64>,
     result: Option<Value>,
     error: Option<String>,
     git: Option<GitMenu>,
     stats_section: Option<codex_hud::StatsSection>,
+    pub(super) handoff: Option<HandoffMenu>,
     _activation: Option<Subscription>,
 }
 
@@ -384,7 +585,11 @@ impl Workspace {
             move |this, window, cx| this.toggle_footer_popover(menu, window, cx),
             cx,
         );
-        if let Some(popup) = popup.filter(|popup| popup.menu == menu) {
+        if let Some(popup) = popup.filter(|popup| {
+            popup.menu == menu
+                && (menu != FooterMenu::Handoff
+                    || !self.handoff_uses_fallback_anchor(popup, window))
+        }) {
             button.child(
                 div()
                     .absolute()
@@ -447,6 +652,89 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        if mode == "claude-code"
+            && let Some(reading) = hud.get("subscriptionRemaining")
+        {
+            let windows = reading["windows"].as_array();
+            let rows = ["5h", "Weekly"]
+                .into_iter()
+                .filter_map(|label| {
+                    let row = windows?.iter().find(|row| row["label"] == label)?;
+                    Some((label, row["remaining"].as_f64()?))
+                })
+                .collect::<Vec<_>>();
+            let tip = match (
+                reading["accountMismatch"].as_bool(),
+                reading["ageSeconds"].as_u64(),
+            ) {
+                (Some(true), _) => self
+                    .locale
+                    .text(
+                        "反重力 CLI 登录的账号与这张卡的订阅不同",
+                        "Antigravity CLI is signed in to a different account",
+                    )
+                    .to_owned(),
+                (_, Some(age)) => match self.locale {
+                    InterfaceLocale::Chinese => format!("订阅剩余额度 · {} 分钟前读取", age / 60),
+                    _ => format!("Subscription remaining · read {} min ago", age / 60),
+                },
+                (_, None) => self
+                    .locale
+                    .text(
+                        "等待此订阅的额度记录",
+                        "Waiting for this subscription’s usage",
+                    )
+                    .into(),
+            };
+            let details = rows
+                .iter()
+                .map(|(label, percent)| {
+                    let label = if *label == "Weekly" {
+                        self.locale.text("周", "week")
+                    } else {
+                        label
+                    };
+                    format!(
+                        "{label} {} {}",
+                        self.locale.text("剩余", "left"),
+                        crate::ui_text::remaining_percent(*percent)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let tip = if details.is_empty() {
+                tip
+            } else {
+                format!("{details}\n{tip}")
+            };
+            return Some(
+                div()
+                    .id("footer-subscription-remaining")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(rgba(self.theme_palette().footer.usage))
+                    .children(footer_bounds_probe("subscription-remaining"))
+                    .flex()
+                    .flex_col()
+                    .when(rows.is_empty(), |el| {
+                        el.child(ui_text(self.locale.text("额度待更新", "Quota pending")))
+                    })
+                    .children(rows.into_iter().enumerate().map(|(i, (label, remaining))| {
+                        codex_hud::footer_quota_row(
+                            label,
+                            remaining,
+                            self.locale,
+                            self.theme_palette().footer,
+                            if i == 0 {
+                                "quota-first"
+                            } else {
+                                "quota-second"
+                            },
+                        )
+                    }))
+                    .tooltip(move |_, cx| cx.new(|_| CardTooltip(tip.clone().into())).into()),
+            );
+        }
         let slots = match mode {
             "claude-code" => claude_quota_slots(
                 hud,
@@ -458,7 +746,7 @@ impl Workspace {
             "codex" | "antigravity" => codex_hud::usage_windows(hud, "usageWindows")
                 .into_iter()
                 .map(|usage| QuotaSlot {
-                    tooltip: usage.summary(),
+                    tooltip: format!("{} {}", self.locale.text("剩余", "Left"), usage.summary()),
                     usage,
                 })
                 .collect(),
@@ -466,7 +754,7 @@ impl Workspace {
         };
         let usages: Vec<_> = slots.iter().map(|slot| &slot.usage).collect();
         let selected = codex_hud::footer_usage_windows(&usages);
-        let first = usages[*selected.first()?];
+        selected.first()?;
         let palette = self.theme_palette().footer;
         let tooltip: SharedString = selected
             .iter()
@@ -476,42 +764,31 @@ impl Workspace {
             .into();
         let quota = div()
             .id("footer-quota")
-            .flex_shrink()
-            .min_w_0()
-            .h(px(18.))
-            .overflow_hidden()
+            .flex_none()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(4.))
+            .flex_col()
             .whitespace_nowrap()
             .text_color(rgba(palette.usage))
             .children(footer_bounds_probe("quota"))
-            .child(
-                codex_hud::footer_quota_row(first, palette, "quota-first", "quota-first-percent")
-                    .h_full(),
-            )
-            // Keep the separator with its quota. A wrapped row is outside the visible band.
-            .children(selected.get(1).map(|&second| {
-                div()
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(ui_text("·"))
-                    .child(codex_hud::footer_quota_row(
-                        usages[second],
-                        palette,
-                        "quota-second",
-                        "quota-second-percent",
-                    ))
+            .children(selected.iter().enumerate().map(|(i, &index)| {
+                let usage = usages[index];
+                codex_hud::footer_quota_row(
+                    &usage.label,
+                    100. - usage.percent,
+                    self.locale,
+                    palette,
+                    if i == 0 {
+                        "quota-first"
+                    } else {
+                        "quota-second"
+                    },
+                )
             }))
             .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.clone())).into());
         Some(self.footer_menu_trigger(quota, FooterMenu::Quota, popup, window, cx))
     }
 
-    fn toggle_footer_popover(
+    pub(super) fn toggle_footer_popover(
         &mut self,
         menu: FooterMenu,
         window: &mut Window,
@@ -529,6 +806,13 @@ impl Workspace {
         let Some(session) = self.footer_session(window).map(str::to_owned) else {
             return;
         };
+        if self
+            .footer_popovers
+            .get(&handle)
+            .is_some_and(|popup| popup.menu == FooterMenu::Handoff)
+        {
+            self.dismiss_footer_popover(window, cx);
+        }
         let cwd = if menu == FooterMenu::Git {
             self.footer_git_cwd(&session)
         } else {
@@ -574,6 +858,28 @@ impl Workspace {
                 base_subscription: None,
             }
         });
+        let handoff = (menu == FooterMenu::Handoff
+            && self.detached_session_for_window(handle).is_none())
+        .then(|| {
+            if let Some(mut handoff) = cx
+                .default_global::<HandoffMemory>()
+                .parked
+                .remove(&(handle, session.clone()))
+            {
+                if !handoff.editing_locked()
+                    && handoff.origin_canvas_id.as_deref() != self.active_scene_id()
+                {
+                    handoff.origin_canvas_id = self.active_scene_id().map(str::to_owned);
+                    handoff.operation = None;
+                }
+                handoff.supplement.update(cx, |input, cx| {
+                    input.set_dialog_skin(self.skin());
+                    cx.notify();
+                });
+                return handoff;
+            }
+            self.new_footer_handoff(&session, window, cx)
+        });
         if let Some(git) = &git {
             window.focus(&git.search.read(cx).focus);
         } else {
@@ -584,15 +890,20 @@ impl Workspace {
             FooterPopover {
                 session,
                 menu,
+                model_choice: None,
                 cwd,
                 request: None,
                 result: None,
                 error: None,
                 git,
                 stats_section: None,
+                handoff,
                 _activation: matches!(
                     menu,
-                    FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache
+                    FooterMenu::Model
+                        | FooterMenu::Quota
+                        | FooterMenu::Stats
+                        | FooterMenu::Handoff
                 )
                 .then(|| {
                     cx.observe_window_activation(window, |this, window, cx| {
@@ -604,9 +915,223 @@ impl Workspace {
             },
         );
         match menu {
+            FooterMenu::Model => self.request_models(window, cx),
             FooterMenu::Git => self.refresh_footer_git(window, cx),
             FooterMenu::Environment => self.request_footer_diagnostics(window, cx),
-            FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache => {}
+            FooterMenu::Quota | FooterMenu::Stats => {}
+            FooterMenu::Handoff => {
+                self.request_handoff_capabilities(window, cx);
+                if self.handoff_menu(window).is_some_and(|handoff| {
+                    handoff.brief_snapshot.is_none() && !handoff.editing_locked()
+                }) {
+                    self.request_footer_handoff_brief(None, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn new_footer_handoff(
+        &self,
+        session: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HandoffMenu {
+        let source = self
+            .hud_node(session)
+            .and_then(|node| node["currentMode"].as_str());
+        let target_kind = if source == Some("claude-code") {
+            "codex"
+        } else {
+            "claude-code"
+        };
+        let supplement = cx.new(|cx| RenameInput::handoff_supplement(self.locale, self.skin(), cx));
+        let subscription =
+            cx.subscribe_in(&supplement, window, |this, editor, event, window, cx| {
+                if matches!(event, RenameInputEvent::Changed)
+                    && this
+                        .handoff_menu(window)
+                        .is_some_and(|handoff| handoff.supplement == *editor)
+                {
+                    this.schedule_footer_handoff_brief(window, cx);
+                }
+            });
+        HandoffMenu {
+            source_kind: source.unwrap_or("claude-code").into(),
+            target_kind: target_kind.into(),
+            supplement,
+            content_mode: cx.default_global::<HandoffMemory>().mode,
+            capabilities: Value::Null,
+            capability_request: None,
+            mode_fell_back: false,
+            origin_canvas_id: self.active_scene_id().map(str::to_owned),
+            brief_request: None,
+            brief_snapshot: None,
+            brief_debounce: None,
+            brief_timeout: None,
+            operation: None,
+            needs_confirmation: false,
+            error: None,
+            target_menu: None,
+            preview_open: false,
+            _subscription: subscription,
+        }
+    }
+
+    pub(super) fn handoff_menu(&self, window: &Window) -> Option<&HandoffMenu> {
+        self.footer_popovers
+            .get(&window.window_handle())?
+            .handoff
+            .as_ref()
+    }
+
+    pub(super) fn handoff_menu_mut(&mut self, window: &Window) -> Option<&mut HandoffMenu> {
+        self.footer_popovers
+            .get_mut(&window.window_handle())?
+            .handoff
+            .as_mut()
+    }
+
+    pub(super) fn request_handoff_capabilities(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self
+            .footer_popovers
+            .get(&window.window_handle())
+            .filter(|popup| popup.handoff.is_some())
+            .map(|popup| popup.session.clone())
+        else {
+            return;
+        };
+        let request_id = self.next_wiring_request();
+        let sent = self
+            .commands
+            .send_at(
+                self.runtime_generation,
+                Command::GetHandoffCapabilities {
+                    request_id,
+                    session_id,
+                },
+            )
+            .is_ok();
+        if let Some(handoff) = self.handoff_menu_mut(window) {
+            handoff.capability_request = sent.then_some(request_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn request_footer_handoff_brief(
+        &mut self,
+        copy_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = window.window_handle();
+        let Some(popup) = self.footer_popovers.get(&handle) else {
+            return;
+        };
+        let Some(handoff) = popup.handoff.as_ref() else {
+            return;
+        };
+        if handoff.native_resume() {
+            return;
+        }
+        let Some(inputs) = handoff.inputs(self.locale, self.runtime_generation, cx) else {
+            return;
+        };
+        if let Some(copy_id) = &copy_id {
+            if !handoff.can_copy()
+                || handoff
+                    .matching_snapshot(&inputs)
+                    .and_then(HandoffSnapshot::brief_id)
+                    != Some(copy_id)
+            {
+                cx.notify();
+                return;
+            }
+        } else if handoff.editing_locked() {
+            return;
+        }
+        let session_id = popup.session.clone();
+        let request_id = self.next_wiring_request();
+        let send_result = self.commands.send_at(
+            self.runtime_generation,
+            Command::GetSessionHandoffPreview {
+                request_id,
+                session_id,
+                target_kind: Some(inputs.target_kind.clone()),
+                supplement: inputs.supplement.clone(),
+                content_mode: inputs.content_mode,
+            },
+        );
+        let error = send_result
+            .err()
+            .map(|error| self.wiring_send_error(&error));
+        let sent = error.is_none();
+        if let Some(handoff) = self.handoff_menu_mut(window) {
+            handoff.clear_brief_request();
+            handoff.brief_request = sent.then_some(HandoffBriefRequest {
+                id: request_id,
+                inputs,
+                copy_id,
+            });
+            if handoff.operation.is_none() || error.is_some() {
+                handoff.error = error;
+            }
+        }
+        if sent {
+            let timeout = cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(HANDOFF_BRIEF_TIMEOUT).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let message = this
+                        .locale
+                        .text(
+                            "预览核对超时，请重试。",
+                            "The preview check timed out. Try again.",
+                        )
+                        .to_owned();
+                    if let Some(handoff) = this.handoff_menu_mut(window).filter(|handoff| {
+                        handoff
+                            .brief_request
+                            .as_ref()
+                            .is_some_and(|request| request.id == request_id)
+                    }) {
+                        handoff.brief_request = None;
+                        handoff.error = Some(message);
+                        cx.notify();
+                    }
+                });
+            });
+            if let Some(handoff) = self.handoff_menu_mut(window) {
+                handoff.brief_timeout = Some(timeout);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn schedule_footer_handoff_brief(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handoff) = self
+            .handoff_menu_mut(window)
+            .filter(|handoff| !handoff.editing_locked())
+        else {
+            return;
+        };
+        handoff.clear_brief_request();
+        handoff.brief_snapshot = None;
+        handoff.operation = None;
+        handoff.error = None;
+        handoff.needs_confirmation = false;
+        if !handoff.native_resume() && !handoff.supplement.read(cx).composing() {
+            handoff.brief_debounce = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.request_footer_handoff_brief(None, window, cx);
+                });
+            }));
         }
         cx.notify();
     }
@@ -640,6 +1165,11 @@ impl Workspace {
     }
 
     pub(super) fn footer_popover_current(&self, popup: &FooterPopover, window: &Window) -> bool {
+        if popup.handoff.is_some() {
+            return self
+                .detached_session_for_window(window.window_handle())
+                .is_none();
+        }
         self.footer_session(window) == Some(popup.session.as_str())
             && (popup.menu != FooterMenu::Git || self.footer_git_cwd(&popup.session) == popup.cwd)
     }
@@ -1550,7 +2080,18 @@ impl Workspace {
     }
 
     pub(super) fn dismiss_footer_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(popup) = self.footer_popovers.remove(&window.window_handle()) {
+        let handle = window.window_handle();
+        if let Some(mut popup) = self.footer_popovers.remove(&handle) {
+            if let Some(mut handoff) = popup.handoff.take() {
+                handoff.target_menu = None;
+                handoff.clear_brief_request();
+                handoff.capability_request = None;
+                if !handoff.supplement.read(cx).text.is_empty() || handoff.operation.is_some() {
+                    cx.default_global::<HandoffMemory>()
+                        .parked
+                        .insert((handle, popup.session.clone()), handoff);
+                }
+            }
             if self.footer_session(window) == Some(popup.session.as_str()) {
                 window.focus(&self.control_focus[popup.menu.id()]);
             }
@@ -1570,6 +2111,24 @@ impl Workspace {
         if !self.footer_popover_current(popup, window) {
             self.dismiss_footer_popover(window, cx);
             return false;
+        }
+        if let Some(index) = popup.handoff.as_ref().and_then(|handoff| handoff.target_menu) {
+            let agents = context_rescue_ui::HANDOFF_AGENTS;
+            let next = match stroke.key.as_str() {
+                "up" => Some((index + agents.len() - 1) % agents.len()),
+                "down" => Some((index + 1) % agents.len()),
+                "enter" | "space" => {
+                    self.select_handoff_target(agents[index], window, cx);
+                    return true;
+                }
+                _ => None,
+            };
+            self.handoff_menu_mut(window).unwrap().target_menu = next;
+            cx.notify();
+            if next.is_none() && stroke.key == "tab" {
+                if stroke.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
+            }
+            return true;
         }
         if stroke.key == "escape" {
             if let Some(git) = &popup.git {
@@ -1600,7 +2159,11 @@ impl Workspace {
         if stroke.key == "tab"
             && matches!(
                 popup.menu,
-                FooterMenu::Git | FooterMenu::Environment | FooterMenu::Stats | FooterMenu::Cache
+                FooterMenu::Model
+                    | FooterMenu::Git
+                    | FooterMenu::Environment
+                    | FooterMenu::Stats
+                    | FooterMenu::Handoff
             )
             && !stroke.modifiers.alt
             && !stroke.modifiers.control
@@ -1629,16 +2192,24 @@ impl Workspace {
                 return git.busy.is_some();
             }
         }
+        if popup.menu == FooterMenu::Handoff
+            && popup
+                .handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.supplement.read(cx).focus.is_focused(window))
+        {
+            return false;
+        }
         !matches!(stroke.key.as_str(), "enter" | "space") && stroke.key != "tab"
     }
 
     pub(super) fn footer_popover_overlay(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let viewport = window.viewport_size();
-        anchored()
+        let backdrop = anchored()
             .anchor(Corner::TopLeft)
             .position(point(px(0.), px(0.)))
             .child(
@@ -1651,7 +2222,32 @@ impl Workspace {
                         this.dismiss_footer_popover(window, cx);
                         cx.stop_propagation();
                     })),
-            )
+            );
+        let handoff = self
+            .footer_popovers
+            .get(&window.window_handle())
+            .filter(|popup| {
+                popup.menu == FooterMenu::Handoff
+                    && self.handoff_uses_fallback_anchor(popup, window)
+            });
+        if let Some(popup) = handoff {
+            return div()
+                .absolute()
+                .size_full()
+                .child(backdrop)
+                .child(
+                    anchored()
+                        .anchor(Corner::BottomRight)
+                        .position(point(viewport.width - px(8.), viewport.height - px(42.)))
+                        .child(deferred(self.handoff_panel(popup, window, cx).occlude()).with_priority(2)),
+                )
+                .into_any_element();
+        }
+        backdrop.into_any_element()
+    }
+
+    fn handoff_uses_fallback_anchor(&self, popup: &FooterPopover, window: &Window) -> bool {
+        self.footer_session(window) != Some(popup.session.as_str()) || self.read_only.is_some()
     }
 
     fn footer_popover(
@@ -1664,14 +2260,15 @@ impl Workspace {
         let dark = self.wiring_dark();
         let viewport = window.viewport_size();
         let (id, panel) = match popup.menu {
+            FooterMenu::Model => ("footer-model-menu", self.model_panel(popup, window, cx)),
             FooterMenu::Environment => (
                 "footer-environment-menu",
                 self.environment_panel(popup, window, cx, dark),
             ),
             FooterMenu::Git => ("footer-git-menu", self.git_panel(popup, window, cx, dark)),
-            FooterMenu::Cache => (
-                "footer-cache-menu",
-                self.cache_panel(&popup.session, window, cx),
+            FooterMenu::Handoff => (
+                "footer-handoff-menu",
+                self.handoff_panel(popup, window, cx),
             ),
             FooterMenu::Stats => {
                 let node = self.hud_node(&popup.session).unwrap_or(&Value::Null);
@@ -1754,7 +2351,7 @@ impl Workspace {
                                 .px(px(8.))
                                 .py(px(5.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(ui_text(self.locale.text("配额明细", "Quota details"))),
+                                .child(ui_text(self.locale.text("剩余额度明细", "Remaining quota"))),
                         )
                         .children(usage.iter().map(|usage| {
                             div()
@@ -1767,6 +2364,7 @@ impl Workspace {
         };
         let stats_menu = popup.menu == FooterMenu::Stats;
         let panel = div()
+            .debug_selector(move || id.to_owned())
             .relative()
             .when(stats_menu, |panel| {
                 panel.max_w((viewport.width - px(32.)).max(px(0.)))
@@ -1774,7 +2372,10 @@ impl Workspace {
             .occlude()
             .child(panel)
             .children(footer_bounds_probe(id));
-        let anchor = if matches!(popup.menu, FooterMenu::Quota | FooterMenu::Cache) {
+        let anchor = if matches!(
+            popup.menu,
+            FooterMenu::Model | FooterMenu::Quota | FooterMenu::Handoff
+        ) {
             anchored()
                 .anchor(Corner::BottomLeft)
                 .position_mode(AnchoredPositionMode::Local)
@@ -3830,6 +4431,11 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn handoff_preview_has_a_bounded_wait() {
+        assert_eq!(HANDOFF_BRIEF_TIMEOUT.as_secs(), 8);
+    }
+
+    #[::core::prelude::v1::test]
     fn default_claude_quota_follows_the_current_account_and_explains_cached_data() {
         let mut accounts = ClaudeAccountsState {
             current_id: Some("work".into()),
@@ -3861,15 +4467,15 @@ mod tests {
                 .iter()
                 .map(|slot| slot.usage.summary())
                 .collect::<Vec<_>>(),
-            ["5h 38% · 1h", "Weekly 62%"]
+            ["5h 62% · 1h", "Weekly 38%"]
         );
         assert_eq!(
             slots[0].tooltip,
-            "Default account: Work · 5h usage: 38% · resets in 1h · Last known; updates after use"
+            "Default account: Work · Left 5h 62% · resets in 1h · Last known; updates after use"
         );
         assert_eq!(
             slots[1].tooltip,
-            "Default account: Work · Weekly usage: 62% · Reset time unavailable · Last known; updates after use"
+            "Default account: Work · Left Weekly 38% · Reset time unavailable · Last known; updates after use"
         );
 
         let mut personal = accounts.accounts[0].clone();
@@ -3882,8 +4488,8 @@ mod tests {
         assert!(slots.is_empty());
 
         let slots = claude_quota_slots(&hud, false, Some(&accounts), InterfaceLocale::English, now);
-        assert_eq!(slots[0].usage.summary(), "5h 99%");
-        assert_eq!(slots[0].tooltip, "5h usage: 99% · Reset time unavailable");
+        assert_eq!(slots[0].usage.summary(), "5h 1%");
+        assert_eq!(slots[0].tooltip, "Left 5h 1% · Reset time unavailable");
     }
 
     #[::core::prelude::v1::test]

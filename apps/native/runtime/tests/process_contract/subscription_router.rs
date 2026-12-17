@@ -32,7 +32,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        // The host uses a Unix socket beneath this root. Deep worktree paths
+        // can exceed SUN_LEN even before the fixture appends its data folder.
+        // Prefer the canonical short directory so card cwd comparisons agree.
+        let base = ["/private/tmp", "/tmp"]
+            .into_iter()
+            .find(|path| Path::new(path).is_dir())
+            .context("No short temporary directory")?;
+        let root = tempfile::tempdir_in(base)?;
         let router = root.path().join("router-fixture");
         fs::write(&router, include_str!("../fixtures/subscription-router.py"))?;
         fs::set_permissions(&router, fs::Permissions::from_mode(0o700))?;
@@ -567,7 +574,8 @@ fn subscription_start_failures_are_actionable_and_restore_the_shell() -> Result<
             "zh-CN",
             "还没有可用的订阅账号，请先在设置里添加并启用",
         ),
-        ("sign-in", "zh-CN", "该订阅账号需要重新登录"),
+        ("sign-in", "zh-CN", "账号「codex」需要重新登录"),
+        ("sign-in-en", "en", "Account \"codex\" needs sign-in"),
         (
             "model",
             "zh-CN",
@@ -592,7 +600,9 @@ fn subscription_start_failures_are_actionable_and_restore_the_shell() -> Result<
         let mut row = codex(false);
         match case {
             "account" => row["subscription"]["provider"] = Value::Null,
-            "sign-in" => row["subscription"]["account"]["status"] = json!("needs-sign-in"),
+            case if case.starts_with("sign-in") => {
+                row["subscription"]["account"]["status"] = json!("needs-sign-in")
+            }
             "model" => row["subscription"]["modelMetadata"] = json!([]),
             _ => {}
         }
@@ -781,6 +791,7 @@ fn read_restored_hud_model(
     host.send(Command::GetAgentHud {
         request_id,
         session_id: launch.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -823,6 +834,27 @@ fn assert_upstream_model(
         .find(|event| event["operation"] == operation)
         .with_context(|| format!("upstream did not receive {operation}"))?;
     assert_eq!(event["model"], expected);
+    Ok(())
+}
+
+fn assert_unavailable_subscription_route(
+    launch: &Launch,
+    requested: &str,
+    operation: &str,
+    account: &str,
+) -> Result<()> {
+    let (status, body) = request(launch, requested, operation)?;
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains(account), "{body}");
+    assert!(
+        body.contains("不可用")
+            || body.contains("额度")
+            || body.contains("登录")
+            || body.contains("unavailable")
+            || body.contains("quota")
+            || body.contains("sign-in"),
+        "{body}"
+    );
     Ok(())
 }
 
@@ -1113,10 +1145,10 @@ exec /bin/sleep 60
 fn claude_catalog_incompatible_model_still_surfaces_real_subscription_errors() -> Result<()> {
     for (case, expected) in [
         ("missing-models", "Model information is missing"),
-        ("signed-out", "Sign in to this subscription account again"),
+        ("signed-out", "Account \"agy\" needs sign-in"),
         (
             "missing-credential",
-            "Sign in to this subscription account again",
+            "Account \"agy\" is temporarily unavailable",
         ),
     ] {
         let fixture = Fixture::new()?;
@@ -1267,12 +1299,11 @@ fn subscription_resume_keeps_exact_model_and_hud_through_allocation_refresh() ->
         read_restored_hud_model(&mut host, &resumed, 63)?,
         matching_name
     );
-    assert_upstream_model(
-        &host,
+    assert_unavailable_subscription_route(
         &resumed,
         "matou-role/opus",
         "failed-refresh-role",
-        exact,
+        "missing",
     )?;
     assert_upstream_model(&host, &resumed, exact, "failed-refresh-exact", exact)?;
     assert_eq!(
@@ -1578,6 +1609,12 @@ fn claude_model_switch_back_to_a_tier_follows_allocation_on_live_and_restored_ru
         host.event(deadline, true)?;
     }
     let pinned = binding()?.metadata;
+    // The explicit switch event is the only observation of the new model until
+    // the next status line. The HUD must not stay on the previous tier.
+    assert_eq!(
+        read_restored_hud_model(&mut host, &initial, 79)?,
+        json!("Mt-Fable/agy-extra")
+    );
     pick(Some("fable"), "matou-role/haiku")?;
     pick(Some("fable"), alias)?;
     for event in ["UserPromptSubmit", "Stop"] {
@@ -2831,4 +2868,206 @@ fn lazy_compaction_binds_only_on_request_and_watchdog_reaps_after_host_kill() ->
     assert!(!status.success());
     assert_shell_gone(engines[0]["pid"].as_u64().unwrap() as u32)?;
     Ok(())
+}
+
+#[test]
+fn quota_recovery_changes_only_haiku_then_resumes_the_same_conversation() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.cli.with_extension("skip-messages"), "")?;
+    let mut seed = fixture.spawn(None)?;
+    seed.hello()?;
+    let mut chat = codex(false);
+    chat["name"] = json!("ChatGPT");
+    let mut deep = api();
+    deep["name"] = json!("DeepSeek");
+    deep["effortMapping"] = json!({"haiku":"high"});
+    let mut mini = deep.clone();
+    mini["id"] = json!("mini");
+    mini["name"] = json!("MiniMax");
+    let mut invalid = mini.clone();
+    invalid["id"] = json!("invalid-model");
+    invalid["modelMapping"]["haiku"] = json!("removed");
+    let official = json!({"id":"anthropic-official","name":"Anthropic 官方","builtIn":true,"cli":"claude-code","endpoint":"https://api.anthropic.com","model":""});
+    write_config(&seed, "api", &[chat.clone(), mini, deep, invalid, official])?;
+    let assignments = json!({"haiku":{"providerId":CODEX_ID,"model":"codex-haiku","effort":"medium"},
+        "opus":target("api","api-primary"),"sonnet":target(CODEX_ID,"codex-sonnet")});
+    preferences(&mut seed, assignments.clone(), None, None)?;
+    credential(&seed, &chat, &["codex-haiku"])?;
+    let path = seed.data.join("model-router/credentials").join(CODEX_REF);
+    let mut file: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    file["quota_blocked"] = json!(true);
+    file["next_retry_after"] = json!("2026-12-10T20:23:41.002118+08:00");
+    file["quota"] = json!({"signals":{"X-Codex-Primary-Used-Percent":100,"X-Codex-Secondary-Used-Percent":97,
+        "X-Codex-Primary-Reset-At":1796905421,"X-Codex-Secondary-Reset-At":1796991821}});
+    fs::write(&path, file.to_string())?;
+    stop(&mut seed)?;
+    let db = Connection::open(seed.data.join("matou.sqlite"))?;
+    db.execute(
+        "UPDATE sessions SET kind='claude-code' WHERE id=?",
+        [&seed.session],
+    )?;
+    db.execute("INSERT INTO provider_bindings (id,session_id,provider,provider_session_id,resume_state,metadata_json,created_at,updated_at,validated_at)
+        VALUES ('quota-binding',?,'claude-code',?,'available',?,1,1,1)",rusqlite::params![seed.session,PARENT,json!({"providerConfigId":CODEX_ID,"assignedRole":"haiku","model":"codex-haiku","permissionMode":"default"}).to_string()])?;
+    let mut host = fixture.spawn(None)?;
+    host.connect()?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Graph(g) = host.event(deadline, true)?
+            && let Some(node) = g["nodes"].as_array().and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|n| n["providerRestoreIssue"]["kind"] == "quota")
+            })
+        {
+            println!("QUOTA_GRAPH={node}");
+            break;
+        }
+    }
+    let read = |host: &mut RuntimeChild, request_id: u64| -> Result<Value> {
+        host.send(Command::GetClaudeQuotaRecovery {
+            session_id: host.session.clone(),
+            request_id,
+        })?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Event::Graph(g) = host.event(deadline, true)?
+                && g["requestId"] == request_id
+                && g["type"] == "claudeQuotaRecoveryResult"
+            {
+                println!(
+                    "QUOTA_OPTIONS={}",
+                    json!({"requestId":request_id,"result":g["result"]})
+                );
+                return Ok(g["result"].clone());
+            }
+        }
+    };
+    let options = read(&mut host, 12)?;
+    assert_eq!(options["role"], "haiku");
+    assert_eq!(options["currentProviderId"], CODEX_ID);
+    assert_eq!(options["roleLabel"], "Haiku");
+    let rows = options["options"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().filter(|row| row["recommended"] == true).count(),
+        1
+    );
+    assert!(rows.iter().any(|row| row["providerId"] == "api"
+        && row["recommended"] == true
+        && row["usage"].is_null()));
+    assert!(rows.iter().any(|row| row["providerId"] == "mini"));
+    assert!(!rows.iter().any(|row| row["providerId"] == "invalid-model"));
+    for row in rows {
+        matou_native_core::provider_launch::validate_claude_role_assignments(
+            &host.data,
+            &json!({"haiku":{"providerId":row["providerId"],"model":row["model"],"effort":row["effort"]}}),
+        )?;
+    }
+    let blocked = rows.iter().find(|r| r["providerId"] == CODEX_ID).unwrap();
+    assert_eq!(blocked["status"], "quota");
+    assert_eq!(blocked["retryAt"], options["issue"]["retryAt"]);
+    assert_eq!(blocked["retryAt"], 1796905421002_i64);
+    assert_eq!(blocked["usage"]["weekly"]["used"].as_f64(), Some(97.0));
+    file["quota"] = Value::Null;
+    fs::write(&path, file.to_string())?;
+    let reduced = read(&mut host, 13)?;
+    assert!(
+        reduced["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["providerId"] == CODEX_ID)
+            .unwrap()["usage"]
+            .is_null()
+    );
+    let apply = |host: &mut RuntimeChild, request_id| {
+        host.send(Command::ApplyClaudeQuotaRecovery {
+            request_id,
+            session_id: host.session.clone(),
+            role: "haiku".into(),
+            provider_id: "api".into(),
+            model: "api-primary".into(),
+            effort: "high".into(),
+        })
+    };
+    // Force the actual preferences transaction to fail, without changing the table.
+    db.execute_batch("CREATE TRIGGER refuse_quota_save BEFORE UPDATE ON preferences WHEN OLD.key='agent.modelPreferences' BEGIN SELECT RAISE(ABORT,'fixture-save'); END;")?;
+    apply(&mut host, 14)?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Graph(g) = host.event(deadline, true)?
+            && g["requestId"] == 14
+        {
+            assert!(g["error"].is_string());
+            break;
+        }
+    }
+    assert_eq!(
+        claude_binding(&db, &host.session)?.unwrap().restore_state,
+        "failed"
+    );
+    assert_eq!(
+        matou_native_core::sessions::read_claude_role_assignments(&db)["haiku"].provider_id,
+        CODEX_ID
+    );
+    assert!(!fixture.cli.with_extension("resume").exists());
+    db.execute_batch("DROP TRIGGER refuse_quota_save")?;
+    // The account can lose its quota after the menu check but before preparation.
+    let mut ready = file.clone();
+    ready["quota_blocked"] = json!(false);
+    fs::write(&path, ready.to_string())?;
+    file["next_retry_after"] = json!("2026-12-11T20:23:41+08:00");
+    fs::write(
+        host.data.join("model-router/fixture-next-credential"),
+        json!({"name":CODEX_REF,"value":file}).to_string(),
+    )?;
+    host.send(Command::ApplyClaudeQuotaRecovery {
+        request_id: 17,
+        session_id: host.session.clone(),
+        role: "haiku".into(),
+        provider_id: CODEX_ID.into(),
+        model: "codex-haiku".into(),
+        effort: "medium".into(),
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Graph(g) = host.event(deadline, true)?
+            && g["requestId"] == 17
+        {
+            assert_eq!(g["result"]["restored"], false, "{g}");
+            assert_eq!(g["result"]["issue"]["kind"], "quota");
+            assert_eq!(g["result"]["issue"]["retryAt"], 1796991821000_i64);
+            break;
+        }
+    }
+    apply(&mut host, 15)?;
+    apply(&mut host, 16)?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Graph(g) = host.event(deadline, true)?
+            && g["requestId"] == 16
+        {
+            assert!(g["error"].is_string());
+            break;
+        }
+    }
+    let resumed = fixture.launch(&mut host, "resume")?;
+    post_claude_identity(&resumed.settings, PARENT, "default", "matou-role/haiku")?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Graph(g) = host.event(deadline, true)?
+            && g["requestId"] == 15
+        {
+            assert_eq!(g["result"]["restored"], true, "{g}");
+            break;
+        }
+    }
+    let after = matou_native_core::sessions::read_claude_role_assignments(&db);
+    assert_eq!(after["haiku"].provider_id, "api");
+    assert_eq!(after["sonnet"].provider_id, CODEX_ID);
+    assert_eq!(serde_json::to_value(&after["opus"])?, assignments["opus"]);
+    let binding = claude_binding(&db, &host.session)?.unwrap();
+    assert_eq!(binding.provider_session_id, PARENT);
+    assert_eq!(binding.metadata["providerConfigId"], "api");
+    assert!(binding.metadata.get("restoreIssue").is_none());
+    stop(&mut host)
 }

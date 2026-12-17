@@ -399,6 +399,10 @@ fn prepare_codex(
     resume_id: Option<String>,
 ) -> Result<ConversationLaunchPlan, AdapterError> {
     let resumable = resume_id.is_some();
+    let access = input.subscriptions.map(|service| crate::codex_launch::compaction::SubscriptionAccess {
+        service,
+        blocked: input.blocked_gateway_families,
+    });
     let launch = codex_resume::prepare(
         &input.data_root,
         &input.cwd,
@@ -407,6 +411,7 @@ fn prepare_codex(
         input.environment,
         80,
         24,
+        access.as_ref(),
     )
     .map_err(|error| classify_provider_error("Codex", error))?
     .0;
@@ -504,14 +509,13 @@ fn prepare_dsh(
     input: ConversationLaunchInput,
     resume_id: Option<String>,
 ) -> Result<ConversationLaunchPlan, AdapterError> {
-    use matou_native_core::dispatch_roles::DSH_MODELS;
     // A new default must not overwrite an existing thread's recorded model.
     let model = match (&resume_id, &input.binding) {
         (Some(id), Some(binding)) if binding.resumable && binding.provider_session_id == *id => {
             binding.metadata["model"].as_str().filter(|v| !v.trim().is_empty())
         }
         _ => None,
-    }.unwrap_or(DSH_MODELS[0]).to_owned();
+    }.unwrap_or(matou_native_core::dispatch_roles::model_options("dsh")[0].0).to_owned();
     let mut environment = input.environment;
     if let Some(root) = input.dsh_session_root.as_deref() {
         matou_native_core::pty::set_var(

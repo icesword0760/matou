@@ -19,181 +19,7 @@ use super::{
     popover_colors, shadow, skin_popover_colors, tooltip_box, workspace_popover_colors,
     workspace_skin,
 };
-use crate::ui_text::ui_text;
-
-pub(super) const HANDOFF_ESTIMATED_TOKENS: u64 = 4_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CacheDrop {
-    None,
-    Expired,
-    Switched,
-    Prefix,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum CacheTone {
-    Cold,
-    Expiring,
-    Low,
-    Warm,
-    Quiet,
-}
-
-impl CacheTone {
-    pub(super) fn mark(self) -> &'static str {
-        match self {
-            Self::Cold => "❄",
-            Self::Expiring => "♨",
-            Self::Low => "⚠",
-            Self::Warm | Self::Quiet => "●",
-        }
-    }
-
-    pub(super) fn color(self, skin: &matou_native_desktop::skin_engine::ResolvedSkin) -> u32 {
-        if skin.is_custom {
-            return match self {
-                Self::Cold => skin.popover.danger_text,
-                Self::Expiring | Self::Low => skin.footer_ext.cache_pill_text,
-                Self::Warm => skin.footer_ext.cache_pill_dot,
-                Self::Quiet => skin.popover.muted,
-            };
-        }
-        let palette = &skin.palette;
-        let dark = skin.popover_is_dark();
-        match self {
-            Self::Cold => palette.settings.language_error,
-            Self::Expiring | Self::Low => {
-                if dark {
-                    0xd7b476ff
-                } else {
-                    0x885712ff
-                }
-            }
-            Self::Warm => {
-                if dark {
-                    0x83c9a8ff
-                } else {
-                    palette.recovery_page.success_text
-                }
-            }
-            Self::Quiet => palette.workspace.muted,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct CacheHeat {
-    pub(super) used: u64,
-    pub(super) remaining: Option<u64>,
-    pub(super) estimate: bool,
-    pub(super) soon: bool,
-    pub(super) cold_since: Option<u64>,
-    pub(super) hit: Option<f64>,
-    pub(super) drop: CacheDrop,
-}
-
-impl CacheHeat {
-    pub(super) fn from_value(cache: &Value) -> Option<Self> {
-        let used = cache["usedTokens"].as_u64().filter(|used| *used > 0)?;
-        let estimate = cache["timing"] == "estimate";
-        let known = estimate || cache["timing"] == "precise";
-        let remaining = known
-            .then(|| cache["remainingSec"].as_u64())
-            .flatten()
-            .filter(|remaining| *remaining > 0 && cache["warm"] == true);
-        let cold_since = (known && cache["warm"] == false)
-            .then(|| cache["coldSinceMs"].as_u64())
-            .flatten();
-        let drop = match cache["dropReason"].as_str() {
-            Some("expired") => CacheDrop::Expired,
-            Some("model_or_account_switched") => CacheDrop::Switched,
-            Some("prefix_anomaly") => CacheDrop::Prefix,
-            _ => CacheDrop::None,
-        };
-        Some(Self {
-            used,
-            remaining,
-            estimate,
-            soon: remaining.is_some() && cache["expiringSoon"] == true,
-            cold_since,
-            hit: cache["hitRatioPercent"].as_f64(),
-            drop,
-        })
-    }
-
-    pub(super) fn tone(self) -> CacheTone {
-        if self.cold_since.is_some() {
-            CacheTone::Cold
-        } else if self.soon {
-            CacheTone::Expiring
-        } else if self.drop == CacheDrop::Prefix {
-            CacheTone::Low
-        } else if self.remaining.is_some() {
-            CacheTone::Warm
-        } else {
-            CacheTone::Quiet
-        }
-    }
-
-    pub(super) fn hot_label(self, locale: InterfaceLocale) -> String {
-        match self.tone() {
-            CacheTone::Cold => locale.text("已冷", "Cold").to_owned(),
-            CacheTone::Low => locale.text("低命中", "Low hit rate").to_owned(),
-            _ => self
-                .remaining
-                .map(|seconds| {
-                    let time = cache_time(seconds);
-                    match (locale, self.tone()) {
-                        (InterfaceLocale::Chinese, CacheTone::Expiring) => format!("剩 {time}"),
-                        (InterfaceLocale::Chinese, _) => {
-                            format!("约 {}", time.trim_start_matches('~'))
-                        }
-                        _ => time,
-                    }
-                })
-                .unwrap_or_else(|| locale.text("时效未知", "Lifetime unknown").to_owned()),
-        }
-    }
-
-    pub(super) fn compact_cache_label(self, locale: InterfaceLocale) -> String {
-        if self.cold_since.is_some() {
-            return locale.text("已冷", "Cold").to_owned();
-        }
-        let hit = self.hit.map(|percent| format!("{}%", percent.round()));
-        let time = self.remaining.map(cache_time);
-        let time = time.as_deref().map(|time| time.trim_start_matches('~'));
-        match (hit, time) {
-            (Some(hit), Some(time)) => format!("{hit}·{time}"),
-            (Some(hit), None) => hit,
-            (None, Some(time)) => time.to_owned(),
-            (None, None) => locale.text("缓存", "Cache").to_owned(),
-        }
-    }
-
-    pub(super) fn cache_tooltip_label(self, locale: InterfaceLocale) -> String {
-        let cache = locale.text("缓存", "Cache");
-        if self.cold_since.is_some() {
-            return locale.text("缓存已冷", "Cache cold").to_owned();
-        }
-        let mut label = self.hit.map_or_else(
-            || cache.to_owned(),
-            |hit| format!("{cache} {}", cache_percent(hit)),
-        );
-        if let Some(remaining) = self.remaining {
-            label.push_str(&format!(" · {}", cache_time(remaining)));
-        }
-        label
-    }
-}
-
-pub(super) fn cache_time(seconds: u64) -> String {
-    if seconds <= 60 {
-        format!("~{}s", seconds.div_ceil(15) * 15)
-    } else {
-        format!("~{}m", seconds.saturating_add(30) / 60)
-    }
-}
+use crate::ui_text::{remaining_percent, ui_text};
 
 pub(super) fn cache_tokens(tokens: u64) -> String {
     footer_token_count(tokens).replace('k', "K")
@@ -201,14 +27,11 @@ pub(super) fn cache_tokens(tokens: u64) -> String {
 
 pub(super) fn cache_percent(percent: f64) -> String {
     let value = format!("{percent:.1}");
-    format!("{}%", value.trim_end_matches(".0"))
-}
-
-pub(super) fn handoff_savings(used: u64) -> u64 {
-    if used == 0 {
-        return 0;
+    match value.as_str() {
+        "100.0" if percent < 100. => ">99.9%".into(),
+        "0.0" if percent > 0. => "<0.1%".into(),
+        _ => format!("{}%", value.trim_end_matches(".0")),
     }
-    (100. * (used.saturating_sub(HANDOFF_ESTIMATED_TOKENS) as f64) / used as f64).round() as u64
 }
 
 const RING_SIZE: f32 = 11.;
@@ -1509,7 +1332,7 @@ pub(super) struct UsageWindow {
 
 impl UsageWindow {
     pub(super) fn summary(&self) -> String {
-        let mut label = format!("{} {}", self.label, format_context_percent(self.percent));
+        let mut label = format!("{} {}", self.label, remaining_percent(100. - self.percent));
         if let Some(reset) = &self.reset {
             label.push_str(&format!(" · {reset}"));
         }
@@ -1561,27 +1384,50 @@ pub(super) fn footer_usage_windows(usages: &[&UsageWindow]) -> Vec<usize> {
 }
 
 pub(super) fn footer_quota_row(
-    usage: &UsageWindow,
+    label: &str,
+    remaining: f64,
+    locale: InterfaceLocale,
     palette: FooterPalette,
     key: &'static str,
-    percent_key: &'static str,
 ) -> Div {
+    let label = if label.eq_ignore_ascii_case("Weekly") {
+        locale.text("周", "week")
+    } else {
+        label
+    };
+    let width = 38.;
+    let remaining = remaining.clamp(0., 100.);
     div()
         .flex_none()
         .flex()
         .items_center()
+        .justify_between()
         .gap(px(3.))
-        .whitespace_nowrap()
+        .h(px(11.))
+        .text_size(px(9.))
+        .line_height(px(11.))
         .children(footer_bounds_probe(key))
-        .child(footer_text(key, usage.label.clone()))
+        .child(footer_text(key, label.to_owned()))
         .child(
             div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgba(palette.usage_accent))
-                .child(footer_text(
-                    percent_key,
-                    format_context_percent(usage.percent),
-                )),
+                .w(px(width))
+                .h(px(3.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgba(palette.divider))
+                .child(
+                    div()
+                        .relative()
+                        .children(footer_bounds_probe(if key == "quota-first" {
+                            "quota-first-fill"
+                        } else {
+                            "quota-second-fill"
+                        }))
+                        .w(px(width * remaining as f32 / 100.))
+                        .h_full()
+                        .rounded_full()
+                        .bg(rgba(palette.usage_accent)),
+                ),
         )
 }
 
@@ -1604,7 +1450,7 @@ fn quota_row_with_colors(usage: &UsageWindow, percent: Rgba, reset: Rgba) -> Div
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(percent)
-                .child(ui_text(format_context_percent(usage.percent))),
+                .child(ui_text(remaining_percent(100. - usage.percent))),
         )
         .children(
             usage
@@ -1781,10 +1627,10 @@ mod tests {
         });
         let current = usage_windows(&hud, "usageWindows");
         let groups = usage_windows(&hud, "allUsageWindows");
-        assert_eq!(current[0].summary(), "Current model 91% · 12:00");
+        assert_eq!(current[0].summary(), "Current model 9% · 12:00");
         assert_eq!(current[0].color(false), rgb(0xcf222e));
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].summary(), "Other models 77%");
+        assert_eq!(groups[0].summary(), "Other models 23%");
         assert_eq!(groups[0].color(true), rgb(0xd29922));
     }
 
@@ -1898,52 +1744,5 @@ mod tests {
         }
         let empty = CodexHud::from_node(&json!({"model": " "}));
         assert!(empty.model_label("codex").is_none());
-    }
-
-    #[::core::prelude::v1::test]
-    fn cache_capsule_keeps_fraction_and_estimated_lifetime_in_tooltip() {
-        let cache = CacheHeat::from_value(&json!({
-            "usedTokens": 100,
-            "warm": true,
-            "timing": "estimate",
-            "hitRatioPercent": 99.3,
-            "remainingSec": 660,
-        }))
-        .unwrap();
-        let zh = InterfaceLocale::Chinese;
-        let en = InterfaceLocale::English;
-        assert_eq!(cache.compact_cache_label(zh), "99%·11m");
-        assert_eq!(cache.cache_tooltip_label(zh), "缓存 99.3% · ~11m");
-        assert_eq!(cache.cache_tooltip_label(en), "Cache 99.3% · ~11m");
-        let hit_only = CacheHeat {
-            hit: Some(99.5),
-            remaining: None,
-            ..cache
-        };
-        assert_eq!(hit_only.compact_cache_label(zh), "100%");
-        let expiring = CacheHeat {
-            hit: None,
-            remaining: Some(42),
-            soon: true,
-            ..cache
-        };
-        assert_eq!(expiring.compact_cache_label(en), "45s");
-        assert_eq!(expiring.cache_tooltip_label(en), "Cache · ~45s");
-        let unknown = CacheHeat {
-            hit: None,
-            remaining: None,
-            ..cache
-        };
-        assert_eq!(unknown.compact_cache_label(zh), "缓存");
-        assert_eq!(unknown.compact_cache_label(en), "Cache");
-        let cold = CacheHeat {
-            cold_since: Some(1),
-            ..cache
-        };
-        assert_eq!(cold.tone().mark(), "❄");
-        assert_eq!(cold.compact_cache_label(zh), "已冷");
-        assert_eq!(cold.compact_cache_label(en), "Cold");
-        assert_eq!(cold.cache_tooltip_label(zh), "缓存已冷");
-        assert_eq!(cold.cache_tooltip_label(en), "Cache cold");
     }
 }

@@ -223,6 +223,7 @@ pub fn resolve_terminal_relaunch_with_environment(
                 environment,
                 terminal.cols,
                 terminal.rows,
+                None,
             )
             .map_err(|error| RelaunchError::PreparationFailed(error.to_string()))?;
             Ok(TerminalRelaunch::Codex(plan, resume))
