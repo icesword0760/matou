@@ -1,6 +1,7 @@
 //! Same-card continuations. A pending choice is reversible until the user
 //! submits. Never truncate a provider journal or transfer another card's grants.
 use super::*;
+pub(crate) mod checkout;
 #[cfg(all(test, feature = "conversation-fake"))]
 mod native_tests;
 use crate::conversation::checkpoints::{Lease, Plan};
@@ -70,6 +71,7 @@ impl Book {
 }
 
 struct Offer {
+    isolated: Option<crate::conversation::continuation::Isolated>,
     ticket: String,
     cut: Cut,
     generation: u64,
@@ -412,7 +414,9 @@ impl ShellOwner {
             }
         }
         let ticket = Uuid::new_v4().to_string();
+        let isolated = checkout::offer(&cut, &ticket);
         let preview = Preview {
+            worktree: isolated.clone(),
             ticket: ticket.clone(),
             purpose,
             source: stored.title,
@@ -426,6 +430,7 @@ impl ShellOwner {
             files_unavailable: unavailable,
         };
         let offer = Offer {
+            isolated,
             ticket,
             cut,
             generation: card.worker_generation,
@@ -1091,7 +1096,9 @@ impl ShellOwner {
                     "旁聊过长，请只带回需要的回答。"
                 );
                 let ticket = Uuid::new_v4().to_string();
+                let isolated = checkout::offer(&cut, &ticket);
                 let preview = Preview {
+                    worktree: isolated.clone(),
                     ticket: ticket.clone(),
                     purpose: cut.purpose,
                     source: cut.source.clone(),
@@ -1110,6 +1117,7 @@ impl ShellOwner {
                     .get_mut(id)
                     .context("原会话已关闭。")?;
                 card.continuation.offer = Some(Offer {
+                    isolated,
                     ticket,
                     cut,
                     generation: card.worker_generation,

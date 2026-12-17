@@ -21,6 +21,7 @@ pub(crate) struct State {
     drafts: Vec<DraftSlot>,
     removing: Option<String>,
     restore_files: bool,
+    isolate: bool,
     preview: Option<Preview>,
     pending: Option<(Purpose, String, bool)>,
     archives: Vec<Archive>,
@@ -406,6 +407,7 @@ impl ConversationView {
             Update::Preview(preview) => {
                 s.sheet = None;
                 s.restore_files = false;
+                s.isolate = false;
                 s.preview = Some(preview);
             }
             Update::Reconnected => {
@@ -689,14 +691,20 @@ impl ConversationView {
                 Purpose::Clear => (l.text("在本卡开始新的一段","Start a new segment"),
                     l.text("下次发送时清空对话上下文。保留旧记录、项目记忆和文件。","Clear context on next send. Keep earlier messages, project memory and files."),l.text("下次发送时清空","Clear on send")),
             };
-            let ticket = preview.ticket.clone();
             let branch = preview.purpose == Purpose::Branch;
+            let isolated = preview.worktree.as_ref().filter(|_| branch && s.isolate);
+            let ticket = isolated.map_or(&preview.ticket, |w| &w.ticket).clone();
+            let detail = if isolated.is_some() {
+                l.text("同级新卡只带到这条回答为止的对话文字。文件从下方提交开始，不含未提交改动。","A peer card inherits text through this reply. Files start at the commit below, without uncommitted edits.")
+            } else {
+                detail
+            };
             let title = if branch {
                 format!("{title} · {}", preview.source)
             } else {
                 title.to_owned()
             };
-            let caption = if preview.native {
+            let caption = if preview.native && isolated.is_none() {
                 l.text("原生历史", "Native history")
             } else if preview.partial {
                 l.text(
@@ -731,6 +739,27 @@ impl ConversationView {
                 .when(preview.attachments, |p| {
                     p.child(l.text("原消息含附件，请重新选择。", "Reattach the original files."))
                 });
+            if let Some(worktree) = preview.worktree.as_ref().filter(|_| branch) {
+                panel = panel.child(
+                    div().mt(px(4.)).child(
+                        gpui_component::checkbox::Checkbox::new("isolate-branch")
+                            .label(l.text("使用新的独立工作树", "Use a new worktree"))
+                            .checked(isolated.is_some())
+                            .on_click(cx.listener(|v, value: &bool, _, cx| {
+                                v.composer.continuation.isolate = *value;
+                                cx.notify();
+                            })),
+                    ),
+                );
+                if isolated.is_some() {
+                    panel = panel.child(div().text_size(px(12.)).truncate().child(format!(
+                        "{} · {}",
+                        worktree.branch,
+                        worktree.head.chars().take(8).collect::<String>()
+                    )));
+                }
+            }
+            let isolated = isolated.is_some();
             if !preview.files.is_empty() {
                 let label = if files {
                     l.text("✓ 发送时同时恢复文件", "✓ Restore files on send")
@@ -791,7 +820,11 @@ impl ConversationView {
                                     }
                                     if branch {
                                         if let Some(open) = v.agent_card_action.clone() {
-                                            open(AgentCardAction::Branch(ticket.clone()), w, cx);
+                                            open(
+                                                AgentCardAction::Branch(ticket.clone(), isolated),
+                                                w,
+                                                cx,
+                                            );
                                         }
                                     } else {
                                         v.continuity(

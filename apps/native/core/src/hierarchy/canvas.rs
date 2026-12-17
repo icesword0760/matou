@@ -274,6 +274,7 @@ pub const UNVERIFIED_HISTORY: &str =
 /// A fresh session may carry launch preferences. A resumed session must
 /// retain its own verified binding instead of inheriting the caller's policy.
 pub enum SiblingStart<'a> {
+    Isolated(&'a NativeForkWorktree),
     Options(Value),
     Resume(&'a str),
 }
@@ -397,6 +398,21 @@ pub fn create_session_sibling(
                 now
             ],
         )?;
+        if let Some(SiblingStart::Isolated(checkout)) = &profile.initial_options {
+            ensure!(
+                profile.kind != crate::pty::LaunchProfile::Shell
+                    && input.execution_context_id.is_none(),
+                "Invalid conversation branch environment"
+            );
+            bind_managed_checkout(
+                tx,
+                &ids.session_id,
+                &execution_context_id,
+                &workspace_id,
+                checkout,
+                now,
+            )?;
+        }
         if profile.kind != crate::pty::LaunchProfile::Shell
             && let Some(SiblingStart::Options(options)) = &profile.initial_options
         {
@@ -979,6 +995,29 @@ fn bind_native_fork_worktree(
     worktree: &NativeForkWorktree,
     now: i64,
 ) -> Result<()> {
+    bind_managed_checkout(tx, session_id, local_context, workspace_id, worktree, now)?;
+    tx.execute(
+        "UPDATE session_fork_intents SET worktree_id = ?, target_execution_context_id = ?,
+                   worktree_path = ?, branch_name = ? WHERE session_id = ?",
+        params![
+            worktree.id,
+            worktree.execution_context_id,
+            worktree.cwd,
+            worktree.branch,
+            session_id
+        ],
+    )?;
+    Ok(())
+}
+
+fn bind_managed_checkout(
+    tx: &Connection,
+    session_id: &str,
+    local_context: &str,
+    workspace_id: &str,
+    worktree: &NativeForkWorktree,
+    now: i64,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO execution_contexts(id, workspace_id, kind, cwd, created_at)
                  VALUES (?, ?, 'git-worktree', ?, ?)",
@@ -1012,17 +1051,6 @@ fn bind_native_fork_worktree(
             )? == 1, "Codex Fork environment no longer belongs to its lease");
     tx.execute("UPDATE sessions SET execution_context_id = ?, cwd = ?, updated_at = ?, version = version + 1 WHERE id = ?",
                 params![worktree.execution_context_id, worktree.cwd, now, session_id])?;
-    tx.execute(
-        "UPDATE session_fork_intents SET worktree_id = ?, target_execution_context_id = ?,
-                   worktree_path = ?, branch_name = ? WHERE session_id = ?",
-        params![
-            worktree.id,
-            worktree.execution_context_id,
-            worktree.cwd,
-            worktree.branch,
-            session_id
-        ],
-    )?;
     Ok(())
 }
 

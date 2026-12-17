@@ -149,6 +149,20 @@ fn native_history_roundtrip() -> Result<()> {
         ..Default::default()
     }
     .save(&root, ID)?;
+    let isolated = std::env::var_os("MATOU_TEST_WORKTREE").is_some();
+    if isolated {
+        let cwd = root.join("workspace");
+        let repo = git2::Repository::init(&cwd)?;
+        let file = cwd.join("demo.txt");
+        std::fs::write(&file, "committed-original\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("demo.txt"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let author = git2::Signature::now("Isolation Test", "fixture@example.invalid")?;
+        repo.commit(Some("HEAD"), &author, &author, "initial", &tree, &[])?;
+        std::fs::write(file, "original-with-private-changes\n")?;
+    }
     if std::env::var_os("MATOU_TEST_NATIVE_GOAL").is_some() {
         connect(&mut owner, &root, ID)?;
         return native_goal(&mut owner, &root, kind == "claude-code");
@@ -520,13 +534,51 @@ fn native_history_roundtrip() -> Result<()> {
     if matches!(kind.as_str(), "codex" | "claude-code") {
         ensure!(offer.cut.checkpoint.is_some(), "missing native checkpoint")
     }
-    let ticket = offer.ticket.clone();
+    let (ticket, job) = if isolated {
+        let workspace = offer
+            .isolated
+            .as_ref()
+            .context("no checkout offered")?
+            .clone();
+        let mut queue = checkout::BranchQueue::default();
+        let request = crate::host::Command::CreateAgentSibling {
+            scene_id: "scene".into(),
+            source_session_id: ID.into(),
+            parent_session_id: None,
+            branch: Some(workspace.ticket.clone()),
+            resume: None,
+        };
+        ensure!(
+            queue.dispatch(&owner, request, &root).is_none(),
+            "isolation did not defer"
+        );
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = std::collections::VecDeque::new();
+        while ready.is_empty() {
+            owner.poll_conversations();
+            queue.poll(&mut ready);
+            ensure!(Instant::now() < deadline, "timed out waiting for checkout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (_, job) = queue
+            .dispatch(&owner, ready.pop_front().unwrap(), &root)
+            .context("requeued twice")?;
+        (
+            workspace.ticket,
+            Some(job?.context("no completed checkout")?),
+        )
+    } else {
+        (offer.ticket.clone(), None)
+    };
     let make = || Uuid::new_v4().to_string();
     let ids = canvas::CanvasIds {
         scene_id: make(),
         root_node_id: make(),
         secondary_node_id: make(),
-        session_id: make(),
+        session_id: job
+            .as_ref()
+            .map(|j| j.binding.identity.session_id.clone())
+            .unwrap_or_else(make),
         mount_id: make(),
         relation_id: make(),
     };
@@ -558,12 +610,57 @@ fn native_history_roundtrip() -> Result<()> {
         &labels,
         None,
         Some(&ticket),
+        job,
     )?;
     owner.open_promoted_agent_in_conversation(&root, &child, "default")?;
     connect(&mut owner, &root, &child)?;
     send(&mut owner, &root, &child, "cedarN37", "Ack 3")?;
     assert_ne!(owner.conversation_cards[&child].identity, old);
     assert_eq!(owner.conversation_cards[ID].identity, old);
+    if isolated {
+        let c = &owner.conversation_cards[&child];
+        let cwd = c.spec.cwd.clone();
+        let scope = c.composer.scope;
+        ensure!(
+            cwd.starts_with(root.join("worktrees")),
+            "incorrect workspace"
+        );
+        ensure!(
+            std::fs::read_to_string(root.join("workspace/demo.txt"))?
+                == "original-with-private-changes\n"
+        );
+        let file = cwd.join("demo.txt");
+        ensure!(
+            std::fs::read_to_string(&file)? == "changed-in-turn\n",
+            "fixture did not change file"
+        );
+        let row = owner
+            .continuity_window(c, false)
+            .rows
+            .into_iter()
+            .find(|r| r.payload == "cedarN37")
+            .context("missing worktree request")?;
+        let preview = owner.preview_continuation(&child, scope, Purpose::Edit, Some(row.id))?;
+        eprintln!("restore preview {preview:?}");
+        let offer = owner.conversation_cards[&child]
+            .continuation
+            .offer
+            .as_ref()
+            .unwrap();
+        let ticket = offer.ticket.clone();
+        let cut = owner.take_offer(&child, &ticket)?;
+        owner.stage(&root, &child, cut, true)?;
+        assert_eq!(std::fs::read_to_string(&file)?, "changed-in-turn\n");
+        send(&mut owner, &root, &child, "oliveR17", "Ack 4")?;
+        assert_eq!(std::fs::read_to_string(&file)?, "committed-original\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("workspace/demo.txt"))?,
+            "original-with-private-changes\n"
+        );
+        owner.shutdown_conversations(true)?;
+        eprintln!("confirmed registered linked worktree, isolated context and restored file");
+        return Ok(());
+    }
     owner.preview_continuation(ID, scope, Purpose::Edit, Some(second))?;
     let ticket = owner.conversation_cards[ID]
         .continuation

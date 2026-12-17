@@ -62,7 +62,16 @@ pub struct Line {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Isolated {
+    pub ticket: String,
+    pub branch: String,
+    pub head: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preview {
+    #[serde(default)]
+    pub worktree: Option<Isolated>,
     pub ticket: String,
     pub purpose: Purpose,
     pub source: String,

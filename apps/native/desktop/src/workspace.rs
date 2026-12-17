@@ -9550,7 +9550,16 @@ impl Workspace {
             ),
             AgentCardAction::Close => self.request_close_session_by_id(id, window, cx),
             AgentCardAction::New => self.open_agent_sibling(id, None, None, false, cx),
-            AgentCardAction::Branch(ticket) => self.open_agent_sibling(id, None, Some(ticket), false, cx),
+            AgentCardAction::Branch(ticket, isolated) => {
+                if isolated {
+                    self.show_toast(
+                        self.locale
+                            .text("正在创建独立工作树…", "Preparing a new worktree…"),
+                        cx,
+                    );
+                }
+                self.open_agent_sibling(id, None, Some(ticket), false, cx);
+            }
         }
     }
 

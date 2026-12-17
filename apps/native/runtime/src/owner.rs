@@ -1053,6 +1053,7 @@ mod draft_edits;
 mod control;
 mod composer;
 mod continuations;
+pub(crate) use continuations::checkout::{BranchQueue,Prepared as PreparedBranch};
 mod outbox;
 mod changes;
 mod quit_draft;
@@ -5757,6 +5758,7 @@ impl ShellOwner {
         messages: &canvas::CanvasMessages<'_>,
         resume: Option<&(String, String)>,
         branch: Option<&str>,
+        checkout: Option<PreparedBranch>,
     ) -> Result<Value> {
         let session = self
             .session(&input.source_session_id)?
@@ -5771,7 +5773,28 @@ impl ShellOwner {
             "dsh" => LaunchProfile::Dsh,
             _ => anyhow::bail!("No handoff for a Shell session"),
         };
-        let initial_options = if let Some((_, native_id)) = resume {
+        let directory = checkout
+            .as_ref()
+            .map(|job| core_worktree(&job.binding))
+            .transpose()?;
+        let initial_options = if let (Some(job), Some(directory)) = (&checkout, &directory) {
+            ensure!(
+                resume.is_none()
+                    && branch == Some(job.binding.identity.submission_key.as_str())
+                    && job.binding.identity.source_session_id == input.source_session_id
+                    && job.binding.identity.session_id == ids.session_id,
+                "工作树和会话来源不符。"
+            );
+            job.binding.verify()?;
+            for path in [Path::new(&session.cwd), job.binding.cwd.as_path()] {
+                let repo = git2::Repository::open(path)?;
+                ensure!(
+                    repo.head()?.peel_to_commit()?.id().to_string() == job.binding.base_revision,
+                    "创建期间 Git 提交已变化，请重新确认。"
+                );
+            }
+            Some(canvas::SiblingStart::Isolated(directory))
+        } else if let Some((_, native_id)) = resume {
             // A live session already owns its writer. Return to that card,
             // including across canvases, without launching another process.
             let owners =
@@ -5821,9 +5844,16 @@ impl ShellOwner {
         };
         let marker = if let Some(ticket) = branch {
             let source = &input.source_session_id;
-            let cut = self.take_offer(source,ticket)?;
+            let mut cut = self.take_offer(source,checkout.as_ref().map_or(ticket,|job|&job.original))?;
             ensure!(cut.purpose == conversation::continuation::Purpose::Branch
                 && cut.cwd == Path::new(&session.cwd), "分支来源已变化。");
+            if let Some(job)=&checkout{
+                ensure!(!cut.rows.is_empty(),"没有可交接的文字。");
+                // Provider history and permissions belong to the original
+                // directory. Only the quoted conversation can cross to a new one.
+                cut.checkpoint = None;
+                cut.cwd = job.binding.cwd.clone();
+            }
             let root = self.conversation_cards[source].continuation.branch_root()?;
             let mut record = ConversationModeRecord {
                 conversation_mode: ConversationMode::Conversation,
@@ -5843,6 +5873,7 @@ impl ShellOwner {
             &profile,
         );
         if created.is_err() && let Some(path) = marker { let _ = std::fs::remove_file(path); }
+        if created.is_ok() && let Some(job)=checkout{job.accept();}
         created
     }
 

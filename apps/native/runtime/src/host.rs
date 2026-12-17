@@ -5412,6 +5412,7 @@ fn run_writable_domain(
     let mut operations = Vec::<WorkerOperation>::new();
     let mut shell_submissions = HashMap::<String, PendingShellSubmission>::new();
     let mut replay_shell_inputs = VecDeque::<Command>::new();
+    let mut conversation_branches = crate::owner::BranchQueue::default();
     let mut deferred_command = None;
     let mut searches = Vec::<(String, u64, Receiver<Result<SearchResult>>)>::new();
     let mut copies = Vec::<(u64, String, bool, Receiver<Result<SelectionCopy>>)>::new();
@@ -6567,6 +6568,7 @@ fn run_writable_domain(
             }
             false
         });
+        conversation_branches.poll(&mut replay_shell_inputs);
         let mut commands = (0..128).map(|_| {
             replay_shell_inputs
                 .pop_front()
@@ -6865,13 +6867,23 @@ fn run_writable_domain(
                         | Command::RetryFork { .. }
                         | Command::SelectScene { .. }
                 );
+                let Some((command, checkout)) =
+                    conversation_branches.dispatch(owner, command, &data_root)
+                else {
+                    continue;
+                };
                 let result = if matches!(&command, Command::CreateAgentSibling { .. })
                     && ConversationMode::agent_launch_mode(&data_root)
                         != ConversationMode::Conversation
                 {
                     Err(anyhow!("当前界面设置已变化，请重新选择。"))
                 } else {
-                    navigate(owner, window_id, command)
+                    checkout.and_then(|job|{
+                        if job.is_some() && !matches!(&command, Command::CreateAgentSibling{scene_id:requested,..} if Some(requested)==scene_id.as_ref()){
+                            anyhow::bail!("画布已切换，请在原卡重新确认。");
+                        }
+                        navigate(owner,window_id,command,job)
+                    })
                 };
                 match result {
                     Ok((hierarchy, disposed, action)) => {
@@ -14940,9 +14952,13 @@ fn navigate(
     owner: &mut ShellOwner,
     window_id: &str,
     command: Command,
+    checkout: Option<crate::owner::PreparedBranch>,
 ) -> Result<(HierarchyResult, Vec<String>, Option<NavigationAction>)> {
     let time = now();
-    let ids = canvas_ids();
+    let mut ids = canvas_ids();
+    if let Some(job) = &checkout {
+        ids.session_id = job.binding.identity.session_id.clone();
+    }
     let messages = canvas_messages();
     let agent_sibling = match &command {
         Command::CreateAgentSibling { resume, branch, .. } => Some((resume.clone(), branch.clone())),
@@ -15177,6 +15193,7 @@ fn navigate(
                     &messages,
                     resume.as_ref(),
                     branch.as_deref(),
+                    checkout,
                 )?;
             } else {
                 owner.create_shell_sibling(
@@ -16762,6 +16779,7 @@ mod tests {
                     source_session_id: first.clone(),
                     parent_session_id: None,
                 },
+                None,
             )?;
             (
                 scene,

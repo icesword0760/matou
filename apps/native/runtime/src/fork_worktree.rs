@@ -175,6 +175,49 @@ impl ForkWorktreePlan {
         target: NewWorktree,
         reservations: &[BranchReservation<'_>],
     ) -> Result<Self> {
+        Self::plan(identity, source_cwd, target, reservations, false)
+    }
+
+    // An interactive conversation branch uses the same private storage as
+    // the Git menu. The source can be on a different volume. The older
+    // isolated fixture contract above still requires a common sandbox root.
+    pub(crate) fn for_card(
+        identity: ForkIdentity,
+        source_cwd: &Path,
+        root: &Path,
+        branch: String,
+        head: &str,
+    ) -> Result<Self> {
+        let id = format!("fork-{}", identity.session_id);
+        let isolation_root = root.join("worktrees");
+        std::fs::create_dir_all(&isolation_root)?;
+        ensure!(
+            isolation_root.is_absolute() && !isolation_root.symlink_metadata()?.is_symlink(),
+            "工作树目录无效。"
+        );
+        let target = NewWorktree {
+            path: isolation_root.join(&id),
+            isolation_root,
+            branch,
+            worktree_id: id.clone(),
+            execution_context_id: format!("context-{id}"),
+        };
+        let plan = Self::plan(identity, source_cwd, target, &[], true)?;
+        ensure!(
+            plan.binding.base_revision == head
+                && plan.repository.root() == source_cwd.canonicalize()?,
+            "仓库或提交已更新，请重新确认分支。"
+        );
+        Ok(plan)
+    }
+
+    fn plan(
+        identity: ForkIdentity,
+        source_cwd: &Path,
+        target: NewWorktree,
+        reservations: &[BranchReservation<'_>],
+        desktop: bool,
+    ) -> Result<Self> {
         identity.validate()?;
         ensure!(
             target.path.is_absolute()
@@ -184,7 +227,11 @@ impl ForkWorktreePlan {
         );
         let repository =
             Repository::discover(source_cwd)?.context("Fork requires a Git repository")?;
-        let scope = WorktreeScope::new(&target.isolation_root, &repository)?;
+        let scope = if desktop {
+            matou_native_core::git_repo::checkout_scope(&repository, &target.path)?
+        } else {
+            WorktreeScope::new(&target.isolation_root, &repository)?
+        };
         let repository_root = repository
             .worktrees()?
             .into_iter()

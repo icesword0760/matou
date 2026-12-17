@@ -457,7 +457,9 @@ pub fn git_worktree_remove(cwd: &Path, worktree_path: &Path) -> Result<GitStatus
     git_status_detail(repo.root())
 }
 
-fn checkout_scope(repo: &Repository, path: &Path) -> Result<WorktreeScope> {
+/// For a desktop-confirmed Git destination outside the source project.
+/// The caller must supply the exact managed child path, never a path from a model.
+pub fn checkout_scope(repo: &Repository, path: &Path) -> Result<WorktreeScope> {
     // The Git menu supplies the exact target. Scope checkout and rollback to its
     // parent, including when the app's Worktree directory is on another volume.
     let root = canonicalize_missing(path.parent().context("worktree needs a parent directory")?)?;

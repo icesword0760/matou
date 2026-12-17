@@ -133,7 +133,7 @@ pub enum AgentCardAction {
     Appearance,
     Language,
     Handoff,
-    Branch(String),
+    Branch(String, bool),
     Rename,
     Resume,
     Fork,
