@@ -22,6 +22,7 @@ pub(crate) struct State {
     removing: Option<String>,
     restore_files: bool,
     isolate: bool,
+    pub(super) loading_edit: Option<IncomingEdit>,
     preview: Option<Preview>,
     pending: Option<(Purpose, String, bool)>,
     archives: Vec<Archive>,
@@ -39,6 +40,27 @@ impl State {
     pub(super) fn cancel_voice(&mut self) {
         if matches!(self.sheet, Some(Sheet::Voice(_))) {
             self.sheet = None;
+        }
+    }
+}
+
+// The history owner saves the old draft before returning the editable
+// question. A user can press Select All while that reply is in flight.
+pub(super) struct IncomingEdit {
+    text: String,
+    select_all: bool,
+}
+
+impl State {
+    pub(super) fn note_edit_key(&mut self, key: &Keystroke) {
+        if let Some(edit) = &mut self.loading_edit {
+            let m = key.modifiers;
+            let shortcut = if cfg!(target_os = "macos") {
+                m.platform
+            } else {
+                m.control
+            };
+            edit.select_all = shortcut && key.key == "a" && !m.shift && !m.alt;
         }
     }
 }
@@ -309,14 +331,38 @@ impl ConversationView {
 
     fn continuity(&mut self, action: Action, cx: &mut Context<Self>) {
         let Some(scope) = self.composer.catalog.as_ref().map(|c| c.scope) else {
+            self.composer.continuation.loading_edit = None;
             return;
         };
         self.composer.continuation.note = None;
-        self.composer.dispatch(
+        if !self.composer.dispatch(
             self.strip_locale,
             ComposerRequest::Continuation { scope, action },
-        );
+        ) {
+            self.composer.continuation.loading_edit = None;
+        }
         cx.notify();
+    }
+
+    pub(in crate::conversation_view) fn apply_edit_selection(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.composer.continuation;
+        if !matches!(state.pending, Some((Purpose::Edit, ..))) {
+            return;
+        }
+        if let Some(edit) = state.loading_edit.take()
+            && edit.select_all
+            && self
+                .input
+                .authority
+                .as_ref()
+                .is_some_and(|draft| draft.text == edit.text)
+            && self.input.draft.read(cx).text == edit.text
+            && !self.input.composing(cx)
+        {
+            self.input
+                .draft
+                .update(cx, |editor, cx| editor.select_all(cx));
+        }
     }
 
     fn point(&mut self, purpose: Purpose, row: Option<String>, cx: &mut Context<Self>) {
@@ -439,6 +485,7 @@ impl ConversationView {
                 s.preview = Some(preview);
             }
             Update::Reconnected => {
+                s.loading_edit = None;
                 s.opening = false;
                 s.focus = true;
                 self.reset_history();
@@ -497,6 +544,7 @@ impl ConversationView {
                 self.composer.close();
             }
             Update::Cancelled => {
+                s.loading_edit = None;
                 s.preview = None;
                 s.pending = None;
                 s.focus = true;
@@ -599,6 +647,7 @@ impl ConversationView {
                 s.focus = true;
             }
             Update::Error(error) => {
+                s.loading_edit = None;
                 s.opening = false;
                 s.preview = None;
                 s.note = Some(error);
@@ -845,8 +894,15 @@ impl ConversationView {
                                 .label(ok)
                                 .debug_selector(|| "context-accept".into())
                                 .on_click(cx.listener(move |v, _, w, cx| {
-                                    if v.composer.continuation.preview.take().is_none() {
+                                    let Some(offer) = v.composer.continuation.preview.take() else {
                                         return;
+                                    };
+                                    if offer.purpose == Purpose::Edit {
+                                        w.focus(&v.input.focus);
+                                        v.composer.continuation.loading_edit = Some(IncomingEdit {
+                                            text: offer.edit,
+                                            select_all: false,
+                                        });
                                     }
                                     if branch {
                                         if let Some(open) = v.agent_card_action.clone() {

@@ -188,7 +188,7 @@ pub(crate) struct Editor {
 impl Editor {
     pub fn render(
         &self,
-        skin: &crate::skin_engine::ResolvedSkin,
+        skin: &std::sync::Arc<crate::skin_engine::ResolvedSkin>,
         locale: matou_native_core::sessions::InterfaceLocale,
         read_only: bool,
         cx: &mut gpui::Context<crate::settings_shell::SettingsShell>,
@@ -199,6 +199,9 @@ impl Editor {
             Disableable, Sizable,
             button::{Button, ButtonVariants},
         };
+        // Settings can be the first place a user encounters conversation
+        // controls, before any card has mounted the component theme.
+        crate::conversation_skin::mount(skin, cx);
         let c = skin.palette.workspace;
         let l = locale;
         let id = self
@@ -249,6 +252,7 @@ impl Editor {
                 })),
         );
         let mut panel = div()
+            .debug_selector(|| "conversation-preference-controls".into())
             .w_full()
             .mt(px(24.))
             .pt(px(18.))

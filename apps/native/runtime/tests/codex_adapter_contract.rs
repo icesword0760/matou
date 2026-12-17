@@ -51,6 +51,10 @@ fn opens_a_thread_only_after_initialize_and_ready_uses_thread_id() {
         frames[2]["params"],
         json!({
             "cwd": fixture.dir, "model":"fake-model", "approvalPolicy":"on-request",
+            "config": {
+                "features.default_mode_request_user_input": true,
+                "features.send_message_to_user_async": true,
+            },
         })
     );
     adapter.shutdown().unwrap();

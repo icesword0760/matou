@@ -149,7 +149,9 @@ fn write_bound_terminal_turn(fixture: &mut SwitchFixture, number: usize) -> Resu
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(fs::read_to_string(report)?, ready);
-    Ok(())
+    // A file write can finish before the PTY acknowledges the next prompt.
+    // Wait for the same idle state the user sees before switching back.
+    fixture.wait_for_terminal_idle()
 }
 
 fn count_terminal_backfill(fixture: &SwitchFixture, text: &str) -> Result<usize> {

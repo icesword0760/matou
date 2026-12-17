@@ -1356,6 +1356,16 @@ mod tests {
         host.update(&mut cx, |view, _, _| view.restore_scroll(px(0.)))
             .unwrap();
         draw(&mut window);
+        // With the copy row, five replies fill the short viewport. The
+        // cached bounds of an off-screen header are not a valid click target.
+        let last = window.debug_bounds("conversation-assistant-59").unwrap();
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.follows_tail());
+            assert!(last.bottom() <= view.timeline_viewport().bottom());
+        })
+        .unwrap();
+        window.simulate_resize(size(px(622.), px(600.)));
+        draw(&mut window);
         let (initial, viewport) = host
             .update(&mut cx, |view, _, _| {
                 assert!(view.follows_tail());

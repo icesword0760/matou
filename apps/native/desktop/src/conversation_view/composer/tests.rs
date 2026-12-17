@@ -4042,3 +4042,75 @@ fn dictation_inserts_only_reviewed_text_on_the_original_card() {
         assert!(v.input.draft.read(cx).text.is_empty());
     });
 }
+
+#[::core::prelude::v1::test]
+fn rewind_preserves_select_all_between_confirm_and_draft_receipt() {
+    use matou_native_runtime::conversation::continuation::{Preview, Purpose, Update};
+    for (replace, received, expected) in [
+        (true, "original", "changed"),
+        (false, "original", "originalchanged"),
+        (true, "different", "differentchanged"),
+    ] {
+        let mut h = Harness::new("");
+        h.update(|v, _, cx| {
+            v.receive_continuation(
+                Update::Preview(Preview {
+                    ticket: "edit-first".into(),
+                    purpose: Purpose::Edit,
+                    source: "test".into(),
+                    count: 0,
+                    last: String::new(),
+                    edit: "original".into(),
+                    native: false,
+                    partial: false,
+                    attachments: false,
+                    files: vec![],
+                    files_unavailable: None,
+                    worktree: None,
+                }),
+                cx,
+            );
+        });
+        h.click("context-accept");
+        h.update(|v, _, _| assert!(!v.composer_can_send()));
+        if replace {
+            h.visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            });
+        }
+        h.update(|v, _, cx| {
+            v.receive_continuation(
+                Update::Pending {
+                    purpose: Purpose::Edit,
+                    last: String::new(),
+                    files: false,
+                },
+                cx,
+            );
+            v.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    generation: "g".into(),
+                    version: 2,
+                    text: received.into(),
+                    view: Default::default(),
+                }),
+                cx,
+            );
+        });
+        h.visual.update(|w, cx| {
+            w.draw(cx).clear();
+            cx.write_to_clipboard(ClipboardItem::new_string("changed".into()));
+        });
+        h.visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        h.update(|v, _, cx| {
+            assert_eq!(v.input.draft.read(cx).text, expected);
+        });
+        h.ack();
+    }
+}

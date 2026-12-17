@@ -1,6 +1,7 @@
 //! Opt-in provider contract. The runner supplies an isolated profile, a
 //! loopback-only service with deterministic replies, and a network boundary.
 //! Never use a developer's daily HOME, workspace, credentials or cloud models.
+//! See runtime/tests/fixtures/conversation_roundtrip.py for the macOS runner.
 use super::*;
 
 const ID: &str = "continuation-test";

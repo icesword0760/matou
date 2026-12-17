@@ -726,6 +726,7 @@ impl ConversationView {
                 if self.input.authority.as_ref().is_some_and(|current| previous.as_ref() != Some(&current.generation)) {
                     self.restore_draft_view(cx);
                 }
+                self.apply_edit_selection(cx);
                 conversation_input::sync_editor(self, cx);
                 self.sync_composer_draft(cx);
             }

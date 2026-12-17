@@ -21524,10 +21524,10 @@ impl Workspace {
                         error.is_some() && !value.is_empty(),
                     )
                 }
-                TabDialog::RenameSession { input, failure, sync_ticket,sync_native,.. } => {
-                    let value = trim_name(&input.read(cx).text);
+                TabDialog::RenameSession { input, failure, sync_ticket, sync_native, .. } => {
                     let mut body = tabs_ui::dialog_body(theme).child(rename_field(input));
-                    if sync_ticket.is_some(){
+                    if sync_ticket.is_some() {
+                        crate::conversation_skin::mount(self.skin(), cx);
                         body=body.child(div().mt(px(12.)).text_size(px(13.)).child(gpui_component::checkbox::Checkbox::new("sync-native-title")
                             .label(self.locale.text("同时修改这条 Claude 会话的名称","Also rename this Claude session"))
                             .checked(*sync_native)
@@ -21540,6 +21540,7 @@ impl Workspace {
                     } else {
                         body=body.child(div().mt(px(10.)).text_size(px(13.)).child(self.locale.text("仅更改本地卡片名称","Only the local card name will change.")));
                     }
+                    let value = trim_name(&input.read(cx).text);
                     if failure.as_deref() == Some(value) {
                         body = body.child(tabs_ui::dialog_error(
                             self.locale.text("重命名失败，请稍后重试", "Could not rename the session. Try again."),

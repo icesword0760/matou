@@ -1810,6 +1810,36 @@ mod navigation_tests {
     }
 
     #[test]
+    fn session_cards_can_open_before_the_first_agent_window() {
+        use super::{RuntimeCommands, SettingsShell};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = gpui::TestAppContext::single();
+        let handle = app.add_window(|window, cx| {
+            SettingsShell::new(RuntimeCommands::for_test(), window, cx)
+        });
+        let window_handle = gpui::AnyWindowHandle::from(handle);
+        let mut visual = gpui::VisualTestContext::from_window(window_handle, &app);
+        handle
+            .update(&mut app, |shell, window, cx| {
+                shell.configure_data_root(Some(dir.path().to_owned()));
+                shell.select_page(SettingsPage::SessionCards, window, cx);
+            })
+            .unwrap();
+        window_handle
+            .update(&mut app, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            })
+            .unwrap();
+        assert_eq!(
+            visual
+                .debug_bounds("conversation-preference-controls")
+                .is_some(),
+            matou_native_runtime::protocol::Features::local().composer_v1
+        );
+    }
+
+    #[test]
     fn session_cards_page_titles_and_radio_copy_match_spec() {
         use super::{CARD_SORT_OPTIONS, InterfaceLocale, card_sort_copy};
         assert_eq!(
@@ -6913,9 +6943,15 @@ impl SettingsShell {
                 if let Some(notice) = self.agent_view_notice(cx) {
                     body = body.child(notice);
                 }
-                if self.data_root.is_some() && matou_native_runtime::protocol::Features::local().composer_v1 {
-                    body=body.child(self.conversation_prefs.render(&self.skin,self.locale,
-                        self.notification_settings_read_only(),cx));
+                if self.data_root.is_some()
+                    && matou_native_runtime::protocol::Features::local().composer_v1
+                {
+                    body = body.child(self.conversation_prefs.render(
+                        &self.skin,
+                        self.locale,
+                        self.notification_settings_read_only(),
+                        cx,
+                    ));
                 }
                 body = body.child(self.session_cards_content(cx));
             }
