@@ -6,18 +6,61 @@ use uuid::Uuid;
 pub(super) struct Settings {
     pub(super) provider: Option<String>,
     pub(super) thread_model: Option<String>,
+    // No value means the client didn't confirm the effective tier. An
+    // explicit null on start/resume and "default" both mean standard speed.
+    tier: Option<String>,
     pub(super) revision: u64,
     pub(super) grant_revision: u64,
     pub(super) account_revision: Uuid,
+    pending: Option<SettingsRead>,
     choices: Vec<Choice>,
     current: Option<Current>,
     source: String,
     result: Option<(String, String, CheckedAction, OperationOutcome)>,
 }
 
+#[derive(Default)]
+pub(super) struct ModelPages {
+    pub(super) entries: Vec<Value>,
+    cursors: HashSet<String>,
+}
+
+impl ModelPages {
+    pub(super) fn append(&mut self, page: &Value) -> Result<Option<Value>, AdapterError> {
+        for model in catalog_entries(page, "data")? {
+            if model["hidden"] != true {
+                field(model, "model")?;
+            }
+            // Keep hidden entries distinct from absent custom models.
+            self.entries.push(model.clone());
+        }
+        match &page["nextCursor"] {
+            Value::Null => Ok(None),
+            Value::String(next) if self.cursors.insert(next.clone()) && self.cursors.len() < 32 => {
+                Ok(Some(Value::String(next.clone())))
+            }
+            _ => Err(failure(
+                "invalid_catalog",
+                "Invalid model catalog pagination",
+                false,
+            )),
+        }
+    }
+}
+
+struct SettingsRead {
+    id: RequestId,
+    account: Uuid,
+    deadline: Instant,
+    pages: ModelPages,
+    reading_thread: bool,
+    provider: Option<String>,
+}
+
 struct Choice {
     model: String,
     efforts: Vec<String>,
+    fast: bool,
     default: Option<String>,
 }
 
@@ -40,12 +83,32 @@ fn token(v: &Value) -> Option<String> {
 }
 
 impl Settings {
+    pub(super) fn read_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.account == self.account_revision && Instant::now() < p.deadline)
+    }
+
+    pub(super) fn awaiting(&self, id: &RequestId) -> bool {
+        self.pending.as_ref().is_some_and(|read| &read.id == id)
+    }
+
     pub(super) fn invalidate(&mut self) {
+        self.pending = None;
         self.revision += 1;
         self.current = None;
         self.result = None;
     }
+    pub(super) fn observe_tier(&mut self, settings: &Value) {
+        self.tier = match settings.get("serviceTier") {
+            Some(Value::Null) => Some("default".into()),
+            Some(value) => token(value),
+            None => None,
+        };
+    }
+
     pub(super) fn account_changed(&mut self) {
+        self.tier = None;
         self.account_revision = Uuid::new_v4();
         self.thread_model = None;
         self.choices.clear();
@@ -139,9 +202,15 @@ impl CodexAdapter {
             "settings_timeout",
         )?;
         self.settings_ready()?;
+        if revision != self.settings.revision {
+            return Err(unavailable());
+        }
+        self.thread_settings(&reply)
+    }
+
+    fn thread_settings(&self, reply: &Value) -> Result<Current, AdapterError> {
         let t = &reply["thread"];
-        if revision != self.settings.revision
-            || t["id"] != id
+        if t["id"] != self.thread()?
             || t["status"]["type"] != "idle"
             || self.settings.provider.is_none()
             || t["modelProvider"].as_str() != self.settings.provider.as_deref()
@@ -164,6 +233,96 @@ impl CodexAdapter {
         self.settings_ready()?;
         let revision = self.settings.revision;
         let entries = self.fetch_models()?;
+        let current = self.read_current()?;
+        if revision != self.settings.revision {
+            return Err(unavailable());
+        }
+        self.install_settings(entries, current)
+    }
+
+    pub(super) fn start_settings_read(&mut self) -> Result<(), AdapterError> {
+        self.settings_ready()?;
+        if self.settings.read_pending() {
+            return Ok(());
+        }
+        self.settings.invalidate();
+        self.models.clear();
+        let id = self.request("model/list", json!({}))?;
+        self.settings.pending = Some(SettingsRead {
+            id,
+            account: self.settings.account_revision,
+            deadline: Instant::now() + Duration::from_secs(20),
+            pages: ModelPages::default(),
+            reading_thread: false,
+            provider: None,
+        });
+        Ok(())
+    }
+
+    // No synchronous RPC from the receive loop. A settings or account
+    // invalidation cancels the entire read, including the final thread check.
+    pub(super) fn settings_response(&mut self, result: Option<Value>) -> Result<(), AdapterError> {
+        let mut read = self.settings.pending.take().ok_or_else(unavailable)?;
+        let reply = result.ok_or_else(unavailable)?;
+        if Instant::now() >= read.deadline
+            || read.account != self.settings.account_revision
+            || self.terminal_error.is_some()
+            || self.start_unconfirmed
+            || self.requests.has_pending()
+            || self.stream.root.is_some()
+        {
+            return Err(unavailable());
+        }
+        if read.reading_thread {
+            let current = self.thread_settings(&reply)?;
+            // On startup a subscription can first return a fallback catalog
+            // without the live model. Ask once for the thread's own provider.
+            // A hidden model is never made selectable by this fallback.
+            if read.provider.is_none()
+                && self.subscription.is_some()
+                && let Some(provider) = self.settings.provider.clone()
+                && self.settings.thread_model.as_ref() == Some(&current.model)
+                && !read
+                    .pages
+                    .entries
+                    .iter()
+                    .any(|m| m["model"] == current.model)
+            {
+                read.id = self.request(
+                    "model/list",
+                    json!({"modelProvider":provider,"includeHidden":true}),
+                )?;
+                read.provider = Some(provider);
+                read.pages = ModelPages::default();
+                read.reading_thread = false;
+                self.settings.pending = Some(read);
+                return Ok(());
+            }
+            return self.install_settings(read.pages.entries, current);
+        }
+        read.id = if let Some(cursor) = read.pages.append(&reply)? {
+            let mut params = json!({"cursor":cursor});
+            if let Some(provider) = &read.provider {
+                params["modelProvider"] = json!(provider);
+                params["includeHidden"] = json!(true);
+            }
+            self.request("model/list", params)?
+        } else {
+            read.reading_thread = true;
+            self.request(
+                "thread/read",
+                json!({"threadId":self.thread()?, "includeTurns":false}),
+            )?
+        };
+        self.settings.pending = Some(read);
+        Ok(())
+    }
+
+    fn install_settings(
+        &mut self,
+        entries: Vec<Value>,
+        current: Current,
+    ) -> Result<(), AdapterError> {
         let mut choices = Vec::new();
         for entry in &entries {
             if entry["hidden"] != false {
@@ -188,12 +347,11 @@ impl CodexAdapter {
             choices.push(Choice {
                 model,
                 efforts,
+                fast: entry["serviceTiers"]
+                    .as_array()
+                    .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "priority")),
                 default,
             });
-        }
-        let current = self.read_current()?;
-        if revision != self.settings.revision {
-            return Err(unavailable());
         }
         if !choices.iter().any(|c| c.model == current.model) {
             // A custom provider can use a model outside the built-in list.
@@ -210,6 +368,7 @@ impl CodexAdapter {
             choices = vec![Choice {
                 model: current.model.clone(),
                 efforts: Vec::new(),
+                fast: false,
                 default: None,
             }];
         }
@@ -247,6 +406,10 @@ impl CodexAdapter {
                 cur.effort.clone().unwrap_or_default(),
                 choice.efforts.clone(),
             ),
+            "serviceTier" if choice.fast => (
+                self.settings.tier.clone()?,
+                vec!["default".into(), "priority".into()],
+            ),
             _ => return None,
         };
         if values.is_empty() || (!current.is_empty() && !values.contains(&current)) {
@@ -275,7 +438,11 @@ impl CodexAdapter {
         {
             return Err(unavailable());
         }
-        let (model, effort) = if option == "model" {
+        let tier_only = option == "serviceTier";
+        let (model, effort) = if tier_only {
+            let current = self.settings.current.as_ref().ok_or_else(unavailable)?;
+            (current.model.clone(), current.effort.clone())
+        } else if option == "model" {
             let default = self
                 .settings
                 .choices
@@ -283,7 +450,7 @@ impl CodexAdapter {
                 .find(|c| c.model == value)
                 .and_then(|c| c.default.clone())
                 .ok_or_else(unavailable)?;
-            (value.to_owned(), default)
+            (value.to_owned(), Some(default))
         } else {
             (
                 self.settings
@@ -292,7 +459,7 @@ impl CodexAdapter {
                     .ok_or_else(unavailable)?
                     .model
                     .clone(),
-                value.to_owned(),
+                Some(value.to_owned()),
             )
         };
         let previous = self.settings.current.take();
@@ -302,15 +469,25 @@ impl CodexAdapter {
         let grants = self.settings.grant_revision;
         let turns = self.stream.turns_started;
         let permission = self.permission;
-        let policy = self.approval.model_choice(&model, &effort);
+        let policy = if tier_only {
+            self.approval.unchanged()
+        } else {
+            effort
+                .as_deref()
+                .and_then(|e| self.approval.model_choice(&model, e))
+        };
         let account = self.settings.account_revision;
         let method = "thread/settings/update";
         let unknown = || failure(DELIVERY_UNKNOWN, "Codex setting unconfirmed", false);
+        let changes = if tier_only {
+            // Leave the model, effort and approval scope untouched.
+            let tier = (value != "default").then_some(value);
+            json!({"threadId":live.session_id,"serviceTier":tier})
+        } else {
+            json!({"threadId":live.session_id,"model":model,"effort":effort})
+        };
         let id = self
-            .request(
-                method,
-                json!({"threadId":live.session_id,"model":model,"effort":effort}),
-            )
+            .request(method, changes)
             .map_err(|_| unknown())?;
         let native = Some(self.next_rpc.to_string());
         let reply = self.await_response(id, method, self.control_timeout, DELIVERY_UNKNOWN);
@@ -326,7 +503,9 @@ impl CodexAdapter {
             }
             Ok(v) if v == json!({}) => {
                 // Never let the legacy launch override silently undo this change on turn/start.
-                self.model = None;
+                if !tier_only {
+                    self.model = None;
+                }
                 let before = self.settings.revision;
                 let mut read = self.read_current();
                 // The notification may follow the ack and race the read. Repeat
@@ -343,12 +522,21 @@ impl CodexAdapter {
                 {
                     let result = if current.model != model {
                         Mismatch
-                    } else {
-                        match &current.effort {
+                    } else if tier_only {
+                        // thread/read alone doesn't contain speed. Require
+                        // a new settings receipt from this live thread.
+                        match self.settings.tier.as_deref() {
                             None => Unknown,
-                            Some(e) if e == &effort => Applied,
+                            _ if self.settings.grant_revision != grants + 1 => Unknown,
+                            Some(t) if t == value && current.effort == effort => Applied,
                             _ => Mismatch,
                         }
+                    } else if current.effort.is_none() {
+                        Unknown
+                    } else if current.effort == effort {
+                        Applied
+                    } else {
+                        Mismatch
                     };
                     if result == Applied && self.settings.grant_revision == grants + 1
                         && self.permission.is_some() && self.permission == permission

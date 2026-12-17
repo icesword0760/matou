@@ -89,10 +89,12 @@ pub(crate) struct MenuSnapshot {
     pub steer: bool,
     pub review_ready: bool,
     pub codex_plan_change: bool,
+    pub codex_profiles: Vec<crate::protocol::CodexProfile>,
     pub codex_goal: Option<crate::protocol::GoalView>,
     pub permission: Option<(u64, crate::protocol::PermissionFact)>,
     pub model: Option<crate::protocol::ModelOptions>,
     pub reasoning: Option<crate::protocol::ModelOptions>,
+    pub speed: Option<crate::protocol::ModelOptions>,
     pub material_scope: Option<String>,
     pub workspace: Option<super::WorkspaceInput>,
     pub permission_source: Option<String>,
@@ -308,6 +310,7 @@ impl WorkerHandle {
 pub struct ConversationWorker {
     discovery: DiscoverySlot,
     discovering: Option<u64>,
+    model_readers: Vec<Sender<()>>,
     models: ModelSlot,
     path_probe: Option<PathProbe>,
     readback: Option<Readback>,
@@ -344,6 +347,7 @@ impl ConversationWorker {
             let worker = Self {
                 discovery: discovery.clone(),
                 discovering: None,
+                model_readers: Vec::new(),
                 models: models.clone(),
                 path_probe: None,
                 readback: None,
@@ -491,12 +495,20 @@ impl ConversationWorker {
             return None;
         }
         if from != required {
-            if from != Antigravity(AgMode::Default) || required != Antigravity(AgMode::Plan) {
+            if from != Antigravity(AgMode::Default) {
                 return None;
             }
-            let op = super::CheckedOperation::permission(
-                meta.clone(), uuid::Uuid::new_v4().to_string(), self.controller.permission_source()?, from,
-            );
+            let source = self.controller.permission_source()?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let op = match required {
+                Antigravity(AgMode::Plan) => {
+                    super::CheckedOperation::permission(meta.clone(), id, source, from)
+                }
+                Antigravity(AgMode::Auto) => {
+                    super::CheckedOperation::restore_ag_auto(meta.clone(), id, source)
+                }
+                _ => return None,
+            };
             let ack = self.controller.execute_checked(&op).ok()?;
             if !ack.accepted() || ack.op_id() != op.op_id() || ack.native_id().is_none() {
                 return None;
@@ -570,8 +582,8 @@ impl ConversationWorker {
                     self.poll(Duration::ZERO);
                 }
                 self.controller.refresh_models(generation);
+                self.model_readers.push(done);
                 self.publish_state();
-                let _ = done.send(());
             }
             WorkerRequest::InterruptMaterial(original, turn, reply) => {
                 if self.controller.can_poll() {
@@ -615,7 +627,8 @@ impl ConversationWorker {
                             op.action(),
                             ClaudeSetModel { .. } | ClaudeSetEffort { .. } | CodexSetting { .. }
                                 | DshSetting { .. } | DshCompact | DshFeedback { .. } | DshArchive { .. }
-                                | SessionPlan { .. } | DshPlanTask { .. } | SessionGoal { .. } | Permission { .. }
+                                | SessionPlan { .. } | DshPlanTask { .. } | SessionGoal { .. }
+                                | Permission { .. } | CodexProfile { .. }
                         ) =>
                     {
                         if !ack.accepted() {
@@ -1146,14 +1159,22 @@ impl ConversationWorker {
             steer: self.controller.supports_steer(),
             review_ready: self.controller.review_ready(),
             codex_plan_change: self.controller.codex_plan_change(),
+            codex_profiles: self.controller.codex_profiles().to_vec(),
             codex_goal: self.controller.codex_goal().cloned(),
             permission_source: permission.and_then(|_| self.controller.permission_source()),
             permission,
             model,
             reasoning,
+            speed: self.controller.speed_options(),
             material_scope,
             workspace,
         };
+        // A waiter may read the menu immediately after completion.
+        if !self.model_readers.is_empty() && !self.controller.model_read_pending() {
+            for done in self.model_readers.drain(..) {
+                let _ = done.send(());
+            }
+        }
         if self.controller.provider() == ProviderId::Antigravity {
             use crate::protocol::OperationOutcome::{Accepted, Unknown};
             if let Some(pending) = &self.material {

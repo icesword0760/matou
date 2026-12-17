@@ -630,6 +630,13 @@ pub enum Command {
         request_id: u64,
         enabled: bool,
     },
+    SetAgentView {
+        mode: ConversationMode,
+    },
+    AnswerAgentFolder {
+        token: String,
+        approve: bool,
+    },
     SetCardSortMode {
         request_id: u64,
         mode: CardSortMode,
@@ -1141,6 +1148,13 @@ pub enum Command {
     CreateCanvas {
         task_id: String,
     },
+    CreateAgentSibling {
+        scene_id: String,
+        source_session_id: String,
+        parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<(String, String)>,
+    },
     CreateShellSibling {
         scene_id: String,
         source_session_id: String,
@@ -1554,6 +1568,15 @@ pub enum Event {
         request_id: u64,
         enabled: bool,
         error: Option<String>,
+    },
+    AgentViewResult {
+        mode: ConversationMode,
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<(String, String)>,
+    },
+    AgentFolderResult {
+        confirmed: bool,
     },
     CardSortModeResult {
         request_id: u64,
@@ -4094,6 +4117,16 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
             json!({"type": kind, "requestId": request_id, "code": code, "error": message}),
         );
     }
+    if matches!(&command, Command::AnswerAgentFolder { .. }) {
+        return Event::AgentFolderResult { confirmed: false };
+    }
+    if let Command::SetAgentView { mode } = command {
+        return Event::AgentViewResult {
+            mode,
+            folder: None,
+            error: Some(message.into()),
+        };
+    }
     if let Command::SetCardSortMode { request_id, mode } = command {
         return Event::CardSortModeResult {
             request_id,
@@ -5551,6 +5584,27 @@ fn run_writable_domain(
             &data_root,
             launch_candidates.iter().map(String::as_str),
         )?;
+        launch_candidates.retain(|id| {
+            !failed_launches.contains_key(id)
+                || launch_retries.contains_key(id)
+                || environment_changes.contains_key(id)
+        });
+        // New provider launches cannot race the cohort inspected by a
+        // global change. A plain shell can still open immediately.
+        for id in launch_candidates.clone() {
+            if owner.agent_view_busy() && owner.session(&id)?.is_some_and(|s| s.kind != "shell") {
+                launch_candidates.remove(&id);
+                continue;
+            }
+            if let Err(error) = owner.align_agent_launch(&data_root, &id) {
+                launch_candidates.remove(&id);
+                launch_retries.remove(&id);
+                failed_launches.insert(
+                    id.clone(),
+                    report_launch_failure(send, &id, true, error.to_string())?,
+                );
+            }
+        }
         launch_candidates.retain(|id| !owner.suppress_terminal_launch(&data_root, id));
         launch_preparations.retain(|id, _| launch_candidates.contains(id));
         pending_background_stops.retain(|id, _| launch_candidates.contains(id));
@@ -6047,7 +6101,7 @@ fn run_writable_domain(
                 Ok(decision) => {
                     if let Some(ShellSubmission {
                         launch,
-                        plain,
+                        standalone,
                         before,
                         cleared,
                     }) = decision
@@ -6056,9 +6110,7 @@ fn run_writable_domain(
                             session_id.clone(),
                             ShellPromotion {
                                 launch,
-                                conversation: plain
-                                    && ConversationMode::agent_launch_mode(&data_root)
-                                        == ConversationMode::Conversation,
+                                standalone,
                                 phase: ShellPromotionPhase::Clearing {
                                     result: cleared,
                                     before,
@@ -6330,6 +6382,7 @@ fn run_writable_domain(
                     | Command::DeleteTask { .. }
                     | Command::CreateCanvas { .. }
                     | Command::CreateShellSibling { .. }
+                    | Command::CreateAgentSibling { .. }
                     | Command::ForkSession { .. }
                     | Command::RetryFork { .. }
                     | Command::SelectScene { .. }
@@ -6388,10 +6441,19 @@ fn run_writable_domain(
                         | Command::SelectTask { .. }
                         | Command::CreateCanvas { .. }
                         | Command::CreateShellSibling { .. }
+                        | Command::CreateAgentSibling { .. }
                         | Command::RetryFork { .. }
                         | Command::SelectScene { .. }
                 );
-                match navigate(owner, window_id, command) {
+                let result = if matches!(&command, Command::CreateAgentSibling { .. })
+                    && ConversationMode::agent_launch_mode(&data_root)
+                        != ConversationMode::Conversation
+                {
+                    Err(anyhow!("当前界面设置已变化，请重新选择。"))
+                } else {
+                    navigate(owner, window_id, command)
+                };
+                match result {
                     Ok((hierarchy, disposed, action)) => {
                         let (card_action, fork_result) = match action {
                             Some(NavigationAction::Card(action)) => (Some(action), None),
@@ -6980,8 +7042,10 @@ fn run_writable_domain(
                     bytes,
                     defer_ordering,
                 } => {
-                    if owner.suppress_terminal_write(&session_id)
-                        || owner.suppress_terminal_launch(&data_root, &session_id)
+                    if !(owner.starting_agent_terminal(&session_id)
+                        && shell_promotions.contains_key(&session_id))
+                        && (owner.suppress_terminal_write(&session_id)
+                            || owner.suppress_terminal_launch(&data_root, &session_id))
                     {
                         continue;
                     }
@@ -7084,6 +7148,35 @@ fn run_writable_domain(
                 }
                 Command::Conversation { card_id, action } => {
                     use crate::protocol::{ConversationAction, ConversationUpdate};
+                    if owner.unified_agent_view()
+                        && failed_launches.contains_key(&card_id)
+                        && matches!(action, ConversationAction::Inspect)
+                        && ConversationMode::agent_launch_mode(&data_root) == ConversationMode::Terminal
+                    {
+                        // Changing tabs is not an explicit recovery request.
+                        send.send_blocking(Event::Conversation {
+                            card_id,
+                            update: ConversationUpdate::Mode(ConversationMode::Terminal),
+                        })?;
+                        continue;
+                    }
+                    if owner.unified_agent_view()
+                        && matches!(
+                            &action,
+                            ConversationAction::SetMode { .. }
+                                | ConversationAction::ConfirmSwitch { .. }
+                        )
+                    {
+                        send.send_blocking(Event::Conversation {
+                            card_id,
+                            update: ConversationUpdate::SwitchFailed(
+                                crate::conversation::switching::SwitchError::Unavailable(
+                                    "请在会话卡片设置中统一切换所有 Agent。".into(),
+                                ),
+                            ),
+                        })?;
+                        continue;
+                    }
                     if matches!(
                         &action,
                         ConversationAction::SetMode { .. }
@@ -8102,6 +8195,47 @@ fn run_writable_domain(
                     })?;
                     continue;
                 }
+                Command::AnswerAgentFolder { token, approve } => {
+                    if owner.answer_ag_folder(&token, approve).is_err() && approve {
+                        send.send_blocking(Event::AgentFolderResult { confirmed: false })?;
+                    }
+                    continue;
+                }
+                Command::SetAgentView { mode } => {
+                    let result = if !environment_changes.is_empty()
+                        || !catalog_loads.is_empty()
+                        || !permission_changes.is_empty()
+                        || !shell_promotions.is_empty()
+                        || !shell_submissions.is_empty()
+                        || !provider_starting.is_empty()
+                    {
+                        Err(anyhow::anyhow!(
+                            "有卡片正在启动或变更设置，请完成后重新切换。"
+                        ))
+                    } else {
+                        // Include scheduled canvases even before their first Inspect.
+                        // A failed startup must not disappear from the change.
+                        let scheduled = pending_launch
+                            .iter()
+                            .filter(|_| launch_validated)
+                            .chain(launch_retries.iter().filter_map(|(id, retry)| {
+                                retry.validated.then_some(id)
+                            }))
+                            .chain(recovering.keys())
+                            .map(|id| (id.clone(), RecoveryState::Restoring))
+                            .chain(failed_launches.iter().map(|(id, state)| (id.clone(), state.clone())))
+                            .collect();
+                        owner.begin_agent_view_change(&data_root, mode, &scheduled)
+                    };
+                    if let Err(error) = result {
+                        send.send_blocking(Event::AgentViewResult {
+                            mode,
+                            folder: None,
+                            error: Some(error.to_string()),
+                        })?;
+                    }
+                    continue;
+                }
                 Command::SetCardSortMode { request_id, mode } => {
                     let result = owner.set_card_sort_mode(mode);
                     graph_dirty |= result.is_ok() && scene_id.is_some();
@@ -8219,6 +8353,7 @@ fn run_writable_domain(
                 | Command::DeleteTask { .. }
                 | Command::CreateCanvas { .. }
                 | Command::CreateShellSibling { .. }
+                | Command::CreateAgentSibling { .. }
                 | Command::ForkSession { .. }
                 | Command::RetryFork { .. }
                 | Command::SelectScene { .. }
@@ -8651,6 +8786,20 @@ fn run_writable_domain(
                 }
             }
         }
+        for id in owner.reserved_terminals() {
+            if !shell_promotions.contains_key(&id)
+                && let Err(error) = owner.advance_terminal_reservation(&data_root, &id)
+            {
+                let _ = owner.cancel_terminal_reservation(&data_root, &id);
+                // A validated startup retry also bypasses failed_launches.
+                // Consume it here just as the regular PTY launch does.
+                launch_retries.remove(&id);
+                failed_launches.insert(
+                    id.clone(),
+                    report_launch_failure(send, &id, true, error.to_string())?,
+                );
+            }
+        }
         for session_id in owner.advance_conversation_switches(&data_root, |owner, id, expected| {
             launch_terminal_relaunch(
                 owner,
@@ -8682,9 +8831,23 @@ fn run_writable_domain(
                 state: RecoveryState::Ready,
             })?;
         }
+        if let Some((mode, error)) = owner.finish_agent_view_change(&data_root) {
+            let folder = if mode == ConversationMode::Terminal && error.is_some() {
+                owner.pending_ag_folder()
+            } else {
+                None
+            };
+            send.send_blocking(Event::AgentViewResult { mode, error, folder })?;
+        }
+        if let Some(confirmed) = owner.poll_ag_folder() {
+            send.send_blocking(Event::AgentFolderResult { confirmed })?;
+        }
         for event in owner.poll(Duration::from_millis(4))? {
             match event {
                 OwnerEvent::Conversation { card_id, update } => {
+                    if owner.starting_agent_terminal(&card_id) {
+                        continue;
+                    }
                     if matches!(
                         &update,
                         crate::protocol::ConversationUpdate::SwitchStarted
@@ -9724,7 +9887,7 @@ const SHELL_PROMOTION_SILENT_STARTUP_WINDOW: Duration = Duration::from_secs(2);
 
 struct ShellPromotion {
     launch: InteractiveLaunch,
-    conversation: bool,
+    standalone: bool,
     phase: ShellPromotionPhase,
     promoted: bool,
     inputs: VecDeque<PendingInput>,
@@ -9736,6 +9899,7 @@ enum ShellPromotionPhase {
         before: ShellInput,
     },
     Stopping(Receiver<Result<()>>),
+    ReservingTerminal,
     Preparing(Receiver<Result<PreparedLaunch>>),
     Starting {
         run_id: String,
@@ -9783,14 +9947,36 @@ impl ShellPromotion {
                 Ok(ShellPromotionProgress::Detached)
             }
             ShellPromotionPhase::Stopping(result) => {
+                if owner.agent_view_busy() {
+                    return Ok(ShellPromotionProgress::Pending);
+                }
                 let Some(()) = poll_promotion_result(result)? else {
                     return Ok(ShellPromotionProgress::Pending);
                 };
                 owner.promote_shell_to_agent(session_id, self.launch.profile)?;
                 self.promoted = true;
-                if self.conversation {
-                    owner.open_promoted_agent_in_conversation(&options.data_root, session_id)?;
+                if self.standalone
+                    && ConversationMode::agent_launch_mode(&options.data_root)
+                        == ConversationMode::Conversation
+                {
+                    owner.open_promoted_agent_in_conversation(
+                        &options.data_root,
+                        session_id,
+                        self.launch.mode,
+                    )?;
                     return Ok(ShellPromotionProgress::Conversation);
+                }
+                if self.standalone
+                    && owner.unified_agent_view()
+                    && (self.launch.profile == LaunchProfile::ClaudeCode
+                        || self.launch.mode == "default"
+                            && matches!(self.launch.profile, LaunchProfile::Codex | LaunchProfile::Dsh))
+                    && owner
+                        .reserve_terminal(&options.data_root, session_id, self.launch.mode, true)
+                        .is_ok()
+                {
+                    self.phase = ShellPromotionPhase::ReservingTerminal;
+                    return Ok(ShellPromotionProgress::Pending);
                 }
                 self.phase = ShellPromotionPhase::Preparing(prepare_launch(
                     owner,
@@ -9800,6 +9986,25 @@ impl ShellPromotion {
                     role_requests,
                 )?);
                 Ok(ShellPromotionProgress::Pending)
+            }
+            ShellPromotionPhase::ReservingTerminal => {
+                match owner.advance_terminal_reservation(&options.data_root, session_id) {
+                    Ok(true) => Ok(ShellPromotionProgress::Ready),
+                    Ok(false) => Ok(ShellPromotionProgress::Pending),
+                    Err(_) => {
+                        // An unconfigured CLI must still be able to show its
+                        // sign-in flow. Only an unused reservation may fall back.
+                        owner.cancel_terminal_reservation(&options.data_root, session_id)?;
+                        self.phase = ShellPromotionPhase::Preparing(prepare_launch(
+                            owner,
+                            options,
+                            session_id,
+                            LaunchIntent::ShellPromotion(self.launch),
+                            role_requests,
+                        )?);
+                        Ok(ShellPromotionProgress::Pending)
+                    }
+                }
             }
             ShellPromotionPhase::Preparing(result) => {
                 let Some(launch) = poll_promotion_result(result)? else {
@@ -9850,6 +10055,7 @@ impl ShellPromotion {
                     )?,
                     _ => bail!("promotion requires a fresh provider launch"),
                 };
+                owner.mark_promoted_terminal(session_id, &run_id, self.launch.mode);
                 self.phase = ShellPromotionPhase::Starting {
                     run_id,
                     started_at: Instant::now(),
@@ -9925,7 +10131,8 @@ impl ShellPromotion {
     }
 
     fn started_at_shutdown(&self, owner: &mut ShellOwner, session_id: &str) -> bool {
-        matches!(&self.phase, ShellPromotionPhase::Verifying { run_id }
+        matches!(&self.phase, ShellPromotionPhase::ReservingTerminal)
+            || matches!(&self.phase, ShellPromotionPhase::Verifying { run_id }
             if owner.keep_promotion_at_shutdown(session_id, run_id))
     }
 
@@ -11580,6 +11787,9 @@ fn prepare_launch(
             let mut metadata = binding
                 .as_ref()
                 .map_or(Value::Null, |binding| binding.metadata.clone());
+            if let Some((selections, _)) = owner.claude_handoff_metadata(session_id) {
+                metadata = selections;
+            }
             let mut remembered = false;
             if let LaunchIntent::ShellPromotion(InteractiveLaunch {
                 profile: LaunchProfile::ClaudeCode,
@@ -12227,12 +12437,15 @@ fn launch_terminal_relaunch(
         owner.launch_dsh(session_id, terminal, &options.data_root, launch, false, LaunchActivity::Preserve)?;
         return Ok(());
     }
+    let reserve_claude = owner
+        .claude_handoff_metadata(session_id)
+        .is_some_and(|(_, empty)| empty);
     let prepared = prepare_launch(
         owner,
         options,
         session_id,
         LaunchIntent::TerminalRelaunch {
-            fresh: expected.is_none(),
+            fresh: expected.is_none() || reserve_claude,
         },
         role_requests,
     )?
@@ -12240,20 +12453,35 @@ fn launch_terminal_relaunch(
     .context("Provider launch preparation stopped")??;
     match prepared {
         PreparedLaunch::ClaudeCode {
-            launch,
+            mut launch,
             fork_source: None,
             rebuild: None,
             continuation: None,
             catalog_revision: None,
         } => {
+            owner.check_claude_relaunch(&launch.launch)?;
+            let argv = &mut launch.launch.launch.argv;
+            if reserve_claude {
+                ensure!(
+                    !argv
+                        .iter()
+                        .any(|arg| arg == "--resume" || arg == "--session-id"),
+                    "Claude 启动参数与保留会话冲突"
+                );
+                argv.extend([
+                    "--session-id".to_owned(),
+                    expected.context("缺少 Claude 会话编号")?.to_owned(),
+                ]);
+            }
+            let flag = if reserve_claude {
+                "--session-id"
+            } else {
+                "--resume"
+            };
             ensure!(
-                launch
-                    .launch
-                    .launch
-                    .argv
-                    .windows(2)
-                    .find(|argv| argv[0] == "--resume")
-                    .map(|argv| argv[1].as_str())
+                argv.windows(2)
+                    .find(|pair| pair[0] == flag)
+                    .map(|pair| pair[1].as_str())
                     == expected,
                 "Claude terminal launch does not match the handoff session"
             );
@@ -12261,7 +12489,7 @@ fn launch_terminal_relaunch(
                 session_id.to_owned(),
                 terminal,
                 launch,
-                binding.as_ref(),
+                binding.as_ref().filter(|_| !reserve_claude),
                 LaunchActivity::Preserve,
             )?;
         }
@@ -12502,11 +12730,12 @@ pub(crate) fn start_context_rescue(
         navigation: Some("preserve".into()),
         now: time,
     };
-    let created = owner.create_rescue_sibling(
+    let created = owner.create_agent_sibling(
         &command,
         &input,
         &canvas_ids(),
         &canvas_messages(),
+        None,
     )?["created"]
         .clone();
     let session = created["session"]["id"]
@@ -12524,6 +12753,10 @@ fn navigate(
     let time = now();
     let ids = canvas_ids();
     let messages = canvas_messages();
+    let agent_sibling = match &command {
+        Command::CreateAgentSibling { resume, .. } => Some(resume.clone()),
+        _ => None,
+    };
     match command {
         Command::CreateWorkspace { root_directory } => {
             let directory = resolve_workspace_directory(&root_directory)?;
@@ -12714,7 +12947,13 @@ fn navigate(
                 time,
             )?;
         }
-        Command::CreateShellSibling {
+        Command::CreateAgentSibling {
+            scene_id,
+            source_session_id,
+            parent_session_id,
+            ..
+        }
+        | Command::CreateShellSibling {
             scene_id,
             source_session_id,
             parent_session_id,
@@ -12729,16 +12968,36 @@ fn navigate(
                 navigation: None,
                 now: time,
             };
-            owner.create_shell_sibling(
-                &metadata(
-                    "hierarchy.create-shell-sibling",
-                    &serde_json::to_value(&input)?,
-                ),
-                &input,
-                &ids,
-                &messages,
-                time,
-            )?;
+            if let Some(resume) = agent_sibling {
+                ensure!(
+                    owner.unified_agent_view()
+                        && !owner.agent_view_busy()
+                        && (resume.is_some()
+                            || owner.can_create_agent_sibling(&input.source_session_id)),
+                    "请在会话界面中重新打开指令。"
+                );
+                owner.create_agent_sibling(
+                    &metadata(
+                        "hierarchy.create-agent-sibling",
+                        &json!({"input":input,"resume":resume}),
+                    ),
+                    &input,
+                    &ids,
+                    &messages,
+                    resume.as_ref(),
+                )?;
+            } else {
+                owner.create_shell_sibling(
+                    &metadata(
+                        "hierarchy.create-shell-sibling",
+                        &serde_json::to_value(&input)?,
+                    ),
+                    &input,
+                    &ids,
+                    &messages,
+                    time,
+                )?;
+            }
         }
         Command::ForkSession {
             scene_id,

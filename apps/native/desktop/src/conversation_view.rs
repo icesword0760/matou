@@ -122,7 +122,21 @@ fn flow_gap(previous: Option<FlowKind>, next: FlowKind) -> f32 {
     }
 }
 
+/// Existing workspace operations available to a provider command. The
+/// workspace owns validation, confirmation and the identity of the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentCardAction {
+    Rename,
+    Resume,
+    Fork,
+    Worktree,
+    New,
+    Close,
+}
+
 pub struct ConversationView {
+    pub agent_directory: Option<String>,
+    pub agent_card_action: Option<std::rc::Rc<dyn Fn(AgentCardAction, &mut Window, &mut App)>>,
     pub(super) timeline: Timeline,
     copied_message: Option<(SharedString, Task<()>)>,
     live_rows: LiveRows,
@@ -205,6 +219,8 @@ impl ConversationView {
             response_retry: None,
             latest_worker_event: None,
             open_settings: None,
+            agent_directory: None,
+            agent_card_action: None,
             strip: conversation_states::StripControls::new(cx),
             host_statuses: Vec::new(),
             strip_commands: None,

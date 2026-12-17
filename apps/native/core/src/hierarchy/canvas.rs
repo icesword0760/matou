@@ -263,15 +263,25 @@ pub fn create_shell_sibling(
         &SessionSiblingProfile {
             kind: crate::pty::LaunchProfile::Shell,
             cwd: None,
-            permission_mode: None,
+            initial_options: None,
         },
     )
+}
+
+pub const UNVERIFIED_HISTORY: &str =
+    "No verified conversation settings for this history in this directory";
+
+/// A fresh session may carry launch preferences. A resumed session must
+/// retain its own verified binding instead of inheriting the caller's policy.
+pub enum SiblingStart<'a> {
+    Options(Value),
+    Resume(&'a str),
 }
 
 pub struct SessionSiblingProfile<'a> {
     pub kind: crate::pty::LaunchProfile,
     pub cwd: Option<&'a str>,
-    pub permission_mode: Option<&'a str>,
+    pub initial_options: Option<SiblingStart<'a>>,
 }
 
 pub fn create_session_sibling(
@@ -388,7 +398,7 @@ pub fn create_session_sibling(
             ],
         )?;
         if profile.kind != crate::pty::LaunchProfile::Shell
-            && let Some(mode) = profile.permission_mode
+            && let Some(SiblingStart::Options(options)) = &profile.initial_options
         {
             tx.execute(
                 "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
@@ -399,11 +409,51 @@ pub fn create_session_sibling(
                     ids.session_id,
                     profile.kind.kind(),
                     format!("pending-{}", ids.session_id),
-                    json!({"permissionMode": mode}).to_string(),
+                    options.to_string(),
                     now,
                     now
                 ],
             )?;
+        }
+        if let Some(SiblingStart::Resume(native_id)) = profile.initial_options.as_ref() {
+            // Recheck ownership and the archived receipt inside the creation
+            // transaction. Failure leaves neither an empty card nor a new writer.
+            let provider = profile.kind.kind();
+            ensure!(
+                crate::sessions::catalog_binding_owners(tx, provider, &[native_id])?.is_empty(),
+                "该会话已在另一张卡片中打开，请刷新后重试。"
+            );
+            let inserted = tx.execute(
+                "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                   resume_state, metadata_json, created_at, updated_at, validated_at)
+                 SELECT ?1, ?2, b.provider, b.provider_session_id, 'available',
+                        b.metadata_json, ?3, ?3, b.validated_at
+                   FROM provider_bindings b
+                   JOIN sessions old ON old.id = b.session_id
+                   JOIN tasks t ON t.id = old.task_id
+                  WHERE b.id = (
+                        SELECT latest.id FROM provider_bindings latest
+                         WHERE latest.provider = ?4 AND latest.provider_session_id = ?5
+                         ORDER BY latest.updated_at DESC, latest.id DESC LIMIT 1
+                    )
+                    AND old.kind = b.provider AND old.archived_at IS NOT NULL
+                    AND old.cwd = ?6 AND t.workspace_id = ?7
+                    AND b.validated_at IS NOT NULL AND b.invalidated_at IS NULL
+                    AND b.user_exited_at IS NULL AND b.restore_state = 'none'
+                    AND b.resume_state IN ('available', 'resumed')
+                    AND json_valid(b.metadata_json)
+                    AND json_extract(b.metadata_json,'$.restore_baseline.version') = 1
+                    AND json_extract(b.metadata_json,'$.restore_baseline.facts.id') = b.provider_session_id
+                    AND json_extract(b.metadata_json,'$.restore_baseline.cwd') = old.cwd
+                    AND json_extract(b.metadata_json,'$.catalogRollback') IS NULL
+                    AND json_extract(b.metadata_json,'$.codexPermissionPending') IS NULL
+                    AND json_extract(b.metadata_json,'$.claudePermissionPending') IS NULL
+                    AND json_extract(b.metadata_json,'$.acpPermissionPending') IS NULL
+                    AND json_extract(b.metadata_json,'$.dshPermissionPending') IS NULL",
+                params![format!("resume:{}", ids.session_id),ids.session_id,now,provider,
+                    native_id,profile.cwd.unwrap_or(&cwd),workspace_id],
+            )?;
+            ensure!(inserted == 1, UNVERIFIED_HISTORY);
         }
         mount_session(tx, ids, scene_id, now)?;
         activate_session_in_transaction(tx, window_id, &ids.session_id, now)?;

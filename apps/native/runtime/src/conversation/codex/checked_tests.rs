@@ -410,6 +410,31 @@ fn live_model_choices_are_exposed_to_worker() {
 }
 
 #[test]
+fn worker_model_read_finishes_on_poll_and_drops_a_changed_account() {
+    let f = Fixture::new("settings");
+    let (mut a, _) = ready(&f);
+    a.request_model_options().unwrap();
+    a.request_model_options().unwrap();
+    assert!(a.model_options().is_none());
+    let deadline = std::time::Instant::now() + STARTUP;
+    while a.model_options().is_none() && std::time::Instant::now() < deadline {
+        a.poll(Duration::from_millis(25)).unwrap();
+    }
+    assert_eq!(a.model_options().unwrap().current, "fake-model");
+    assert_eq!(
+        f.log()
+            .iter()
+            .filter(|v| v["method"] == "model/list")
+            .count(),
+        1
+    );
+    a.request_model_options().unwrap();
+    a.settings.account_changed();
+    recorded(&mut a, &f);
+    assert!(a.model_options().is_none());
+}
+
+#[test]
 fn settings_are_scoped_correlated_and_do_not_send_the_draft() {
     use crate::protocol::OperationOutcome::*;
     let f = Fixture::new("settings");
@@ -628,6 +653,22 @@ fn offline_installed_codex_settings() {
     a.start(spec).unwrap();
     let live = a.poll(Duration::ZERO).unwrap().remove(0).meta;
     a.refresh_model_options().unwrap();
+    // An isolated, network-denied thread exercises the real settings
+    // protocol. No request ever starts a turn in a different service tier.
+    if a.speed_options().is_some() {
+        let model = a.model_options().unwrap().current;
+        let before = a.permission_fact();
+        for tier in ["priority", "default"] {
+            let options = a.speed_options().unwrap();
+            let op = CheckedOperation::model(live.clone(), tier.into(), &options, tier.into());
+            assert!(a.execute_checked(&op).unwrap().accepted());
+            assert_eq!(a.model_result(&op), Some(Applied));
+            assert_eq!(a.speed_options().unwrap().current, tier);
+            assert_eq!(a.model_options().unwrap().current, model);
+            assert_eq!(a.permission_fact(), before);
+        }
+        println!("service tier round trip confirmed");
+    }
     for menu in [false, true] {
         let options = if menu {
             a.reasoning_options()
@@ -907,7 +948,7 @@ fn local_skill_copies_recheck_identity_and_content_before_turn() {
     let home = f.dir.join("personal");
     f.launch
         .env
-        .insert("USERPROFILE".into(), home.clone().into_os_string());
+        .insert(if cfg!(windows) {"USERPROFILE"} else {"HOME"}.into(), home.clone().into_os_string());
     let (mut a, meta) = ready(&f);
     let mut rows = Vec::new();
     for (scope, root) in [
@@ -1139,6 +1180,21 @@ fn local_skill_late_batch_cannot_restore_revoked_tickets() {
 }
 
 #[test]
+fn skill_list_retains_valid_rows_when_a_plugin_reports_a_broken_file() {
+    let f = Fixture::new("normal");
+    let (a, _) = ready(&f);
+    let mut reply = skill_batch(&f);
+    let batch = reply["data"][0]["skills"].as_array().unwrap();
+    let failed = batch[0]["path"].clone();
+    let all = batch.len();
+    reply["data"][0]["errors"] = json!([{"path":failed,"message":"Invalid file"}]);
+    let parsed = a.parse_skills(&reply).unwrap();
+    assert_eq!(parsed.skills.len(), all - 1);
+    reply["data"][0]["errors"] = json!([{"message":"Whole project unavailable"}]);
+    assert!(a.parse_skills(&reply).is_err());
+}
+
+#[test]
 fn local_skill_live_server_not_just_thread_version() {
     for (agent, expected) in [
         ("matou/0.169.1 (Windows 10; x86_64)", true),
@@ -1266,6 +1322,8 @@ const sandbox={type:'readOnly',networkAccess:false,readOnlyAccess:{type:'fullAcc
 const common={cwd,model:'test',modelProvider:'local',approvalsReviewer:'user'};
 require('readline').createInterface({input:process.stdin}).on('line',line=>{
  const {method,id}=JSON.parse(line);
+ // The initial subscription notification precedes the authoritative thread reply.
+ if(method==='initialized'&&mode==='before')send({method:'account/updated',params:{}});
  if(mode==='online')sandbox.networkAccess=true;
  fs.appendFileSync(process.env.MATOU_CODEX_LOG,line+'\n');
  if(method==='initialize')send({id,result:{codexHome:cwd,platformFamily:'windows',platformOs:'windows',userAgent:mode==='older'?'test/0.169.0':'test/0.169.1'}});

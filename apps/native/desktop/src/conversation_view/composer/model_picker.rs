@@ -13,7 +13,10 @@ impl Menu {
     }
 
     pub(super) fn is_model(&self) -> bool {
-        matches!(self, Self::Models | Self::ModelList(_) | Self::Efforts)
+        matches!(
+            self,
+            Self::Models | Self::ModelList(_) | Self::Efforts | Self::Speeds
+        )
     }
 
     pub(super) fn model_rows(&self, entries: &[Entry], cx: &App) -> Vec<usize> {
@@ -23,6 +26,7 @@ impl Menu {
             Self::Models => ["model-value", "effort-value"].into_iter()
                 .filter_map(|id| choices(id).next()).collect(),
             Self::Efforts => choices("effort-value").collect(),
+            Self::Speeds => choices("speed-value").collect(),
             Self::ModelList(search) => {
                 let query = search.as_ref().map_or("", |s| s.read(cx).text.trim());
                 if query.is_empty() { return choices("model-value").collect(); }
@@ -58,6 +62,7 @@ impl Composer {
         match entry.id.as_str() {
             "model-value" => control.confirmed_model.as_deref(),
             "effort-value" => control.confirmed_effort.as_deref(),
+            "speed-value" => control.confirmed_speed.as_deref(),
             _ => None,
         }
     }
@@ -67,7 +72,7 @@ impl Composer {
     }
 
     pub(super) fn visible_model_choice(&self, key: &Key, cx: &App) -> bool {
-        matches!(self.menu, Some(Menu::ModelList(_) | Menu::Efforts))
+        matches!(self.menu, Some(Menu::ModelList(_) | Menu::Efforts | Menu::Speeds))
             && self.rows("", cx).into_iter().any(|i| self.key(i) == *key)
     }
 }
@@ -119,7 +124,7 @@ impl ConversationView {
         if event.is_held { return true; }
         if drill {
             self.open_model_list(self.composer.active, w, cx);
-        } else if root {
+        } else if root || matches!(self.composer.menu, Some(Menu::Speeds)) {
             self.composer.close();
             w.focus(&self.input.focus);
             cx.notify();
@@ -140,6 +145,7 @@ impl ConversationView {
         let rows = current.rows("", cx);
         let root = matches!(menu, Menu::Models);
         let permissions = matches!(menu, Menu::Permissions);
+        let speeds = matches!(menu, Menu::Speeds);
         // The absolute frame starts inside the input card's half-point border.
         let width = (self.composer_width() - 1.).max(0.);
         let compact = position == Placement::Page;
@@ -156,7 +162,7 @@ impl ConversationView {
         let mut panel_width = if compact { width } else { width.min(if permissions { 168. } else { 240. }) };
         let limit = width.min(420.);
         if panel_width < limit {
-            if permissions {
+            if permissions || speeds {
                 for &i in &rows {
                     let entry = &entries[i];
                     let text = if entry.id == "permission" { &entry.detail } else { &entry.label };
@@ -194,7 +200,7 @@ impl ConversationView {
         let mut surface = border.p(px(4.)).rounded(px(16.)).min_w_0()
             .w(px(panel_width)).max_w_full()
             .max_h(px(height));
-        if matches!(menu, Menu::ModelList(_)) || compact {
+        if matches!(menu, Menu::ModelList(_)) || speeds || compact {
             let title = match menu {
                 Menu::ModelList(_) => match current.catalog.as_ref().unwrap().provider {
                     ProviderId::Claude => "Claude",
@@ -203,6 +209,7 @@ impl ConversationView {
                     ProviderId::Dsh => "DSH",
                 },
                 Menu::Efforts => locale.text("推理等级", "Effort"),
+                Menu::Speeds => locale.text("回复速度 · 当前连接", "Speed · Current connection"),
                 _ => locale.text("返回", "Back"),
             };
             let back = div().id("composer-model-back")
@@ -211,7 +218,7 @@ impl ConversationView {
                 .rounded(px(6.)).cursor_pointer().hover(|b| b.bg(rgba(style.hover)))
                 .child(Icon::new(IconName::ChevronRight).size(px(14.)).rotate(radians(std::f32::consts::PI)))
                 .on_click(cx.listener(move |v, _, w, cx| {
-                    if root || permissions {
+                    if root || permissions || speeds {
                         v.composer.close();
                         w.focus(&v.input.focus);
                         cx.notify();
@@ -287,7 +294,7 @@ impl ConversationView {
                     .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(rgba(style.secondary)));
             } else {
                 let selected = if permissions { entry.id == "permission" } else { current.selected_option(entry) };
-                let text = if permissions {
+                let text = if speeds { &entry.label } else if permissions {
                     if selected { &entry.detail } else { &entry.label }
                 } else { &entry.native };
                 row = row.child(div().flex_1().min_w_0().truncate().child(text.clone()))

@@ -3723,7 +3723,9 @@ fn create_structure(
                     &canvas::SessionSiblingProfile {
                         kind: profile,
                         cwd,
-                        permission_mode: mode,
+                        initial_options: mode.map(|mode| {
+                            canvas::SiblingStart::Options(json!({"permissionMode": mode}))
+                        }),
                     },
                 )
             }

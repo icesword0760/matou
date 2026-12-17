@@ -1,6 +1,6 @@
 use matou_native_core::fork_source::{ForkDisabledReason, RestoreFailure};
 use matou_native_desktop::card_status_strip::TerminalStrip;
-use matou_native_desktop::conversation_view::{ConversationStateView as CardStatus, ConversationView};
+use matou_native_desktop::conversation_view::{AgentCardAction, ConversationStateView as CardStatus, ConversationView};
 use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring, SwitchStatus};
 use matou_native_runtime::{
     conversation::{EngineState as ConversationEngine, provider::ProviderProfile, switching::{BackfillStatus, SwitchError}},
@@ -1570,6 +1570,7 @@ struct DeferredPreview {
 
 struct SessionLoader {
     history: bool,
+    conversation: bool,
     provider: &'static str,
     confirm_running: bool,
     confirmation: Option<LoaderConfirmation>,
@@ -4406,6 +4407,7 @@ pub struct Workspace {
     card_sort_mode: CardSortMode,
     card_sort_request_id: u64,
     pending_card_sort: Option<(u64, CardSortMode)>,
+    agent_view_changing: bool,
     // Keep the optimistic order through focus-only refreshes until Runtime publishes a graph.
     pending_card_order: bool,
     custom_card_widths: HashMap<String, f64>,
@@ -5673,6 +5675,7 @@ impl Workspace {
             card_sort_mode: CardSortMode::default(),
             card_sort_request_id: 0,
             pending_card_sort: None,
+            agent_view_changing: false,
             pending_card_order: false,
             custom_card_widths: HashMap::new(),
             card_resize_drag: None,
@@ -5873,6 +5876,7 @@ impl Workspace {
             settings.configure_card_sort_mode(self.displayed_card_sort_mode());
             if let Some(root) = self.data_root.as_deref() {
                 settings.configure_agent_launch_mode(ConversationMode::agent_launch_mode(root));
+                settings.agent_view_changing = self.agent_view_changing;
             }
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
@@ -6022,25 +6026,13 @@ impl Workspace {
                     }
                 }
                 SettingsShellEvent::SetAgentLaunchMode(mode) => {
-                    if !this.is_read_only() && let Some(root) = this.data_root.as_deref() {
-                        if mode.save_agent_launch_mode(root).is_err() {
-                            this.show_error_toast(
-                                this.locale.text(
-                                    "未能保存 Agent 的打开方式，请重试。",
-                                    "Could not save how agents open. Try again.",
-                                ),
-                                cx,
-                            );
-                        } else if let Some((settings, _)) = &this.settings {
-                            settings.update(cx, |settings, cx| {
-                                settings.configure_agent_launch_mode(*mode);
-                                cx.notify();
-                            });
-                        }
-                    }
+                    this.set_agent_view(*mode, cx);
                 }
-                SettingsShellEvent::SetConversationMode { card, mode } => {
-                    this.set_conversation_mode(card, *mode, window, cx);
+                SettingsShellEvent::AnswerAgentFolder { token, approve } => {
+                    let command = Command::AnswerAgentFolder { token: token.clone(), approve: *approve };
+                    if this.commands.send_at(this.runtime_generation, command).is_err() && *approve {
+                        this.agent_folder_result(false, cx);
+                    }
                 }
                 SettingsShellEvent::SetCardSortMode(mode) => {
                     this.set_card_sort_mode(*mode, cx);
@@ -7143,6 +7135,7 @@ impl Workspace {
                 &command,
                 Command::FocusSession { .. }
                     | Command::CreateShellSibling { .. }
+                    | Command::CreateAgentSibling { .. }
                     | Command::ForkSession { .. }
             )
         {
@@ -7197,6 +7190,7 @@ impl Workspace {
                 &command,
                 Command::ReorderPinnedWorkspace { .. }
                     | Command::CreateShellSibling { .. }
+                    | Command::CreateAgentSibling { .. }
                     | Command::ReorderScene { .. }
             )
         {
@@ -7983,6 +7977,24 @@ impl Workspace {
                 return;
             }
             Event::CardDynamicSortResult { .. } => return,
+            Event::AgentFolderResult { confirmed } => self.agent_folder_result(confirmed, cx),
+            Event::AgentViewResult { mode, error, folder } => {
+                self.agent_view_changing = false;
+                self.conversation.finish_agent_view();
+                if let Some((settings, _)) = &self.settings {
+                    settings.update(cx, |s, cx| {
+                        s.agent_view_changing = false;
+                        s.agent_view_error = error.clone();
+                        s.agent_folder = folder;
+                        if error.is_none() { s.configure_agent_launch_mode(mode); }
+                        cx.notify();
+                    });
+                }
+                if let Some(error) = error {
+                    self.show_error_toast(error, cx);
+                }
+                cx.notify();
+            }
             Event::CardSortModeResult {
                 request_id,
                 mode,
@@ -8295,8 +8307,8 @@ impl Workspace {
                     .and_then(|h| h.task.as_ref())
                     .map(|task| &task.id)
                     != hierarchy.task.as_ref().map(|task| &task.id);
-                // Only a newly added tab in this task can accept input before
-                // its first prompt. Restoring or selecting an old tab cannot.
+                // Switching to an existing tab or restoring one must never
+                // buffer input intended for a different terminal.
                 let new_tab = scene_changed
                     && !initializing
                     && !fresh_ready
@@ -8423,16 +8435,10 @@ impl Workspace {
                     self.refresh_level(cx);
                 }
                 if new_tab
-                    && self.wiring_available()
-                    && !self.wiring.board_open
-                    && self.read_only.is_none()
-                    && self.active_path_valid()
                     && window.focused(cx).is_none()
                     && let Some(id) = self.active_level_focus()
-                    && self.graph_node(id).is_some_and(|node| node["currentMode"] == "shell")
-                    && let Some(terminal) = self.terminals.get(id)
                 {
-                    terminal.update(cx, |surface, cx| surface.focus_new_shell(window, cx));
+                    self.focus_created_shell(id, window, cx);
                 }
                 self.sync_terminal_input(window, cx);
                 if scene_changed
@@ -8648,6 +8654,7 @@ impl Workspace {
                 if attempted_focus.is_none() {
                     self.pending_card_action = None;
                     self.pending_close = None;
+                    self.clear_pending_shell_focus();
                 }
                 if attempted_focus.is_some()
                     && self.pending_card_focus_request().is_none()
@@ -8674,7 +8681,12 @@ impl Workspace {
                         return;
                     }
                 }
-                let text = if message.contains("Scene must keep one Session") {
+                let text = if message.contains(matou_native_core::hierarchy::canvas::UNVERIFIED_HISTORY) {
+                    self.locale.text(
+                        "当前目录无法核实这条历史的模型和权限，只能预览。原卡片保持不变。",
+                        "Cannot verify the model and permissions here. Preview only. The current card is unchanged.",
+                    )
+                } else if message.contains("Scene must keep one Session") {
                     self.locale.text(
                         "画布至少要保留一个会话。",
                         "A canvas must keep at least one session.",
@@ -8799,12 +8811,14 @@ impl Workspace {
                 }
             }
             Event::Conversation { card_id, update } => {
-                if self.graph_node(&card_id).is_some()
+                if self.hud_node(&card_id).is_some()
+                    || self.conversation.inspected_provider(&card_id).is_some()
                     || self.conversation.visible_view(&card_id).is_some()
                 {
                     match update {
                         ConversationUpdate::Mode(mode) => {
                             if mode == ConversationMode::Terminal
+                                && self.hud_node(&card_id).is_some()
                                 && self.conversation.mode(&card_id) == ConversationMode::Conversation
                                 && matches!(self.conversation.switch_status.get(&card_id), Some(SwitchStatus::InProgress))
                             {
@@ -8823,7 +8837,7 @@ impl Workspace {
                             }
                             self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::InProgress);
                             self.conversation.apply(&card_id, ConversationUpdate::SwitchStarted, cx);
-                            if self.settings_for_card(&card_id, cx) {
+                            if !self.agent_view_changing && self.settings_for_card(&card_id, cx) {
                                 self.close_settings(window, cx);
                             }
                             self.sync_terminal_input(window, cx);
@@ -8871,12 +8885,6 @@ impl Workspace {
                             self.restoring_sessions.remove(&card_id);
                             self.first_frame_content.remove(&card_id);
                             self.conversation.apply(&card_id, update, cx);
-                            if let Some((settings, _)) = &self.settings
-                                && self.settings_for_card(&card_id, cx)
-                            {
-                                let waiting = self.waiting_for_decision(&card_id, cx);
-                                settings.update(cx, |s, cx| s.update_pending_decision(&card_id, waiting, cx));
-                            }
                         }
                         ConversationUpdate::Error { code, message }
                             if code == "CONVERSATION_SWITCH_ROLLED_BACK" =>
@@ -9237,11 +9245,8 @@ impl Workspace {
         );
         if (requested || finishing || from_focused_terminal)
             && (self.active_level_focus() == Some(card) || self.wiring.is_detached(card))
-            && self.dialog.is_none()
+            && self.dialog.is_none() && self.settings.is_none()
         {
-            if self.settings_for_card(card, cx) {
-                self.close_settings(window, cx);
-            }
             if self.wiring.is_detached(card) {
                 self.focus_detached_card(card, cx);
             } else if let Some(focus) = self.card_content_focus(card, cx) {
@@ -9252,28 +9257,19 @@ impl Workspace {
     }
 
     fn conversation_provider(&self, id: &str) -> Option<ProviderProfile> {
-        ProviderProfile::for_card_kind(self.hud_node(id)?["currentMode"].as_str()?).ok()
+        match self.hud_node(id) {
+            Some(node) => ProviderProfile::for_card_kind(node["currentMode"].as_str()?).ok(),
+            None => self.conversation.inspected_provider(id),
+        }
     }
 
-    fn waiting_for_decision(&self, id: &str, cx: &App) -> bool {
-        self.conversation_view(id).is_some_and(|view| view.read(cx).waiting_for_decision())
-    }
-
-    fn configure_card_setting(&self, settings: &mut SettingsShell, id: &str, cx: &App) {
-        let title = self.hud_node(id).and_then(|node| node["title"].as_str()).unwrap_or(id);
-        settings.configure_conversation_mode(
-            id.to_owned(),
-            title.to_owned(),
-            self.conversation.mode(id),
-            self.conversation_provider(id).is_some(),
-            self.conversation.checking_mode(id),
-            self.waiting_for_decision(id, cx),
-        );
+    fn configure_card_setting(&self, settings: &mut SettingsShell, id: &str, _cx: &App) {
+        settings.settings_source_card = Some(id.to_owned());
     }
 
     fn settings_for_card(&self, id: &str, cx: &App) -> bool {
         self.settings.as_ref().is_some_and(|(shell, _)| {
-            shell.read(cx).conversation_card() == Some(id)
+            shell.read(cx).settings_source_card.as_deref() == Some(id)
         })
     }
 
@@ -9312,6 +9308,26 @@ impl Workspace {
                 });
             });
             let target = id.to_owned();
+            view.agent_directory = self.graph_node(id)
+                .and_then(|node|node["cwd"].as_str()).map(str::to_owned);
+            let (host,card)=(parent.clone(),target.clone());
+            view.agent_card_action=Some(Rc::new(move|action,window,cx|{
+                let (host,card)=(host.clone(),card.clone());
+                window.defer(cx, move |window,cx|{
+                    if window.window_handle()==main {
+                        let _=host.update(cx,|this,cx|this.agent_card_action(&card,action,window,cx));
+                    }else{
+                        let _=main.update(cx,|_,window,cx|{
+                            let _=host.update(cx,|this,cx|{
+                                if this.wiring.is_detached(&card) {
+                                    this.agent_card_action(&card,action,window,cx);
+                                    window.activate_window();
+                                }
+                            });
+                        });
+                    }
+                });
+            }));
             view.open_settings = Some(std::rc::Rc::new(move |window, cx| {
                 // Settings and their event subscription live in the main window.
                 // A detached request must keep its own card as the mode target.
@@ -9334,48 +9350,132 @@ impl Workspace {
         });
     }
 
-    fn cancel_mode_request(&mut self, card: &str, cx: &mut Context<Self>) -> bool {
-        let cancelled = self.conversation.reject_mode_change(card);
-        if cancelled && let Some((settings, _)) = &self.settings {
-            settings.update(cx, |s, cx| s.checking_conversation_mode(card, false, cx));
-        }
-        cancelled
-    }
-
-    fn set_conversation_mode(
+    fn agent_card_action(
         &mut self,
         id: &str,
-        mode: ConversationMode,
+        action: AgentCardAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_read_only()
-            || !self.settings_for_card(id, cx)
-            || (self.active_level_focus() != Some(id) && !self.wiring.is_detached(id))
-            || self.hud_node(id).is_none_or(|node| !node["archivedAt"].is_null())
-        {
+        if self.dialog.is_some() || self.agent_view_changing || self.is_read_only() {
             return;
         }
-        if !self
-            .conversation
-            .change_mode(&self.commands, self.runtime_generation, id, mode)
+        let Some(node) = self.graph_node(id) else {
+            return;
+        };
+        if let Some(reason) = self.launch_action_blocked_reason(id, node) {
+            self.show_error_toast(reason, cx);
+            return;
+        }
+        match action {
+            AgentCardAction::Rename => self.open_session_rename(id.to_owned(), window, cx),
+            AgentCardAction::Resume => self.open_session_loader(id, window, cx),
+            AgentCardAction::Fork => self.open_fork(id, ForkPlacement::Peer, window, cx),
+            AgentCardAction::Worktree => self.open_fork_with_worktree(
+                id,
+                ForkPlacement::Peer,
+                ForkWorktreeMode::New,
+                window,
+                cx,
+            ),
+            AgentCardAction::Close => self.request_close_session_by_id(id, window, cx),
+            AgentCardAction::New => self.open_agent_sibling(id, None, false, cx),
+        }
+    }
+
+    fn open_agent_sibling(
+        &mut self,
+        id: &str,
+        resume: Option<(String, String)>,
+        existing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene) = self.active_scene_id() else {
+            return;
+        };
+        let command = Command::CreateAgentSibling {
+            scene_id: scene.to_owned(),
+            source_session_id: id.to_owned(),
+            parent_session_id: self.level_parent().map(str::to_owned),
+            resume,
+        };
+        self.flush_geometry(cx);
+        if self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_ok()
+        {
+            self.clear_pending_split();
+            self.cancel_new_card_reveal();
+            if !existing {
+                self.record_pending_shell_focus(true);
+            }
+            cx.notify();
+        } else {
+            self.clear_pending_shell_focus();
+            self.show_error_toast(
+                self.locale.text(
+                    "暂时无法打开会话，请重试。",
+                    "Could not open this conversation. Try again.",
+                ),
+                cx,
+            );
+        }
+    }
+
+    fn cancel_mode_request(&mut self, card: &str, _cx: &mut Context<Self>) -> bool {
+        self.conversation.reject_mode_change(card)
+    }
+
+    fn agent_folder_result(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        let message = if confirmed {
+            self.locale.text("目录已确认，请重新切换界面。", "Folder confirmed. Switch views when ready.")
+        } else {
+            self.locale.text("Antigravity 未确认该目录。请检查当前会话和目录，再重试。",
+                "Antigravity did not confirm the folder. Check the session and folder, then retry.")
+        };
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |s, cx| {
+                s.agent_folder_saving = false;
+                s.agent_view_error = (!confirmed).then(|| message.to_string());
+                cx.notify();
+            });
+        }
+        self.show_workspace_toast(message, !confirmed, cx);
+    }
+
+    fn set_agent_view(&mut self, mode: ConversationMode, cx: &mut Context<Self>) {
+        if self.is_read_only() || self.agent_view_changing {
+            return;
+        }
+        if self
+            .commands
+            .send_at(self.runtime_generation, Command::SetAgentView { mode })
+            .is_err()
         {
             self.show_error_toast(
-                self.locale
-                    .text(
-                        "没能保存会话界面设置。请稍后重试。",
-                        "Could not save the conversation view setting. Try again.",
-                    )
-                    .to_owned(),
+                self.locale.text(
+                    "未能连接码头，请重新切换。",
+                    "Could not reach the runtime. Try switching again.",
+                ),
                 cx,
             );
             return;
         }
+        self.agent_view_changing = true;
         if let Some((settings, _)) = &self.settings {
-            settings.update(cx, |s, cx| s.checking_conversation_mode(id, true, cx));
+            if let Some(id) = &settings.read(cx).settings_source_card
+                && self.conversation_provider(id).is_some()
+            {
+                self.conversation.track_agent_view(id, mode);
+            }
+            settings.update(cx, |s, cx| {
+                s.agent_view_changing = true;
+                s.agent_view_error = None;
+                s.agent_folder = None;
+                cx.notify();
+            });
         }
-        self.sync_terminal_input(window, cx);
-        cx.notify();
     }
 
     fn confirm_conversation_switch(
@@ -9566,8 +9666,8 @@ impl Workspace {
             if node["currentMode"] == "shell" {
                 self.conversation.remove(id);
             } else {
-                self.conversation
-                    .inspect(&self.commands, self.runtime_generation, id);
+                let provider = node["currentMode"].as_str().and_then(|kind| ProviderProfile::for_card_kind(kind).ok());
+                self.conversation.inspect(&self.commands, self.runtime_generation, id, provider);
             }
             self.card_controls
                 .entry(id.to_owned())
@@ -10240,6 +10340,9 @@ impl Workspace {
     }
 
     fn cancel_pending_card_sort(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.agent_view_changing) && let Some((settings, _)) = &self.settings {
+            settings.update(cx, |s, cx| { s.agent_view_changing = false; cx.notify(); });
+        }
         if self.pending_card_sort.take().is_some() {
             self.update_card_sort_selection(cx);
         }
@@ -13443,7 +13546,7 @@ impl Workspace {
         {
             self.clear_pending_split();
             self.cancel_new_card_reveal();
-            self.record_pending_shell_focus();
+            self.record_pending_shell_focus(false);
             cx.notify();
         } else {
             self.clear_pending_shell_focus();
@@ -13635,8 +13738,8 @@ impl Workspace {
             ))
         } else if self.conversation.mode(id) == ConversationMode::Conversation {
             Some(self.locale.text(
-                "请切换到终端后更改权限模式，再返回会话界面。",
-                "Switch to terminal to change the permission mode, then return to conversation.",
+                "请使用会话输入框的盾牌更改当前权限。",
+                "Use the shield in the message box to change the session permissions.",
             ))
         } else {
             permission_recovery_blocked_reason(
@@ -14723,12 +14826,15 @@ impl Workspace {
     }
 
     fn session_loader_owner_notice(&self, state: &SessionLoader) -> Option<String> {
+        if state.conversation {
+            return None;
+        }
         if state.takeover_from().is_some_and(|source| {
             self.conversation.mode(source) == ConversationMode::Conversation
         }) {
             return Some(self.locale.text(
-                "请先将来源卡片切换到终端，再接管会话。",
-                "Switch the source card to terminal before taking over its session.",
+                "请先在会话卡片设置中关闭会话界面，再接管会话。",
+                "Turn off conversation view in Card settings before taking over a session.",
             ).into());
         }
         let owner = state.blocked_owner()?;
@@ -14885,8 +14991,13 @@ impl Workspace {
             }
         };
         window.focus(&focus);
+        let conversation = !history && (self.conversation.mode(id) == ConversationMode::Conversation
+            || self.data_root.as_deref().is_some_and(|root| {
+                ConversationMode::agent_launch_mode(root) == ConversationMode::Conversation
+            }));
         self.dialog = Some(TabDialog::SessionLoader(SessionLoader {
             history,
+            conversation,
             provider,
             confirm_running: false,
             confirmation: None,
@@ -15461,15 +15572,13 @@ impl Workspace {
         if state.confirmation.is_some() || !self.session_loader_can_submit(state) {
             return;
         }
-        if self.conversation.mode(&state.session_id) == ConversationMode::Conversation {
-            let id = state.session_id.clone();
-            if !self.conversation.change_mode(
-                &self.commands, self.runtime_generation, &id, ConversationMode::Terminal,
-            ) {
-                self.show_error_toast(self.locale.text(
-                    "未能切换到终端，当前会话已保留。", "Could not switch to terminal. Your session was kept.",
-                ), cx);
-            }
+        if state.conversation {
+            let Some(selected) = state.selected_session() else { return; };
+            let source = state.session_id.clone();
+            let resume = (state.provider.to_owned(), selected.id.clone());
+            let existing = selected.loaded_by.is_some();
+            self.close_dialog(window, cx);
+            self.open_agent_sibling(&source, Some(resume), existing, cx);
             return;
         }
         let takeover_from = state.takeover_from().map(str::to_owned);
@@ -18276,7 +18385,18 @@ impl Workspace {
             InterfaceLocale::Chinese,
             None,
             None,
+            None,
         )
+    }
+
+    fn compact_conversation_text(&self, id: &str, cx: &App) -> Option<String> {
+        // Terminal lines can still contain the command that opened this
+        // conversation. Never use them as a preview of the assistant.
+        (self.conversation.mode(id) == ConversationMode::Conversation).then(|| {
+            self.conversation_view(id).and_then(|view| view.read(cx).reply_body())
+                .unwrap_or_else(|| self.locale.text("会话界面", "Conversation"))
+                .chars().take(160).collect()
+        })
     }
 
     fn compact_session_summary_themed(
@@ -18286,6 +18406,7 @@ impl Workspace {
         locale: InterfaceLocale,
         recovery: Option<(String, bool)>,
         notification_badge: Option<AnyElement>,
+        conversation_text: Option<String>,
     ) -> Div {
         let status = node
             .and_then(|node| node["workStatus"].as_str())
@@ -18293,7 +18414,7 @@ impl Workspace {
         let active_child_count = node
             .and_then(|node| node["activeChildCount"].as_u64())
             .unwrap_or(0);
-        let summary = node
+        let summary = conversation_text.or_else(|| node
             .and_then(|node| node["latestLines"].as_array())
             .map(|lines| {
                 lines
@@ -18303,7 +18424,7 @@ impl Workspace {
                     .collect::<Vec<_>>()
                     .join("\n")
             })
-            .filter(|text| !text.is_empty())
+            .filter(|text| !text.is_empty()))
             .unwrap_or_else(|| {
                 node.and_then(|node| node["cwd"].as_str())
                     .unwrap_or("")
@@ -20286,8 +20407,12 @@ impl Workspace {
             self.locale
                 .text(SESSION_LOADER_LOADING, "Loading…")
                 .to_owned()
-        } else if self.conversation.mode(&state.session_id) == ConversationMode::Conversation {
-            self.locale.text("切换到终端以载入", "Switch to terminal to load").to_owned()
+        } else if state.conversation {
+            if selected.is_some_and(|s|s.loaded_by.is_some()) {
+                self.locale.text("回到原卡片", "Go to open card")
+            } else {
+                self.locale.text("在新卡片中恢复", "Resume in a new card")
+            }.to_owned()
         } else if state.error.as_deref().is_some_and(|error| {
             error.starts_with(LOADER_EXIT_NOT_SAVED) || error.starts_with(LOADER_EXIT_NOT_SAVED_ZH)
         }) {
@@ -20382,7 +20507,15 @@ impl Workspace {
                                 .child(ui_text(notice).normal_line_height()),
                         )
                     })
-                    .when(confirm_warning && state.blocked_owner().is_none(), |left| {
+                    .when(state.conversation && state.error.is_none(), |left| {
+                        let label = if selected.is_some_and(|s|s.loaded_by.is_some()) {
+                            self.locale.text("直接回到已打开的会话，不会中断任务。","Return to the open session without interrupting it.")
+                        } else {
+                            self.locale.text("保留当前卡片。仅恢复同目录中已核实设置的会话。","Keep this card. Resume a verified session from the same directory.")
+                        };
+                        left.child(div().text_size(px(11.)).truncate().child(label))
+                    })
+                    .when(!state.conversation && confirm_warning && state.blocked_owner().is_none(), |left| {
                         left.child(
                             div()
                                 .w_full()
@@ -23830,6 +23963,7 @@ impl Render for Workspace {
                         self.locale,
                         None,
                         None,
+                        None,
                     ))
                 } else {
                     card.child(self.stopped_session_card(id, node, allow_reorder, cx))
@@ -24296,6 +24430,7 @@ impl Render for Workspace {
                         self.locale,
                         self.compact_recovery_status(id, node),
                         notification_badge(),
+                        self.compact_conversation_text(id, cx),
                     )
                     .relative(),
                 )
@@ -24432,6 +24567,7 @@ impl Render for Workspace {
                                 self.locale,
                                 self.compact_recovery_status(id, node),
                                 None,
+                                self.compact_conversation_text(id, cx),
                             )
                         }))
                         .children(
@@ -29200,28 +29336,53 @@ mod conversation_workspace_tests {
 
     #[::core::prelude::v1::test]
     fn new_tab_routes_the_first_command_to_its_shell_without_a_second_click() {
+        check_first_shell_input(true);
+    }
+
+    #[::core::prelude::v1::test]
+    fn new_sibling_keeps_a_paste_and_enter_before_the_first_terminal_frame() {
+        check_first_shell_input(false);
+    }
+
+    fn check_first_shell_input(new_tab: bool) {
         let root = tempfile::tempdir().unwrap();
         let mut app = TestAppContext::single();
         let (host, drain) = open_with_kind(&mut app, root.path(), "previous", "shell");
-        host.update(&mut app, |view, window, _| {
+        host.update(&mut app, |view, window, cx| {
             view.hierarchy.as_mut().unwrap().task = Some(serde_json::from_value(json!({
                 "id": "task", "workspaceId": "workspace", "title": "Test", "status": "active",
                 "executionContextId": "context", "sortKey": "", "isPinned": false, "pinSortKey": "",
                 "lastOpenedAt": 0, "createdAt": 0, "updatedAt": 0, "version": 1
             })).unwrap());
-            window.focus(&view.control_focus["add-tab"]);
+            if new_tab {
+                window.focus(&view.control_focus["add-tab"]);
+            } else {
+                view.terminals["previous"].read(cx).focus.focus(window);
+            }
         }).unwrap();
         let mut visual = VisualTestContext::from_window(host.into(), &app);
         visual.update(|window, cx| window.draw(cx).clear());
-        visual.simulate_keystrokes("enter");
-        assert!(drain().iter().any(|cmd| matches!(cmd, Command::CreateCanvas { .. })));
+        if new_tab {
+            visual.simulate_keystrokes("enter");
+            assert!(drain().iter().any(|cmd| matches!(cmd, Command::CreateCanvas { .. })));
+        } else {
+            host.update(&mut app, |view, _, cx| view.create_shell_sibling(cx)).unwrap();
+            assert!(drain().iter().any(|cmd| matches!(cmd, Command::CreateShellSibling { .. })));
+        }
 
         host.update(&mut app, |view, window, cx| {
             let mut hierarchy = view.hierarchy.clone().unwrap();
-            hierarchy.scene.as_mut().unwrap().id = "new-tab".into();
             hierarchy.session.as_mut().unwrap().id = "new-shell".into();
             let mut graph = view.graph.clone();
-            graph["nodes"][0]["sessionId"] = json!("new-shell");
+            let mut shell = graph["nodes"][0].clone();
+            shell["sessionId"] = json!("new-shell");
+            if new_tab {
+                hierarchy.scene.as_mut().unwrap().id = "new-tab".into();
+                graph["nodes"][0] = shell;
+            } else {
+                graph["nodes"].as_array_mut().unwrap().push(shell);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("pwd".to_owned()));
+            }
             let event = Event::Navigation {
                 scenes: hierarchy.scene.clone().into_iter().collect(),
                 hierarchy,
@@ -29234,7 +29395,13 @@ mod conversation_workspace_tests {
             view.first_frame_content.insert("new-shell".into());
         }).unwrap();
         visual.update(|window, cx| window.draw(cx).clear());
-        visual.simulate_keystrokes("p w d enter");
+        if new_tab {
+            visual.simulate_keystrokes("p w d enter");
+        } else if cfg!(target_os = "macos") {
+            visual.simulate_keystrokes("cmd-v enter");
+        } else {
+            visual.simulate_keystrokes("ctrl-v enter");
+        }
         assert!(!drain().iter().any(|cmd| matches!(
             cmd, Command::CreateCanvas { .. } | Command::Input { .. }
         )), "Enter must neither reopen the tab nor reach an unready shell");
@@ -29290,8 +29457,17 @@ mod conversation_workspace_tests {
             let mut visual = VisualTestContext::from_window(host.into(), app);
             visual.update(|window, cx| window.draw(cx).clear());
             visual.simulate_keystrokes("enter");
-            host.update(app, |view, window, cx| view.close_settings(window, cx))
-                .unwrap();
+            let mode = drain().into_iter().find_map(|cmd| match cmd {
+                Command::SetAgentView { mode } => Some(mode),
+                _ => None,
+            }).expect("settings requested a global change");
+            assert_ne!(ConversationMode::agent_launch_mode(root.path()), mode);
+            mode.save_agent_launch_mode(root.path()).unwrap();
+            host.update(app, |view, window, cx| {
+                view.apply(BridgeEvent::Runtime { generation: 0,
+                    event: Event::AgentViewResult { mode, error: None, folder: None } }, window, cx);
+                view.close_settings(window, cx);
+            }).unwrap();
         };
         toggle(&mut app);
         assert_eq!(
@@ -29342,8 +29518,9 @@ mod conversation_workspace_tests {
             ConversationMode::agent_launch_mode(root.path()),
             ConversationMode::Terminal
         );
+        confirm_mode(&mut app, host, card, ConversationMode::Terminal);
         host.update(&mut app, |view, _, _| {
-            assert!(view.conversation_view(card).is_some())
+            assert!(view.conversation_view(card).is_none())
         })
         .unwrap();
         assert!(!drain().iter().any(|cmd| matches!(
@@ -29594,7 +29771,7 @@ mod conversation_workspace_tests {
             let card = fixture.card().to_owned();
             let mut app = TestAppContext::single();
             let (host, drain) = open_with_kind(&mut app, fixture.path(), &card, kind);
-            let mode = request_mode(&mut app, host, &card, 1, &drain);
+            let mode = request_mode(&mut app, host, 1, &drain);
             fixture.action(ConversationAction::SetMode { mode });
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
@@ -29622,6 +29799,36 @@ mod conversation_workspace_tests {
                 assert!(!view.timeline().items().is_empty());
             }).unwrap();
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_switch_restores_a_background_tab_after_its_view_was_dropped() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "background-agent";
+        let mut app = TestAppContext::single();
+        let (host, drain) = open_with_kind(&mut app, &root, card, "antigravity");
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        host.update(&mut app, |workspace, _, _| {
+            workspace.graph = json!({"nodes": []});
+            workspace.focused = None;
+            workspace.conversation.switch_status.insert(card.into(), SwitchStatus::InProgress);
+        }).unwrap();
+        confirm_mode(&mut app, host, card, ConversationMode::Terminal);
+        host.update(&mut app, |workspace, _, _| {
+            assert!(workspace.conversation_view(card).is_none());
+            workspace.conversation.terminal_frames_pending.insert(card.into());
+        }).unwrap();
+        let _ = drain();
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        host.update(&mut app, |workspace, _, cx| {
+            let view = workspace.conversation_view(card).unwrap().read(cx);
+            assert_eq!(view.provider.unwrap().card_kind(), "antigravity");
+            assert!(!workspace.conversation.terminal_frames_pending.contains(card));
+            assert!(workspace.focused.is_none());
+        }).unwrap();
+        assert!(drain().iter().any(|cmd| matches!(cmd, Command::Conversation {
+            card_id, action: matou_native_runtime::protocol::ConversationAction::Inspect,
+        } if card_id == card)));
     }
 
     #[::core::prelude::v1::test]
@@ -29727,19 +29934,24 @@ mod conversation_workspace_tests {
         index: usize,
         drain: &impl Fn() -> Vec<Command>,
     ) -> ConversationMode {
-        let mode = request_mode(app, host, card, index, drain);
+        let mode = request_mode(app, host, index, drain);
         confirm_mode(app, host, card, mode);
+        host.update(app, |view, window, cx| {
+            view.apply(BridgeEvent::Runtime { generation: 0,
+                event: Event::AgentViewResult { mode, error: None, folder: None } }, window, cx);
+            assert!(view.settings.is_some(), "leave the confirmed toggle visible");
+            assert!(!view.agent_view_changing);
+            view.close_settings(window, cx);
+        }).unwrap();
         mode
     }
 
     fn request_mode(
         app: &mut TestAppContext,
         host: WindowHandle<Workspace>,
-        card: &str,
         index: usize,
         drain: &impl Fn() -> Vec<Command>,
     ) -> ConversationMode {
-        use matou_native_runtime::protocol::ConversationAction;
         host.update(app, |view, window, cx| {
             view.toggle_settings(window, cx);
             view.settings
@@ -29748,7 +29960,10 @@ mod conversation_workspace_tests {
                 .0
                 .update(cx, |settings, cx| {
                     settings.select_page(SettingsPage::SessionCards, window, cx);
-                    settings.focus_conversation_mode_option(index, window);
+                    settings.configure_agent_launch_mode(if index == 0 {
+                        ConversationMode::Conversation
+                    } else { ConversationMode::Terminal });
+                    settings.focus_agent_launch_switch(window);
                 });
         })
         .unwrap();
@@ -29756,12 +29971,9 @@ mod conversation_workspace_tests {
         visual.update(|window, cx| window.draw(cx).clear());
         visual.simulate_keystrokes("enter");
         let mode = drain().into_iter().find_map(|command| match command {
-            Command::Conversation { card_id, action: ConversationAction::SetMode { mode } } => {
-                assert_eq!(card_id, card);
-                Some(mode)
-            }
+            Command::SetAgentView { mode } => Some(mode),
             _ => None,
-        }).expect("settings send the card mode to the runtime");
+        }).expect("settings send one global mode to the runtime");
         assert_eq!(mode, if index == 0 { ConversationMode::Terminal } else { ConversationMode::Conversation });
         host.update(app, |view, _, _| assert!(view.settings.is_some())).unwrap();
         let mut visual = VisualTestContext::from_window(host.into(), app);
@@ -29989,16 +30201,14 @@ mod conversation_workspace_tests {
         host.update(&mut app, |workspace, window, cx| {
             assert!(workspace.settings_for_card(card, cx));
             assert_eq!(workspace.settings.as_ref().unwrap().0.read(cx).page(), SettingsPage::SessionCards);
-            workspace.set_conversation_mode("main-card", ConversationMode::Terminal, window, cx);
-            assert!(!drain().iter().any(|cmd| matches!(cmd,
-                Command::Conversation { action: ConversationAction::SetMode { .. }, .. }
-            )));
-            workspace.set_conversation_mode(card, ConversationMode::Terminal, window, cx);
-            assert!(drain().iter().any(|cmd| matches!(cmd,
-                Command::Conversation { card_id, action: ConversationAction::SetMode { mode: ConversationMode::Terminal } }
-                    if card_id == card
-            )));
-            workspace.cancel_mode_request(card, cx);
+            workspace.set_agent_view(ConversationMode::Terminal, cx);
+            workspace.set_agent_view(ConversationMode::Terminal, cx);
+            assert_eq!(drain().iter().filter(|cmd| matches!(cmd,
+                Command::SetAgentView { mode: ConversationMode::Terminal }
+            )).count(), 1);
+            workspace.apply(BridgeEvent::Runtime { generation: 0, event: Event::AgentViewResult {
+                mode: ConversationMode::Terminal, error: Some("有待答请求".into()), folder: None
+            }}, window, cx);
             workspace.close_settings(window, cx);
             workspace.focused = Some(card.to_owned());
             workspace.return_detached_card(card, window, cx);

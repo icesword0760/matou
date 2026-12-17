@@ -123,6 +123,11 @@ pub struct ReplaySource {
 }
 
 impl ReplaySource {
+    pub(crate) fn empty_codex(&self) -> bool {
+        self.provider == ProviderId::Codex
+            && matches!(&self.source, Source::Rows(rows) if rows.rows.is_empty())
+    }
+
     pub(crate) fn unwritten_acp(&self) -> bool {
         self.provider == ProviderId::Antigravity
             && matches!(self.source, Source::Unavailable(HistoryGapKind::MissingTranscript))

@@ -572,11 +572,7 @@ impl AntigravityAdapter {
                         if model_change
                             && let Some(crate::protocol::PermissionFact::Antigravity(mode)) =
                                 self.facts.as_ref().and_then(|f| f.permission)
-                            && reported_mode.as_deref() != Some(match mode {
-                                crate::protocol::AgMode::Default => "default",
-                                crate::protocol::AgMode::Plan => "plan",
-                                crate::protocol::AgMode::AcceptEdits => "accept-edits",
-                            })
+                            && reported_mode.as_deref() != Some(mode.as_id())
                         {
                             session.revoked.store(true, Ordering::Release);
                             return Ok(());
@@ -1533,17 +1529,19 @@ impl Adapter for AntigravityAdapter {
             return session.skills.result(op.op_id());
         }
         if let Some(mode) = session.config.as_ref().and_then(|a| a.ticket.mode.as_ref()) {
-            let action = CheckedAction::Permission { from: mode.from };
+            let action = if mode.target == "auto" {
+                CheckedAction::RestoreAgAuto
+            } else {
+                CheckedAction::Permission { from: mode.from }
+            };
             let verified = op
                 .check_target(&session.meta, &mode.source, &action)
                 .is_ok()
                 && matches!(self.config_status(), Some((id, Some(_), ConfigOutcome::Effective(actual)))
                     if id == op.op_id() && actual == mode.target)
                 && mode.confirmed()
-                && self
-                    .permission_fact()
-                    .and_then(|p| p.plan_change(ProviderId::Antigravity))
-                    .is_some_and(|(current, _)| current == mode.target);
+                && matches!(self.permission_fact(), Some(crate::protocol::PermissionFact::Antigravity(current))
+                    if current.as_id() == mode.target);
             return Some(if verified { Applied } else { Unknown });
         }
         let CheckedAction::AntigravitySetConfig { value, option_id } = op.action() else {
@@ -1706,16 +1704,34 @@ impl Adapter for AntigravityAdapter {
             return Err(unavailable());
         }
         let (option_id, value, mode) = match op.action() {
-            CheckedAction::Permission { .. } => {
+            CheckedAction::Permission { .. } | CheckedAction::RestoreAgAuto => {
                 let from = permission.ok_or_else(unavailable)?;
-                op.check_target(
-                    &session.meta,
-                    &session.source,
-                    &CheckedAction::Permission { from },
-                )?;
-                let (_, target) = from
-                    .plan_change(ProviderId::Antigravity)
-                    .ok_or_else(unavailable)?;
+                let target = if op.action() == &CheckedAction::RestoreAgAuto {
+                    if from
+                        != crate::protocol::PermissionFact::Antigravity(
+                            crate::protocol::AgMode::Default,
+                        )
+                        || self.restore_settings.is_none()
+                        || !session.auto_available
+                    {
+                        return Err(unavailable());
+                    }
+                    op.check_target(
+                        &session.meta,
+                        &session.source,
+                        &CheckedAction::RestoreAgAuto,
+                    )?;
+                    "auto"
+                } else {
+                    op.check_target(
+                        &session.meta,
+                        &session.source,
+                        &CheckedAction::Permission { from },
+                    )?;
+                    from.plan_change(ProviderId::Antigravity)
+                        .ok_or_else(unavailable)?
+                        .1
+                };
                 let mode = ModeChange {
                     source: session.source.clone(),
                     from,
@@ -1790,6 +1806,7 @@ impl Adapter for AntigravityAdapter {
                         use crate::protocol::{AgMode, PermissionFact};
                         let Some(facts) = &mut self.facts else { break };
                         facts.permission = Some(PermissionFact::Antigravity(match mode.target {
+                            "auto" => AgMode::Auto,
                             "plan" => AgMode::Plan,
                             "default" => AgMode::Default,
                             _ => break,
@@ -1853,7 +1870,21 @@ enum CancelPhase {
 impl AntigravityAdapter {
     fn handoff_authenticated(&self) -> bool {
         self.worker.as_ref().is_some_and(|worker| {
-            worker.builtins.is_some_and(ServerBuild::supports_handoff) && worker.image_receiver.is_some()
+            worker.builtins.is_some_and(ServerBuild::supports_handoff)
+                && (worker.image_receiver.is_some() || {
+                    let env = self
+                        .launch
+                        .environment()
+                        .iter()
+                        .map(|(k, v)| (k.into(), v.into()))
+                        .collect();
+                    !self
+                        .launch
+                        .arguments()
+                        .iter()
+                        .any(|v| matches!(v.as_str(), "--app-data-dir" | "--settings" | "--agent"))
+                        && super::handoff::native_profile(&env).is_some()
+                })
         })
     }
     fn cancel_active(&mut self) -> Result<(), AdapterError> {

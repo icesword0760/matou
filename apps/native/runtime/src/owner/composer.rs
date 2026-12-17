@@ -1,17 +1,130 @@
 //! One private runtime child owns one desktop pipe. Each card issues a fresh,
 //! opaque scope after Ready. A bind never turns a legacy SubmitDraft into a command.
 use super::*;
-use crate::protocol::{ComposerAction, ComposerUpdate, OperationOutcome, Submit};
+use crate::protocol::{CodexProfile, ComposerAction, ComposerUpdate, OperationOutcome, Submit};
 use ConversationUpdate::Composer;
 use conversation::composer::catalog::{Catalog, Scope};
+
+fn verified_settings(facts: &restore::RestoreFacts) -> bool {
+    facts.provider == ProviderId::Codex
+        && facts.confirmed
+        && facts.permission.is_some_and(|permission| {
+            permission.codex_profile().is_some_and(|profile| {
+                profile.network() == facts.network && profile.read_scope() == facts.read_scope
+            }) || permission.plan_change(ProviderId::Codex).is_some()
+                && facts.network == Some(false)
+                && facts.read_scope.is_some()
+        })
+}
+
+// A fresh /new thread has no history or native identity. Keep only a
+// verified profile for the same route, work directory and model. Never
+// translate an on-request policy into a more permissive launcher preset.
+pub(super) fn sibling_settings(card: &ConversationCard) -> Result<Value> {
+    let blocked = "正在确认当前会话的模型和权限，请稍后重试。";
+    let mut facts = card.gate.current.as_ref().context(blocked)?.facts.clone();
+    ensure!(
+        !card.composer.permission_locked()
+            && card.live_permission(&card.composer.menu) == facts.permission
+            && facts.permission.and_then(|p| p.codex_profile()).is_some()
+            && facts.model.is_some()
+            && facts.route.is_some()
+            && verified_settings(&facts),
+        blocked
+    );
+    facts.id.clear();
+    Ok(json!({"codexStart": facts}))
+}
+
+pub(super) fn read_sibling_settings(value: &Value) -> Result<restore::RestoreFacts> {
+    let facts: restore::RestoreFacts = serde_json::from_value(value.clone())?;
+    ensure!(
+        facts.id.is_empty()
+            && facts.model.is_some()
+            && facts.route.is_some()
+            && facts.permission.and_then(|p| p.codex_profile()).is_some()
+            && verified_settings(&facts),
+        "无法沿用新会话的模型和权限。"
+    );
+    Ok(facts)
+}
 
 // A verified session policy is not a CLI preset. On recovery never send a
 // speculative policy: let the service report it, then compare with the ticket.
 pub(super) fn restore_codex_approval(
     args: &mut Vec<std::ffi::OsString>, facts: &restore::RestoreFacts, ticket: &Value,
+    sandbox_verified: bool,
 ) -> Result<()> {
     use crate::protocol::ApprovalPolicy;
     let blocked = restore_gate::PERMISSION_PENDING;
+    let target = ticket["target"].as_str();
+    let plan_ticket = matches!(target, Some("PlanOn" | "PlanOff"));
+    if let Some(profile) = facts.permission.and_then(|p| p.codex_profile())
+        && (profile != CodexProfile::ReadOnly
+            || target.and_then(CodexProfile::from_id).is_some()
+            || sandbox_verified && ticket.is_null() && facts.read_scope == profile.read_scope())
+    {
+        ensure!(
+            verified_settings(facts) && profile.read_scope() == facts.read_scope,
+            blocked
+        );
+        let index = args
+            .iter()
+            .position(|arg| arg == "--ask-for-approval")
+            .context(blocked)?;
+        let tail: Vec<_> = args[index + 1..]
+            .iter()
+            .map(|arg| arg.to_str())
+            .collect::<Option<_>>()
+            .context(blocked)?;
+        ensure!(
+            matches!(
+                tail.as_slice(),
+                [
+                    "on-request",
+                    "--sandbox",
+                    "read-only" | "workspace-write" | "danger-full-access"
+                ] | [
+                    "on-request",
+                    "-c",
+                    _,
+                    "-c",
+                    _,
+                    "-c",
+                    "approvals_reviewer=\"user\""
+                ]
+            ),
+            blocked
+        );
+        if !ticket.is_null() {
+            ensure!(
+                ticket["id"].as_str().is_some_and(|id| !id.is_empty()),
+                blocked
+            );
+            if plan_ticket {
+                let plan = facts
+                    .permission
+                    .and_then(|p| p.planning())
+                    .context(blocked)?;
+                ensure!(
+                    ticket["target"] == if plan { "PlanOff" } else { "PlanOn" },
+                    blocked
+                );
+            } else {
+                ensure!(
+                    target
+                        .and_then(CodexProfile::from_id)
+                        .is_some_and(|p| p != profile),
+                    blocked
+                );
+                args.truncate(index);
+                return Ok(());
+            }
+        }
+        args.truncate(index + 2);
+        args.extend(["--sandbox".into(), profile.sandbox().into()]);
+        return Ok(());
+    }
     let (mode, next) = facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).context(blocked)?;
     ensure!(facts.network == Some(false) && facts.provider == ProviderId::Codex && facts.read_scope.is_some(), blocked);
     let index = args.iter().position(|arg| arg == "--ask-for-approval").context(blocked)?;
@@ -46,14 +159,20 @@ fn codex_permission_recheck_preserves_baseline_without_sending_either_policy() {
     let original = || ["--ask-for-approval", "on-request", "--sandbox", "read-only"]
         .map(std::ffi::OsString::from).to_vec();
     let mut args = original();
-    restore_codex_approval(&mut args, &facts, &json!({"id":"ticket","target":"Untrusted"})).unwrap();
+    restore_codex_approval(
+        &mut args,
+        &facts,
+        &json!({"id":"ticket","target":"Untrusted"}),
+        false,
+    )
+    .unwrap();
     assert!(args.is_empty());
     assert_eq!(facts.permission.unwrap().plan_change(ProviderId::Codex).unwrap().0, "on-request");
     let mut args = original();
-    restore_codex_approval(&mut args, &facts, &Value::Null).unwrap();
+    restore_codex_approval(&mut args, &facts, &Value::Null, false).unwrap();
     assert_eq!(args[1], "on-request");
     args[3] = "workspace-write".into();
-    assert!(restore_codex_approval(&mut args, &facts, &Value::Null).is_err());
+    assert!(restore_codex_approval(&mut args, &facts, &Value::Null, false).is_err());
 }
 
 struct LateMaterial {
@@ -67,6 +186,7 @@ pub(super) struct Session {
     subscribed: bool,
     pub(super) last_edit: u64,
     pub(super) cleared: Option<draft_edits::SubmittedDraft>,
+    pub(super) menus: conversation::composer::slash::Menus,
     discovering: bool,
     discovery_seq: u64,
     pub(super) discovery: Option<Catalog>,
@@ -101,6 +221,11 @@ impl Session {
     fn setting(&self, id: &str) -> Option<&crate::protocol::ModelOptions> {
         match id {
             "model-value" => self.menu.model.as_ref(),
+            "speed-value" => self
+                .menu
+                .speed
+                .as_ref()
+                .filter(|m| m.option == "serviceTier"),
             "effort-value" => self
                 .menu
                 .reasoning
@@ -142,6 +267,7 @@ impl Session {
         self.scope = 0;
         self.diff = None;
         self.archive = None;
+        self.menus.reset();
         self.discovering = false;
         self.discovery = None;
         // The replacement connection cannot settle a previous pipe's ticket.
@@ -246,9 +372,8 @@ impl ConversationCard {
             if !scope.starts_with("codex-approval:") || self.gate.managed_codex.is_none()
                 || worker != self.worker_generation || !self.binding_recorded
                 || self.composer.permission_binding.as_ref()?.1 != worker
-                || self.gate.current.as_ref()?.facts.network != Some(false)
                 || self.gate.current.as_ref()?.facts.permission != Some(fact)
-                || fact.plan_change(ProviderId::Codex).is_none()
+                || !verified_settings(&self.gate.current.as_ref()?.facts)
             { return None; }
         }
         Some(scope)
@@ -322,9 +447,15 @@ impl ConversationCard {
             interrupt,
             models: c.menu.model.clone(),
             reasoning: c.menu.reasoning.clone(),
+            speed: c.menu.speed.clone(),
             permission: c.permission,
             codex_approval_change,
             codex_plan_change,
+            codex_profiles: if codex_approval_change {
+                c.menu.codex_profiles.clone()
+            } else {
+                Vec::new()
+            },
             review_scope,
             codex_goal,
             references: materials && self.materials.has_references(
@@ -352,8 +483,17 @@ impl ConversationCard {
             return Vec::new();
         }
         let live = self.worker.models.lock().unwrap().clone();
-        // Only a new explicit request retries an unavailable first read.
-        if live.model.is_none()
+        self.refresh_explicit(live.model.is_none());
+        let mut updates = Vec::new();
+        self.catalog(live, &mut updates);
+        self.poll_discovery(&mut updates, true);
+        updates
+    }
+
+    fn refresh_explicit(&mut self, missing_model: bool) {
+        // An explicit open of the composer or its command list retries
+        // a first read that raced startup. Never poll for a missing model.
+        if missing_model
             && self
                 .composer
                 .refreshing
@@ -363,10 +503,6 @@ impl ConversationCard {
             self.composer.requested = false;
         }
         self.refresh_if_needed();
-        let mut updates = Vec::new();
-        self.catalog(live, &mut updates);
-        self.poll_discovery(&mut updates, true);
-        updates
     }
 
     // Resolve the same worker announcement at Bind and Submit. A menu label or
@@ -700,7 +836,7 @@ impl ConversationCard {
                 && op.expected_turn.is_none() && !b.follow_up
                 && self.skill_target(op).is_some_and(|(name, _)| self.valid_skill_body(op, name));
         }
-        if matches!(k.id.as_str(), "model-value" | "effort-value") || op.changes_policy() {
+        if matches!(k.id.as_str(), "model-value" | "effort-value" | "speed-value") || op.changes_policy() {
             let c = &self.composer;
             return c.subscribed
                 && c.scope == k.scope
@@ -730,7 +866,16 @@ impl ConversationCard {
                         && self.permission_source(&c.menu).is_some()
                         && c.permission == self.live_permission(&c.menu)
                         && (k.id == "session-plan" || c.permission.and_then(|p| p.plan_change(self.spec.provider))
-                            == Some((k.source.as_str(), k.version.as_str())))
+                            == Some((k.source.as_str(), k.version.as_str()))
+                            || self.spec.provider == ProviderId::Codex
+                                && c.permission.and_then(|p| p.codex_profile()).is_some_and(
+                                    |from| {
+                                        from.id() == k.source
+                                            && CodexProfile::from_id(&k.version).is_some_and(|to| {
+                                                from != to && c.menu.codex_profiles.contains(&to)
+                                            })
+                                    },
+                                ))
                 } else {
                     c.setting(&k.id).is_some_and(|m| {
                         m.source == k.source && m.values.contains(&k.version) && m.current != k.version
@@ -863,6 +1008,60 @@ impl ConversationCard {
             }
             return vec![Composer(ComposerUpdate::Diff {
                 scope, request_id, changes: crate::protocol::GitChanges::Unavailable,
+            })];
+        }
+        if let ComposerAction::CommandPanel {
+            scope,
+            request_id,
+            input,
+        } = request
+        {
+            if scope == 0 || scope != self.composer.scope || !self.composer.subscribed {
+                return vec![];
+            }
+            let allowed = self.composer_ready(false) && !self.composer.permission_locked();
+            return self
+                .composer
+                .menus
+                .panel(request_id, input, allowed)
+                .map(|state| {
+                    Composer(ComposerUpdate::CommandPanel {
+                        scope,
+                        request_id,
+                        state,
+                    })
+                })
+                .into_iter()
+                .collect();
+        }
+        if let ComposerAction::RefreshCommands { scope } = request {
+            if self.composer.subscribed
+                && scope != 0
+                && scope == self.composer.scope
+                && self.ready_identity_matches(&self.spec.card_id, None)
+                && !self.worker_failed
+                && !self.gate.locked()
+            {
+                let missing_model = self.worker.models.lock().unwrap().model.is_none();
+                self.refresh_explicit(missing_model);
+                let before = self.composer.menus.sequence;
+                let menu = self.composer.menus.request();
+                if before != self.composer.menus.sequence
+                    && self.spec.provider == ProviderId::Codex
+                    && self.composer_ready(false)
+                {
+                    self.worker.discover(self.worker_generation, true);
+                }
+                return vec![Composer(ComposerUpdate::Commands {
+                    scope,
+                    sequence: self.composer.menus.sequence,
+                    menu,
+                })];
+            }
+            return vec![Composer(ComposerUpdate::Commands {
+                scope,
+                sequence: self.composer.menus.sequence,
+                menu: crate::protocol::CommandMenu::Unavailable,
             })];
         }
         if let ComposerAction::RetryDiscovery { scope, sequence } = request {
@@ -1099,8 +1298,7 @@ impl ConversationCard {
         match self.spec.provider {
             ProviderId::Dsh => true,
             ProviderId::Codex => self.gate.managed_codex.is_some()
-                && self.gate.current.as_ref().is_some_and(|b| b.facts.network == Some(false)
-                    && b.facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).is_some()),
+                && self.gate.current.as_ref().is_some_and(|b| verified_settings(&b.facts)),
             ProviderId::Antigravity => self.gate.current.as_ref().is_some_and(|b|
                 b.facts.confirmed && b.facts.permission.is_some() && b.facts.effort.is_some()),
             _ => false,
@@ -1291,6 +1489,8 @@ impl ConversationCard {
                 conversation::CheckedOperation::dsh_plan_task(meta, id, source, task)
             } else if op.binding.key.id == "session-plan" {
                 conversation::CheckedOperation::session_plan(meta, id, source, op.binding.key.version == "plan-off")
+            } else if let Some(target) = CodexProfile::from_id(&op.binding.key.version) {
+                conversation::CheckedOperation::codex_profile(meta, id, source, from, target)
             } else {
                 conversation::CheckedOperation::permission(meta, id, source, from)
             }
@@ -1323,7 +1523,10 @@ impl ConversationCard {
         };
         // Codex keeps a new thread in memory even after a settings write.
         // Pending, unverified and failed settings cannot reserve a new thread.
-        let settings = matches!(op.binding.key.id.as_str(), "model-value" | "effort-value") || op.changes_policy();
+        let settings = matches!(
+            op.binding.key.id.as_str(),
+            "model-value" | "effort-value" | "speed-value"
+        ) || op.changes_policy();
         // A query or local NoHistory result must not make a new in-memory
         // session appear resumable. Actual turns are also observed live.
         let compact = op.binding.key.id == "compact" && self.spec.provider != ProviderId::Dsh;
@@ -1434,6 +1637,20 @@ impl ConversationCard {
 
     pub(super) fn poll_composer_with_store(&mut self, updates: &mut Vec<ConversationUpdate>, store: Option<(&Connection, &str)>) {
         self.poll_late_material(updates);
+        if let Some((request_id, state)) = self.composer.menus.poll_panel() {
+            updates.push(Composer(ComposerUpdate::CommandPanel {
+                scope: self.composer.scope,
+                request_id,
+                state,
+            }));
+        }
+        if let Some(menu) = self.composer.menus.poll() {
+            updates.push(Composer(ComposerUpdate::Commands {
+                scope: self.composer.scope,
+                sequence: self.composer.menus.sequence,
+                menu,
+            }));
+        }
         if let Some((request_id, rx)) = &self.composer.archive {
             let staged = match rx.try_recv() {
                 Ok(result) => Some(result == OperationOutcome::Applied && !self.gate.locked()),
@@ -1544,6 +1761,8 @@ impl ConversationCard {
             let observed = live.and_then(|fact| {
                 if key.id == "session-plan" {
                     Some(if fact.planning()? { "plan-on" } else { "plan-off" })
+                } else if CodexProfile::from_id(&key.version).is_some() {
+                    fact.codex_profile().map(CodexProfile::id)
                 } else {
                     fact.plan_change(self.spec.provider).map(|pair| pair.0)
                 }
@@ -1565,6 +1784,10 @@ impl ConversationCard {
             };
             if let Some(current) = &mut self.gate.current {
                 current.facts.permission = if settled == OperationOutcome::Unknown { None } else { live };
+                if settled == OperationOutcome::Applied && let Some(target) = CodexProfile::from_id(&key.version) {
+                    current.facts.network = target.network();
+                    current.facts.read_scope = target.read_scope();
+                }
             }
             settled
         } else if outcome == OperationOutcome::Applied && self.tracks_selection()

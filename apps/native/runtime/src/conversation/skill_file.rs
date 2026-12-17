@@ -32,6 +32,17 @@ pub(super) fn same_path(expected: &Path, reported: &str) -> bool {
         value.strip_prefix(r"\\?\").unwrap_or(value),
         reported.strip_prefix(r"\\?\").unwrap_or(reported),
     );
+    // macOS exposes its temporary directories through these system aliases.
+    // Normalize only the system prefix, never links below the authorized root.
+    #[cfg(target_os = "macos")]
+    fn system_path(value: &str) -> &str {
+        value
+            .strip_prefix("/private")
+            .filter(|p| p.starts_with("/var/") || p.starts_with("/tmp/"))
+            .unwrap_or(value)
+    }
+    #[cfg(target_os = "macos")]
+    let (value, reported) = (system_path(value), system_path(reported));
     value == reported
 }
 
@@ -54,13 +65,13 @@ pub(super) fn plugin_skill(name: &str) -> Option<(&str, &str)> {
 // The provider must authorize the root and match its own discovery before calling this.
 pub(super) fn read(path: &str, name: &str) -> Option<Lease> {
     if !valid_name(name) { return None; }
-    let (declared, lease) = inspect(path, false)?;
+    let (declared, lease) = inspect(path)?;
     (declared == name).then_some(lease?)
 }
 
 // A directory can use a different name from its declaration. Report
 // non-simple declarations for collision checks, never for execution.
-pub(super) fn inspect(path: &str, allow_folded: bool) -> Option<(String, Option<Lease>)> {
+pub(super) fn inspect(path: &str) -> Option<(String, Option<Lease>)> {
     if path.len() > 2048 || !Path::new(path).is_absolute() {
         return None;
     }
@@ -75,53 +86,44 @@ pub(super) fn inspect(path: &str, allow_folded: bool) -> Option<(String, Option<
     if bytes.len() as u64 != size {
         return None;
     }
-    // Deliberately accept only simple front matter with an unambiguous native name.
-    let mut lines = std::str::from_utf8(&bytes).ok()?.lines().peekable();
+    // CLI installations and plugins use quoted and folded descriptions,
+    // optional documentation metadata and either line ending. Only a plain
+    // declaration with a unique, user-invocable name can receive a ticket.
+    let mut lines = std::str::from_utf8(&bytes).ok()?.lines();
     if lines.next()? != "---" {
         return None;
     }
-    let mut name = None;
-    let mut simple = true;
-    let mut description = None;
+    let mut header = String::new();
     loop {
         let line = lines.next()?;
         if line == "---" {
             break;
         }
-        if let Some(value) = line.strip_prefix("name:") {
-            if name.is_some() { return None; }
-            name = Some(value.trim());
-        } else if let Some(value) = line.strip_prefix("description:") {
-            if description.is_some() || value.trim().is_empty() {
-                return None;
-            }
-            if allow_folded && value.trim() == ">-" {
-                // Bundled ACP descriptions use one plain paragraph with
-                // exactly two spaces of indentation, followed by the fence.
-                let mut paragraph = String::new();
-                while let Some(line) = lines.next_if(|l| l.starts_with("  ")) {
-                    let part = &line[2..];
-                    if part.is_empty() || part.trim() != part || part.chars().any(char::is_control) {
-                        simple = false;
-                    }
-                    if !paragraph.is_empty() { paragraph.push(' '); }
-                    paragraph.push_str(part);
-                }
-                simple &= !paragraph.is_empty() && lines.peek() == Some(&"---");
-                description = Some(paragraph);
-            } else {
-                description = Some(value.trim().to_owned());
-            }
-        } else if !line.trim().is_empty() {
-            simple = false;
+        if header.len() + line.len() > 32 * 1024 {
+            return None;
         }
+        header.push_str(line);
+        header.push('\n');
     }
-    let raw = name?;
-    let name = raw.trim_matches(['\'', '"']).to_owned();
-    if !simple || raw != name || !valid_name(&name)
-        || !lines.any(|line| !line.trim().is_empty()) || description.is_none() {
-        return Some((name, None));
-    }
+    let map = serde_yaml::from_str::<serde_yaml::Mapping>(&header).ok()?;
+    let name = map.get("name")?.as_str()?.to_owned();
+    let description = map
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_owned());
+    let eligible = map.iter().all(|(k, v)| match k.as_str() {
+        Some(
+            "name" | "description" | "metadata" | "license" | "version" | "homepage"
+            | "argument-hint" | "compatibility",
+        ) => true,
+        Some("user-invocable") => v.as_bool() == Some(true),
+        Some("disable-model-invocation" | "hidden" | "disabled") => v.as_bool() == Some(false),
+        _ => false,
+    });
+    if !eligible || !valid_name(&name)
+        || !lines.any(|line|!line.trim().is_empty())
+        || description.as_ref().is_none_or(|s|s.is_empty()||s.len()>4096||s.chars().any(|c|c.is_control()&&c!='\n'))
+    { return Some((name,None)); }
     Some((name, Some(Lease {
         _handles: handles,
         description: description?,
@@ -204,19 +206,62 @@ fn open(path: &Path) -> Option<Opened> {
     (index != 0).then_some((handles, (info.dwVolumeSerialNumber.into(), index)))
 }
 
-// Test the version comparison and routing with temporary files, not a Unix lock claim.
-#[cfg(all(test, unix))]
+// Keep the open descriptor and recheck the same identity and digest before
+// dispatch. Unix does not provide the Windows share-mode write exclusion.
+#[cfg(unix)]
 fn open(path: &Path) -> Option<Opened> {
-    use std::os::unix::fs::MetadataExt;
-    if path.canonicalize().ok()? != path {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let real = path.canonicalize().ok()?;
+    if !same_path(&real, path.to_str()?) {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&real)
+        .ok()?;
     let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.nlink() == 1).then_some((vec![file], (meta.dev(), meta.ino())))
+    let current = path.symlink_metadata().ok()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || !current.is_file()
+        || (meta.dev(), meta.ino()) != (current.dev(), current.ino())
+        || path.canonicalize().ok()? != real
+    {
+        return None;
+    }
+    Some((vec![file], (meta.dev(), meta.ino())))
 }
 
-#[cfg(not(any(windows, all(test, unix))))]
+#[cfg(not(any(windows, unix)))]
 fn open(_: &Path) -> Option<Opened> {
     None
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    #[test]
+    fn plugin_metadata_never_overrides_visibility_or_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("SKILL.md");
+        let load = |fields: &str| {
+            std::fs::write(&path,format!("---\nname: 'demo'\ndescription: >-\n  Short\n  help.\nmetadata:\n  version: 1\n{fields}---\nInstruction")).unwrap();
+            read(path.to_str().unwrap(), "demo")
+        };
+        assert_eq!(
+            load("user-invocable: true\n").unwrap().description,
+            "Short help."
+        );
+        for field in [
+            "hidden: true",
+            "name: demo",
+            "user-invocable: false",
+            "hooks: {}",
+            "unknown: true",
+            "disable-model-invocation: true",
+        ] {
+            assert!(load(&format!("{field}\n")).is_none());
+        }
+    }
 }

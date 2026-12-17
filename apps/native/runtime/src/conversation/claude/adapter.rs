@@ -38,6 +38,7 @@ mod direct_images;
 use direct_images::Images;
 
 pub struct ClaudeAdapter {
+    managed_launch: bool,
     reserved_id: Option<Uuid>,
     compaction: compact::Compaction,
     skills: skills::Skills,
@@ -105,7 +106,8 @@ impl ClaudeAdapter {
         Self::new_with_subscriptions(launch, spec, None)
     }
 
-    pub(crate) fn with_reservation(mut self, id: Option<Uuid>) -> Self {
+    pub(crate) fn with_handoff(mut self, id: Option<Uuid>) -> Self {
+        self.managed_launch = true;
         self.reserved_id = id;
         self
     }
@@ -117,6 +119,7 @@ impl ClaudeAdapter {
     ) -> Self {
         Self {
             launch,
+            managed_launch: false,
             reserved_id: None,
             compaction: Default::default(),
             skills: Default::default(),
@@ -296,6 +299,17 @@ impl ClaudeAdapter {
             self.shutdown()?;
             self.events.clear();
             return Err(error);
+        }
+        // With a project or subscription default there may be no --model.
+        // Ask the running client for its applied selection before recording
+        // the first restore snapshot. This is a local settings read, not a turn.
+        if self.managed_launch
+            && self.facts.as_ref().is_some_and(|f| f.model.is_none())
+            && self.catalog_supported()
+            && let Ok(model) = self.query_model()
+            && let Some(facts) = self.facts.as_mut()
+        {
+            facts.model = Some(model);
         }
         Ok(id)
     }

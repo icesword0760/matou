@@ -15,7 +15,7 @@ fn empty_page(page: &Value) -> bool {
     page["data"].as_array().is_some_and(Vec::is_empty) && page.get("nextCursor") == Some(&Value::Null)
 }
 
-fn unverified() -> AdapterError {
+pub(super) fn unverified() -> AdapterError {
     failure("private_handoff_unverified", "无法核实 Codex 原会话与设置", false)
 }
 
@@ -36,12 +36,19 @@ impl Readback {
             || thread["modelProvider"] != reply["modelProvider"]
             || !local_skill::same_path(cwd, thread["cwd"].as_str()?)
             || !local_skill::same_path(cwd, reply["cwd"].as_str()?)
-            || facts.network.is_none()
-            || !matches!(reply["sandbox"]["type"].as_str(), Some("readOnly" | "workspaceWrite"))
+            || !Self::known_sandbox(&reply["sandbox"])
             || !(reply.get("reasoningEffort")?.is_null() || facts.effort.is_some()) {
             return None;
         }
         Some(Self { facts, sandbox: reply["sandbox"].clone() })
+    }
+
+    fn known_sandbox(sandbox: &Value) -> bool {
+        (matches!(
+            sandbox["type"].as_str(),
+            Some("readOnly" | "workspaceWrite")
+        ) && sandbox["networkAccess"].is_boolean())
+            || *sandbox == crate::protocol::CodexProfile::Unrestricted.policy()
     }
 
     fn updated(notice: &Value, id: &str, cwd: &Path) -> Option<Self> {
@@ -50,7 +57,7 @@ impl Readback {
             return None;
         }
         let sandbox = &settings["sandboxPolicy"];
-        if !matches!(sandbox["type"].as_str(), Some("readOnly" | "workspaceWrite")) { return None; }
+        if !Self::known_sandbox(sandbox) { return None; }
         let text = |v: &Value| v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned);
         let effort = match settings.get("effort")? {
             Value::Null => None,
@@ -69,7 +76,7 @@ impl Readback {
                 effort,
                 source: crate::conversation::restore::Source::Reply,
                 permission: Some(super::super::settings::permission_fact(settings, "sandboxPolicy")?),
-                network: Some(sandbox["networkAccess"].as_bool()?),
+                network: sandbox["networkAccess"].as_bool(),
                 read_scope: crate::conversation::restore::codex_read_scope(sandbox),
             },
             sandbox: sandbox.clone(),
@@ -92,12 +99,30 @@ struct Evidence {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum Route {
+pub(super) enum Route {
     Subscription([String; 4]),
     Api(api_route::ApiRoute),
 }
 
 impl Route {
+    pub(super) fn subscription(reply: &Value) -> Option<Self> {
+        if reply["account"]["type"] != "chatgpt" || reply["requiresOpenaiAuth"] != true {
+            return None;
+        }
+        let field = |v: &Value| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let routing = &reply["workspaceRouting"];
+        Some(Self::Subscription([
+            field(&reply["userId"])?,
+            field(&routing["chatgptAccountId"])?,
+            field(&routing["backendOrigin"])?,
+            field(&routing["accountRoutingOverride"])?,
+        ]))
+    }
+
     // Background terminals have no reliable change notification. Check again
     // after the API route RPCs, both before release and on reattach.
     fn confirm_background(&self, read: impl FnOnce() -> Result<Value, AdapterError>) -> Result<(), AdapterError> {
@@ -114,6 +139,9 @@ fn unknown_account() -> AdapterError {
 
 #[derive(Default)]
 struct ListenerState {
+    // Only an unused thread needs a connection lease. Moving the handle
+    // transfers the subscription and the sole right to start its first turn.
+    reservation: Option<AppServer>,
     service: Option<PrivateService>,
     id: Option<String>,
     proxy_stopped: bool,
@@ -172,6 +200,9 @@ impl ManagedCodex {
         }
         state.generation = Some(spec.generation);
         state.proxy_stopped = false;
+        if let Some(server) = state.reservation.take() {
+            return Ok(Some(server));
+        }
         let result = state
             .service
             .as_mut()
@@ -202,7 +233,7 @@ impl ManagedCodex {
             state.prepared = None;
             let baseline = state.rollback.take().or_else(|| state.released.take());
             state.released = None;
-            state.rollback = baseline.filter(|e| e.readback.facts == *facts && matches!(e.route, Route::Api(_)));
+            state.rollback = baseline.filter(|e| e.readback.facts == *facts);
             if state.rollback.is_none() { return false; }
             generation
         };
@@ -232,6 +263,12 @@ impl CodexAdapter {
         spec: StartSpec,
         root: PathBuf,
     ) -> (Self, Arc<ManagedCodex>) {
+        #[cfg(target_os = "macos")]
+        let launch = {
+            let mut launch = launch;
+            PrivateService::resolve_executable(&mut launch);
+            launch
+        };
         let card = Arc::new(ManagedCodex {
             launch,
             spec,
@@ -269,13 +306,19 @@ impl CodexAdapter {
     pub(super) fn restore_reserved_plan(&mut self, mut saved: RestoreFacts) -> Result<(), AdapterError> {
         use crate::protocol::PermissionFact;
         let Some(PermissionFact::Codex { ref mut plan, .. }) = saved.permission else { return Ok(()) };
-        if !*plan { return Ok(()) }
+        let restore_plan = *plan;
+        let fresh_sibling = saved.id.is_empty();
+        if !restore_plan && !fresh_sibling {
+            return Ok(());
+        }
         *plan = false;
         let live = self.live_meta().ok_or_else(unverified)?;
         saved.id.clone_from(&live.session_id);
-        if self.facts.as_ref() != Some(&saved) || !self.approval.available() {
+        if self.facts.as_ref() != Some(&saved) {
             return Err(unverified());
         }
+        if !restore_plan { return Ok(()) }
+        if !self.approval.available() { return Err(unverified()); }
         let presets = self.rpc("collaborationMode/list", json!({}), self.control_timeout, "plan_unverified")?;
         self.plan_presets = approval::has_plan_presets(&presets);
         let op = CheckedOperation::session_plan(
@@ -302,6 +345,9 @@ impl CodexAdapter {
             {
                 return Ok(client);
             }
+            // The owner launched this worker. An npm wrapper can require a
+            // dedicated stdio process instead of the reconnectable listener.
+            self.owned_stdio = true;
             self.managed = None;
         }
         if let Some(index) = self.resume_approval_index(expected) {
@@ -334,12 +380,23 @@ impl CodexAdapter {
             }
             self.permissions.apply(&mut params, false);
             if let Some(saved) = &self.reservation {
-                if expected.is_some() || self.managed.is_none() || saved.provider != ProviderId::Codex {
+                if expected.is_some()
+                    || (self.managed.is_none() && !self.owned_stdio)
+                    || saved.provider != ProviderId::Codex
+                {
                     return Err(unverified());
                 }
                 params["model"] = json!(saved.model.as_ref().ok_or_else(unverified)?);
                 if let Some(effort) = &saved.effort {
                     params["config"] = json!({ "model_reasoning_effort":effort });
+                }
+                if let Some(profile) = saved.permission.and_then(|p| p.codex_profile())
+                    && saved.network == profile.network()
+                    && saved.read_scope == profile.read_scope()
+                {
+                    params["permissions"] = json!(profile.id());
+                    params["approvalPolicy"] = json!("on-request");
+                    params["approvalsReviewer"] = json!("user");
                 }
                 if saved.permission.and_then(|p| p.plan_change(ProviderId::Codex))
                     .is_some_and(|(mode, _)| mode == "untrusted")
@@ -383,6 +440,7 @@ impl CodexAdapter {
         if self.skill_lease.is_some() || self.unknown_skill_deadline.is_some()
             || self.terminal_error.is_some()
             || !self.drain_available()?
+            || self.account_check.is_some()
             || self.stream.root.is_some()
             || self.requests.has_pending()
             || self.start_unconfirmed
@@ -401,22 +459,26 @@ impl CodexAdapter {
             return Err(unverified());
         }
         if reply["account"]["type"] == "chatgpt" && reply["requiresOpenaiAuth"] == true {
-            // Subscription identity reads rotate the material revision. A path
-            // probe only accepts API routes; rotating here would requeue itself.
+            // Admission runs before Ready, so there is no public model-menu
+            // grant to rotate. Pin two native reads to this account revision.
             if self.path_deadline.is_some() { return Err(unknown_account()); }
-            let account = self.read_account_identity()?.ok_or_else(unknown_account)?;
-            let routing = &reply["workspaceRouting"];
-            if !self.account_candidate_current(&account)
-                || reply["userId"] != account.user_id
-                || routing["chatgptAccountId"] != account.workspace_id
-                || routing["backendOrigin"] != account.backend_origin
-                || routing["accountRoutingOverride"] != account.routing_override
+            let route = Route::subscription(&reply).ok_or_else(unknown_account)?;
+            let check = self
+                .rpc(
+                    "account/read",
+                    json!({"refreshToken":false}),
+                    self.control_timeout,
+                    "account_timeout",
+                )
+                .map_err(|_| unknown_account())?;
+            if self.settings.account_revision != revision
+                || self.account_check.is_some()
+                || self.subscription.as_ref() != Some(&route)
+                || Route::subscription(&check).as_ref() != Some(&route)
             {
                 return Err(unknown_account());
             }
-            return Ok(Route::Subscription([
-                account.user_id, account.workspace_id, account.backend_origin, account.routing_override,
-            ]));
+            return Ok(route);
         }
         if !api_route::explicit_api(&reply) {
             return Err(unknown_account());
@@ -567,7 +629,7 @@ impl CodexAdapter {
             state.prepared = None;
             return None;
         }
-        if self.skill_session && matches!(source.route, Route::Api(_)) {
+        if self.skill_session {
             if previous.is_none() || state.prepared.is_none() {
                 state.prepared = Some(rendezvous::Once::bind(state.service.as_ref()?).ok()?);
             }
@@ -585,6 +647,26 @@ impl CodexAdapter {
         if !self.shutdown_signal.requested() && self.evidence().is_ok_and(|now| now == checked) {
             self.managed.as_mut().unwrap().checked = Some(checked);
         }
+    }
+
+    pub(super) fn release_client(&mut self) -> Result<(), AdapterError> {
+        let Some(mut server) = self.process.take() else {
+            return Ok(());
+        };
+        if !self.shutdown_signal.requested()
+            && server.reservation().is_some()
+            && let Some(connection) = &self.managed
+            && connection.checked.is_some()
+        {
+            let mut state = connection.card.state.lock().map_err(|_| unverified())?;
+            if state.reservation.is_some() {
+                return Err(unverified());
+            }
+            state.reservation = Some(server);
+        } else {
+            server.shutdown()?;
+        }
+        self.record_release()
     }
 
     pub(super) fn record_release(&mut self) -> Result<(), AdapterError> {

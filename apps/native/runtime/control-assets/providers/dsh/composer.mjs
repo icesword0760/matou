@@ -99,7 +99,7 @@ export function apply(ctx) {
   }
   async function snapshot(sessionId, verify = idle) {
     verify(sessionId)
-    const { selected, exact, catalog, directory, official } = await readSelection(ctx, agent)
+    const { selected, exact, catalog, directory, official, credentialSource } = await readSelection(ctx, agent)
     verify(sessionId)
     check(resolve(directory) === cwd)
     const models = catalog.filter(m => m.provider === provider).map(m => m.id)
@@ -114,7 +114,7 @@ export function apply(ctx) {
     const facts = {
       sessionId, cwd: directory, created: agent.session.header.createdAt,
       provider, model: selected.model, effort: selected.reasoningEffort,
-      models, efforts, commands, official, images, permission: permission(ctx, agent),
+      models, efforts, commands, official, credentialSource, images, permission: permission(ctx, agent),
       plan: ctx.get('planMode')?.get(agent).active,
     }
     const handlers = commands.map(key => ctx.commands.find(agent, key))

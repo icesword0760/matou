@@ -180,9 +180,7 @@ impl ShellOwner {
                     switch.source = Some(source);
                     let activity = self.terminal_activity(id)?;
                     ensure!(!activity.pending && !activity.running, busy);
-                    self.arm_switch(root, id, switch, activity)?;
-                    self.publish_switch(id, ConversationUpdate::SwitchStarted);
-                    switch.phase = SwitchPhase::StopTerminal(self.stop_for_catalog_load(id)?);
+                    self.stage_release(root, id, switch, activity, Release::Terminal(None))?;
                     switch.deadline = Instant::now() + SWITCH_TIMEOUT;
                     return Ok(false);
                 }

@@ -60,3 +60,48 @@ fn native(path: &Path) -> io::Result<bool> {
     // SAFETY: NUL-terminated file name and writable DWORD; SCS_64BIT_BINARY.
     Ok(unsafe { GetBinaryTypeW(wide.as_ptr(), &mut kind) } != 0 && kind == 6)
 }
+
+// The npm command is a JS launcher. A reconnectable terminal needs the
+// actual per-architecture executable, since the launcher has a different PID.
+// Resolve only the installed package associated with this exact CLI.
+#[cfg(target_os = "macos")]
+pub(super) fn npm_binary(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let script = path.canonicalize().ok()?;
+    if !script.ends_with("@openai/codex/bin/codex.js") {
+        return None;
+    }
+    let root = script.parent()?.parent()?;
+    let metadata = |dir: &Path| -> Option<serde_json::Value> {
+        let manifest = dir.join("package.json");
+        if !manifest.symlink_metadata().ok()?.is_file()
+            || manifest.metadata().ok()?.len() > 256 * 1024
+        {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(manifest).ok()?).ok()
+    };
+    let package = metadata(root)?;
+    if package["name"] != "@openai/codex" || package["bin"]["codex"] != "bin/codex.js" {
+        return None;
+    }
+    let (suffix, triple) = match std::env::consts::ARCH {
+        "aarch64" => ("darwin-arm64", "aarch64-apple-darwin"),
+        "x86_64" => ("darwin-x64", "x86_64-apple-darwin"),
+        _ => return None,
+    };
+    let dir = root.join(format!("node_modules/@openai/codex-{suffix}"));
+    if dir.canonicalize().ok()? != dir {
+        return None;
+    }
+    let native = metadata(&dir)?;
+    if native["name"] != package["name"]
+        || native["version"] != format!("{}-{suffix}", package["version"].as_str()?)
+    {
+        return None;
+    }
+    let file = dir.join("vendor").join(triple).join("bin/codex");
+    verify(&file).ok().filter(|v| v == &file)
+}

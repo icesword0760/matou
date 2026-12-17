@@ -393,11 +393,15 @@ pub(crate) fn observation_profile(
         "    contextBar: false".into(),
         String::new(),
     ]);
+    patch.push(terminal_compatibility(dump));
     if let Some(settings) = managed {
         patch.push(managed_defaults(dump, settings)?);
     }
     Ok(patch.join("\n"))
 }
+
+mod optional_packages;
+pub(crate) use optional_packages::terminal_compatibility;
 
 // The TUI has a separate provider default, even when the selected model and
 // the effort shown in its status bar are correct. A resumed history can omit

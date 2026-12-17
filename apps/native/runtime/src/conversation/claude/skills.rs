@@ -116,9 +116,11 @@ fn verify(cwd: PathBuf, personal: Option<PathBuf>, plugins: HashMap<String, Path
 
 impl Skills {
     pub(super) fn initialize(&mut self, reply: &Value) {
-        self.supported = cfg!(any(windows, test))
-            && reply["hooks_applied"] == true && reply["hook_on_failure_supported"] == true
-            && matches!(reply["claude_code_version"].as_str(), Some("2.1.337" | "2.1.348"));
+        // Require the actual callback contract of this connection. Patch
+        // versions change independently of the command catalog.
+        self.supported = reply["hooks_applied"] == true
+            && reply["hook_on_failure_supported"] == true
+            && reply["commands"].is_array();
     }
 
     pub(super) fn changed(&mut self, commands: &Value) {

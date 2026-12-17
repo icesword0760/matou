@@ -16,6 +16,10 @@ fn frames(dir: &tempfile::TempDir) -> Vec<Value> {
 }
 
 fn fixture_adapter(scenario: &str) -> (tempfile::TempDir, ClaudeAdapter, StartSpec) {
+    fixture_card(scenario, "card")
+}
+
+fn fixture_card(scenario: &str, card: &str) -> (tempfile::TempDir, ClaudeAdapter, StartSpec) {
     let dir = tempfile::tempdir().unwrap();
     let mut launch = ClaudeLaunch {
         executable: "node".into(),
@@ -48,7 +52,7 @@ fn fixture_adapter(scenario: &str) -> (tempfile::TempDir, ClaudeAdapter, StartSp
     }
     let spec = StartSpec {
         provider: ProviderId::Claude,
-        card_id: "card".into(),
+        card_id: card.into(),
         generation: 3,
         cwd: dir.path().into(),
     };
@@ -957,7 +961,9 @@ fn worker_claude_natural_close_only_skips_idle_interrupt() {
         } else {
             "checked-model-wire"
         };
-        let (dir, adapter, spec) = fixture_adapter(scenario);
+        // Worker ownership is process-wide. Other tests also exercise
+        // a card called "card" concurrently.
+        let (dir, adapter, spec) = fixture_card(scenario, &format!("claude-natural-close-{case}"));
         let (worker, events) =
             ConversationWorker::spawn(spec.card_id.clone(), ProviderId::Claude, Box::new(adapter));
         worker.send_command(WorkerCommand::Start(spec)).unwrap();

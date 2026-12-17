@@ -129,6 +129,7 @@ impl RestoreFacts {
         let id = string(&v["sessionId"]);
         let mode = string(&v["modes"]["currentModeId"]);
         let permission = match mode.as_deref().filter(|_| mode == option("mode")) {
+            Some("auto") => Some(AgMode::Auto),
             Some("plan") => Some(AgMode::Plan),
             Some("default") => Some(AgMode::Default),
             Some("accept-edits") => Some(AgMode::AcceptEdits),
@@ -160,6 +161,7 @@ pub(crate) struct Baseline {
 #[derive(Default)]
 pub(crate) struct Launch {
     fingerprint: String,
+    dsh_profile: Option<String>,
     projects: Option<PathBuf>,
     pub(crate) ag_client: Option<super::antigravity::handoff::Client>,
 }
@@ -216,7 +218,11 @@ impl Launch {
                 (
                     get("GOOGLE_GEMINI_BASE_URL"),
                     get("GEMINI_API_KEY"),
-                    format!("\n{home}\n{}\n{provider}", root.display()),
+                    format!(
+                        "\n{home}\n{}\n{provider}{}",
+                        root.display(),
+                        super::antigravity::handoff::native_profile(env).unwrap_or_default()
+                    ),
                 )
             }
             ProviderId::Dsh => (
@@ -232,6 +238,9 @@ impl Launch {
             format!("{:x}", Sha256::digest(format!("{endpoint}\n{key}{extra}")))[..16].to_string()
         };
         Self {
+            dsh_profile: (provider == ProviderId::Dsh)
+                .then(|| super::dsh::handoff::profile_revision(env))
+                .flatten(),
             fingerprint,
             ag_client: None,
             projects,
@@ -245,7 +254,22 @@ impl Launch {
         Baseline {
             version: 1,
             cwd: cwd.into(),
-            fingerprint: self.fingerprint.clone(),
+            fingerprint: if facts.provider == ProviderId::Dsh
+                && facts.token_source.as_deref() == Some("file")
+            {
+                self.dsh_profile
+                    .as_ref()
+                    .map(|revision| {
+                        format!(
+                            "{:x}",
+                            Sha256::digest(format!("{}\n{revision}", self.fingerprint))
+                        )[..16]
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "absent".to_owned())
+            } else {
+                self.fingerprint.clone()
+            },
             transcript,
             facts,
         }
@@ -269,6 +293,7 @@ fn permission(old: &RestoreFacts, now: &RestoreFacts) -> Result<(), Reason> {
         AgMode::Plan => 0,
         AgMode::Default => 1,
         AgMode::AcceptEdits => 2,
+        AgMode::Auto => 3,
     };
     let allowed = match (now.provider, old.permission, now.permission) {
         (ProviderId::Claude, Some(Claude(a)), Some(Claude(b))) => {
@@ -377,7 +402,7 @@ impl Baseline {
         if matches!(b.provider, ProviderId::Codex | ProviderId::Claude) && b.route.is_none()
             || b.provider == ProviderId::Claude && b.token_source.is_none()
             || b.provider == ProviderId::Dsh && (b.route.as_deref() != Some("deepseek-official")
-                || b.token_source.as_deref() != Some("env") || self.fingerprint == "absent")
+                || !matches!(b.token_source.as_deref(), Some("env" | "file")) || self.fingerprint == "absent")
             || previous.is_some_and(|old| {
                 old.fingerprint != self.fingerprint
                     || old.facts.route != b.route

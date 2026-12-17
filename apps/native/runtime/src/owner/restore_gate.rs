@@ -167,7 +167,7 @@ impl ConversationCard {
         }
         let mut proposed = now.clone();
         match (old.facts.permission?, now.facts.permission?) {
-            (Antigravity(AgMode::Plan), Antigravity(AgMode::Default)) => {
+            (Antigravity(AgMode::Plan | AgMode::Auto), Antigravity(AgMode::Default)) => {
                 proposed.facts.permission = old.facts.permission;
             }
             (Antigravity(a), Antigravity(b)) if a == b => {}
@@ -289,8 +289,47 @@ impl ConversationCard {
                             if self.spec.provider == ProviderId::Codex
                                 && !self.launch_metadata["codexPermissionPending"].is_null()
                             {
-                                // Launch validated the ticket against the original policy.
-                                // Only the two user-reviewed read-only policies are comparable.
+                                // A timeout is not proof of a write. Only accept the exact
+                                // original or the reviewed alternative on this same thread.
+                                let target =
+                                    self.launch_metadata["codexPermissionPending"]["target"]
+                                        .as_str();
+                                let preset =
+                                    target.and_then(crate::protocol::CodexProfile::from_id);
+                                if preset.is_some()
+                                    || matches!(target, Some("PlanOn" | "PlanOff"))
+                                        && old
+                                            .facts
+                                            .permission
+                                            .and_then(|p| p.codex_profile())
+                                            .is_some()
+                                {
+                                    let before = old
+                                        .facts
+                                        .permission
+                                        .ok_or(RestoreReason::PermissionUnreadable)?;
+                                    let after = now
+                                        .facts
+                                        .permission
+                                        .ok_or(RestoreReason::PermissionUnreadable)?;
+                                    let observed = after
+                                        .codex_profile()
+                                        .ok_or(RestoreReason::PermissionUnreadable)?;
+                                    if now.facts.network != observed.network()
+                                        || now.facts.read_scope != observed.read_scope()
+                                        || preset.is_some() && before.planning() != after.planning()
+                                        || (Some(observed) != before.codex_profile()
+                                            && preset != Some(observed))
+                                    {
+                                        return Err(RestoreReason::PermissionUnreadable);
+                                    }
+                                    let mut expected = old.clone();
+                                    expected.facts.permission = Some(after);
+                                    expected.facts.read_scope = observed.read_scope();
+                                    expected.facts.network = observed.network();
+                                    return restore::verify(&expected, now);
+                                }
+                                // Existing approval-only transitions stay in the read-only sandbox.
                                 if now.facts.network != Some(false) || now.facts.permission
                                     .and_then(|p| p.plan_change(ProviderId::Codex)).is_none()
                                 {

@@ -18,16 +18,38 @@ fn home(launch: &CodexLaunch, key: &str) -> Option<PathBuf> {
 
 // initialize comes from the current server. A resumed thread can carry the
 // version of an older writer. Only the leading product token reports the server.
-pub(super) fn supported_server(initialization: &serde_json::Value) -> bool {
-    initialization["userAgent"]
+pub(super) fn supported_server(
+    initialization: &serde_json::Value,
+    writer: &serde_json::Value,
+) -> bool {
+    let Some((product, version)) = initialization["userAgent"]
         .as_str()
         .and_then(|ua| ua.split_ascii_whitespace().next())
         .and_then(|token| token.split_once('/'))
-        .is_some_and(|(product, version)| !product.is_empty() && version == "0.169.1")
+    else {
+        return false;
+    };
+    if product.is_empty() || writer.as_str() != Some(version) {
+        return false;
+    }
+    let mut parts = version.split('.');
+    let mut numbers = [0_u32; 3];
+    for number in &mut numbers {
+        let Some(part) = parts
+            .next()
+            .and_then(|v| v.parse::<u32>().ok().filter(|n| n.to_string() == v))
+        else {
+            return false;
+        };
+        *number = part;
+    }
+    parts.next().is_none() && numbers >= [0, 169, 1]
 }
 
 pub(super) fn personal_root(launch: &CodexLaunch) -> Option<PathBuf> {
-    home(launch, "CODEX_HOME").or_else(|| home(launch, "USERPROFILE").map(|p| p.join(".codex")))
+    home(launch, "CODEX_HOME").or_else(|| {
+        home(launch, if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|p| p.join(".codex"))
+    })
 }
 
 pub(super) fn verify(

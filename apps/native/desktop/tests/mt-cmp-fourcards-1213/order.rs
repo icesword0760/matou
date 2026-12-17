@@ -75,7 +75,12 @@ fn mount(w: &mut ConversationWiring, s: &Sink, g: u64, cx: &mut App) -> Entity<C
 fn reconnect(w: &mut ConversationWiring, v: &Entity<ConversationView>, s: &Sink, cx: &mut App) {
     w.disconnect(cx);
     assert_eq!(mount(w, s, 2, cx), *v);
-    w.inspect(s, 2, "card");
+    w.inspect(
+        s,
+        2,
+        "card",
+        ProviderProfile::for_provider(ProviderId::Codex).ok(),
+    );
 }
 fn keep(w: &mut ConversationWiring, v: &Entity<ConversationView>, s: &Sink, cx: &mut App) {
     w.apply("card", draft("old", "mine"), cx);

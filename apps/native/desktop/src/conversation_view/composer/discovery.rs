@@ -47,7 +47,10 @@ impl Composer {
         self.project_discovery(locale);
         // The discovery sequence is part of the version, even for the same name and source.
         let next = if let Some(previous) = previous {
-            self.rows(text, cx).iter().position(|&i| self.entry(i) == &previous)
+            self.rows(text, cx).iter().position(|&i| {
+                let current = self.entry(i);
+                current == &previous
+            })
         } else if all {
             self.all_skills().then(|| self.rows(text, cx).len())
         } else {
@@ -66,10 +69,15 @@ impl Composer {
 
     // Keep discovery revisions separate from settings tickets and material approvals.
     pub(super) fn project_discovery(&mut self, locale: InterfaceLocale) {
+        self.project_announcement(locale);
+        self.project_commands(locale);
+    }
+
+    fn project_announcement(&mut self, locale: InterfaceLocale) {
         let Some(c) = self.catalog.as_mut() else {
             return;
         };
-        c.entries.retain(|e| !matches!(e.id.as_str(), "discovered" | "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "dsh-goal" | "dsh-feedback" | "dsh-archive")
+        c.entries.retain(|e| !matches!(e.id.as_str(), "agent-panel" | "discovered" | "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "dsh-goal" | "dsh-feedback" | "dsh-archive")
             && !e.source.starts_with("acp-compact:") && !matches!(e.id.as_str(), "acp-plan" | "acp-usage" | "claude-plugins")
             && !(e.id == "session-plan" && c.provider == ProviderId::Dsh));
         let Some((seq, Discovery::Ready(items))) = &self.discovery else {
@@ -81,6 +89,13 @@ impl Composer {
         }
         for item in items {
             let name = &item.name;
+            if !c.dollar
+                && item.source == CommandSource::Session
+                && counts[name.as_str()] == 1
+                && self.commands.has_session_action(c.provider, name, locale)
+            {
+                continue;
+            }
             if c.provider == ProviderId::Claude && name == "compact"
                 && item.source == CommandSource::Session && counts["compact"] == 1
                 && c.entries.iter().any(|e| e.id == "compact")
@@ -330,7 +345,7 @@ impl Composer {
             }
         }
         let mut hits = c.entries.iter().filter(|e| {
-            !matches!(e.id.as_str(), "local-copy" | "model-value" | "effort-value" | "permission-value")
+            !matches!(e.id.as_str(), "local-copy" | "model-value" | "effort-value" | "speed-value" | "permission-value")
                 && (!c.dollar || (e.kind == Kind::Skill) == dollar)
                 && e.matches(name)
         });

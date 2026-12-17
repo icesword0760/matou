@@ -2971,10 +2971,7 @@ pub enum SettingsShellEvent {
     DeleteNotificationSound(String),
     SetCardSortMode(CardSortMode),
     SetAgentLaunchMode(ConversationMode),
-    SetConversationMode {
-        card: String,
-        mode: ConversationMode,
-    },
+    AnswerAgentFolder { token: String, approve: bool },
     OpenProviderKeyPage(&'static str),
     AgentReadinessChanged(Vec<AgentStatus>),
 }
@@ -2989,60 +2986,6 @@ const CONTEXT_OPTIMIZER_STATS_RESULT: &str = "contextOptimizerStatsResult";
 struct RuntimeDiagnostic {
     pending: Option<(u64, u64)>,
     result: Option<Result<serde_json::Value, String>>,
-}
-
-struct ConversationModeSetting {
-    id: String,
-    title: String,
-    selected: ConversationMode,
-    supported_provider: bool,
-    checking: bool,
-    waiting_for_decision: bool,
-}
-
-impl ConversationModeSetting {
-    fn unavailable(&self, mode: ConversationMode, locale: InterfaceLocale) -> Option<&'static str> {
-        match mode {
-            ConversationMode::Terminal if !self.supported_provider => Some(locale.text(
-                "此类卡片没有可用的原 CLI 恢复入口。",
-                "This card type has no supported original CLI recovery entry point.",
-            )),
-            ConversationMode::Conversation if !self.supported_provider => Some(locale.text(
-                "此类卡片尚未接入会话界面。",
-                "Conversation view is unavailable for this card type.",
-            )),
-            _ => None,
-        }
-    }
-}
-#[cfg(test)]
-#[::core::prelude::v1::test]
-fn conversation_mode_settings_keep_provider_return_available_and_disable_unsupported_card_types() {
-    let mut setting = ConversationModeSetting {
-        id: "card".into(),
-        title: "Fixture".into(),
-        selected: ConversationMode::Conversation,
-        supported_provider: true,
-        checking: false,
-        waiting_for_decision: false,
-    };
-    let locale = InterfaceLocale::Chinese;
-    assert_eq!(
-        setting.unavailable(ConversationMode::Terminal, locale),
-        None
-    );
-    setting.selected = ConversationMode::Terminal;
-    setting.supported_provider = false;
-    assert!(
-        setting
-            .unavailable(ConversationMode::Terminal, locale)
-            .is_some()
-    );
-    assert!(
-        setting
-            .unavailable(ConversationMode::Conversation, locale)
-            .is_some()
-    );
 }
 
 pub struct SettingsShell {
@@ -3078,8 +3021,12 @@ pub struct SettingsShell {
     card_sort_focus: [FocusHandle; 3],
     agent_launch_mode: ConversationMode,
     agent_launch_focus: FocusHandle,
-    conversation_mode: Option<ConversationModeSetting>,
-    conversation_mode_focus: [FocusHandle; 2],
+    pub(crate) settings_source_card: Option<String>,
+    pub(crate) agent_view_changing: bool,
+    pub(crate) agent_view_error: Option<String>,
+    pub(crate) agent_folder: Option<(String, String)>,
+    pub(crate) agent_folder_saving: bool,
+    agent_folder_focus: [FocusHandle; 2],
     feedback_copied: bool,
     feedback_copy_focus: FocusHandle,
     system_notifications_enabled: bool,
@@ -3162,8 +3109,12 @@ impl SettingsShell {
             card_sort_focus: CARD_SORT_OPTIONS.map(|_| cx.focus_handle().tab_stop(true)),
             agent_launch_mode: ConversationMode::default(),
             agent_launch_focus: cx.focus_handle().tab_stop(true),
-            conversation_mode: None,
-            conversation_mode_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            settings_source_card: None,
+            agent_view_changing: false,
+            agent_view_error: None,
+            agent_folder: None,
+            agent_folder_saving: false,
+            agent_folder_focus: [false, true].map(|_| cx.focus_handle().tab_stop(true)),
             feedback_copied: false,
             feedback_copy_focus: cx.focus_handle().tab_stop(true),
             system_notifications_enabled: true,
@@ -6866,8 +6817,8 @@ impl SettingsShell {
             SettingsPage::Dispatch => unreachable!("dispatch renders its own page"),
             SettingsPage::SessionCards => {
                 body = body.child(self.agent_launch_content(cx));
-                if let Some(mode) = self.conversation_mode_content(cx) {
-                    body = body.child(mode);
+                if let Some(notice) = self.agent_view_notice(cx) {
+                    body = body.child(notice);
                 }
                 body = body.child(self.session_cards_content(cx));
             }
@@ -6885,52 +6836,6 @@ impl SettingsShell {
         div().flex().flex_col().w_full().child(header).child(body)
     }
 
-    pub(crate) fn configure_conversation_mode(
-        &mut self,
-        id: String,
-        title: String,
-        selected: ConversationMode,
-        supported_provider: bool,
-        checking: bool,
-        waiting_for_decision: bool,
-    ) {
-        self.conversation_mode = Some(ConversationModeSetting {
-            id,
-            title,
-            selected,
-            supported_provider,
-            checking,
-            waiting_for_decision,
-        });
-    }
-
-    pub(crate) fn conversation_card(&self) -> Option<&str> {
-        self.conversation_mode.as_ref().map(|mode| mode.id.as_str())
-    }
-
-    pub(crate) fn update_pending_decision(&mut self, id: &str, waiting: bool, cx: &mut Context<Self>) {
-        if let Some(setting) = self.conversation_mode.as_mut()
-            && setting.id == id && setting.waiting_for_decision != waiting
-        {
-            setting.waiting_for_decision = waiting;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn checking_conversation_mode(&mut self, id: &str, checking: bool, cx: &mut Context<Self>) {
-        if let Some(setting) = self.conversation_mode.as_mut()
-            && setting.id == id && setting.checking != checking
-        {
-            setting.checking = checking;
-            cx.notify();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn focus_conversation_mode_option(&self, index: usize, window: &mut Window) {
-        window.focus(&self.conversation_mode_focus[index]);
-    }
-
     #[cfg(all(test, feature = "conversation-fake"))]
     pub(crate) fn focus_agent_launch_switch(&self, window: &mut Window) {
         window.focus(&self.agent_launch_focus);
@@ -6944,7 +6849,7 @@ impl SettingsShell {
         let colors = self.skin.palette.workspace;
         let enabled = self.agent_launch_mode == ConversationMode::Conversation;
         let track = self.settings_switch("settings-agent-launch", enabled);
-        let switch = if self.notification_settings_read_only() {
+        let switch = if self.agent_view_changing || self.agent_folder_saving || self.notification_settings_read_only() {
             track.opacity(0.55)
         } else {
             wire_button(
@@ -6984,10 +6889,11 @@ impl SettingsShell {
                             .text_size(px(13.))
                             .font_weight(FontWeight(650.))
                             .text_color(rgba(colors.text))
-                            .child(self.locale.text(
-                                "用会话界面打开 Agent",
-                                "Open agents in conversation view",
-                            )),
+                            .child(if self.agent_view_changing {
+                                self.locale.text("正在切换所有 Agent…", "Switching all agents…")
+                            } else {
+                                self.locale.text("所有 Agent 使用会话界面", "Use conversation view for all agents")
+                            }),
                     )
                     .child(
                         div()
@@ -6995,126 +6901,71 @@ impl SettingsShell {
                             .line_height(px(18.))
                             .text_color(rgba(colors.muted))
                             .child(self.locale.text(
-                                "开启后，在终端输入 codex、claude、agy 或 dsh 并回车，即可在原卡片里对话。已有会话保持原样。",
-                                "When enabled, enter codex, claude, agy or dsh in a terminal to chat in the same card. Existing sessions keep their view.",
+                                "开启后，在终端输入 codex、claude、cc、agy 或 dsh 即可在原卡片里对话。关闭后统一使用 CLI。切换前请先处理正在运行或等待你回应的任务。",
+                                "Type codex, claude, cc, agy or dsh in a terminal to chat in place. Turn off to use the CLI everywhere. Finish active tasks and respond to pending requests before switching.",
                             )),
                     ),
             )
             .child(switch)
     }
 
-    fn conversation_mode_content(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let setting = self
-            .conversation_mode
-            .as_ref()
-            .filter(|s| s.supported_provider)?;
-        let ConversationModeSetting {
-            id,
-            title,
-            selected,
-            ..
-        } = setting;
-        let palette = &self.skin.palette;
-        let read_only = self.notification_settings_read_only();
-        Some(
-            div()
-                .w_full()
-                .mt(px(24.))
-                .pt(px(18.))
-                .border_t_1()
-                .border_color(rgba(palette.workspace.line))
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight(650.))
-                        .text_color(rgba(palette.workspace.text))
-                        .flex().items_center().justify_between()
-                        .child(self.locale.text("当前会话的显示方式", "Current card view"))
-                        .when(setting.checking, |line| line.child(
-                            div().text_size(px(11.)).font_weight(FontWeight::NORMAL)
-                                .text_color(rgba(palette.workspace.muted))
-                                .child(self.locale.text("正在核实会话设置…", "Checking session settings…"))
-                        )),
-                )
-                .child(
-                    div()
-                        .text_color(rgba(palette.workspace.muted))
-                        .child(title.clone()),
-                )
-                .children(
-                    [
-                        (
-                            ConversationMode::Terminal,
-                            self.locale.text("终端", "Terminal"),
-                        ),
-                        (
-                            ConversationMode::Conversation,
-                            self.locale.text("会话界面", "Conversation view"),
-                        ),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (mode, label))| {
-                        let id = id.clone();
-                        let unavailable = setting.unavailable(mode, self.locale);
-                        let hint = unavailable.or_else(|| {
-                            (mode == ConversationMode::Terminal && mode != *selected
-                                && setting.waiting_for_decision)
-                                .then(|| self.locale.text(
-                                    "有审批或问题等你处理。切换到终端会结束这次请求。",
-                                    "An approval or question is waiting. Switching to terminal ends this request.",
-                                ))
-                        });
-                        let option = div()
-                            .id(("settings-conversation-mode", index))
-                            .w_full()
-                            .rounded(px(6.))
-                            .p(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(settings_radio_indicator(*selected == mode, palette))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1().min_w_0()
-                                    .gap(px(3.))
-                                    .child(
-                                        div().text_color(rgba(palette.workspace.text)).child(label),
-                                    )
-                                    .children(hint.map(|reason| {
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(rgba(palette.workspace.muted))
-                                            .child(reason)
-                                    })),
-                            );
-                        if read_only || setting.checking || unavailable.is_some() {
-                            option
-                        } else {
-                            wire_button(
-                                option
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(palette.workspace.line))),
-                                &self.conversation_mode_focus[index],
-                                6.,
-                                true,
-                                move |_, _, cx| {
-                                    cx.emit(SettingsShellEvent::SetConversationMode {
-                                        card: id.clone(),
-                                        mode,
-                                    })
-                                },
-                                cx,
-                            )
+    fn agent_view_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let colors = self.skin.palette.workspace;
+        let notice = div().mt(px(10.)).w_full().min_w_0().p(px(12.)).rounded(px(8.))
+            .border_1().border_color(rgba(colors.line)).bg(rgba(colors.panel))
+            .text_color(rgba(colors.text)).text_size(px(12.)).line_height(px(18.))
+            .whitespace_normal().flex().flex_col().gap(px(6.));
+        if self.agent_folder_saving {
+            return Some(notice.child(self.locale.text(
+                "正在等待 Antigravity 确认目录…", "Waiting for Antigravity to confirm the folder…"
+            )));
+        }
+        let Some((token, path)) = &self.agent_folder else {
+            return self.agent_view_error.clone().map(|error| notice.child(error));
+        };
+        let mut actions = div().mt(px(4.)).flex().flex_wrap().items_center().gap(px(8.));
+        for (i, approve) in [false, true].into_iter().enumerate() {
+            let (id, label) = if approve {
+                ("agent-folder-confirm", self.locale.text("信任此目录", "Trust this folder"))
+            } else {
+                ("agent-folder-cancel", self.locale.text("取消", "Cancel"))
+            };
+            let expected = token.clone();
+            let button = self.notification_button(id.into(), label);
+            let button = if self.notification_settings_read_only() {
+                button.opacity(0.55)
+            } else {
+                wire_button(
+                    button.cursor_pointer().hover(move |style| style.bg(rgba(colors.line))),
+                    &self.agent_folder_focus[i], 6., true,
+                    move |this, window, cx| {
+                        if this.agent_folder.as_ref().is_none_or(|(current, _)| current != &expected)
+                            || this.notification_settings_read_only() {
+                            return;
                         }
-                    }),
-                ),
-        )
+                        this.agent_folder = None;
+                        this.agent_view_error = None;
+                        this.agent_folder_saving = approve;
+                        window.focus(&this.agent_launch_focus);
+                        cx.emit(SettingsShellEvent::AnswerAgentFolder { token: expected.clone(), approve });
+                        cx.notify();
+                    },
+                    cx,
+                )
+            };
+            actions = actions.child(button);
+        }
+        Some(notice
+            .child(div().font_weight(FontWeight(600.)).child(self.locale.text(
+                "尚未切换。允许 Antigravity 信任这个目录吗？",
+                "View unchanged. Trust this folder in Antigravity?",
+            )))
+            .child(div().w_full().whitespace_normal().child(path.clone()))
+            .child(div().text_color(rgba(colors.muted)).child(self.locale.text(
+                "Antigravity 将记住这个目录，并能在里面读取、修改和执行文件。确认后仍需手动切换界面。",
+                "Antigravity will remember this folder and can read, edit and execute files in it. Switch views manually afterwards.",
+            )))
+            .child(actions))
     }
 
     fn session_cards_content(&self, cx: &mut Context<Self>) -> Div {

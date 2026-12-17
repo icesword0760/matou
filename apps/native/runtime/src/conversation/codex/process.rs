@@ -42,6 +42,9 @@ impl Default for CodexLaunch {
 pub(super) struct PrivateObservations {
     pub revision: u64,
     pub settings: Option<serde_json::Value>,
+    // Codex does not create a rollout until the first turn. Keep only the
+    // native startup replies on this live connection until that point.
+    pub reservation: Option<(serde_json::Value, serde_json::Value)>,
 }
 
 impl PrivateObservations {
@@ -64,11 +67,30 @@ impl PrivateObservations {
                         notice["threadSettings"][key] = value.clone();
                     }
                 }
+                if let Some((_, start)) = &mut self.reservation
+                    && start["thread"]["id"] == params["threadId"]
+                {
+                    for (to, from) in [
+                        ("sandbox", "sandboxPolicy"),
+                        ("reasoningEffort", "effort"),
+                        ("model", "model"),
+                        ("modelProvider", "modelProvider"),
+                        ("approvalPolicy", "approvalPolicy"),
+                        ("approvalsReviewer", "approvalsReviewer"),
+                        ("activePermissionProfile", "activePermissionProfile"),
+                        ("cwd", "cwd"),
+                        ("serviceTier", "serviceTier"),
+                    ] {
+                        if let Some(value) = params["threadSettings"].get(from) {
+                            start[to] = value.clone();
+                        }
+                    }
+                }
                 self.settings = Some(notice);
             }
             "account/updated" => self.settings = None,
-            "thread/goal/updated" | "thread/goal/cleared" | "thread/queue/changed"
-                | "turn/started" | "turn/completed" => (),
+            "turn/started" | "turn/completed" => self.reservation = None,
+            "thread/goal/updated" | "thread/goal/cleared" | "thread/queue/changed" => (),
             _ => return,
         }
         self.revision += 1;
@@ -81,6 +103,7 @@ struct WriteJob {
 }
 
 pub struct AppServer {
+    observed: PrivateObservations,
     process: Option<SessionProcess>,
     input: Option<SyncSender<WriteJob>>,
     private: Option<private_transport::Workers>,
@@ -132,6 +155,7 @@ impl AppServer {
         Ok(Self {
             process: Some(process),
             input: Some(write),
+            observed: Default::default(),
             private: None,
             output: read,
         })
@@ -158,9 +182,7 @@ impl AppServer {
         match self.output.recv_timeout(timeout) {
             Ok(frame) => {
                 let frame = frame?;
-                if let Some(client) = &mut self.private {
-                    client.observed.record(&frame);
-                }
+                self.observed.record(&frame);
                 Ok(Some(frame))
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
@@ -179,8 +201,25 @@ impl AppServer {
         }
     }
 
+    pub(super) fn reserve_empty(&mut self, init: &serde_json::Value, start: &serde_json::Value) {
+        if self.private.is_some()
+            && start["thread"]["turns"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && start["thread"]["path"]
+                .as_str()
+                .is_some_and(|p| matches!(std::path::Path::new(p).try_exists(), Ok(false)))
+        {
+            self.observed.reservation = Some((init.clone(), start.clone()));
+        }
+    }
+
+    pub(super) fn reservation(&self) -> Option<&(serde_json::Value, serde_json::Value)> {
+        self.observed.reservation.as_ref()
+    }
+
     pub(super) fn observations(&self) -> Option<&PrivateObservations> {
-        self.private.as_ref().map(|client| &client.observed)
+        Some(&self.observed)
     }
 
     pub fn shutdown(&mut self) -> Result<(), AdapterError> {

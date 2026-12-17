@@ -832,6 +832,7 @@ fn test_session() -> Session {
             id: "s".into(),
             kind: OpenKind::Load,
             mode_selectable: false,
+            auto_available: false,
             revoked: Arc::default(),
             settings: None,
         },

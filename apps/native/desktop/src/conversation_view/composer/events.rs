@@ -76,17 +76,34 @@ impl Composer {
         } else {
             word.get(1..).unwrap_or_default().to_lowercase()
         };
+        let slash = word.starts_with('/');
+        // The plus menu contains local actions as well. Never flash those as
+        // the agent's slash list while the initial project lookup is pending.
+        if slash && self.card.is_some() && !self.commands.ready() {
+            return vec![];
+        }
         let mut rows: Vec<_> = c
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                if matches!(e.id.as_str(), "model-value" | "effort-value" | "permission-value")
+                if matches!(e.id.as_str(), "model-value" | "effort-value" | "speed-value" | "permission-value")
                     || matches!(e.kind, Kind::Reference | Kind::Directory)
                     || (e.kind == Kind::File || e.id == "compact-task") && !matches!(self.menu, Some(Menu::Browse))
                     || (word.starts_with('$') || skills) && e.kind != Kind::Skill
                     || all && e.kind == Kind::Skill
                 {
+                    return false;
+                }
+                if e.id == "agent-panel" && !slash {
+                    return false;
+                }
+                // The Codex skill menu is a distinct '$' namespace, even
+                // while the CLI is starting or a menu refresh fails.
+                if slash && c.dollar && self.card.is_some() && e.kind == Kind::Skill {
+                    return false;
+                }
+                if slash && self.commands.ready() && !self.commands.includes(e) {
                     return false;
                 }
                 if word.starts_with('/') && c.dollar && e.kind == Kind::Skill && e.id != "codex-skill" {
@@ -96,6 +113,7 @@ impl Composer {
                 }
                 if e.kind == Kind::CopyReply {
                     return matches!(self.menu, Some(Menu::Browse))
+                        || slash && e.native=="copy" && self.commands.ready() && ("copy".contains(&q) || e.label.contains(&q))
                         || !q.is_empty() && e.matches(&q)
                             && !c.entries.iter().any(|other| other.id == "discovered" && other.kind != Kind::Skill && other.matches(&q));
                 }
@@ -112,6 +130,9 @@ impl Composer {
             .collect();
         rows.sort_by_key(|&i| {
             let e = &c.entries[i];
+            if slash && self.commands.ready() {
+                return (!e.matches(&q), 0, self.commands.rank(&e.native));
+            }
             let order = if q.is_empty() {
                 match e.id.as_str() {
                     "file" | "project-file" | "compact" | "compact-task" => 0,
@@ -365,6 +386,22 @@ impl ConversationView {
 
     pub(crate) fn composer_edited(&mut self, cx: &mut Context<Self>) {
         let editor = self.input.draft.read(cx);
+        // Removing the slash token notifies the editor on the next GPUI
+        // update. That notification belongs to the panel just opened.
+        if editor.text.is_empty()
+            && matches!(
+                self.composer.menu,
+                Some(
+                    Menu::CommandPanel(_)
+                        | Menu::Efforts
+                        | Menu::Speeds
+                        | Menu::Models
+                        | Menu::Permissions
+                )
+            )
+        {
+            return;
+        }
         if !editor.composing() && let Some(saved) = &mut self.composer.restored
             && saved.token.is_some()
         {
@@ -418,6 +455,7 @@ impl ConversationView {
             }
             return;
         }
+        let continuing = matches!(&self.composer.menu,Some(Menu::Token(old)) if token.as_ref().is_some_and(|t|t.start==old.start));
         self.composer.close();
         if self.locked() {
             return;
@@ -430,6 +468,7 @@ impl ConversationView {
         };
         if insert.contains(['\n', '\r'])
             || !e.composer_typing() && insert.chars().count() > 1 && insert.is_ascii()
+                && !(token.start==0 && token.end==e.text.len() && insert.starts_with('/'))
         {
             return;
         }
@@ -442,7 +481,12 @@ impl ConversationView {
         }) {
             return;
         }
+        let starts_slash = matches!(e.text.as_bytes().get(token.start), Some(b'/') | Some(b'$'))
+            && (!continuing || token.len() == 1);
         self.composer.menu = Some(Menu::Token(token));
+        if starts_slash {
+            self.composer.request_commands();
+        }
         self.sync_composer_draft(cx);
     }
     pub(crate) fn sync_composer_draft(&mut self, cx: &mut Context<Self>) {
@@ -735,7 +779,10 @@ impl ConversationView {
             cx.notify();
             return;
         }
-        if matches!(key.id.as_str(), "model-value" | "effort-value") {
+        if matches!(
+            key.id.as_str(),
+            "model-value" | "effort-value" | "speed-value"
+        ) {
             if !self.composer.visible_model_choice(&key, cx) {
                 return;
             }
@@ -752,6 +799,9 @@ impl ConversationView {
             if matches!(c.provider, ProviderId::Codex | ProviderId::Claude)
                 && matches!(self.engine, EngineState::Ready { root_running: true, .. })
             {
+                if key.id == "speed-value" {
+                    return;
+                }
                 let turn = if c.provider == ProviderId::Claude {
                     self.composer.claude_turn.clone()
                 } else {
@@ -777,6 +827,25 @@ impl ConversationView {
         let Some(e) = self.composer.lookup(&key).cloned() else {
             return;
         };
+        if e.id == "agent-panel" && !tab {
+            if token.as_ref().is_some_and(|r| {
+                !editor.text[..r.start].trim().is_empty() || !editor.text[r.end..].trim().is_empty()
+            }) {
+                self.composer.feedback = Some(
+                    self.strip_locale
+                        .text(
+                            "请单独使用这条指令，草稿已保留",
+                            "Use this command on its own. Draft kept.",
+                        )
+                        .into(),
+                );
+            } else {
+                self.open_agent_panel(key, cx);
+            }
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
         if e.kind == Kind::CopyReply {
             if !tab && self.composer.menu.is_some() && self.composer.rows(&editor.text, cx).iter()
                 .any(|&i| self.composer.row_key(i) == key) {
@@ -892,6 +961,17 @@ impl ConversationView {
         match e.kind {
             Kind::Model | Kind::Permission => {
                 self.open_setting(key, cx);
+                if matches!(self.composer.menu, Some(Menu::Models | Menu::Permissions))
+                    && let Some(range) = token
+                    && range.start == 0
+                    && range.end == self.input.draft.read(cx).text.len()
+                {
+                    self.composer.selected = None;
+                    self.composer.restored = None;
+                    self.input
+                        .draft
+                        .update(cx, |e, cx| e.complete_word(range, "", cx));
+                }
             }
             Kind::File => {
                 self.pick_materials(e.id == "project-file", cx);
@@ -1014,6 +1094,8 @@ impl ConversationView {
             }
             Ok(Plan::Text) => return false,
             Err(msg) => self.composer.feedback = Some(msg.into()),
+            Ok(Plan::Open(key)) if key.id == "local-copy" => self.copy_command(cx),
+            Ok(Plan::Open(key)) if key.id == "agent-panel" => self.open_agent_panel(key, cx),
             Ok(Plan::Open(k)) => {
                 self.open_setting(k, cx);
             }
@@ -1451,12 +1533,29 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.composer.menu.is_none() {
-            return false;
+            if self.composer.vim == crate::rename_input::composer_vim::Mode::Off
+                || self.input.composing(cx)
+            {
+                return false;
+            }
+            let handled = self
+                .input
+                .draft
+                .update(cx, |input, cx| self.composer.vim.handle(input, e, w, cx));
+            if handled {
+                w.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return handled;
         }
         if self.input.composing(cx)
             || self.composer.menu.as_ref().and_then(Menu::search).is_some_and(|e| e.read(cx).composing())
         {
             return false;
+        }
+        if matches!(self.composer.menu, Some(Menu::CommandPanel(_))) {
+            return self.agent_panel_key(e, w, cx);
         }
         if matches!(self.composer.menu, Some(Menu::Diff(_))) {
             return self.diff_key(e, w, cx);
@@ -1523,6 +1622,13 @@ impl ConversationView {
         };
         let i = self.composer.active;
         match key {
+            "enter"
+                if rows.is_empty()
+                    && self.composer.commands.failed
+                    && matches!(&self.composer.menu,Some(Menu::Token(r)) if text.as_bytes().get(r.start)==Some(&b'/')) =>
+            {
+                self.composer.request_commands();
+            }
             "enter" if rows.is_empty() && matches!(&self.composer.menu, Some(Menu::Token(r)) if text.get(r.clone()).is_some_and(|w| w.starts_with('$')))
                 && self.composer.skill_status() == Status::Failed => {
                 if let (Some(c), Some((sequence,_))) = (&self.composer.catalog, &self.composer.discovery) {
@@ -1628,6 +1734,40 @@ impl ConversationView {
                     cx.notify();
                 }
             }
+            ComposerUpdate::CommandPanel {
+                scope,
+                request_id,
+                state,
+            } => {
+                if self.composer.receive_panel(scope, request_id, state) {
+                    cx.notify();
+                }
+            }
+            ComposerUpdate::Commands {
+                scope,
+                sequence,
+                menu,
+            } => {
+                if self
+                    .composer
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.scope == scope)
+                    && self.composer.commands.accept(sequence, menu)
+                {
+                    if self.composer.navigated {
+                        self.composer.refresh_discovery(
+                            locale,
+                            &self.input.draft.read(cx).text,
+                            cx,
+                        );
+                    } else {
+                        self.composer.project_discovery(locale);
+                        self.composer.active = 0;
+                    }
+                    cx.notify();
+                }
+            }
             ComposerUpdate::Discovery { scope, sequence, snapshot } => {
                 if self.composer.catalog.as_ref().is_some_and(|c| c.scope == scope)
                     && self.composer.discovery.as_ref().is_none_or(|(seq,_)| *seq < sequence) {
@@ -1645,9 +1785,11 @@ impl ConversationView {
                 interrupt,
                 models,
                 reasoning,
+                speed,
                 permission,
                 codex_approval_change,
                 codex_plan_change,
+                codex_profiles,
                 review_scope,
                 codex_goal,
                 references,
@@ -1660,6 +1802,12 @@ impl ConversationView {
                 }
                 let change = permission.filter(|_| provider != ProviderId::Codex || codex_approval_change)
                     .and_then(|fact| fact.plan_change(provider));
+                use matou_native_runtime::protocol::CodexProfile;
+                let profile = permission
+                    .filter(|_| provider == ProviderId::Codex && codex_approval_change)
+                    .and_then(|fact| fact.codex_profile());
+                let presets: Vec<_> = codex_profiles.into_iter()
+                    .filter(|target| profile.is_some_and(|current| current != *target)).collect();
                 let codex_plan = permission.filter(|_| provider == ProviderId::Codex).and_then(|p| p.planning());
                 let (permission, permission_detail) = permission
                     .filter(|_| matches!(self.engine, EngineState::Ready { .. }))
@@ -1678,7 +1826,7 @@ impl ConversationView {
                     })
                     .map(|(label, description)| {
                         let mut detail = format!("{label} · {description}");
-                        if change.is_none() {
+                        if change.is_none() && presets.is_empty() {
                             detail.push_str(if provider == ProviderId::Codex {
                                 locale.text("\n无法在此确认切换后的权限。", "\nPermission changes cannot be verified here.")
                             } else {
@@ -1722,7 +1870,9 @@ impl ConversationView {
                         disabled: None, exact_only: false,
                     });
                 }
-                if codex_plan_change && change.is_some() && permission.is_some()
+                if codex_plan_change
+                    && codex_approval_change
+                    && permission.is_some()
                     && let Some(active) = codex_plan
                 {
                     entries.push(Entry::plan(active, "codex-plan".into(), locale));
@@ -1763,7 +1913,32 @@ impl ConversationView {
                     Some(r) if !unset => format!("{} · {}", m.current, r.current),
                     _ => m.current.clone(),
                 });
-                if let (Some((source, target)), Some(current)) = (change, &permission) {
+                if let Some(current) = &permission
+                    && (change.is_some() || !presets.is_empty())
+                {
+                    let source = change
+                        .map(|pair| pair.0)
+                        .or_else(|| profile.map(CodexProfile::id))
+                        .unwrap();
+                    let plural = matches!(provider, ProviderId::Codex | ProviderId::Claude);
+                    entries.push(Entry {
+                        id: "permission".into(),
+                        source: source.into(),
+                        version: source.into(),
+                        label: locale.text("权限", "Permissions").into(),
+                        native: if plural { "permissions" } else { "permission" }.into(),
+                        aliases: if plural {
+                            vec!["permission".into()]
+                        } else {
+                            vec![]
+                        },
+                        detail: current.clone(),
+                        kind: Kind::Permission,
+                        disabled: None,
+                        exact_only: false,
+                    });
+                }
+                if let (Some((source, target)), Some(_)) = (change, &permission) {
                     let next = match target {
                         "plan" => locale.text("计划模式", "Plan mode"),
                         "read-only" => locale.text("只读", "Read only"),
@@ -1772,18 +1947,44 @@ impl ConversationView {
                         "untrusted" => locale.text("不受信任的命令需审批", "Untrusted commands require approval"),
                         _ => locale.text("默认审批", "Default"),
                     };
-                    let label = locale.text("权限", "Permissions");
-                    entries.push(Entry {
-                        id: "permission".into(), source: source.into(), version: source.into(),
-                        label: label.into(), native: "permission".into(), aliases: vec![],
-                        detail: current.clone(), kind: Kind::Permission, disabled: None, exact_only: false,
-                    });
                     entries.push(Entry {
                         id: "permission-value".into(), source: source.into(), version: target.into(),
                         label: next.into(), native: next.into(), aliases: vec![],
                         detail: locale.text("仅当前会话", "This session only").into(),
                         kind: Kind::Permission, disabled: None, exact_only: false,
                     });
+                }
+                if let Some(source) = profile
+                    && permission.is_some()
+                {
+                    for target in presets {
+                        let (label, detail) = match target {
+                            CodexProfile::ReadOnly => (
+                                locale.text("只读", "Read only"),
+                                locale.text("不允许写入或联网", "No writes or network"),
+                            ),
+                            CodexProfile::Workspace => (
+                                locale.text("工作区可写", "Workspace write"),
+                                locale.text("工作区和临时目录", "Workspace and temp folders"),
+                            ),
+                            CodexProfile::Unrestricted => (
+                                locale.text("无沙箱限制", "Unrestricted"),
+                                locale.text("可访问文件和网络", "File and network access"),
+                            ),
+                        };
+                        entries.push(Entry {
+                            id: "permission-value".into(),
+                            source: source.id().into(),
+                            version: target.id().into(),
+                            label: label.into(),
+                            native: label.into(),
+                            aliases: vec![],
+                            detail: detail.into(),
+                            kind: Kind::Permission,
+                            disabled: None,
+                            exact_only: false,
+                        });
+                    }
                 }
                 if let Some(m) = models {
                     entries.push(Entry {
@@ -1816,6 +2017,37 @@ impl ConversationView {
                             disabled: current
                                 .then(|| locale.text("当前模型", "Current model").into()),
                             exact_only: false,
+                        });
+                    }
+                }
+                let speed = speed.filter(|r| {
+                    provider == ProviderId::Codex
+                        && r.option == "serviceTier"
+                        && r.values.contains(&r.current)
+                        && r.values.iter().any(|v| v == "priority")
+                        && r.values.iter().any(|v| v == "default")
+                });
+                let confirmed_speed = speed.as_ref().map(|r| r.current.clone());
+                if let Some(r) = speed {
+                    for value in r.values {
+                        let label = match value.as_str() {
+                            "default" => locale.text("标准", "Standard"),
+                            "priority" => locale
+                                .text("快速 · 可能消耗更多额度", "Fast · May use more credits"),
+                            _ => continue,
+                        };
+                        entries.push(Entry {
+                            id: "speed-value".into(),
+                            source: r.source.clone(),
+                            version: value.clone(),
+                            disabled: (value == r.current)
+                                .then(|| locale.text("当前速度", "Current speed").into()),
+                            native: value,
+                            label: label.into(),
+                            detail: String::new(),
+                            kind: Kind::Model,
+                            exact_only: false,
+                            aliases: vec![],
                         });
                     }
                 }
@@ -1911,6 +2143,7 @@ impl ConversationView {
                             model: current,
                             confirmed_model,
                             confirmed_effort,
+                            confirmed_speed,
                             permission,
                             permission_detail,
                             codex_planning: codex_plan == Some(true),
@@ -1929,6 +2162,17 @@ impl ConversationView {
                 );
                 self.composer.project_discovery(locale);
                 self.refresh_local_actions();
+                if self.composer.commands.needs_load()
+                    && self
+                        .composer
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|c| c.status == Status::Ready)
+                    && matches!(&self.composer.menu,Some(Menu::Token(r))
+                        if self.input.draft.read(cx).text.as_bytes().get(r.start)==Some(&b'/'))
+                {
+                    self.composer.request_commands();
+                }
             }
             ComposerUpdate::References(search, results, coverage) => {
                 let entries = results
@@ -2081,7 +2325,11 @@ impl ConversationView {
                 }
                 let setting = matches!(
                     original.binding.key.id.as_str(),
-                    "model-value" | "effort-value" | "permission-value" | "session-plan"
+                    "model-value"
+                        | "effort-value"
+                        | "speed-value"
+                        | "permission-value"
+                        | "session-plan"
                 );
                 if outcome == OperationOutcome::Applied
                     && matches!(original.goal, Some(matou_native_runtime::protocol::GoalDecision::InlineEdit(_)))
@@ -2271,6 +2519,7 @@ pub(crate) fn permission_labels(
         (ProviderId::Antigravity, PermissionFact::Antigravity(mode)) => {
             use matou_native_runtime::protocol::AgMode;
             let label = match mode {
+                AgMode::Auto => text("自动审批", "Auto"),
                 AgMode::Plan => text("计划模式", "Plan mode"),
                 AgMode::Default => text("默认审批", "Default"),
                 AgMode::AcceptEdits => text("自动接受编辑", "Accept edits"),

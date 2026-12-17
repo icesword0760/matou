@@ -1,4 +1,5 @@
 //! Persistent lifecycle of sessions and their process runs.
+use crate::codex_access::CodexProfile;
 use crate::fork_source::{self, ForkBinding, RestoreFailure};
 use std::{collections::HashMap, fs, path::Path};
 
@@ -1000,25 +1001,40 @@ pub fn write_conversation_permission(
     );
     if provider == "Codex" {
         let facts = &baseline["facts"];
-        let approval = codex_approval_pair(facts)?;
+        let profile = write.codex_target.and_then(CodexProfile::from_id);
         let plan = matches!(write.codex_target, Some("plan-on" | "plan-off"));
-        let (original, mode, target) = if plan {
+        let (original, mode, target) = if let Some(profile) = profile {
+            let prior = CodexProfile::verified(facts).context("Unverified Codex sandbox")?;
+            ensure!(prior != profile, "Codex sandbox already selected");
+            (prior.id(), profile.id(), profile.id())
+        } else if plan {
+            ensure!(
+                CodexProfile::verified(facts).is_some() || codex_approval_pair(facts).is_ok(),
+                "Unverified Codex session settings"
+            );
             match facts["permission"]["Codex"]["plan"].as_bool() {
                 Some(true) => ("plan-on", "plan-off", "PlanOff"),
                 Some(false) => ("plan-off", "plan-on", "PlanOn"),
                 None => bail!("Missing Codex plan baseline"),
             }
-        } else { approval };
+        } else { codex_approval_pair(facts)? };
         ensure!(write.codex_target == Some(mode), "Codex policy baseline changed");
         let ticket = json!({"id":write.ticket,"target":target});
         if let Some(actual) = verified {
             ensure!(metadata[pending] == ticket && (actual == mode || actual == original), "Codex session settings changed");
-            if actual == mode && plan {
+            if let Some(profile) = profile.filter(|_| actual == mode) {
+                profile.store(&mut metadata["restore_baseline"]["facts"]);
+                metadata["codexSandboxVerified"] = json!(true);
+                metadata
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("codexApprovalVerified");
+            } else if actual == mode && plan {
                 metadata["restore_baseline"]["facts"]["permission"]["Codex"]["plan"] = json!(mode == "plan-on");
             } else if actual == mode {
                 metadata["restore_baseline"]["facts"]["permission"]["Codex"]["approval"] = json!(target);
             }
-            if !plan {
+            if !plan && profile.is_none() {
                 metadata["codexApprovalVerified"] = json!(true);
             }
             metadata.as_object_mut().unwrap().remove(pending);
@@ -1130,7 +1146,8 @@ pub fn write_conversation_selection(db: &Connection, choice: ConversationSelecti
         }
         SelectionProvider::Codex => {
             ensure!(meta["codexPermissionPending"].is_null(), "Codex permissions unconfirmed");
-            codex_approval_pair(facts)?;
+            ensure!(CodexProfile::verified(facts).is_some() || codex_approval_pair(facts).is_ok(),
+                "Unverified Codex selection");
         }
         SelectionProvider::Antigravity => {
             ensure!(meta["acpPermissionPending"].is_null() && facts["provider"] == "Antigravity"
@@ -3057,19 +3074,62 @@ fn record_provider_identity(
             .and_then(|(_, metadata)| serde_json::from_str(metadata).ok())
             .unwrap_or_default();
         if provider == "codex"
-            && let Some(ticket) = metadata.get("codexPermissionPending").filter(|v| !v.is_null())
+            && let Some(ticket) = metadata
+                .get("codexPermissionPending")
+                .filter(|v| !v.is_null())
+                .cloned()
         {
             let facts = &input.observed_metadata["restore_baseline"]["facts"];
-            let previous = &metadata.get("restore_baseline").context("Missing Codex baseline")?["facts"];
-            let (_, _, target) = codex_approval_pair(previous)?;
-            codex_approval_pair(facts)?;
-            ensure!(input.launch_metadata.get("codexPermissionPending") == Some(ticket)
+            let saved = metadata
+                .get("restore_baseline")
+                .context("Missing Codex baseline")?["facts"]
+                .clone();
+            let previous = &saved;
+            let target = ticket["target"]
+                .as_str()
+                .context("Missing Codex permission target")?;
+            if let Some(requested) = CodexProfile::from_id(target) {
+                let original =
+                    CodexProfile::verified(previous).context("Invalid previous sandbox")?;
+                let actual = CodexProfile::verified(facts).context("Invalid observed sandbox")?;
+                ensure!(
+                    original != requested
+                        && (actual == original || actual == requested)
+                        && previous["permission"]["Codex"]["plan"]
+                            == facts["permission"]["Codex"]["plan"],
+                    "Unexpected Codex sandbox"
+                );
+                metadata.insert("codexSandboxVerified".into(), json!(true));
+                metadata.remove("codexApprovalVerified");
+            } else if matches!(target, "PlanOn" | "PlanOff") {
+                let mut expected = previous.clone();
+                let prior = previous["permission"]["Codex"]["plan"]
+                    .as_bool()
+                    .context("Missing plan mode")?;
+                ensure!(prior == (target == "PlanOff"), "Invalid plan ticket");
+                expected["permission"]["Codex"]["plan"] =
+                    facts["permission"]["Codex"]["plan"].clone();
+                ensure!(
+                    facts["permission"] == expected["permission"]
+                        && facts["network"] == previous["network"]
+                        && facts["read_scope"] == previous["read_scope"],
+                    "Codex access changed during plan recovery"
+                );
+            } else {
+                let (_, _, expected) = codex_approval_pair(previous)?;
+                codex_approval_pair(facts)?;
+                ensure!(
+                    target == expected && facts["read_scope"] == previous["read_scope"],
+                    "Codex approval scope changed"
+                );
+                metadata.insert("codexApprovalVerified".into(), json!(true));
+            }
+            ensure!(input.launch_metadata.get("codexPermissionPending") == Some(&ticket)
                 && ticket["id"].as_str().is_some_and(|id| !id.is_empty()) && ticket["target"] == target
                 && input.expected_id == Some(provider_session_id)
                 && input.observed_metadata.get("codexPermissionPending") == Some(&Value::Null)
-                && facts["id"] == provider_session_id && previous["id"] == provider_session_id
-                && facts["read_scope"] == previous["read_scope"], "Unverified Codex approval recovery");
-            metadata.insert("codexApprovalVerified".into(), json!(true));
+                && facts["id"] == provider_session_id && previous["id"] == provider_session_id,
+                "Unverified Codex approval recovery");
         }
         if provider == "dsh"
             && let Some(ticket) = metadata.get("dshPermissionPending").filter(|v| !v.is_null())
@@ -4334,6 +4394,82 @@ mod tests {
             false,
             now,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn resume_uses_the_latest_archived_settings_or_creates_no_card() -> Result<()> {
+        use crate::hierarchy::canvas::{
+            SessionSiblingProfile, SiblingStart, create_session_sibling,
+        };
+        let mut db = shell_session_fixture(Connection::open_in_memory()?)?;
+        let cwd = require_session(&db, "session")?.cwd;
+        let create = |db: &mut Connection, id: &str, resume| {
+            let options = if resume {
+                Some(SiblingStart::Resume("native"))
+            } else {
+                None
+            };
+            create_session_sibling(
+                db,
+                &command(id),
+                &CreateShellSiblingInput {
+                    window_id: "window".into(),
+                    scene_id: "scene".into(),
+                    source_session_id: "session".into(),
+                    parent_session_id: None,
+                    execution_context_id: None,
+                    title: None,
+                    navigation: None,
+                    now: 7,
+                },
+                &CanvasIds {
+                    scene_id: "scene".into(),
+                    root_node_id: format!("{id}-root"),
+                    secondary_node_id: format!("{id}-node"),
+                    session_id: id.into(),
+                    mount_id: format!("{id}-mount"),
+                    relation_id: format!("{id}-relation"),
+                },
+                &CanvasMessages {
+                    new_canvas: "Canvas",
+                    duplicate_scene_name: "Duplicate",
+                    workspace_path_invalid: "Invalid path",
+                    detached_session_must_return: "Detached",
+                },
+                7,
+                &SessionSiblingProfile {
+                    kind: LaunchProfile::Codex,
+                    cwd: Some(&cwd),
+                    initial_options: options,
+                },
+            )
+        };
+        create(&mut db, "old", false)?;
+        let metadata = json!({"restore_baseline":{"version":1,"cwd":cwd,"facts":{"id":"native","model":"saved"}}});
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+             resume_state, metadata_json, created_at, updated_at, validated_at)
+             VALUES ('old-binding', 'old', 'codex', 'native', 'available', ?, 3, 4, 4)",
+            [metadata.to_string()],
+        )?;
+        assert!(create(&mut db, "duplicate", true).is_err());
+        archive_session(&mut db, &command("archive-old"), "old", 5, 5)?;
+        create(&mut db, "resumed", true)?;
+        let binding = codex_binding(&db, "resumed")?.unwrap();
+        assert_eq!(binding.metadata, metadata);
+        assert_eq!(binding.provider_session_id, "native");
+        archive_session(&mut db, &command("archive-resumed"), "resumed", 8, 8)?;
+        db.execute(
+            "UPDATE provider_bindings SET updated_at=9,
+            metadata_json=json_set(metadata_json,'$.codexPermissionPending',1)
+            WHERE session_id='resumed'",
+            [],
+        )?;
+        assert!(create(&mut db, "unsafe", true).is_err());
+        for skipped in ["duplicate", "unsafe"] {
+            assert!(get_session(&db, skipped)?.is_none());
+        }
         Ok(())
     }
 

@@ -28,7 +28,94 @@ impl AgTransfer {
     }
 }
 
+pub(super) enum FolderDecision {
+    Pending {
+        token: String,
+        created: Instant,
+        id: String,
+        source: AgTransfer,
+    },
+    Saving(mpsc::Receiver<bool>),
+}
+
 impl ShellOwner {
+    pub(crate) fn pending_ag_folder(&self) -> Option<(String, String)> {
+        let FolderDecision::Pending { token, source, .. } = self.ag_folder.as_ref()? else {
+            return None;
+        };
+        let path = source.settings.cwd.to_str()?;
+        if path.chars().any(char::is_control) {
+            return None;
+        }
+        Some((token.clone(), path.to_owned()))
+    }
+
+    pub(crate) fn saving_ag_folder(&self) -> bool {
+        matches!(self.ag_folder, Some(FolderDecision::Saving(_)))
+    }
+
+    pub(crate) fn answer_ag_folder(&mut self, token: &str, approve: bool) -> Result<()> {
+        ensure!(
+            matches!(&self.ag_folder, Some(FolderDecision::Pending { token: current, .. })
+            if current == token),
+            Blocked::Changed
+        );
+        let Some(FolderDecision::Pending {
+            created,
+            id,
+            source,
+            ..
+        }) = self.ag_folder.take()
+        else {
+            anyhow::bail!(Blocked::Changed);
+        };
+        if !approve {
+            return Ok(());
+        }
+        ensure!(
+            created.elapsed() < Duration::from_secs(300)
+                && !self.control_is_read_only()?
+                && !self.agent_view_busy()
+                && !self.mode_switches.contains_key(&id),
+            Blocked::Changed
+        );
+        let session = self.session(&id)?.context(Blocked::Changed)?;
+        ensure!(
+            session.archived_at.is_none() && Path::new(&session.cwd) == source.settings.cwd,
+            Blocked::Changed
+        );
+        let card = self
+            .conversation_cards
+            .get_mut(&id)
+            .context(Blocked::Changed)?;
+        ensure!(
+            card.conversation_run_id.as_ref() == Some(&source.run)
+                && card.gate.current.as_ref() == Some(&source.settings)
+                && card.gate.launch.ag_client.as_ref() == Some(&source.client)
+                && matches!(card.state, EngineState::Ready { idle: true, .. }),
+            Blocked::Changed
+        );
+        let saved = card
+            .composer
+            .menus
+            .confirm_ag_folder(&source.settings.cwd, &source.client)?;
+        self.ag_folder = Some(FolderDecision::Saving(saved));
+        Ok(())
+    }
+
+    pub(crate) fn poll_ag_folder(&mut self) -> Option<bool> {
+        let FolderDecision::Saving(saved) = self.ag_folder.as_ref()? else {
+            return None;
+        };
+        let result = match saved.try_recv() {
+            Ok(confirmed) => confirmed,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(_) => false,
+        };
+        self.ag_folder = None;
+        Some(result)
+    }
+
     pub(super) fn ag_terminal_source(&self, id: &str) -> Result<AgTransfer> {
         let shell = self.shells.get(id).context(Blocked::Busy)?;
         let guard = shell.ag_guard.as_ref().context(Blocked::Busy)?;
@@ -159,6 +246,24 @@ impl ShellOwner {
             SwitchPhase::PrepareAg(before, reply) => {
                 match reply.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => return Ok(false),
+                    Ok(Err(error))
+                        if matches!(error.downcast_ref::<Blocked>(), Some(Blocked::Folder))
+                            && switch.target == ConversationMode::Terminal
+                            && self.changing_agent_view(id) =>
+                    {
+                        // Refuse the whole switch. The separate decision can
+                        // only answer this client's question for this folder.
+                        self.check_ag_source(id, switch, before)?;
+                        if self.ag_folder.is_none() {
+                            self.ag_folder = Some(FolderDecision::Pending {
+                                token: Uuid::new_v4().to_string(),
+                                created: Instant::now(),
+                                id: id.to_owned(),
+                                source: before.clone(),
+                            });
+                        }
+                        return Err(error);
+                    }
                     Ok(result) => result?,
                     _ => anyhow::bail!(Blocked::Changed),
                 }
@@ -176,9 +281,7 @@ impl ShellOwner {
                 } else {
                     let activity = self.terminal_activity(id)?;
                     ensure!(!activity.pending && !activity.running, Blocked::Busy);
-                    self.arm_switch(root, id, switch, activity)?;
-                    self.publish_switch(id, ConversationUpdate::SwitchStarted);
-                    switch.phase = SwitchPhase::StopTerminal(self.stop_for_catalog_load(id)?);
+                    self.stage_release(root, id, switch, activity, Release::Terminal(None))?;
                 }
             }
             _ => unreachable!(),

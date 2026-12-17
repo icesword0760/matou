@@ -10,6 +10,8 @@ mod events;
 mod draft;
 pub(crate) use events::permission_labels;
 mod discovery;
+mod activity;
+mod commands;
 mod goal;
 mod feedback;
 mod copy;
@@ -84,6 +86,7 @@ pub struct ControlState {
     pub model: Option<String>,
     pub confirmed_model: Option<String>,
     pub confirmed_effort: Option<String>,
+    pub confirmed_speed: Option<String>,
     pub permission: Option<String>,
     pub permission_detail: Option<String>,
     pub codex_planning: bool,
@@ -121,6 +124,8 @@ pub enum ComposerRequest {
     StageArchive { key: Key, request_id: u64, folder: String },
     ViewDiff { key: Key, request_id: u64 },
     RetryDiscovery { scope: u64, sequence: u64 },
+    RefreshCommands { scope: u64 },
+    CommandPanel { scope: u64, request_id:u64, input: matou_native_runtime::protocol::PanelInput },
     Material(Material),
     EditMaterial(matou_native_runtime::protocol::MaterialRequest),
     Open(Key),
@@ -141,12 +146,14 @@ enum Plan {
 }
 #[derive(Clone, PartialEq, Eq)]
 enum Menu {
+    CommandPanel(Key),
     Usage(matou_native_runtime::protocol::SessionUsage),
     Diff(u64),
     Permissions,
     Models,
     ModelList(Option<Entity<crate::rename_input::RenameInput>>),
     Efforts,
+    Speeds,
     Browse,
     Skills(Entity<crate::rename_input::RenameInput>),
     Token(Range<usize>),
@@ -171,6 +178,7 @@ pub(crate) struct Composer {
     blur: Option<Subscription>,
     pub(crate) request: Option<Arc<dyn Fn(ComposerRequest) -> bool>>,
     pub(crate) card: Option<String>,
+    vim: crate::rename_input::composer_vim::Mode,
     reply: Option<copy::Reply>,
     diff: Option<diff::Preview>,
     archive: Option<archive::Pending>,
@@ -178,6 +186,7 @@ pub(crate) struct Composer {
     pub(crate) clipboard: Option<Box<dyn Fn(&str) -> bool>>,
     catalog: Option<ComposerSnapshot>,
     discovery: Option<(u64, matou_native_runtime::protocol::Discovery)>,
+    commands: commands::Commands,
     selected: Option<Choice>,
     restored: Option<Box<matou_native_runtime::protocol::DraftChoice>>,
     feedback_form: Option<feedback::Form>,
@@ -262,6 +271,7 @@ fn placement(height: f32, waiting: bool) -> Placement {
 impl Composer {
     pub(super) fn clear_reply(&mut self) { self.reply = None; }
     fn lose_owner(&mut self) {
+        self.close_panel();
         self.archive = None;
         self.goal_editor = None;
         self.feedback_form = None;
@@ -269,6 +279,8 @@ impl Composer {
         self.next_setting = None;
         self.applying_setting = None;
         self.discovery = None;
+        self.commands = Default::default();
+        self.vim = Default::default();
         self.reply = None;
         self.late_material = None;
         self.preparing_files = None;
@@ -312,6 +324,7 @@ impl Composer {
         self.reveal_active.set(true);
     }
     pub(crate) fn close(&mut self) {
+        self.close_panel();
         self.menu = None;
         self.diff = None;
         self.blur = None;
@@ -366,7 +379,7 @@ impl Composer {
         let changed_setting = setting && self.catalog.as_ref().is_some_and(|old| {
             let relevant = |e: &&Entry| match self.menu {
                 Some(Menu::Permissions) => e.id == "permission-value",
-                _ => matches!(e.id.as_str(), "model-value" | "effort-value"),
+                _ => matches!(e.id.as_str(), "model-value" | "effort-value" | "speed-value"),
             };
             !old.entries.iter().filter(relevant).eq(snap.entries.iter().filter(relevant))
         });
@@ -380,6 +393,9 @@ impl Composer {
             && snap.control.codex_goal.as_ref().is_some_and(|v| v.ticket == op.binding.key.version)
         {
             op.binding.key.revision = snap.revision;
+        }
+        if let Some(Menu::CommandPanel(key)) = &mut self.menu && !changed_scope {
+            key.revision = snap.revision;
         }
         if changed_setting && !changed_scope {
             // The keystroke intended for a retired option must never send the draft.
@@ -425,7 +441,7 @@ impl Composer {
     fn exact_token(&self, s: &str, dollar: bool) -> Option<Key> {
         let catalog = self.catalog.as_ref()?;
         let mut matches = catalog.entries.iter().enumerate().filter(|(_, e)| {
-            !matches!(e.id.as_str(), "model-value" | "effort-value" | "permission-value" | "local-copy") && e.matches(s)
+            !matches!(e.id.as_str(), "model-value" | "effort-value" | "speed-value" | "permission-value" | "local-copy") && e.matches(s)
                 && !matches!(e.kind, Kind::Reference | Kind::Directory | Kind::File)
                 && (!catalog.dollar || (e.kind == Kind::Skill) == dollar)
         });
@@ -571,6 +587,11 @@ impl Composer {
         } else {
             0..0
         };
+        if e.id == "agent-panel" {
+            return if args.is_empty() { Ok(Plan::Open(key)) } else {
+                Err(locale.text("请在指令面板中填写参数，草稿已保留", "Use the command panel. Draft kept."))
+            };
+        }
         let mut consume = if token.is_some() || use_body {
             0..text.len()
         } else {
@@ -628,6 +649,7 @@ impl Composer {
                     consume = 0..end
                 }
             }
+            Kind::CopyReply if e.native=="copy" && args.is_empty() => return Ok(Plan::Open(key)),
             Kind::Model | Kind::Permission | Kind::Export | Kind::Archive | Kind::Diff if args.is_empty() => return Ok(Plan::Open(key)),
             _ => {
                 return Err(locale.text(

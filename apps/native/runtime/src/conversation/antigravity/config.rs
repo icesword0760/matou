@@ -113,7 +113,11 @@ pub(super) fn confirmed_mode(response: &Value, require_switch: bool) -> Option<&
     {
         return None;
     }
-    if require_switch && !(values.contains("plan") && values.contains("default") && matches!(current, "plan" | "default")) {
+    if require_switch
+        && !(values.contains("plan")
+            && values.contains("default")
+            && matches!(current, "plan" | "default" | "auto"))
+    {
         return None;
     }
     values.contains(current).then_some(current)

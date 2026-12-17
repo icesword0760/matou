@@ -36,6 +36,9 @@ pub trait RuntimeSender {
             ComposerRequest::EditMaterial(req) => ComposerAction::Material(req),
             ComposerRequest::RetryDiscovery { scope, sequence } => ComposerAction::RetryDiscovery { scope, sequence },
             ComposerRequest::Refresh(_) => ComposerAction::Refresh,
+            ComposerRequest::RefreshCommands { scope } => ComposerAction::RefreshCommands { scope },
+            ComposerRequest::CommandPanel {scope,request_id,input} =>
+                ComposerAction::CommandPanel {scope,request_id,input},
             ComposerRequest::StageArchive { key, request_id, folder } if key.connection == generation => {
                 ComposerAction::StageArchive { key, request_id, folder }
             }
@@ -60,7 +63,9 @@ pub struct ConversationWiring {
     pending_modes: HashMap<String, ConversationMode>,
     pub switch_status: HashMap<String, SwitchStatus>,
     pub terminal_frames_pending: HashSet<String>,
-    inspected: HashSet<String>,
+    // The scene graph only includes the visible tab. A hidden terminal has
+    // no ConversationView, but it still receives mode changes for its agent.
+    inspected: HashMap<String, Option<ProviderProfile>>,
     history_cards: HashSet<String>,
     views: HashMap<String, Entity<ConversationView>>,
 }
@@ -74,12 +79,22 @@ pub enum SwitchStatus {
 }
 
 impl ConversationWiring {
-    pub fn inspect<R: RuntimeSender>(&mut self, runtime: &R, generation: u64, card: &str) {
-        if !self.inspected.contains(card)
-            && send(runtime, generation, card, ConversationAction::Inspect)
-        {
-            self.inspected.insert(card.into());
+    pub fn inspect<R: RuntimeSender>(
+        &mut self,
+        runtime: &R,
+        generation: u64,
+        card: &str,
+        provider: Option<ProviderProfile>,
+    ) {
+        if let Some(known) = self.inspected.get_mut(card) {
+            *known = provider;
+        } else if send(runtime, generation, card, ConversationAction::Inspect) {
+            self.inspected.insert(card.into(), provider);
         }
+    }
+
+    pub fn inspected_provider(&self, card: &str) -> Option<ProviderProfile> {
+        self.inspected.get(card).copied().flatten()
     }
 
     pub fn mode(&self, card: &str) -> ConversationMode {
@@ -92,7 +107,11 @@ impl ConversationWiring {
         if changed && self.history_cards.remove(card) {
             self.views.remove(card);
         }
-        self.inspected.insert(card.into());
+        self.inspected.entry(card.into()).or_default();
+        if mode == ConversationMode::Conversation {
+            // A frame delayed until the tab is revisited must never undo a later switch.
+            self.terminal_frames_pending.remove(card);
+        }
         if mode == ConversationMode::Terminal && !self.history_cards.contains(card) {
             self.views.remove(card);
         }
@@ -113,21 +132,15 @@ impl ConversationWiring {
             && !matches!(self.switch_status.get(card), Some(SwitchStatus::InProgress))
     }
 
-    pub fn change_mode(
-        &mut self,
-        runtime: &impl RuntimeSender,
-        generation: u64,
-        card: &str,
-        mode: ConversationMode,
-    ) -> bool {
-        if self.pending_modes.contains_key(card) {
-            return true;
+    pub fn finish_agent_view(&mut self) {
+        // The settings window may have closed or changed cards during the switch.
+        self.pending_modes.clear();
+    }
+
+    pub fn track_agent_view(&mut self, id: &str, mode: ConversationMode) {
+        if self.mode(id) != mode {
+            self.pending_modes.insert(id.into(), mode);
         }
-        let sent = send(runtime, generation, card, ConversationAction::SetMode { mode });
-        if sent {
-            self.pending_modes.insert(card.into(), mode);
-        }
-        sent
     }
 
     pub fn send_switch_action(

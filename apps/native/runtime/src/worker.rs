@@ -38,7 +38,7 @@ pub struct SelectionCopy {
 
 pub struct ShellSubmission {
     pub(crate) launch: InteractiveLaunch,
-    pub(crate) plain: bool,
+    pub(crate) standalone: bool,
     pub(crate) before: ShellInput,
     pub(crate) cleared: Receiver<Result<bool>>,
 }
@@ -388,7 +388,7 @@ fn write_shell_input(
     if let Some(submission) = submission {
         session.ensure_writable()?;
         let mut next = shared.lock().unwrap().clone();
-        if let Some((launch, plain)) = next.observe_submission(bytes) {
+        if let Some((launch, standalone)) = next.observe_submission(bytes) {
             // Input to a running interactive program (e.g. ssh or cat) belongs
             // to that program, even when a line looks like an agent command.
             #[cfg(unix)]
@@ -402,7 +402,7 @@ fn write_shell_input(
             let (reply, cleared) = mpsc::channel();
             let _ = submission.send(Some(ShellSubmission {
                 launch,
-                plain,
+                standalone,
                 before,
                 cleared,
             }));

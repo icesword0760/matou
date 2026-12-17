@@ -47,6 +47,8 @@ pub enum InputOrigin {
     User,
     Agent,
     System,
+    /// A response from the provider startup monitor, before the first turn.
+    ProviderStartup,
 }
 
 #[derive(Debug, Serialize)]
@@ -736,7 +738,11 @@ impl Session {
             .context("Shell process not available")?;
         self.display_terminal
             .selection_action(SelectionAction::Clear)?;
-        if bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+        // A startup dialog also accepts Enter. Reporting that as a user turn
+        // leaves the card running forever because no turn will complete it.
+        if origin != InputOrigin::ProviderStartup
+            && bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+        {
             self.events
                 .push(SessionEvent::InputSubmitted(Instant::now()));
         }

@@ -140,6 +140,13 @@ fn prepared_args(args: &[OsString]) -> bool {
 }
 
 impl PrivateService {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resolve_executable(launch: &mut CodexLaunch) {
+        if let Some(native) = native::npm_binary(&launch.executable) {
+            launch.executable = native;
+        }
+    }
+
     pub(crate) fn supported(launch: &CodexLaunch, root: &Path) -> bool {
         prepared_args(&launch.args) && native::verify(&launch.executable).is_ok()
             && endpoint::validate_root(root).is_ok()
@@ -276,8 +283,8 @@ impl PrivateService {
             process: Some(process),
             input: None,
             output: mpsc::channel().1,
+            observed: Default::default(),
             private: Some(Workers {
-                observed: Default::default(),
                 threads: Vec::new(),
                 listener: self.listener.clone(),
                 confirmed: false,
@@ -394,7 +401,6 @@ fn stop_process(
 }
 
 pub(super) struct Workers {
-    pub(super) observed: PrivateObservations,
     threads: Vec<thread::JoinHandle<()>>,
     listener: Arc<Listener>,
     confirmed: bool,

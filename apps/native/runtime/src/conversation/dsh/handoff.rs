@@ -25,6 +25,7 @@ use crate::{
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Settings {
     pub session_id: String,
+    credential_source: String,
     created: u64,
     cwd: std::path::PathBuf,
     pub model: String,
@@ -51,6 +52,10 @@ impl Settings {
         };
         Ok(Self {
             session_id: facts.id.clone(),
+            credential_source: facts
+                .token_source
+                .clone()
+                .context("Missing DSH account source")?,
             created: facts.dsh_created.context("Missing DSH creation time")?,
             cwd: facts.cwd.clone().context("Missing DSH project")?,
             model: facts.model.clone().context("Missing DSH model")?,
@@ -68,6 +73,7 @@ impl Settings {
     fn readback(self, before: &Baseline) -> Option<Baseline> {
         let original = Self::from_snapshot(before).ok()?;
         if self.session_id != original.session_id
+            || self.credential_source != original.credential_source
             || self.created != original.created
             || self.cwd != original.cwd
             || !matou_native_core::dispatch_roles::DSH_MODELS.contains(&self.model.as_str())
@@ -91,6 +97,45 @@ impl Settings {
     }
 }
 
+// DSH keeps its own managed login. A profile replacement must invalidate
+// a live handoff just like an environment change. Never open the store or
+// include its path, content or identifiers in the settings sent to the UI.
+pub(crate) fn profile_revision(
+    env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> Option<String> {
+    let get = |key| {
+        matou_native_core::pty::get_var(env, key)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    let home = get("DSH_HOME").or_else(|| {
+        let base = get("HOME");
+        #[cfg(windows)]
+        let base = base.or_else(|| get("USERPROFILE"));
+        base.map(|p| p.join(".dsh"))
+    })?;
+    let path = home.join(".credentials.yaml");
+    let meta = path.symlink_metadata().ok()?;
+    if !path.is_absolute() || !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    #[cfg(unix)]
+    let node = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let node = 0;
+    Some(format!(
+        "{:?}/{node}/{}/{}",
+        home.canonicalize().ok()?,
+        meta.len(),
+        modified.as_nanos()
+    ))
+}
+
 pub(crate) fn check_launch(plan: &DshLaunchPlan, expected: &Baseline) -> Result<Baseline> {
     let env = &plan.environment;
     let actual = Launch::from_environment(ProviderId::Dsh, &plan.cwd, env)
@@ -98,8 +143,12 @@ pub(crate) fn check_launch(plan: &DshLaunchPlan, expected: &Baseline) -> Result<
     ensure!(
         plan.mode.expected_session_id() == Some(&expected.facts.id)
             && actual.matches_handoff(expected)
-            && matou_native_core::pty::get_var(env, "DEEPSEEK_API_KEY")
-                .is_some_and(|v| !v.is_empty()),
+            && match expected.facts.token_source.as_deref() {
+                Some("file") => profile_revision(env).is_some(),
+                Some("env") => matou_native_core::pty::get_var(env, "DEEPSEEK_API_KEY")
+                    .is_some_and(|v| !v.is_empty()),
+                _ => false,
+            },
         "DSH account, project or history location changed"
     );
     Ok(actual)
@@ -263,6 +312,7 @@ pub(crate) fn probe(
         .map(|item| format!("- {item}\n"))
         .collect::<String>();
     if let Some(dump) = terminal_dump {
+        overlay.push_str(&crate::dsh_launch::terminal_compatibility(dump));
         overlay.push_str(&crate::dsh_launch::managed_defaults(dump, &settings)?);
     }
     fs::write(&patch, overlay)?;
@@ -306,7 +356,10 @@ pub(crate) fn probe(
             }
             return Ok(candidate);
         }
-        ensure!(Instant::now() < deadline, ProbeError("检查 DSH 设置超时"));
+        ensure!(
+            Instant::now() < deadline,
+            ProbeError("DSH 启动检查超时，请检查终端组件及项目目录的访问权限")
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }

@@ -33,6 +33,7 @@ pub(crate) struct InteractiveLaunch {
 #[derive(Clone, Default)]
 pub(crate) struct ShellInput {
     line: Vec<u16>,
+    integrated_cc: bool,
     decoder: Utf8Decoder,
     #[cfg(any(unix, windows))]
     cc_alias: Option<Arc<ShellAliasEnvironment>>,
@@ -46,18 +47,24 @@ impl ShellInput {
     pub(crate) fn observe_submission(&mut self, bytes: &[u8]) -> Option<(InteractiveLaunch, bool)> {
         let command = self.submitted_command(bytes)?;
         let launch = interactive_launch_with_cc(&command, || {
+            if self.integrated_cc {
+                // The bundled zsh function owns this name after the user's rc.
+                return Some(InteractiveLaunch {
+                    profile: LaunchProfile::ClaudeCode,
+                    mode: "bypassPermissions",
+                });
+            }
             #[cfg(any(unix, windows))]
             if let Some(environment) = &self.cc_alias {
                 return *environment.preheat_cc().wait();
             }
             None
         })?;
-        // A conversation has no CLI argument passthrough. Explicit TUI and
-        // permission options must keep their original meaning.
-        let plain = launch.mode == "default"
-            && !command.trim().contains(char::is_whitespace)
-            && bytes.iter().position(|b| matches!(b, b'\r' | b'\n')) == Some(bytes.len() - 1);
-        Some((launch, plain))
+        // Only a complete, recognized interactive invocation may own the card.
+        // Do not reinterpret pipelines, pasted scripts or an ordinary cc compiler.
+        let standalone =
+            bytes.iter().position(|b| matches!(b, b'\r' | b'\n')) == Some(bytes.len() - 1);
+        Some((launch, standalone))
     }
 
     #[cfg(any(unix, windows))]
@@ -79,6 +86,12 @@ impl ShellInput {
             env
         };
         Self {
+            integrated_cc: cfg!(unix)
+                && launch.executable.file_name().is_some_and(|n| n == "zsh")
+                && launch
+                    .env
+                    .contains_key(std::ffi::OsStr::new("MATOU_CONTROL_ENDPOINT"))
+                && !launch.env.contains_key(std::ffi::OsStr::new("ZDOTDIR")),
             cc_alias: Some(Arc::new(ShellAliasEnvironment {
                 env,
                 cwd: launch.cwd.clone(),
@@ -92,6 +105,9 @@ impl ShellInput {
 
     #[cfg(any(unix, windows))]
     pub(crate) fn preheat_cc(&self) {
+        if self.integrated_cc {
+            return;
+        }
         if let Some(environment) = &self.cc_alias {
             #[cfg(unix)]
             if !matches!(
@@ -696,7 +712,31 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_interactive_commands_can_use_the_conversation_preference() {
+    fn interactive_invocations_share_the_view_and_keep_explicit_permissions() {
+        let mut zsh = ShellInput {
+            integrated_cc: true,
+            ..Default::default()
+        };
+        let (launch, single) = zsh.observe_submission(b"cc\r").unwrap();
+        assert!(single);
+        assert_eq!(launch.profile, LaunchProfile::ClaudeCode);
+        assert_eq!(launch.mode, "bypassPermissions");
+        assert!(zsh.observe_submission(b"cc -c main.c\r").is_none());
+        assert!(ShellInput::default().observe_submission(b"cc\r").is_none());
+        for command in [
+            "codex --yolo",
+            "agy --mode plan",
+            "agy --mode auto",
+            "dsh dsh-tui",
+            "claude --dangerously-skip-permissions",
+        ] {
+            assert!(
+                ShellInput::default()
+                    .observe_submission(format!("{command}\r").as_bytes())
+                    .is_some_and(|(_, standalone)| standalone),
+                "{command}"
+            );
+        }
         for name in ["claude", "codex", "agy", "dsh"] {
             let mut input = ShellInput::default();
             assert!(input.observe(name.as_bytes()).is_none());
@@ -712,11 +752,6 @@ mod tests {
             "codex exec task",
             "echo codex",
             "codex | cat",
-            "codex --yolo",
-            "agy --mode plan",
-            "agy --mode auto",
-            "dsh dsh-tui",
-            "claude --dangerously-skip-permissions",
             "ls\rcodex",
             "codex\rmore",
         ] {

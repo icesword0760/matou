@@ -204,8 +204,7 @@ impl CodexAdapter {
                 false,
             )
         };
-        if self.managed.is_none()
-            || !self.approval.available()
+        if !self.controls_available()
             || self.stream.reviewing()
             || self.skill_lease.is_some()
             || self.goals.view().is_none_or(|g| g.ticket != op.source())

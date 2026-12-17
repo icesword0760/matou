@@ -78,6 +78,7 @@ impl ConversationLaunchInput {
 pub enum ConversationLaunchPlan {
     Claude {
         launch: ClaudeLaunch,
+        settings: serde_json::Value,
         subscriptions: Option<ClaudeSubscriptionLease>,
         resume_id: Option<String>,
         // A clean, unused session has an ID but no transcript to resume.
@@ -171,7 +172,12 @@ impl ConversationLaunchPlan {
                 }
                 metadata.insert("permissionMode".into(), "default".into());
             }
-            Self::Claude { .. } | Self::Codex { .. } => {}
+            Self::Claude { settings, .. } => {
+                if let Some(values) = settings.as_object() {
+                    metadata.extend(values.clone());
+                }
+            }
+            Self::Codex { .. } => {}
         }
         serde_json::Value::Object(metadata)
     }
@@ -268,6 +274,28 @@ pub(crate) fn claude_restore_permission(
     Ok(())
 }
 
+/// The two Claude frontends share model selection and provider routing.
+/// Keep only stable selections here. Gateway URLs and credentials are per-run.
+pub(crate) fn claude_settings(
+    plan: &matou_native_core::provider_launch::ClaudeLaunch,
+) -> serde_json::Value {
+    let mut values = serde_json::json!({
+        "providerConfigId": plan.provider_config_id,
+        "model": plan.model_for_binding(),
+        "permissionMode": plan.permission_mode,
+    });
+    if plan.exact_model {
+        values["modelSelection"] = "exact".into();
+    }
+    if let Some(role) = plan.assigned_role {
+        values["assignedRole"] = role.into();
+    }
+    if let Some(effort) = plan.effort.as_deref() {
+        values["effort"] = effort.into();
+    }
+    values
+}
+
 fn prepare_claude(
     input: ConversationLaunchInput,
     resume_id: Option<String>,
@@ -313,6 +341,7 @@ fn prepare_claude(
             .map_err(|error| classify_provider_error("Claude", error))?,
         None => launch.into(),
     };
+    let settings = claude_settings(&prepared.launch);
     // Keep the same per-run transport and account binding as terminal Claude.
     // A subscription launch on its own contains no usable upstream endpoint.
     let subscriptions = if let Some(routes) = prepared.subscriptions.filter(|s| !s.targets.is_empty()) {
@@ -358,6 +387,7 @@ fn prepare_claude(
     }
     Ok(ConversationLaunchPlan::Claude {
         launch,
+        settings,
         subscriptions,
         resume_id,
         reserved_id: None,
@@ -598,7 +628,7 @@ pub fn adapter(
             launch,
             spec,
             subscriptions,
-        ).with_reservation(reserved_id)),
+        ).with_handoff(reserved_id)),
         ConversationLaunchPlan::Codex { launch, .. } => Box::new(CodexAdapter::new(launch, spec)),
         ConversationLaunchPlan::Antigravity { agent, environment, .. } => {
             let root = antigravity_launch::env_value(&environment, "HOME")

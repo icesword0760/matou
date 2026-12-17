@@ -14,7 +14,7 @@ export async function route(ctx) {
   const url = config.baseURL ?? env.get('DEEPSEEK_BASE_URL')?.value
   if (url !== undefined && url !== 'https://api.deepseek.com/anthropic') return false
   const info = await ctx.get('credentials')?.describe('DEEPSEEK_API_KEY')
-  return info?.configured === true && info.source === 'env'
+  return info?.configured === true && ['env', 'file'].includes(info.source) ? info.source : null
 }
 
 export function permission(ctx, agent) {
@@ -55,5 +55,5 @@ export async function readSelection(ctx, agent) {
       || JSON.stringify(agent.model.current()) !== JSON.stringify(current)) {
     throw new Error('Session settings changed')
   }
-  return { selected, exact, catalog, directory, official }
+  return { selected, exact, catalog, directory, official: !!official, credentialSource: official || null }
 }

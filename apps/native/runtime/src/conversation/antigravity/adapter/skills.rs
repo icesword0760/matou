@@ -27,7 +27,7 @@ impl Roots {
     }
 
     fn new(cwd: &Path, catalog: &Path, launch: &AcpAgentConfig) -> Option<Self> {
-        if !cfg!(any(windows, test)) { return None; }
+        if !cfg!(any(windows, unix)) { return None; }
         let home = PathBuf::from(launch.environment().iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("HOME"))?.1.as_str());
         if !cwd.is_absolute() || !home.is_absolute() || home.join(".gemini").join("antigravity-cli") != catalog
@@ -79,15 +79,30 @@ impl Roots {
                 budget = budget.checked_sub(1)?;
                 let entry = entry.ok()?;
                 let kind = entry.file_type().ok()?;
-                if kind.is_symlink() { return None; }
+                if kind.is_symlink() {
+                    // Never resolve aliases, or grant a different source for
+                    // the same visible name. Unrelated declarations still work.
+                    let alias = entry.file_name().to_str()?.to_ascii_lowercase();
+                    if wanted.contains_key(&alias) {
+                        scan.grants.remove(&alias);
+                        scan.collisions.insert(alias);
+                    }
+                    continue;
+                }
                 if !kind.is_dir() { continue; }
                 let file = entry.path().join("SKILL.md");
-                if !exists(&file)? { return None; }
                 let system = source == CommandSource::System;
-                let (name, lease) = skill_file::inspect(file.to_str()?, system)?;
+                let Some((name, lease)) = skill_file::inspect(file.to_str()?) else {
+                    let alias = entry.file_name().to_str()?.to_ascii_lowercase();
+                    if wanted.contains_key(&alias) {
+                        scan.grants.remove(&alias);
+                        scan.collisions.insert(alias);
+                    }
+                    continue;
+                };
                 let key = name.to_ascii_lowercase();
                 if !wanted.contains_key(&key) { continue; }
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key.clone()) || scan.collisions.contains(&key) {
                     scan.grants.remove(&key);
                     scan.collisions.insert(key);
                     continue;
@@ -296,8 +311,7 @@ impl AntigravityAdapter {
             Catalog::new(&root).resume_file(&self.spec.cwd, &session)
                 .and_then(|file| file.metadata().ok()).ok_or_else(unavailable)?.len()
         } else { 0 };
-        let lease = skill_file::inspect(grant.path.to_str().ok_or_else(unavailable)?,
-            grant.source == CommandSource::System)
+        let lease = skill_file::inspect(grant.path.to_str().ok_or_else(unavailable)?)
             .and_then(|(declared, lease)| lease.filter(|l| declared == name && l.version == grant.version));
         let check = &verified.check;
         if lease.is_none() || !check.roots.scan(&check.names)

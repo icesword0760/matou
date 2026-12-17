@@ -223,6 +223,7 @@ struct PendingSplit {
 }
 
 struct PendingShellFocus {
+    agent: bool,
     owner: String,
     existing: Vec<String>,
     remaining: usize,
@@ -650,20 +651,30 @@ impl Workspace {
             self.cancel_card_drag(cx);
             self.save_split_layout(false, cx);
             self.stop_edge_browse(true);
-            if self.wiring_available()
-                && !self.wiring.board_open
-                && !self.provider_restore_hides_terminal(&new)
-                && let Some(terminal) = self.terminals.get(&new)
-            {
-                terminal.read(cx).focus.focus(window);
-            }
+            self.focus_created_shell(&new, window, cx);
             cx.notify();
         }
     }
 
-    pub(super) fn record_pending_shell_focus(&mut self) {
+    // A new shell may be visible before it can accept keystrokes. Only
+    // creation receipts may arm the buffer, which is cancelled on blur.
+    pub(super) fn focus_created_shell(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wiring_available()
+            && !self.wiring.board_open
+            && self.read_only.is_none()
+            && self.active_path_valid()
+            && !self.provider_restore_hides_terminal(id)
+            && self.graph_node(id).is_some_and(|node| node["currentMode"] == "shell")
+            && let Some(terminal) = self.terminals.get(id)
+        {
+            terminal.update(cx, |surface, cx| surface.focus_new_shell(window, cx));
+        }
+    }
+
+    pub(super) fn record_pending_shell_focus(&mut self, agent: bool) {
         let reveal = self.active_split_tree().is_none();
         if let Some(request) = &mut self.wiring.pending_shell_focus
+            && request.agent == agent
             && self.carousel_owner.as_ref() == Some(&request.owner)
         {
             request.remaining += 1;
@@ -671,6 +682,7 @@ impl Workspace {
         } else {
             self.wiring.pending_shell_focus =
                 self.carousel_owner.clone().map(|owner| PendingShellFocus {
+                    agent,
                     owner,
                     existing: self.order.clone(),
                     remaining: 1,
@@ -696,7 +708,14 @@ impl Workspace {
         self.carousel_owner.as_ref() == Some(&request.owner)
             && !request.existing.iter().any(|existing| existing == id)
             && session_levels::node(session_levels::nodes(graph), id)
-                .is_some_and(|node| node["currentMode"] == "shell")
+                .and_then(|node| node["currentMode"].as_str())
+                .is_some_and(|mode| {
+                    if request.agent {
+                        ProviderProfile::for_card_kind(mode).is_ok()
+                    } else {
+                        mode == "shell"
+                    }
+                })
     }
 
     pub(super) fn finish_pending_shell_focus(
@@ -717,6 +736,7 @@ impl Workspace {
             return;
         };
         let mut request = self.wiring.pending_shell_focus.take().unwrap();
+        let agent = request.agent;
         if request.reveal {
             self.start_new_card_reveal(new.clone(), request.owner.clone(), false);
         }
@@ -725,15 +745,18 @@ impl Workspace {
             request.existing.push(new.clone());
             self.wiring.pending_shell_focus = Some(request);
         }
-        // Mounting the new card can leave focus on the previous UI. Reassert
-        // the create intent after the authoritative graph update so either
-        // entry point leaves the new shell ready for keyboard input.
-        if self.wiring_available()
-            && !self.wiring.board_open
-            && !self.provider_restore_hides_terminal(&new)
-            && let Some(terminal) = self.terminals.get(&new)
-        {
-            terminal.read(cx).focus.focus(window);
+        if !agent {
+            self.focus_created_shell(&new, window, cx);
+        } else if self.wiring_available() && !self.wiring.board_open {
+            if self.conversation_view(&new).is_none() {
+                // The graph may arrive before the provider has mounted its
+                // input. Fulfil focus only if this card is still active.
+                self.conversation
+                    .track_agent_view(&new, ConversationMode::Conversation);
+                window.blur();
+            } else if let Some(focus) = self.card_content_focus(&new, cx) {
+                window.focus(&focus);
+            }
         }
         cx.notify();
     }

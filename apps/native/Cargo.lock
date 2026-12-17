@@ -3751,6 +3751,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha1_smol",
  "sha2 0.10.9",
  "socket2",

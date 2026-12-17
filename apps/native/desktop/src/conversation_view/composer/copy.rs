@@ -126,7 +126,7 @@ impl ConversationView {
         self.refresh_local_actions();
     }
 
-    fn reply_body(&self) -> Option<&str> {
+    pub fn reply_body(&self) -> Option<&str> {
         if self.composer.reply.is_none() {
             return self.replay.final_reply(self.composer.catalog.as_ref()?.provider);
         }
@@ -168,6 +168,11 @@ impl ConversationView {
     }
 
     pub(super) fn copy_reply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.copy_command(cx);
+        w.focus(&self.input.focus);
+    }
+
+    pub(super) fn copy_command(&mut self, cx: &mut Context<Self>) {
         let Some(body) = self.reply_body() else {
             return;
         };
@@ -192,7 +197,6 @@ impl ConversationView {
             }
             .into(),
         );
-        w.focus(&self.input.focus);
         cx.notify();
     }
 }

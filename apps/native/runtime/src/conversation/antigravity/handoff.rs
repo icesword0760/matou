@@ -22,6 +22,7 @@ pub(crate) type Environment = BTreeMap<OsString, OsString>;
 
 pub(crate) fn permission(facts: &RestoreFacts) -> Option<PermissionMode> {
     match facts.permission? {
+        Antigravity(AgMode::Auto) => Some(PermissionMode::Auto),
         Antigravity(AgMode::Plan) => Some(PermissionMode::Plan),
         Antigravity(AgMode::Default) => Some(PermissionMode::Ask),
         _ => None,
@@ -98,6 +99,7 @@ impl Client {
 pub(crate) enum Blocked {
     Profile,
     Setup,
+    Folder,
     Changed,
     Busy,
     UnknownSettings,
@@ -109,8 +111,10 @@ impl Blocked {
         match self {
             Self::Profile => locale.text("无法核实反重力原会话、线路或设置，已保留原界面。",
                 "Couldn’t verify the Antigravity session, connection or settings. View unchanged."),
-            Self::Setup => locale.text("请先在反重力终端完成首次设置并确认项目目录，再切换。",
-                "Finish setup and confirm the project folder in the Antigravity terminal before switching."),
+            Self::Setup => locale.text("请先完成 Antigravity 的首次设置，再重新切换。",
+                "Complete Antigravity setup before switching."),
+            Self::Folder => locale.text("Antigravity 需要你确认项目目录。所有卡片保持原样。",
+                "Antigravity needs folder confirmation. All cards are unchanged."),
             Self::Changed => locale.text("反重力会话或设置已变化，已保留原界面。",
                 "The Antigravity session or settings changed. View unchanged."),
             Self::Busy => locale.text("未切换。请先处理终端里的输入、授权或正在运行的任务。",
@@ -147,8 +151,52 @@ fn read_config(file: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
-// The API method is authenticated on the ACP connection. The PTY must
-// inherit the same endpoint and key, configuration root, binary and cwd.
+// Native sign-in and an explicit Gemini key are different profiles. Switching
+// a view must never select another login or make a profile trusted. The native
+// client owns its login. Only the same local profile can reopen its history.
+pub(crate) fn native_profile(env: &Environment) -> Option<String> {
+    let get = |key| launch::env_value(env, key).and_then(|s| s.to_str());
+    if [
+        "GEMINI_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    ]
+    .iter()
+    .any(|k| get(k).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let home = Path::new(get("HOME")?);
+    let root = catalog::catalog_root(home, env);
+    if !home.is_absolute() || root != home.join(".gemini/antigravity-cli") {
+        return None;
+    }
+    let settings = read_config(&root.join("settings.json"))?;
+    let method = root.join("cache/acp-auth-state.json");
+    if !settings["modelProvider"].is_null()
+        || !settings["customModelsConfig"].is_null()
+        || !settings["agent"].is_null()
+        || method.try_exists().ok()? && read_config(&method)?["methodId"] != "oauth-personal"
+    {
+        return None;
+    }
+    // The CLI changes the selected cloud project on profile changes. Use
+    // file identity only. No tokens or account information leave the client.
+    let project = root
+        .join("cache/default_project_id.txt")
+        .symlink_metadata()
+        .ok()?;
+    if !project.is_file() || project.len() == 0 {
+        return None;
+    }
+    Some(format!(
+        "native/{:?}/{}",
+        project.modified().ok()?,
+        project.len()
+    ))
+}
 // Never change the user's onboarding, trust, sandbox or global settings.
 pub(crate) fn check_profile(
     expected: &Baseline,
@@ -173,8 +221,9 @@ pub(crate) fn check_profile(
     ensure!(
         same_settings(expected, &original)
             && Client::capture(executable).as_ref() == Some(client)
-            && super::gemini_endpoint(endpoint).is_some()
-            && get("GEMINI_API_KEY").is_some_and(|s| !s.trim().is_empty()),
+            && (native_profile(env).is_some()
+                || (super::gemini_endpoint(endpoint).is_some()
+                    && get("GEMINI_API_KEY").is_some_and(|s| !s.trim().is_empty()))),
         Blocked::Profile
     );
     let home = Path::new(get("HOME").context(Blocked::Profile)?);
@@ -184,21 +233,25 @@ pub(crate) fn check_profile(
         Blocked::Profile
     );
     let settings = read_config(&root.join("settings.json")).context(Blocked::Profile)?;
-    // A terminal-only profile has no ACP method cache yet. An existing
-    // selection must agree. In either case the live ACP target has to
-    // authenticate this exact API method before committing the switch.
+    let native = native_profile(env).is_some();
+    // An existing method cache must agree with the profile on both clients.
     let method = root.join("cache/acp-auth-state.json");
     if method
         .try_exists()
         .map_err(|_| anyhow::anyhow!(Blocked::Profile))?
     {
         ensure!(
-            read_config(&method).context(Blocked::Profile)?["methodId"] == "gemini-api-key",
+            read_config(&method).context(Blocked::Profile)?["methodId"]
+                == if native {
+                    "oauth-personal"
+                } else {
+                    "gemini-api-key"
+                },
             Blocked::Profile
         );
     }
     ensure!(
-        settings["modelProvider"] == "gemini"
+        (native || settings["modelProvider"] == "gemini")
             && settings["customModelsConfig"].is_null()
             && settings["agent"].is_null()
             && settings["enableTerminalSandbox"] != true
@@ -208,17 +261,8 @@ pub(crate) fn check_profile(
         Blocked::Profile
     );
     let onboarding = read_config(&root.join("cache/onboarding.json")).context(Blocked::Setup)?;
-    ensure!(
-        onboarding["onboardingComplete"] == true
-            && settings["trustedWorkspaces"]
-                .as_array()
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|v| v.as_str().is_some_and(|s| Path::new(s) == cwd))
-                }),
-        Blocked::Setup
-    );
+    ensure!(onboarding["onboardingComplete"] == true, Blocked::Setup);
+    ensure!(folder_confirmed(&settings, cwd), Blocked::Folder);
     ensure!(
         matches!(
             Catalog::new(root).recovery_candidate(cwd, &expected.facts.id),
@@ -227,6 +271,16 @@ pub(crate) fn check_profile(
         Blocked::Profile
     );
     Ok(())
+}
+
+pub(crate) fn folder_confirmed(settings: &Value, cwd: &Path) -> bool {
+    settings["trustedWorkspaces"]
+        .as_array()
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| Path::new(s) == cwd))
+        })
 }
 
 pub(crate) fn terminal(
@@ -263,6 +317,7 @@ pub(crate) struct Guard {
     expected: Baseline,
     pub(crate) admitted: bool,
     pub(crate) rejected: bool,
+    native_login: bool,
     pub(crate) unsupported: bool,
     last_input: std::sync::Mutex<Option<Instant>>,
     idle: Option<(Instant, Baseline)>,
@@ -276,7 +331,8 @@ impl Guard {
             permission,
             PermissionMode::Default | PermissionMode::Ask | PermissionMode::Plan
         ) || matches!(plan.mode, LaunchMode::Fork(_))
-            || launch::env_value(&plan.environment, "GEMINI_API_KEY")?.is_empty()
+            || (native_profile(&plan.environment).is_none()
+                && launch::env_value(&plan.environment, "GEMINI_API_KEY")?.is_empty())
         {
             return None;
         }
@@ -292,7 +348,8 @@ impl Guard {
             None,
             None,
         );
-        let mut guard = Self::new(client, launch.snapshot(&plan.cwd, facts));
+        let mut guard =
+            Self::new(client, launch.snapshot(&plan.cwd, facts)).with_profile(&plan.environment);
         guard.admitted = true;
         Some(guard)
     }
@@ -307,10 +364,16 @@ impl Guard {
             expected,
             admitted: false,
             rejected: false,
+            native_login: false,
             unsupported: false,
             last_input: Default::default(),
             idle: None,
         }
+    }
+
+    pub(crate) fn with_profile(mut self, env: &Environment) -> Self {
+        self.native_login = native_profile(env).is_some();
+        self
     }
 
     // An edit doesn't start a task. The terminal worker separately checks
@@ -359,7 +422,28 @@ impl Guard {
             }
             return;
         }
-        let actual = read_status(&self.expected, status);
+        // Native login can publish an idle shell with an id but no model
+        // while it loads the conversation. Never admit or reject that frame.
+        if !self.admitted
+            && status.get("model").is_some_and(|m| m["id"].is_null())
+            && status
+                .get("session_id")
+                .is_some_and(|id| id == &self.expected.facts.id)
+        {
+            return;
+        }
+        // When reconnecting, the first idle report can precede the
+        // session's mode. Wait for the explicit mode before admission.
+        if !self.admitted
+            && self.expected.facts.permission == Some(Antigravity(AgMode::Auto))
+            && !status.contains_key("cycle_mode")
+            && status
+                .get("session_id")
+                .is_some_and(|id| id == &self.expected.facts.id)
+        {
+            return;
+        }
+        let actual = read_status(&self.expected, status, self.native_login);
         self.unsupported = actual.is_none();
         if let Some(s) = &actual
             && self.expected.facts.id.is_empty()
@@ -379,7 +463,11 @@ impl Guard {
     }
 }
 
-fn read_status(expected: &Baseline, status: &serde_json::Map<String, Value>) -> Option<Baseline> {
+fn read_status(
+    expected: &Baseline,
+    status: &serde_json::Map<String, Value>,
+    native_login: bool,
+) -> Option<Baseline> {
     let field = |k| status.get(k)?.as_str();
     let id = field("session_id")?;
     if !super::adapter::ServerBuild::parse(field("version")?)?.supports_handoff()
@@ -393,8 +481,10 @@ fn read_status(expected: &Baseline, status: &serde_json::Map<String, Value>) -> 
             Path::new(status.get("workspace")?["current_dir"].as_str()?),
         )
         || status.get("sandbox")?["enabled"] != false
+        // A personal sign-in reports an email, while an explicit API
+        // profile must not. Do not retain it in the snapshot or diagnostics.
+        || if native_login { field("email").is_none_or(|v| v.trim().is_empty()) } else { status.contains_key("email") }
         || [
-            "email",
             "agent",
             "permission_mode",
             "permissionMode",
@@ -411,6 +501,7 @@ fn read_status(expected: &Baseline, status: &serde_json::Map<String, Value>) -> 
     }
     let mode = match status.get("cycle_mode") {
         None => AgMode::Default,
+        Some(v) if v == "auto" => AgMode::Auto,
         Some(v) if v == "plan" => AgMode::Plan,
         _ => return None,
     };

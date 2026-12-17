@@ -28,6 +28,7 @@ fn executor_warning(chunk: &ContentChunk) -> bool {
 pub(super) struct Session {
     pub meta: EventMeta,
     pub mode_selectable: bool,
+    pub auto_available: bool,
     pub settings: Option<super::config::Settings>,
     pub source: String,
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -96,6 +97,7 @@ impl Session {
                 sequence: 0,
             },
             mode_selectable: opened.mode_selectable,
+            auto_available: opened.auto_available,
             settings: opened.settings,
             source: format!("acp:open:{}", uuid::Uuid::new_v4()),
             revoked: opened.revoked,

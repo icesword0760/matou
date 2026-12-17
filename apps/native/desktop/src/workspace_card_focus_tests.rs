@@ -2622,7 +2622,7 @@ fn card_focus_stays_under_the_pointer_and_keeps_terminal_input_after_activity_re
 
     handle
         .update(&mut app, |view, window, cx| {
-            view.record_pending_shell_focus();
+            view.record_pending_shell_focus(false);
             let mut hierarchy = view.hierarchy.clone().unwrap();
             hierarchy.session.as_mut().unwrap().id = "new".into();
             view.apply(
@@ -3036,24 +3036,25 @@ fn card_header_actions_work_with_and_without_a_terminal_surface() {
                     (Some(TabDialog::SessionLoader(state)), 0) => assert!(state.history),
                     (Some(TabDialog::SessionLoader(state)), 1) => {
                         assert!(!state.history);
+                        state.sessions = vec![super::LoaderSession::from_graph(&json!({
+                            "providerSessionId":"new-session", "title":"Saved", "cwd":"/project",
+                            "permissionMode":"default", "messageCount":1, "updatedAt":1
+                        })).unwrap()];
+                        state.selected = Some("new-session".into());
+                        drain();
+                        workspace.submit_session_loader(window, cx);
                         if mode == ConversationMode::Conversation {
-                            state.sessions = vec![super::LoaderSession::from_graph(&json!({
-                                "providerSessionId":"new-session", "title":"Saved", "cwd":"/project",
-                                "permissionMode":"default", "messageCount":1, "updatedAt":1
-                            })).unwrap()];
-                            state.selected = Some("new-session".into());
-                            drain();
-                            workspace.submit_session_loader(window, cx);
-                            assert!(drain().iter().any(|cmd| matches!(cmd,
-                                super::Command::Conversation { action: super::ConversationAction::SetMode { mode: ConversationMode::Terminal }, .. }
+                            let requests=drain();
+                            assert!(requests.iter().any(|cmd| matches!(cmd,
+                                super::Command::CreateAgentSibling { source_session_id, resume:Some((_,native_id)), .. }
+                                    if source_session_id=="a" && native_id=="new-session"
                             )));
+                            assert!(!requests.iter().any(|cmd| matches!(cmd, super::Command::SetAgentView{..}
+                                | super::Command::Conversation { action: super::ConversationAction::SetMode { .. }, .. })));
                             assert!(workspace.pending_loader_loads.is_empty());
-                            // An acknowledged handoff retains the selection. Only the next
-                            // submit may replace the binding through the terminal loader.
-                            workspace.present_conversation_mode("a", ConversationMode::Terminal, window, cx);
-                            workspace.session_frames.insert("a".into());
-                            workspace.recovery.insert("a".into(), RecoveryState::Ready);
-                            workspace.submit_session_loader(window, cx);
+                            assert!(workspace.dialog.is_none());
+                            workspace.clear_pending_shell_focus();
+                        } else {
                             workspace.confirm_loader_load(window, cx);
                             assert!(drain().iter().any(|cmd| matches!(cmd,
                                 super::Command::LoadProviderSession { session_id, provider_session_id, .. }
@@ -3064,9 +3065,6 @@ fn card_header_actions_work_with_and_without_a_terminal_surface() {
                             })], window, cx);
                             assert!(matches!(&workspace.dialog, Some(TabDialog::SessionLoader(state))
                                 if state.error.is_some() && state.selected.as_deref() == Some("new-session")));
-                            workspace.present_conversation_mode("a", mode, window, cx);
-                            workspace.session_frames.remove("a");
-                            workspace.recovery.remove("a");
                         }
                     }
                     (Some(TabDialog::Branch(state)), 2) => {

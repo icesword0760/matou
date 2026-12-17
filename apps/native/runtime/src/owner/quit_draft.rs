@@ -9,6 +9,8 @@ pub(super) struct Unused {
     run: String,
     binding: String,
     native: String,
+    #[serde(default)]
+    pub(super) terminal: bool,
 }
 
 #[derive(Default)]
@@ -17,8 +19,8 @@ pub(super) struct Changes {
     cleared: bool,
     pub(super) unknown: bool,
     pub(super) changed_target: bool,
-    // ACP can resume the original ID even if a user has never sent a
-    // message. Only renew the preceding clean run's proof for this ID.
+    // Only an attested reservation and an empty replay can renew the
+    // clean-exit proof across reconnects for this native ID.
     pub(super) resumed_empty: bool,
 }
 
@@ -48,9 +50,13 @@ impl ShellOwner {
         }
         Ok(self.connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM session_runs r WHERE r.id = ?1 AND r.session_id = ?2
-              AND r.status = 'exited' AND r.exit_code = 0 AND r.signal IS NULL
+              AND r.status = 'exited'
+              AND ((NOT ?3 AND r.exit_code = 0 AND r.signal IS NULL)
+                   OR (?3 AND r.pid IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM domain_events e WHERE e.session_id = r.session_id
+                         AND e.event_id = 'runtime-shutdown-' || r.id AND e.event_type = 'session.run-exited')))
               AND r.ordinal = (SELECT MAX(ordinal) FROM session_runs WHERE session_id = ?2))",
-            rusqlite::params![unused.run, id], |row| row.get(0),
+            rusqlite::params![unused.run, id, unused.terminal], |row| row.get(0),
         )?)
     }
 
@@ -97,7 +103,65 @@ impl ShellOwner {
                 failures += 1;
             }
         }
-        ensure!(failures == 0, "退出时有 {failures} 张卡片的草稿保存失败");
+        if self.unified_agent_view() {
+            for (id, shell) in &self.shells {
+                if self.save_unused_terminal(root, id, shell).is_err() {
+                    failures += 1;
+                }
+            }
+        }
+        ensure!(failures == 0, "退出时有 {failures} 张卡片的会话状态保存失败");
+        Ok(())
+    }
+
+    // An empty terminal may not have a durable transcript either. Attest it
+    // while the original writer is alive, then require shutdown of this exact
+    // run on the next launch. A missing transcript never authorizes a restart.
+    fn save_unused_terminal(&self, root: &Path, id: &str, shell: &RunningShell) -> Result<()> {
+        if shell.is_shell || shell.ended || shell.retiring || shell.worker.is_finished()
+            || shell.terminal_edited.load(std::sync::atomic::Ordering::Relaxed)
+            || shell.switch_submission_pending.load(std::sync::atomic::Ordering::Relaxed)
+            || self.conversation_handoff_blocks(id) || self.starting_agent_terminal(id)
+        {
+            return Ok(());
+        }
+        let Some(stored) = self.session(id)? else { return Ok(()) };
+        if stored.archived_at.is_some() || !matches!(stored.kind.as_str(), "codex" | "claude-code") {
+            return Ok(());
+        }
+        let mut record = ConversationModeRecord::load(root, id)?;
+        let Some(binding) = self.environment_provider_binding(id, &stored.kind)? else { return Ok(()) };
+        let native = &binding.provider_session_id;
+        if record.conversation_mode != ConversationMode::Terminal
+            || record.switching || record.switch_error().is_some()
+            || record.identity.as_ref() != Some(native)
+            || !binding.resumable || binding.restore_state != "none"
+            || binding.metadata["restore_baseline"]["facts"]["id"] != native.as_str()
+            || binding.metadata["observedUserPrompt"] == true
+            || binding.metadata["loadedFromCatalog"] == true
+            || self.pending_session_permission(id)?.is_some()
+        {
+            return Ok(());
+        }
+        let empty = if stored.kind == "codex" {
+            record.backfill.is_none() && self.codex_terminals.get(id).is_some_and(|terminal|
+                terminal.owns(id, &shell.run_id, shell.worker.process_id())
+                    && terminal.source.id == *native && terminal.unused_reservation())
+        } else {
+            binding.metadata["restore_baseline"]["transcript"] == false
+                && self.terminal_relaunch_identity_confirmed(id, native)
+                && shell.hook.as_ref().is_some_and(|hook| hook.last_submission.is_none()
+                    && hook.last_observation.as_ref().is_some_and(|o| o.event == "SessionStart"))
+                && self.claude_switch_binding_is_empty(&stored.cwd, Some(&binding), &record)
+        };
+        if empty {
+            record.identity = None;
+            record.backfill = None;
+            record.unused = Some(Unused {
+                run: shell.run_id.clone(), binding: binding.id, native: binding.provider_session_id, terminal: true,
+            });
+            record.save(root, id)?;
+        }
         Ok(())
     }
 
@@ -160,9 +224,24 @@ impl ShellOwner {
         }
         // Preserve text and the missing-material guard in one atomic write.
         // A loose anchor without a matching selection isn't a confirmed draft.
+        // Switching an unused Claude card back from its terminal installs
+        // a zero-length history window. It is still a reservation. Preserve
+        // the clean-exit receipt so the next launch won't try --resume.
+        // Codex also delays persistence until the first turn. Its receipt
+        // requires a retained app-server reservation and a matching replay.
+        if unused
+            && ((card.spec.provider == ProviderId::Claude
+                && self.claude_switch_binding_is_empty(&stored.cwd, Some(&binding), &record))
+                || card.spec.provider == ProviderId::Codex
+                    && changes.resumed_empty
+                    && record.backfill.is_none())
+        {
+            record.identity = None;
+            record.backfill = None;
+        }
         record.unused = if unused && record.identity.is_none() && record.backfill.is_none() {
             card.conversation_run_id.clone().map(|run| Unused {
-                run, binding: binding.id, native: identity.to_owned(),
+                run, binding: binding.id, native: identity.to_owned(), terminal: false,
             })
         } else { None };
         if !changes.edited {

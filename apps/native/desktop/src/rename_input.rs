@@ -4,6 +4,8 @@ use gpui::{prelude::*, *};
 use std::ops::Range;
 use matou_native_runtime::protocol::DraftEdit;
 
+pub(crate) mod composer_vim;
+
 #[derive(Default)]
 pub(super) struct DraftJournal {
     pub pending: std::collections::VecDeque<(DraftEdit, String)>,

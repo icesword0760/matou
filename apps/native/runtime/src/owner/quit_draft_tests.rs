@@ -577,7 +577,7 @@ fn terminal_inspect_and_first_provider_launch_are_distinct_from_unverified_resta
         "UPDATE sessions SET cwd=? WHERE id=?",
         rusqlite::params![root.join("missing").to_str().unwrap(), ID],
     )?;
-    owner.open_promoted_agent_in_conversation(root, ID)?;
+    owner.open_promoted_agent_in_conversation(root, ID, "default")?;
     let error = owner
         .apply_conversation_action(root, ID, ConversationAction::Retry)
         .unwrap_err();

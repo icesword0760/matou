@@ -22,7 +22,7 @@ export async function apply(ctx, config) {
     if (probe) writeFileSync(new URL('./probe-stage', import.meta.url), stage, { mode: 0o600 })
   }
   progress('route')
-  check(await route(ctx) && expected.cwd === resolve(process.cwd()))
+  check(await route(ctx) === expected.credentialSource && expected.cwd === resolve(process.cwd()))
   progress('permission')
   const preset = ctx.get('permissionPresets').resolve(expected.permission)
   check(['workspace-write', 'read-only'].includes(expected.permission)
@@ -101,12 +101,12 @@ export async function apply(ctx, config) {
         const key = current()
         if (nonce === last && key === selection) return proof
         await ctx.get('sessionPersistence').flush()
-        const { selected, exact, directory, official } = await readSelection(ctx, agent)
+        const { selected, exact, directory, official, credentialSource } = await readSelection(ctx, agent)
         const mode = permission(ctx, agent)
-        check(official && mode && exact.reasoning?.efforts.some(e => e.id === selected.reasoningEffort)
+        check(official && credentialSource === expected.credentialSource && mode && exact.reasoning?.efforts.some(e => e.id === selected.reasoningEffort)
           && resolve(directory) === expected.cwd && before === agent.session.seq
           && quiescent(ctx, agent) && nonce === request() && current() === key)
-        const state = { sessionId: header.id, created: header.createdAt, cwd: directory,
+        const state = { sessionId: header.id, created: header.createdAt, cwd: directory, credentialSource,
           model: selected.model, effort: selected.reasoningEffort, permission: mode,
           plan: ctx.get('planMode').get(agent).active }
         // Never publish a launch expectation in place of the actual reading.

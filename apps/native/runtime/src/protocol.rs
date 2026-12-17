@@ -191,7 +191,10 @@ impl Submit {
         if old.is_goal() {
             return old.scope == key.scope && old.version == key.version;
         }
-        if matches!(old.id.as_str(), "model-value" | "effort-value") {
+        if matches!(
+            old.id.as_str(),
+            "model-value" | "effort-value" | "speed-value"
+        ) {
             // The owner issues a scope per connection. A catalog repaint can
             // advance its revision without obtaining a fresh provider read.
             return old.scope == key.scope
@@ -311,6 +314,8 @@ pub enum ComposerAction {
     StageArchive { key: Key, request_id: u64, folder: String },
     ViewDiff { scope: u64, revision: u64, request_id: u64 },
     RetryDiscovery { scope: u64, sequence: u64 },
+    RefreshCommands { scope: u64 },
+    CommandPanel { scope: u64, request_id:u64, input: PanelInput },
     Bind(Submit),
     Material(MaterialRequest),
     Find(Search),
@@ -367,6 +372,97 @@ pub struct ModelOptions {
     pub option: String,
     pub current: String,
     pub values: Vec<String>,
+}
+
+/// Display metadata from the installed agent. An appearance here is never
+/// authority to run a command, approve a prompt, or send text to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandItem {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub panel: bool,
+}
+
+/// Inputs allowed by an already-open, revision-bound agent preferences
+/// panel. No terminal byte stream or arbitrary prompt is exposed to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelInput {
+    Open { name: String, sequence: u64 },
+    Press { revision: u64, key: PanelKey },
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    Back,
+    Choose,
+    Space,
+    Focus(usize),
+    Shortcut {
+        key: ShortcutKey,
+        control: bool,
+        alt: bool,
+        shift: bool,
+    },
+}
+
+/// A key on the shortcut recorder, never an unbounded text/terminal payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShortcutKey {
+    Character(char),
+    Function(u8),
+    Space,
+    Tab,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelRow {
+    pub label: String,
+    pub current: bool,
+    pub choice: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelPage {
+    #[serde(default)]
+    pub capture: bool,
+    pub revision: u64,
+    pub title: String,
+    pub rows: Vec<PanelRow>,
+    pub focus: Option<usize>,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelState {
+    Loading,
+    Ready(PanelPage),
+    Closed,
+    Changed,
+    Expired,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandMenu {
+    Reading,
+    /// Verified prefix of the first menu, while the rest is being read.
+    Partial(Vec<CommandItem>),
+    Ready(Vec<CommandItem>),
+    Unavailable,
 }
 
 /// Display only. No executable key, filesystem path, or provider payload.
@@ -462,6 +558,8 @@ impl std::fmt::Debug for FeedbackNote {
     }
 }
 
+pub use matou_native_core::codex_access::CodexProfile;
+
 /// Display facts only. No command, provider path, or write grant crosses the pipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionFact {
@@ -479,6 +577,29 @@ pub enum PermissionFact {
 }
 
 impl PermissionFact {
+    /// Identifies a possible preset. The runtime must verify the complete
+    /// policy and the list for this connection before exposing a transition.
+    pub fn codex_profile(self) -> Option<CodexProfile> {
+        let Self::Codex {
+            sandbox,
+            approval: ApprovalPolicy::OnRequest,
+            reviewer: Reviewer::User,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match sandbox {
+            SandboxScope::ReadOnly => Some(CodexProfile::ReadOnly),
+            SandboxScope::Workspace {
+                extra_roots: false,
+                temp: true,
+            } => Some(CodexProfile::Workspace),
+            SandboxScope::Unrestricted => Some(CodexProfile::Unrestricted),
+            _ => None,
+        }
+    }
+
     pub fn planning(self) -> Option<bool> {
         match self {
             Self::Dsh { plan, .. } | Self::Codex { plan, .. } => Some(plan),
@@ -510,9 +631,21 @@ impl PermissionFact {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgMode {
+    Auto,
     Plan,
     Default,
     AcceptEdits,
+}
+
+impl AgMode {
+    pub(crate) fn as_id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Plan => "plan",
+            Self::Default => "default",
+            Self::AcceptEdits => "accept-edits",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +656,19 @@ pub enum ClaudeMode {
     DontAsk,
     BypassPermissions,
     Auto,
+}
+
+impl ClaudeMode {
+    pub fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::DontAsk => "dontAsk",
+            Self::BypassPermissions => "bypassPermissions",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,6 +709,8 @@ pub enum ComposerUpdate {
     Diff { scope: u64, request_id: u64, changes: GitChanges },
     SentImages { scope: u64, images: SentImages },
     Discovery { scope: u64, sequence: u64, snapshot: Discovery },
+    Commands { scope: u64, sequence: u64, menu: CommandMenu },
+    CommandPanel { scope: u64, request_id:u64, state: PanelState },
     MaterialRejected { scope: u64, request_id: u64 },
     Materials(MaterialView),
     References(Search, Vec<Reference>, ReferenceCoverage),
@@ -574,11 +722,15 @@ pub enum ComposerUpdate {
         #[serde(default)]
         reasoning: Option<ModelOptions>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<ModelOptions>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         permission: Option<PermissionFact>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         codex_approval_change: bool,
         #[serde(default)]
         codex_plan_change: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codex_profiles: Vec<CodexProfile>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review_scope: Option<ReviewAccess>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

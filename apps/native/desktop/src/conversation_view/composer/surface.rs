@@ -21,12 +21,17 @@ pub(super) fn control_width(window: &Window, text: &str, weight: FontWeight) -> 
 // Skills form one group. The heading and search scroll with the list.
 // GPUI applies keyboard reveals during prepaint,
 // so build around the destination on that frame, then follow the wheel.
-fn skill_window(scroll: &ScrollHandle, count: usize, reveal: Option<usize>) -> std::ops::Range<usize> {
+fn menu_window(
+    scroll: &ScrollHandle,
+    count: usize,
+    reveal: Option<usize>,
+    row_height: f32,
+) -> std::ops::Range<usize> {
     // Cover a full viewport on either side, including the leading controls
     // and room for a page with an expanded draft before its first layout.
-    let radius = (f32::from(scroll.bounds().size.height).max(720.) / SKILL_ROW_HEIGHT).ceil() as usize;
+    let radius = (f32::from(scroll.bounds().size.height).max(720.) / row_height).ceil() as usize;
     let anchor = reveal.unwrap_or_else(|| {
-        (-f32::from(scroll.offset().y) / SKILL_ROW_HEIGHT) as usize
+        (-f32::from(scroll.offset().y) / row_height) as usize
     }).min(count);
     anchor.saturating_sub(radius)..(anchor + radius + 1).min(count)
 }
@@ -47,6 +52,20 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
             "dsh-feedback" => "icons/send.svg",
             "compact" | "compact-task" => "icons/compact.svg",
             "codex-review" => "icons/search.svg",
+            "agent-panel" => match entry.native.as_str() {
+                "theme" | "color" => "icons/palette.svg",
+                "keybindings" | "keymap" => "icons/keyboard.svg",
+                "new" | "clear" => "icons/plus.svg",
+                "rename" => "icons/pencil.svg",
+                "resume" | "recap" | "rewind" => "icons/history.svg",
+                "fork" | "branch" | "worktree" => "icons/git-branch.svg",
+                "config" | "settings" | "effort" | "fast" => "icons/settings-2.svg",
+                "usage" | "context" | "cost" | "tokens" => "icons/graph-ring.svg",
+                "plugin" | "plugins" | "skills" => "icons/layers.svg",
+                "model" => return model_icon(color).into_any_element(),
+                "permissions" | "permission" => return permission_icon(color).into_any_element(),
+                _ => return div().w(px(14.)).text_center().child("/").into_any_element(),
+            },
             _ => return div().w(px(14.)).text_center().child("/").into_any_element(),
         },
         Kind::Skill => "icons/layers.svg",
@@ -623,8 +642,22 @@ impl ConversationView {
     }
     pub(crate) fn composer_menu_hint(&self) -> Option<&'static str> {
         let locale = self.strip_locale;
+        if self.composer.menu.is_none() {
+            use crate::rename_input::composer_vim::Mode;
+            return match self.composer.vim {
+                Mode::Off => None,
+                Mode::Insert => {
+                    Some(locale.text("Vim 插入 · Esc 普通模式", "Vim Insert · Esc Normal"))
+                }
+                Mode::Normal => Some(locale.text("Vim 普通 · i 插入", "Vim Normal · i Insert")),
+                Mode::Delete => Some(locale.text("Vim 删除 · Esc 取消", "Vim Delete · Esc Cancel")),
+                Mode::Change => Some(locale.text("Vim 修改 · Esc 取消", "Vim Change · Esc Cancel")),
+            };
+        }
         Some(match self.composer.menu.as_ref()? {
-            Menu::Diff(_) | Menu::Usage(_) => locale.text("Esc 返回", "Esc to go back"),
+            Menu::CommandPanel(_) | Menu::Diff(_) | Menu::Usage(_) => {
+                locale.text("Esc 返回", "Esc to go back")
+            }
             Menu::Confirm(_) => locale.text("Esc 取消", "Esc to cancel"),
             _ => locale.text("↑↓ 选择 · Esc 返回", "↑↓ Select · Esc Back"),
         })
@@ -672,6 +705,9 @@ impl ConversationView {
             })
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         // The scroll handle measures the content box, excluding the border.
+        if let Menu::CommandPanel(key) = menu {
+            return Some(self.agent_panel(key, position, frame, border, cx));
+        }
         if matches!(menu, Menu::Diff(_)) {
             return Some(self.diff_panel(position, frame, border, cx));
         }
@@ -857,6 +893,15 @@ impl ConversationView {
                 } else if matches!(op.binding.key.version.as_str(), "on-request" | "untrusted") {
                     locale.text("仅当前会话。审批人仍是你，沙箱仍只读，网络和目录不变。审批时机可能改变，操作仍可能产生副作用。",
                         "This session only. You remain the reviewer. The sandbox stays read-only; network and folders are unchanged. Approval timing may change and actions can still have side effects.")
+                } else if op.binding.key.version == ":danger-full-access" {
+                    locale.text("仅当前会话。移除沙箱限制后，命令可修改工作区外的文件和访问网络。按需审批并不保证每次操作都先询问你。",
+                        "This session can modify files outside the workspace and access the network. On-request approval does not prompt before every action.")
+                } else if op.binding.key.version == ":workspace" {
+                    locale.text("仅当前会话。允许修改工作区和临时目录，沙箱内不可联网。按需审批和计划模式保持不变。",
+                        "Allow writes to the workspace and temporary folders. No sandbox network access. Approval and plan mode are unchanged.")
+                } else if op.binding.key.version == ":read-only" {
+                    locale.text("仅当前会话。沙箱内不可写入或联网。按需审批和计划模式保持不变。",
+                        "No writes or network access in the sandbox. Approval and plan mode are unchanged.")
                 } else if op.binding.key.version == "workspace-write" {
                     locale.text("仅当前会话。允许在工作区内修改文件，仍按需请求审批。计划模式保持不变。",
                         "This session can edit workspace files. Approval stays on request. Plan mode is unchanged.")
@@ -961,11 +1006,17 @@ impl ConversationView {
             None
         };
         if rows.is_empty() && !self.composer.all_skills() {
-            let state = if matches!(menu,Menu::Token(r) if text.get(r.clone()).is_some_and(|w|w.starts_with('@')))
+            let retry_commands = self.composer.commands.failed
+                && matches!(menu,Menu::Token(r) if text.as_bytes().get(r.start)==Some(&b'/'));
+            let state = if retry_commands {
+                Status::Failed
+            } else if matches!(menu,Menu::Token(r) if text.get(r.clone()).is_some_and(|w|w.starts_with('@')))
             {
                 self.composer.search_status.unwrap_or(Status::Loading)
             } else if matches!(menu,Menu::Token(r) if text.get(r.clone()).is_some_and(|w|w.starts_with('$'))) {
                 self.composer.skill_status()
+            } else if self.composer.commands.reading && matches!(menu, Menu::Token(_)) {
+                Status::Loading
             } else {
                 c.status
             };
@@ -994,7 +1045,9 @@ impl ConversationView {
                             .filter(|(_, snapshot)| matches!(snapshot, matou_native_runtime::protocol::Discovery::Failed))
                             .map(|(sequence, _)| (c.scope, *sequence));
                         row.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                            if v.composer.search.is_some() {
+                            if retry_commands {
+                                v.composer.request_commands();
+                            } else if v.composer.search.is_some() {
                                 v.sync_composer_draft(cx)
                             } else if let Some((scope,sequence)) = retry {
                                 v.composer.dispatch(v.strip_locale, ComposerRequest::RetryDiscovery { scope, sequence });
@@ -1008,17 +1061,26 @@ impl ConversationView {
                     .into_any_element(),
             );
         }
-        let range = if matches!(menu, Menu::Skills(_)) && row_count > 64 {
-            skill_window(
+        let row_height = if commands {
+            COMMAND_ROW_HEIGHT
+        } else {
+            SKILL_ROW_HEIGHT
+        };
+        let range = if (commands || matches!(menu, Menu::Skills(_))) && row_count > 64 {
+            menu_window(
                 scroll,
                 row_count,
                 self.composer.reveal_active.get().then_some(self.composer.active),
+                row_height,
             )
         } else {
             0..row_count
         };
         let spacer = |len: usize| {
-            div().flex_none().h(px(len as f32 * SKILL_ROW_HEIGHT)).into_any_element()
+            div()
+                .flex_none()
+                .h(px(len as f32 * row_height))
+                .into_any_element()
         };
         let mut previous = None;
         for n in range.clone() {
@@ -1031,6 +1093,7 @@ impl ConversationView {
             let title = match e.id.as_str() {
                 "permission-value" => locale.text("权限", "Permissions"),
                 _ => match group {
+                    0 if matches!(menu, Menu::Token(_)) => locale.text("指令", "Commands"),
                     0 => locale.text("添加", "Add"),
                     1 => locale.text("指令", "Commands"),
                     2 => locale.text("技能与插件", "Skills and plugins"),
@@ -1073,7 +1136,10 @@ impl ConversationView {
                 && matches!(e.kind, Kind::Command(_) | Kind::Permission);
             // Keep both steps visible even on the narrowest card. The full
             // Windows instruction is available by hover and keyboard.
-            let reason = if review_setup {
+            let native_name = e.id == "agent-panel" && !e.native.eq_ignore_ascii_case(&e.label);
+            let reason = if native_name && !disabled && width < 420. {
+                e.native.as_str()
+            } else if review_setup {
                 locale.text("设置沙箱后重连", "Set up sandbox, then reconnect")
             } else {
                 e.disabled.as_deref().unwrap_or(&e.detail)
@@ -1129,6 +1195,7 @@ impl ConversationView {
                             })))
                 })
                 .when(!setting && width > 300. && (!narrow_hint || reason.is_empty())
+                    && !(native_name && width < 420.)
                     && !e.native.is_empty() && !e.native.eq_ignore_ascii_case(&e.label)
                     && !matches!(e.kind, Kind::File | Kind::Skill | Kind::Reference | Kind::Directory)
                     && e.id != "discovered", |r| {

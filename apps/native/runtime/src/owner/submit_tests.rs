@@ -2476,7 +2476,11 @@ fn permission_cases(cases: &[&str]) -> Result<()> {
                 .into(),
         };
         let plan = |launch, resume_id| conversation::launch::ConversationLaunchPlan::Claude {
-            launch, resume_id, subscriptions: None, reserved_id: None,
+            launch,
+            resume_id,
+            subscriptions: None,
+            reserved_id: None,
+            settings: Value::Null,
         };
         owner.restore_test_plan = Some(plan(launch.clone(), None));
         owner.apply_conversation_action(root.path(), &id, ConversationAction::Inspect)?;

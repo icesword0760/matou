@@ -34,6 +34,7 @@ pub(super) struct OpenedSession {
     pub kind: OpenKind,
     pub revoked: Arc<AtomicBool>,
     pub mode_selectable: bool,
+    pub auto_available: bool,
     pub settings: Option<super::config::Settings>,
 }
 
@@ -127,6 +128,18 @@ fn check_session_response(
 ) -> Result<OpenedSession, AdapterError> {
     let facts = crate::conversation::restore::RestoreFacts::ag(&response);
     let mode_selectable = super::config::mode_selectable(&response);
+    let auto_available = mode_selectable
+        && response["modes"]["availableModes"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().filter(|item| item["id"] == "auto").count() == 1)
+        && response["configOptions"].as_array().is_some_and(|options| {
+            options.iter().any(|entry| {
+                entry["id"] == "mode"
+                    && entry["options"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["value"] == "auto"))
+            })
+        });
     let settings = super::config::Settings::parse(&response);
     if let Some(id) = requested_id {
         // Standard ACP replies omit sessionId. Check it if a vendor includes it.
@@ -152,6 +165,7 @@ fn check_session_response(
             facts,
             kind,
             mode_selectable,
+            auto_available,
             settings,
             revoked: Default::default(),
         });
@@ -170,6 +184,7 @@ fn check_session_response(
         id: response.session_id.0.to_string(),
         kind,
         mode_selectable,
+        auto_available,
         revoked: Default::default(),
         settings,
     })

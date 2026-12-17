@@ -12,6 +12,9 @@ type Freeze = (mpsc::Sender<RestoreFacts>, mpsc::Receiver<bool>);
 // lock across I/O. A completion only retires its own observed start.
 #[derive(Default)]
 struct TerminalWork {
+    // The relay owns the live server while the terminal is attached.
+    // Only it can attest an untouched, non-durable thread on clean quit.
+    reserved: bool,
     pending_writes: usize,
     submissions: VecDeque<Instant>,
     receipts: VecDeque<Instant>,
@@ -36,6 +39,7 @@ impl TerminalWork {
     }
 
     fn request(&mut self, method: &str, at: Instant) {
+        self.reserved = false;
         if method == "turn/start" { self.awaiting_start += 1; }
         if self.submissions.front().is_some_and(|submitted| *submitted <= at) {
             self.submissions.pop_front();
@@ -45,6 +49,7 @@ impl TerminalWork {
     }
 
     fn turn(&mut self, thread: &str, method: &str, params: &Value) {
+        self.reserved = false;
         if params["threadId"] != thread { return; }
         let turn = &params["turn"];
         let Some(id) = turn["id"].as_str().filter(|id| !id.trim().is_empty()) else { return; };
@@ -117,6 +122,10 @@ impl Terminal {
         self.live() && self.work.lock().is_ok_and(|work| work.idle())
     }
 
+    pub(crate) fn unused_reservation(&self) -> bool {
+        self.live() && self.work.lock().is_ok_and(|work| work.reserved && work.idle())
+    }
+
     pub(crate) fn admit(&self, admit: bool) {
         let _ = self.decision.send(admit);
     }
@@ -138,6 +147,18 @@ impl ManagedCodex {
     pub(crate) fn released(&self, facts: &RestoreFacts) -> bool {
         self.state.try_lock().is_ok_and(|s| s.proxy_stopped && s.service.is_some()
             && s.released.as_ref().is_some_and(|e| e.readback.facts == *facts))
+    }
+
+    // Only the same live server can attest that a CLI has not started
+    // its first turn. Capture this before attach consumes the reservation.
+    pub(crate) fn reserved_thread(&self, id: &str) -> bool {
+        self.state.try_lock().is_ok_and(|s| {
+            s.id.as_deref() == Some(id)
+                && s.reservation
+                    .as_ref()
+                    .and_then(AppServer::reservation)
+                    .is_some_and(|(_, start)| start["thread"]["id"] == id)
+        })
     }
 
     pub(crate) fn resume_plan(&self, id: &str) -> crate::conversation::launch::ConversationLaunchPlan {
@@ -191,6 +212,8 @@ impl ManagedCodex {
         let (mut input, output) = endpoint.accept(pid, end).and_then(Wire::upgrade).map_err(|_| unverified())?;
         let server = self.attach(&spec, Some(&facts.id), Duration::from_secs(5), None)?.ok_or_else(unverified)?;
         self.state.lock().map_err(|_| unverified())?.released = None;
+        work.lock().map_err(|_| unverified())?.reserved = server.reservation()
+            .is_some_and(|(_, start)| start["thread"]["id"] == facts.id);
         let mut relay = Relay { work, server, output, card: self, spec: &spec, evidence: source.clone(),
             pending: HashSet::new(), approvals: RelayApprovals::default(), uncertain: false };
         // The TUI cannot submit any write until the owner commits the mode.
@@ -205,14 +228,28 @@ impl ManagedCodex {
             Ok(source)
         } else { Err(unverified()) };
         drop(input);
-        relay.server.shutdown()?;
-        drop(relay);
+        let reservation = if result.is_ok() && relay.server.reservation().is_some() {
+            Some(relay.server)
+        } else {
+            relay.server.shutdown()?;
+            None
+        };
         let mut state = self.state.lock().map_err(|_| unverified())?;
+        state.reservation = reservation;
         state.proxy_stopped = true;
         // An unverified or busy exit is never a release receipt.
         state.released = result.as_ref().ok().cloned();
         result.map(|_| ())
     }
+}
+
+fn existing_hooks(result: &mut Value) -> Checked<()> {
+    let entries = result["data"].as_array_mut().ok_or_else(unverified)?;
+    for entry in entries {
+        let hooks = entry["hooks"].as_array_mut().ok_or_else(unverified)?;
+        hooks.retain(|h| h["trustStatus"] == "trusted" || h["enabled"] == false);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -313,7 +350,12 @@ impl Relay<'_> {
                         self.evidence.readback = next;
                     } else { self.uncertain = true; }
                 }
-                "account/updated" => self.uncertain = true,
+                // A subscription can announce itself during resume. Admission
+                // and release both read its identity twice against the pinned
+                // route, with a revision fence covering subsequent changes.
+                "account/updated" if !matches!(self.evidence.route, Route::Subscription(_)) => {
+                    self.uncertain = true
+                }
                 _ => (),
             }
         }
@@ -343,6 +385,7 @@ impl Relay<'_> {
         let end = Instant::now() + Duration::from_secs(4);
         let id = self.evidence.readback.facts.id.clone();
         let cwd = self.spec.cwd.clone();
+        let subscription = matches!(self.evidence.route, Route::Subscription(_));
         let mut read = |method: &str, params| {
             self.rpc(RequestId::Text(uuid::Uuid::new_v4().to_string()), method, params, end)
         };
@@ -350,13 +393,35 @@ impl Relay<'_> {
             || !empty_page(&read("thread/queue/list", json!({"threadId":id,"limit":1}))?) { return Err(unverified()); }
         let reply = read("thread/read", json!({"threadId":id,"includeTurns":false}))?;
         let account = read("account/read", json!({"refreshToken":false}))?;
-        let config = read("config/read", json!({"cwd":cwd,"includeLayers":false}))?;
+        let check = if subscription {
+            read("account/read", json!({"refreshToken":false}))?
+        } else {
+            read("config/read", json!({"cwd":cwd,"includeLayers":false}))?
+        };
         let page = json!({"threadId":id,"limit":1});
         if !empty_page(&read("thread/queue/list", page.clone())?) { return Err(unverified()); }
         let background = read("thread/backgroundTerminals/list", page)?;
-        let route = self.card.api_route(&account, &config["config"], &reply["thread"], self.spec, Some(self.spec.generation)).ok_or_else(unverified)?;
+        let route = if subscription {
+            let first = Route::subscription(&account).ok_or_else(unverified)?;
+            if Route::subscription(&check).as_ref() != Some(&first) {
+                return Err(unverified());
+            }
+            first
+        } else {
+            Route::Api(
+                self.card
+                    .api_route(
+                        &account,
+                        &check["config"],
+                        &reply["thread"],
+                        self.spec,
+                        Some(self.spec.generation),
+                    )
+                    .ok_or_else(unverified)?,
+            )
+        };
         if !self.idle() || !empty_page(&background) || self.server.observations().ok_or_else(unverified)?.revision != revision
-            || !self.evidence.readback.matches_idle(&reply["thread"], &self.spec.cwd) || self.evidence.route != Route::Api(route) {
+            || !self.evidence.readback.matches_idle(&reply["thread"], &self.spec.cwd) || self.evidence.route != route {
             return Err(unverified());
         }
         Ok(self.evidence.clone())
@@ -375,7 +440,11 @@ impl Relay<'_> {
                 if !matches!(frame, CodexInbound::Notification { method, params } if method == "initialized" && (params.is_null() || params == json!({}))) {
                     return Err(unverified());
                 }
-                self.server.write(&CodexOutbound::Notification { method: "initialized".into() })?;
+                if self.server.reservation().is_none() {
+                    self.server.write(&CodexOutbound::Notification {
+                        method: "initialized".into(),
+                    })?;
+                }
                 step += 1;
                 continue;
             }
@@ -384,13 +453,50 @@ impl Relay<'_> {
             if step == 0 {
                 if method != "initialize" || params["clientInfo"]["version"] != "0.169.1"
                     || params["clientInfo"]["name"].as_str().is_none_or(str::is_empty) { return Err(unverified()); }
-            } else if !rendezvous::permitted(&method, &params, expected, &self.spec.cwd) { return Err(unverified()); }
+            } else {
+                if method == "thread/resume" {
+                    // The native TUI fills these two defaults from its own
+                    // config even with a bare resume. Never reapply them to
+                    // a running thread. The original server owns its policy.
+                    if let Some(fields) = params.as_object_mut() {
+                        fields.remove("config");
+                        fields.remove("serviceTier");
+                    }
+                }
+                if !rendezvous::permitted(&method, &params, expected, &self.spec.cwd) {
+                    return Err(unverified());
+                }
+            }
             if method == "thread/resume" {
                 // Omitted and explicit null are not interchangeable for every
                 // setting. Only carry the observed identity and read options.
                 params.as_object_mut().ok_or_else(unverified)?.retain(|_, value| !value.is_null());
             }
-            let result = self.rpc(id.clone(), &method, params, end)?;
+            let mut result = match (self.server.reservation(), method.as_str()) {
+                (Some((init, _)), "initialize") => init.clone(),
+                (Some((_, start)), "thread/resume") if start["thread"]["id"] == *expected => {
+                    // There is nothing on disk to resume. This is the very
+                    // connection that opened this ID, still subscribed to it.
+                    // The readback and idle checks below still gate admission.
+                    let mut live = start.clone();
+                    let current = self.rpc(
+                        RequestId::Text(uuid::Uuid::new_v4().to_string()),
+                        "thread/read",
+                        json!({"threadId":expected,"includeTurns":false}),
+                        end,
+                    )?;
+                    live["thread"] = current["thread"].clone();
+                    live
+                }
+                _ => self.rpc(id.clone(), &method, params, end)?,
+            };
+            if method == "hooks/list" {
+                // This is a second view of an existing server, not a grant
+                // to run new plugin hooks. Its startup can only use hooks
+                // already trusted on that server. Keep the native /hooks
+                // command and all account/project settings untouched.
+                existing_hooks(&mut result)?;
+            }
             if method == "thread/resume" {
                 let actual = Readback::parse(&result, expected, &self.spec.cwd).ok_or_else(unverified)?;
                 if actual != source.readback { return Err(unverified()); }
@@ -429,6 +535,21 @@ impl Relay<'_> {
                             // Refuse this request, not the existing turn's channel. An
                             // unrelated request can arrive before the reply is drawn.
                             self.send(error)?;
+                            continue;
+                        }
+                        // The native history pager reads from disk. Before the
+                        // first turn its only valid page is the empty array
+                        // from the still-live thread/start response.
+                        if matches!(method.as_str(), "thread/turns/list" | "thread/items/list")
+                            && params["cursor"].is_null()
+                            && params["turnId"].is_null()
+                            && let Some((_, start)) = self.server.reservation()
+                            && params["threadId"] == start["thread"]["id"]
+                        {
+                            self.send(
+                                json!({"id":id.wire(),"result":{"data":start["thread"]["turns"],
+                                "nextCursor":null,"backwardsCursor":null}}),
+                            )?;
                             continue;
                         }
                         if matches!(method.as_str(), "turn/start" | "turn/steer")
@@ -502,7 +623,7 @@ impl Terminal {
 
 #[test]
 fn managed_work_completed_turn_accepts_late_submit_but_not_a_queued_one() {
-    let mut work = TerminalWork::default();
+    let mut work = TerminalWork { reserved: true, ..Default::default() };
     let now = Instant::now();
     let start = json!({"threadId":"t","turn":{"id":"a","status":"inProgress"}});
     let end = json!({"threadId":"t","turn":{"id":"a","status":"completed"}});
@@ -512,6 +633,7 @@ fn managed_work_completed_turn_accepts_late_submit_but_not_a_queued_one() {
     assert_eq!(work.status(), Some("running"));
     work.turn("t", "turn/completed", &end);
     work.submit(now);
+    assert!(!work.reserved, "a completed turn is idle but has history");
     assert_eq!(work.status(), Some("idle"));
     let next = now + Duration::from_secs(1);
     work.submit(next);

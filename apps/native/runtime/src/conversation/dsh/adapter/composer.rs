@@ -84,6 +84,7 @@ pub(super) struct Controls {
     pub(super) scope: String,
     pub(super) images: bool,
     pub(super) official: bool,
+    credential_source: Option<String>,
     permission: Option<String>,
     plan: Option<bool>,
     commands: Vec<String>,
@@ -172,7 +173,11 @@ impl Controls {
             confirmed: true, cwd: Some(self.cwd.clone()), source: Source::Reply,
             dsh_created: Some(self.created),
             route: self.official.then(|| self.provider.clone()),
-            token_source: self.official.then(|| "env".into()),
+            token_source: self.official.then(|| {
+                self.credential_source
+                    .clone()
+                    .unwrap_or_else(|| "env".into())
+            }),
             permission: self.permission(),
             ..RestoreFacts::launch(ProviderId::Dsh, self.session_id.clone(),
                 Some(self.model.clone()), self.effort.clone())
@@ -202,8 +207,14 @@ impl DshAdapter {
         {
             return Err(denied());
         }
-        state.official &= matou_native_core::pty::get_var(&self.launch.env, "DEEPSEEK_API_KEY")
-            .is_some_and(|v| !v.is_empty());
+        state.official &= match state.credential_source.as_deref() {
+            Some("file") => super::super::handoff::profile_revision(&self.launch.env).is_some(),
+            Some("env") | None => {
+                matou_native_core::pty::get_var(&self.launch.env, "DEEPSEEK_API_KEY")
+                    .is_some_and(|v| !v.is_empty())
+            }
+            _ => false,
+        };
         state.images &= state.official && state.models.contains(&state.model);
         let old = self.controls.as_ref();
         if state.official && state.has("goal") && state.permission().is_some() {

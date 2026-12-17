@@ -42,9 +42,8 @@ fn terminal_switch_detects_the_session_job_until_it_exits() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "conversation-fake")]
-const SWITCH_TIMEOUT: Duration = Duration::from_secs(6);
-#[cfg(not(feature = "conversation-fake"))]
+// A preview build can include fixture support and still run real agents.
+// Only a fixture may use the short timeout.
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // A private connection may only reuse a preflight for the same card location.
@@ -92,6 +91,7 @@ struct CodexTransfer {
 struct ModeSwitch {
     codex: Option<CodexTransfer>,
     antigravity: Option<AgTransfer>,
+    claude: Option<agent_view::ClaudeTransfer>,
     dsh_target: Option<DshLaunch>,
     source: Option<FrozenWriter>,
     scope: Option<SwitchScope>,
@@ -113,7 +113,15 @@ struct ModeSwitch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TerminalRoute { Direct, Antigravity, Codex, Dsh }
 
+#[derive(Clone)]
+enum Release {
+    Conversation(Option<(u64, restore::RestoreFacts)>),
+    Terminal(Option<mpsc::Sender<bool>>),
+    Direct,
+}
+
 enum SwitchPhase {
+    Prepared(SwitchActivity, Release),
     CheckTerminalInput {
         run: String,
         route: TerminalRoute,
@@ -271,14 +279,27 @@ impl ShellOwner {
             || self.shells.get(id).is_none_or(|s| !t.owns(id, &s.run_id, s.worker.process_id())))
             || self.mode_switches.get(id).is_some_and(|switch| !matches!(switch.phase, SwitchPhase::Check(..)))
             || self.conversation_modes.contains(id)
+            || self.changing_agent_view(id)
             || self.switch_blocked.contains(id)
     }
 
     fn publish_switch(&mut self, id: &str, update: ConversationUpdate) {
+        if let ConversationUpdate::SwitchFailed(error) = &update {
+            self.remember_view_refusal(id, error);
+        }
         self.pending.push(conversation_update(id, update));
     }
 
     fn require_confirmation(&mut self, id: &str, mode: ConversationMode, activity: SwitchActivity) {
+        if self.changing_agent_view(id) {
+            self.publish_switch(
+                id,
+                ConversationUpdate::SwitchFailed(SwitchError::Unavailable(
+                    "请先处理正在执行的任务、待答请求或终端中尚未发送的内容，再重新切换。".into(),
+                )),
+            );
+            return;
+        }
         let scope = if self.composer_v1 {
             let Ok(Some(card)) = self.session(id) else {
                 return;
@@ -310,8 +331,12 @@ impl ShellOwner {
         self.switch_approvals.insert(id.into(), approval);
     }
 
-    #[cfg(target_os = "macos")]
     fn terminal_has_children(pid: u32) -> Result<bool> {
+        Ok(!Self::terminal_children(pid)?.is_empty())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn terminal_children(pid: u32) -> Result<BTreeSet<u32>> {
         // /bin/ps is setuid on macOS and cannot launch in a sandbox. Check
         // the whole session, including jobs in other process groups.
         let session = libc::pid_t::try_from(pid)?;
@@ -322,6 +347,7 @@ impl ShellOwner {
         // SAFETY: the kernel writes at most bytes into the initialized array.
         let read = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
         ensure!(read > 0 && (read as usize) < pids.len(), "Incomplete PTY process list");
+        let mut children = BTreeSet::new();
         for &member in &pids[..read as usize] {
             if member <= 1 || member == session || unsafe { libc::getsid(member) } != session {
                 continue;
@@ -334,14 +360,14 @@ impl ShellOwner {
                 libc::proc_pidinfo(member, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size)
             };
             if got != size || unsafe { info.assume_init() }.pbi_status != libc::SZOMB {
-                return Ok(true);
+                children.insert(member as u32);
             }
         }
-        Ok(false)
+        Ok(children)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn terminal_has_children(pid: u32) -> Result<bool> {
+    fn terminal_children(pid: u32) -> Result<BTreeSet<u32>> {
         // A background job can be in a different process group while still
         // belonging to this PTY's session. Inspect IDs and state only.
         let output = std::process::Command::new("/bin/ps")
@@ -352,31 +378,60 @@ impl ShellOwner {
             "Could not verify the PTY process session"
         );
         let session = libc::pid_t::try_from(pid)?;
-        Ok(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        Ok(String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| {
             let mut columns = line.split_ascii_whitespace();
-            let Some(member) = columns
-                .next()
-                .and_then(|pid| pid.parse::<libc::pid_t>().ok())
-            else {
-                return false;
-            };
-            member != session
+            let member = columns.next()?.parse::<libc::pid_t>().ok()?;
+            (member != session
                 && member > 1
-                && columns.next().is_some_and(|state| !state.starts_with('Z'))
-                && unsafe { libc::getsid(member) } == session
-        }))
+                && !columns.next()?.starts_with('Z')
+                && unsafe { libc::getsid(member) } == session).then_some(member as u32)
+        }).collect())
     }
 
     #[cfg(not(unix))]
-    fn terminal_has_children(_: u32) -> Result<bool> {
+    fn terminal_children(_: u32) -> Result<BTreeSet<u32>> {
         // The PTY worker remains the source of process exit evidence here.
-        Ok(false)
+        Ok(BTreeSet::new())
     }
 
     fn terminal_release_is_confirmed(&self, switch: &ModeSwitch) -> bool {
         switch.terminal_session.is_none_or(|pid| {
             Self::terminal_has_children(pid).is_ok_and(|has_children| !has_children)
         })
+    }
+
+    // Claude keeps the Mac awake briefly after a completed response.
+    // Only discount the system helper directly owned by that idle CLI.
+    // Shell jobs and nested processes still block, and the post-stop check
+    // below still requires every member of the PTY session to exit.
+    #[cfg(target_os = "macos")]
+    fn claude_keep_awake(parent: u32, pid: u32) -> bool {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of_val(&info) as i32;
+        let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: both calls are bounded by their respective output buffers.
+        // A process whose identity cannot be confirmed remains a blocker.
+        unsafe {
+            if libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            ) != size
+                || info.assume_init().pbi_ppid != parent
+            {
+                return false;
+            }
+            let length =
+                libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32);
+            length > 0 && path.get(..length as usize) == Some(b"/usr/bin/caffeinate".as_slice())
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn claude_keep_awake(_: u32, _: u32) -> bool {
+        false
     }
 
     fn terminal_activity(&self, id: &str) -> Result<SwitchActivity> {
@@ -395,7 +450,36 @@ impl ShellOwner {
         let pending = live && status == "needs-input";
         let children =
             if live && !submitted && !matches!(status.as_str(), "running" | "needs-input") {
-                Self::terminal_has_children(shell.expect("live terminal").worker.process_id())?
+                let shell = shell.expect("live terminal");
+                // An idle, newly opened Claude can already own persistent MCP
+                // processes. Never treat their presence as a submitted turn.
+                let unsubmitted = shell.hook.as_ref().is_some_and(|hook| {
+                    hook.profile == LaunchProfile::ClaudeCode
+                        && hook.last_submission.is_none()
+                        && hook
+                            .last_observation
+                            .as_ref()
+                            .is_some_and(|o| o.event == "SessionStart")
+                });
+                if unsubmitted || self.untouched_terminal(id).is_some() {
+                    false
+                } else if let Some(hook) = shell.hook.as_ref().filter(|h| {
+                    h.profile == LaunchProfile::ClaudeCode
+                        && status == "idle"
+                        && h.claude_waiting_since_ms.is_none()
+                        && h.last_observation
+                            .as_ref()
+                            .is_some_and(|o| o.event == "Stop")
+                }) {
+                    // Stop settles the prompt, never a newer background job.
+                    // Release still checks that the whole PTY session exits.
+                    let parent = shell.worker.process_id();
+                    Self::terminal_children(parent)?
+                        .difference(&hook.claude_startup_processes)
+                        .any(|&pid| !Self::claude_keep_awake(parent, pid))
+                } else {
+                    Self::terminal_has_children(shell.worker.process_id())?
+                }
             } else {
                 false
             };
@@ -520,6 +604,12 @@ impl ShellOwner {
         {
             record.identity.get_or_insert(binding.provider_session_id);
         }
+        if mode == ConversationMode::Conversation
+            && record.identity.is_none()
+            && let Some(permission) = self.untouched_terminal(id)
+        {
+            record.initial_permission = (permission != "default").then(|| permission.to_owned());
+        }
         let probe_codex = mode == ConversationMode::Terminal && card.kind == "codex"
             && scope.is_some() && self.restore_verification_v1 && !self.conversation_fixtures
             && self.conversation_cards.get(id).is_some_and(|c| {
@@ -552,11 +642,14 @@ impl ShellOwner {
                         EngineState::Ready { idle: true, root_running: false, waiting: false, background_tasks: 0 })),
                 ConversationMode::Conversation => self.shells.get(id).is_some_and(|s| s.ag_guard.is_some()),
             };
+        let claude = scope
+            .as_ref()
+            .and_then(|s| self.claude_transfer(id, record.conversation_mode, &record, s));
         let source = self.preflight_writer(id, &record, scope.as_ref());
         if let Some(scope) = &scope
             && (!self.switch_scope_valid(id, scope, &record, true)?
                 || (!self.conversation_fixtures && record.identity.is_some() && source.is_none()
-                    && !probe_codex && !returning_codex && !managed_dsh && !managed_ag))
+                    && claude.is_none() && !probe_codex && !returning_codex && !managed_dsh && !managed_ag))
         {
             let locale = sessions::current_interface_locale(sessions::read_locale_preference(root));
             let message = match self.conversation_cards.get(id).map(|c| c.state) {
@@ -584,6 +677,7 @@ impl ShellOwner {
             return Ok(());
         }
         let mut switch = ModeSwitch {
+            claude,
             codex: None,
             antigravity: None,
             dsh_target: None,
@@ -592,7 +686,12 @@ impl ShellOwner {
             target: mode,
             record,
             phase: SwitchPhase::Start,
-            deadline: Instant::now() + SWITCH_TIMEOUT,
+            deadline: Instant::now()
+                + if self.conversation_fixtures {
+                    Duration::from_secs(6)
+                } else {
+                    SWITCH_TIMEOUT
+                },
             stopped_tasks: false,
             checkpoint: None,
             failure: None,
@@ -646,9 +745,52 @@ impl ShellOwner {
                 self.require_confirmation(id, mode, activity);
                 return Ok(());
             }
-            self.release_direct_terminal(root, id, &mut switch, activity)?;
+            self.stage_release(root, id, &mut switch, activity, Release::Direct)?;
         }
         self.mode_switches.insert(id.into(), switch);
+        Ok(())
+    }
+
+    // A global change has a common boundary. Until every card is ready,
+    // keep the old writers alive, even if other probes take several seconds.
+    fn stage_release(
+        &mut self,
+        root: &Path,
+        id: &str,
+        switch: &mut ModeSwitch,
+        activity: SwitchActivity,
+        release: Release,
+    ) -> Result<()> {
+        if self.waiting_for_other_agents(id) {
+            switch.phase = SwitchPhase::Prepared(activity, release);
+            return Ok(());
+        }
+        match release {
+            Release::Direct => self.release_direct_terminal(root, id, switch, activity)?,
+            Release::Terminal(decision) => {
+                self.arm_switch(root, id, switch, activity)?;
+                self.publish_switch(id, ConversationUpdate::SwitchStarted);
+                let stopped = self.stop_for_catalog_load(id)?;
+                if let Some(decision) = decision {
+                    decision.send(true).context("终端连接未确认释放")?;
+                }
+                switch.phase = SwitchPhase::StopTerminal(stopped);
+            }
+            Release::Conversation(detach) => {
+                self.arm_switch(root, id, switch, activity.clone())?;
+                let (reply, drain) = self.conversation_cards[id].worker.preflight_stop_checked(
+                    Some(activity.clone()),
+                    true,
+                    detach,
+                )?;
+                switch.phase = SwitchPhase::Arm(
+                    reply,
+                    activity,
+                    drain.expect("armed stops have a drain barrier"),
+                );
+            }
+        }
+        switch.deadline = Instant::now() + SWITCH_TIMEOUT;
         Ok(())
     }
 
@@ -699,8 +841,17 @@ impl ShellOwner {
             return Ok(true);
         }
         let Some(binding) = self.environment_provider_binding(id, &stored.kind)? else {
+            let untouched = self.changing_agent_view(id)
+                && record.conversation_mode == ConversationMode::Terminal
+                && (self.untouched_terminal(id).is_some()
+                    || record.switching && !self.has_shell_worker(id))
+                && !self.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM provider_bindings WHERE session_id=?)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?;
             return Ok(record.identity.is_none()
-                && self.fresh_control_session(id)?
+                && (untouched || self.fresh_control_session(id)?)
                 && !self.conversation_cards.contains_key(id));
         };
         if !self.restore_verification_v1
@@ -784,6 +935,12 @@ impl ShellOwner {
         if let Some(scope) = &switch.scope {
             ensure!(
                 self.switch_scope_valid(id, scope, &switch.record, true)?
+                    && self.claude_transfer(
+                        id,
+                        switch.record.conversation_mode,
+                        &switch.record,
+                        scope
+                    ) == switch.claude
                     && self.preflight_writer(id, &switch.record, Some(scope)) == switch.source,
                 "The switch source changed before release"
             );
@@ -924,9 +1081,12 @@ impl ShellOwner {
             )));
         }
         let Some(path) = self.claude_switch_transcript(&stored.cwd, identity) else {
-            return Some(TerminalBackfill::without_output(Some(
-                HistoryGapKind::MissingTranscript,
-            )));
+            // A verified empty Claude handoff keeps the reserved ID, but
+            // Claude creates its transcript only on the first message.
+            let empty = switch.claude.as_ref().is_some_and(|c| c.empty && c.id == identity);
+            return Some(TerminalBackfill::without_output(
+                (!empty).then_some(HistoryGapKind::MissingTranscript),
+            ));
         };
         window.end = ClaudeHistory::new(&path).tail_offset().ok();
         Some(switch_backfill(window, &path))
@@ -1123,6 +1283,14 @@ impl ShellOwner {
     ) -> Result<bool> {
         let expired = Instant::now() >= switch.deadline;
         match &switch.phase {
+            SwitchPhase::Prepared(activity, release) => {
+                // Each outstanding probe has its own deadline. Once prepared,
+                // only the group can release or cancel this member.
+                if !self.waiting_for_other_agents(id) {
+                    let (activity, release) = (activity.clone(), release.clone());
+                    self.stage_release(root, id, switch, activity, release)?;
+                }
+            }
             SwitchPhase::CheckTerminalInput { run, route, revision, approved } => {
                 let line = match revision.try_recv() {
                     Err(mpsc::TryRecvError::Empty) if !expired => return Ok(false),
@@ -1170,7 +1338,9 @@ impl ShellOwner {
                             .and_then(|t| t.freeze()).context("无法确认终端连接")?;
                         switch.phase = SwitchPhase::FreezeCodex(reply, decision, run.clone());
                     }
-                    TerminalRoute::Direct => self.release_direct_terminal(root, id, switch, activity)?,
+                    TerminalRoute::Direct => {
+                        self.stage_release(root, id, switch, activity, Release::Direct)?
+                    }
                 }
                 return Ok(false);
             }
@@ -1204,11 +1374,7 @@ impl ShellOwner {
                 self.pending.extend(events);
                 let activity = self.terminal_activity(id)?;
                 ensure!(!activity.pending && !activity.running, "终端仍有待处理的操作");
-                self.arm_switch(root, id, switch, activity)?;
-                self.publish_switch(id, ConversationUpdate::SwitchStarted);
-                let stopped = self.stop_for_catalog_load(id)?;
-                decision.send(true).context("终端连接未确认释放")?;
-                switch.phase = SwitchPhase::StopTerminal(stopped);
+                self.stage_release(root, id, switch, activity, Release::Terminal(Some(decision)))?;
             }
             SwitchPhase::DisconnectCodex => {
                 let terminal = self.codex_terminals.get(id).context("缺少终端释放凭证")?;
@@ -1294,15 +1460,7 @@ impl ShellOwner {
                     let detach = switch.codex.as_ref().map(|t| (card.worker_generation, t.facts.clone()))
                         .or_else(|| switch.antigravity.as_ref().map(|t| (card.worker_generation, t.settings.facts.clone())))
                         .or_else(|| switch.dsh_source().map(|b| (card.worker_generation, b.facts.clone())));
-                    self.arm_switch(root, id, switch, activity.clone())?;
-                    let (reply, drain) = self.conversation_cards[id]
-                        .worker
-                        .preflight_stop_checked(Some(activity.clone()), true, detach)?;
-                    switch.phase = SwitchPhase::Arm(
-                        reply,
-                        activity,
-                        drain.expect("armed stops have a drain barrier"),
-                    );
+                    self.stage_release(root, id, switch, activity, Release::Conversation(detach))?;
                 }
                 Err(mpsc::TryRecvError::Empty) if !expired => {}
                 Err(error) => return Err(error.into()),
@@ -1485,9 +1643,11 @@ impl ShellOwner {
                 }
                 match mode {
                     ConversationMode::Conversation => {
+                        self.launching_claude = switch.claude.clone();
                         self.launching_ag = switch.antigravity.clone();
                         self.launching_dsh = switch.dsh_source().cloned();
                         let result = self.start_switch_conversation(root, id, &mut switch.record, switch.codex.as_ref());
+                        self.launching_claude = None;
                         self.launching_ag = None;
                         self.launching_dsh = None;
                         match result {
@@ -1520,7 +1680,9 @@ impl ShellOwner {
                         let binding = self
                             .environment_provider_binding(id, &stored.kind)?
                             .filter(|binding| !binding.provider_session_id.trim().is_empty());
-                        switch.record.identity = if let Some(ag) = &switch.antigravity {
+                        switch.record.identity = if let Some(claude) = &switch.claude {
+                            Some(claude.id.clone())
+                        } else if let Some(ag) = &switch.antigravity {
                             Some(ag.settings.facts.id.clone())
                         } else if let Some(source) = &switch.source {
                             // A previously bound writer must never fall through to
@@ -1551,10 +1713,12 @@ impl ShellOwner {
                         self.switch_terminal_authority =
                             Some((id.into(), switch.record.identity.clone()));
                         self.launching_codex = switch.codex.clone();
+                        self.launching_claude = switch.claude.clone();
                         self.launching_ag = switch.antigravity.clone();
                         self.launching_dsh = switch.dsh_source().cloned();
                         self.prepared_dsh_relaunch = switch.dsh_target.take();
                         let result = launch_terminal(self, id, switch.record.identity.as_deref());
+                        self.launching_claude = None;
                         self.launching_ag = None;
                         self.prepared_dsh_relaunch = None;
                         self.launching_dsh = None;
@@ -1719,16 +1883,25 @@ impl ShellOwner {
                         "[switch] card={id} start failed: target=Conversation reported_error={reported_error} ready={ready} timed_out={expired}",
                     );
                     switch.note_failed_start(error);
-                    self.conversation_cards[id]
-                        .worker
-                        .send_command(ConversationWorkerCommand::Stop)?;
+                    // A restore refusal may already have joined the target
+                    // worker. Do not send Stop twice and strand the original.
+                    let card = &self.conversation_cards[id];
+                    if card.state != EngineState::Stopped && card.gate.stopping.is_none() {
+                        card.worker.send_command(ConversationWorkerCommand::Stop)?;
+                    }
                     switch.phase = SwitchPhase::CleanupConversation;
                     switch.deadline = Instant::now() + SWITCH_TIMEOUT;
                 }
             }
             SwitchPhase::Unconfirmed => {}
         }
-        Ok(!switch.record.switching && !matches!(switch.phase, SwitchPhase::Check(..)))
+        // A prepared card is still part of the operation. Its writer has
+        // not been stopped and the on-disk switching bit is deliberately clear.
+        Ok(!switch.record.switching
+            && !matches!(
+                switch.phase,
+                SwitchPhase::Check(..) | SwitchPhase::Prepared(..)
+            ))
     }
 
     fn terminal_relaunch_identity_confirmed(&self, id: &str, expected: &str) -> bool {
@@ -1911,6 +2084,16 @@ impl ShellOwner {
             };
             ensure!(switch.record.identity.as_ref() == Some(&ag.settings.facts.id)
                 && actual.is_some_and(|s| ag_handoff::same_settings(s, &ag.settings)), "无法核实交接后的反重力会话设置");
+        } else if let Some(transfer) = &switch.claude {
+            let scope = switch.scope.as_ref().context("Claude 切换缺少工作目录")?;
+            let actual = self
+                .claude_transfer(id, mode, &switch.record, scope)
+                .context("无法核对 Claude 会话")?;
+            ensure!(
+                actual.id == transfer.id && actual.empty == transfer.empty,
+                "Claude 会话身份已变更"
+            );
+            transfer.validate(&actual.settings)?;
         } else if switch.source.is_some()
             || (switch.scope.is_some()
                 && !self.conversation_fixtures
@@ -1990,6 +2173,13 @@ impl ShellOwner {
             } else if let Some(window) = switch.record.backfill.as_mut() {
                 window.applied = backfill == BackfillStatus::Applied;
             }
+        }
+        if let Some(claude) = switch.claude.as_ref().filter(|c| c.empty)
+            && mode == ConversationMode::Conversation
+        {
+            switch.record.initial_permission = claude.settings["permissionMode"]
+                .as_str()
+                .map(str::to_owned);
         }
         switch.record.conversation_mode = mode;
         switch.record.switching = false;
@@ -2101,8 +2291,13 @@ impl ShellOwner {
             let binding = self.codex_binding(id)?.context("未找到原会话")?;
             ensure!(stored.kind == "codex" && binding.resumable && binding.provider_session_id == transfer.facts.id,
                 "未确认原会话绑定");
+            let reserved = transfer.card.reserved_thread(&transfer.facts.id);
             let mut card = ConversationCard::real_with_listener(stored, record,
                 transfer.card.resume_plan(&transfer.facts.id), Some(&binding), None, Some(transfer.card.clone()))?;
+            if reserved {
+                card.quit_draft.resumed_empty = true;
+                card.submitted = false;
+            }
             card.deliveries = self.parked_conversation_deliveries.remove(id).unwrap_or_default();
             self.conversation_cards.insert(id.into(), card);
             return Ok(());

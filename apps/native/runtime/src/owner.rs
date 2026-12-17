@@ -13,6 +13,7 @@ use std::{
 use crate::conversation::restore;
 use crate::protocol::{RestoreReason, RestoreStatus};
 mod restore_gate;
+mod agent_view;
 mod conversation_hud;
 mod dsh_switch;
 mod antigravity_switch;
@@ -188,6 +189,8 @@ struct RunningShell {
     catalog_stop: bool,
     environment_stop: bool,
     provider_startup_pending: bool,
+    promoted_permission: Option<&'static str>,
+    terminal_edited: std::sync::atomic::AtomicBool,
     switch_submission_pending: std::sync::atomic::AtomicBool,
     promotion_process_check: Option<Arc<OnceLock<Result<()>>>>,
     cwd_capture: Option<(Instant, bool)>,
@@ -232,6 +235,7 @@ struct RunHook {
     pending_claude_model: Option<ClaudeModelSelection>,
     idle_while_running_since: Option<Instant>,
     last_submission: Option<Instant>,
+    claude_startup_processes: BTreeSet<u32>,
     resume: Option<ResumeMonitor>,
     claude_fork_rebuild: Option<ClaudeForkRebuild>,
     reported_missing: bool,
@@ -692,8 +696,7 @@ pub enum ConversationMode {
 impl ConversationMode {
     const AGENT_LAUNCH_PREFERENCE: &str = "agent-launch-view.json";
 
-    /// Read only when opening settings or submitting an interactive agent command.
-    /// Changing this preference never changes the owner of an existing card.
+    /// The global preference is committed after all active agents switch.
     pub fn agent_launch_mode(root: &Path) -> Self {
         std::fs::read(root.join(Self::AGENT_LAUNCH_PREFERENCE))
             .ok()
@@ -728,6 +731,8 @@ struct ConversationModeRecord {
     identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixture_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_permission: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<ConversationDraft>,
     // A draft with missing attachments must not become a plain-text send.
@@ -1492,6 +1497,8 @@ impl ConversationCard {
         };
         let replay_expected = resume.clone();
         let hud = Some(conversation_hud::ConversationHud::new(&spec, &plan));
+        let mut composer = composer::Session::default();
+        composer.menus = conversation::composer::slash::Menus::for_card(&plan, &spec.cwd);
         let launch = restore::Launch::capture(&plan, &spec.cwd);
         let (mut adapter, managed_codex) = match (plan, managed_root) {
             (conversation::launch::ConversationLaunchPlan::Codex { .. }, None) if listener.is_some() => {
@@ -1511,6 +1518,9 @@ impl ConversationCard {
                 } else if let Some(facts) = reservation {
                     if facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).is_some() {
                         launch_metadata["codexApprovalVerified"] = json!(true);
+                    }
+                    if facts.permission.and_then(|p| p.codex_profile()).is_some() {
+                        launch_metadata["codexSandboxVerified"] = json!(true);
                     }
                     client.reserve_thread(facts);
                 }
@@ -1564,7 +1574,7 @@ impl ConversationCard {
             history: record.draft.as_ref().map(|d| draft_edits::History::restored(&d.text)).unwrap_or_default(),
             composing: false,
             controls: Default::default(),
-            composer: Default::default(),
+            composer,
             materials: materials::Tray::restored(record.reattach_materials),
             pending: None,
             deliveries: VecDeque::new(),
@@ -1820,7 +1830,8 @@ impl ConversationCard {
                                 .map(|(_, source)| source);
                             if self.quit_draft.resumed_empty {
                                 self.quit_draft.resumed_empty = self.resume_expected.as_ref() == self.identity.as_ref()
-                                    && self.replay_source.as_ref().is_some_and(|s| s.unwritten_acp());
+                                    && self.replay_source.as_ref().is_some_and(|s| s.unwritten_acp()
+                                        || self.spec.provider == ProviderId::Codex && s.empty_codex());
                                 if self.quit_draft.resumed_empty {
                                     self.replay_source = None;
                                 } else {
@@ -2564,10 +2575,14 @@ pub struct ShellOwner {
     conversation_timelines: HashMap<String, Timeline>,
     conversation_replay: ReplayReads,
     mode_switches: HashMap<String, ModeSwitch>,
+    agent_view_change: Option<agent_view::Change>,
+    ag_folder: Option<antigravity_switch::FolderDecision>,
+    starting_agent_terminals: HashMap<String, agent_view::TerminalStart>,
     codex_terminals: HashMap<String, conversation::codex::Terminal>,
     launching_codex: Option<CodexTransfer>,
     launching_dsh: Option<restore::Baseline>,
     launching_ag: Option<AgTransfer>,
+    launching_claude: Option<agent_view::ClaudeTransfer>,
     prepared_dsh_relaunch: Option<DshLaunch>,
     switch_approvals: HashMap<String, SwitchApproval>,
     control_switches: HashMap<String, conversation::composer::control::ControlSwitch>,
@@ -2678,10 +2693,14 @@ impl ShellOwner {
             conversation_timelines: HashMap::new(),
             conversation_replay: ReplayReads::default(),
             mode_switches: HashMap::new(),
+            agent_view_change: None,
+            ag_folder: None,
+            starting_agent_terminals: HashMap::new(),
             codex_terminals: HashMap::new(),
             launching_codex: None,
             launching_dsh: None,
             launching_ag: None,
+            launching_claude: None,
             prepared_dsh_relaunch: None,
             switch_approvals: HashMap::new(),
             control_switches: HashMap::new(),
@@ -2990,10 +3009,30 @@ impl ShellOwner {
                 // must not make a previously used card look new, even after a
                 // clean quit with no draft. Check before legacy empty-history
                 // fallbacks, which deliberately discard the resume target.
+                let fresh_control =
+                    !record.requires_verified_restore() && self.fresh_control_session(card_id)?;
+                // A create-session permission seed has no native identity, history
+                // or permission receipt. Never treat a real binding this way.
+                let options_only = fresh_control
+                    && binding.as_ref().is_some_and(|b| {
+                        !b.resumable
+                            && b.id == format!("pending:{card_id}")
+                            && b.provider_session_id == format!("pending-{card_id}")
+                    });
+                let sibling_settings = if options_only
+                    && provider == ProviderId::Codex
+                    && let Some(value) = binding.as_ref().and_then(|b| b.metadata.get("codexStart"))
+                {
+                    let settings = composer::read_sibling_settings(value)?;
+                    binding = None;
+                    Some(settings)
+                } else {
+                    None
+                };
                 let needs_restore = self.composer_v1
-                    && (binding.is_some()
+                    && (binding.is_some() && !options_only
                         || record.requires_verified_restore()
-                        || (record_override.is_none()
+                        || (!options_only && record_override.is_none()
                             && self.connection.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM session_runs
                                                WHERE session_id=?1 AND (NOT ?2 OR profile IS NOT 'shell'))
@@ -3033,15 +3072,61 @@ impl ShellOwner {
                 // verify it normally, even when there was no first turn.
                 let empty_acp = unused_run && provider == ProviderId::Antigravity;
                 let unused = unused_run && !empty_acp;
-                if unused {
+                let claude_transfer = self
+                    .launching_claude
+                    .as_ref()
+                    .filter(|_| provider == ProviderId::Claude);
+                let reserve_claude = claude_transfer.is_some_and(|t| t.empty)
+                    || unused && provider == ProviderId::Claude;
+                if unused && !reserve_claude {
                     binding = None;
                 }
-                if provider == ProviderId::Claude && baseline.is_some()
+                if let Some(transfer) = claude_transfer {
+                    let bound = binding.as_mut().context(UNVERIFIED_RESTORE_MESSAGE)?;
+                    ensure!(
+                        bound.provider_session_id == transfer.id,
+                        UNVERIFIED_RESTORE_MESSAGE
+                    );
+                    bound
+                        .metadata
+                        .as_object_mut()
+                        .context(UNVERIFIED_RESTORE_MESSAGE)?
+                        .extend(
+                            transfer
+                                .settings
+                                .as_object()
+                                .context(UNVERIFIED_RESTORE_MESSAGE)?
+                                .clone(),
+                        );
+                }
+                if reserve_claude {
+                    let bound = binding.as_mut().context(UNVERIFIED_RESTORE_MESSAGE)?;
+                    bound.resumable = false;
+                    if unused {
+                        let old = baseline.as_ref().context(UNVERIFIED_RESTORE_MESSAGE)?;
+                        let Some(crate::protocol::PermissionFact::Claude(permission)) =
+                            old.facts.permission
+                        else {
+                            anyhow::bail!(UNVERIFIED_RESTORE_MESSAGE);
+                        };
+                        // An unused run may only reuse its own explicit startup grant.
+                        ensure!(
+                            permission == crate::protocol::ClaudeMode::Default
+                                || record.initial_permission.as_deref()
+                                    == Some(permission.as_cli_str()),
+                            UNVERIFIED_RESTORE_MESSAGE
+                        );
+                        bound.metadata["permissionMode"] = permission.as_cli_str().into();
+                    }
+                }
+                if provider == ProviderId::Claude && baseline.is_some() && !reserve_claude
                     && let Some(metadata) = binding.as_mut().and_then(|b| b.metadata.as_object_mut())
                 {
                     metadata.remove("permissionMode");
                 }
-                if !needs_restore && provider == ProviderId::Claude
+                if !needs_restore
+                    && !options_only
+                    && provider == ProviderId::Claude
                     && self.claude_switch_binding_is_empty(&stored.cwd, binding.as_ref(), &record)
                 {
                     binding = None;
@@ -3051,6 +3136,21 @@ impl ShellOwner {
                     }
                 }
                 // A failed terminal handoff can leave a DSH transcript that is still resumable.
+                if !needs_restore
+                    && binding.is_none()
+                    && record.identity.is_none()
+                    && let Some(permission) = record.initial_permission.as_deref()
+                    && (self.pending_conversation_starts.contains(card_id)
+                        || record_override.is_some())
+                {
+                    binding = Some(ProviderBinding {
+                        id: format!("pending:{card_id}"),
+                        provider_session_id: format!("pending-{card_id}"),
+                        metadata: json!({"permissionMode": permission}),
+                        resumable: false,
+                        restore_state: "none".into(),
+                    });
+                }
                 let binding_identity = binding
                     .as_ref()
                     .filter(|binding| {
@@ -3091,7 +3191,7 @@ impl ShellOwner {
                         data_root: root.to_path_buf(),
                         cwd: PathBuf::from(&stored.cwd),
                         provider,
-                        identity: record.identity.clone(),
+                        identity: if reserve_claude { None } else { record.identity.clone() },
                         binding: binding.as_ref().map(copy_binding),
                         environment: self.launch_environment(),
                         subscriptions: self.subscriptions.clone(),
@@ -3100,11 +3200,32 @@ impl ShellOwner {
                         dsh_session_root: self.dsh_session_root.clone(),
                     })?,
                 };
+                if let Some(settings) = sibling_settings {
+                    let conversation::launch::ConversationLaunchPlan::Codex {
+                        reservation,
+                        resume_id: None,
+                        ..
+                    } = &mut plan
+                    else {
+                        anyhow::bail!(UNVERIFIED_RESTORE_MESSAGE)
+                    };
+                    *reservation = Some(settings);
+                }
                 if let conversation::launch::ConversationLaunchPlan::Dsh { launch, .. } = &mut plan {
                     launch.composer_v1 &= self.composer_v1;
                 }
                 if provider == ProviderId::Antigravity && let Some(transfer) = &self.launching_ag {
                     transfer.validate_target(&plan)?;
+                }
+                if let Some(transfer) = claude_transfer {
+                    transfer.validate(&plan.binding_metadata(Path::new(&stored.cwd)))?;
+                    if let conversation::launch::ConversationLaunchPlan::Claude {
+                        reserved_id, ..
+                    } = &mut plan
+                        && transfer.empty
+                    {
+                        *reserved_id = Some(Uuid::parse_str(&transfer.id)?);
+                    }
                 }
                 if provider == ProviderId::Claude && !unused && let Some(old) = &baseline {
                     conversation::launch::claude_restore_permission(&mut plan, old)?;
@@ -3142,14 +3263,15 @@ impl ShellOwner {
                     launch.expected_created = old.facts.dsh_created;
                 }
                 if provider == ProviderId::Codex && let Some(binding) = &binding
-                    && (permission_pending || binding.metadata["codexApprovalVerified"] == true)
+                    && (permission_pending || binding.metadata["codexApprovalVerified"] == true
+                        || binding.metadata["codexSandboxVerified"] == true)
                 {
                     let old = baseline.as_ref().context(restore_gate::PERMISSION_PENDING)?;
                     let conversation::launch::ConversationLaunchPlan::Codex { launch, resume_id, .. } = &mut plan
                         else { anyhow::bail!(restore_gate::PERMISSION_PENDING) };
                     ensure!(resume_id.as_deref() == Some(old.facts.id.as_str()), restore_gate::PERMISSION_PENDING);
                     composer::restore_codex_approval(&mut launch.args, &old.facts,
-                        &binding.metadata["codexPermissionPending"])?;
+                        &binding.metadata["codexPermissionPending"], binding.metadata["codexSandboxVerified"] == true)?;
                 }
                 // A normal restart has a persisted baseline, whereas a live
                 // transfer must reconnect to its original released listener.
@@ -3308,6 +3430,26 @@ impl ShellOwner {
             self.switch_action(root, card_id, action)?;
             return Ok(Vec::new());
         }
+        if matches!(action, ConversationAction::Inspect) {
+            self.align_agent_launch(root, card_id)?;
+        }
+        if self.starting_agent_terminal(card_id) {
+            return Ok(if matches!(action, ConversationAction::Inspect) {
+                vec![ConversationUpdate::Mode(ConversationMode::Terminal)]
+            } else {
+                Vec::new()
+            });
+        }
+        ensure!(
+            !self.changing_agent_view(card_id)
+                || matches!(
+                    action,
+                    ConversationAction::Inspect
+                        | ConversationAction::RetrySwitchCleanup
+                        | ConversationAction::Composer(crate::protocol::ComposerAction::Refresh)
+                ),
+            "正在切换 Agent 界面，请稍候。"
+        );
         let mut record = ConversationModeRecord::load(root, card_id)?;
         let mode = record.conversation_mode;
         let verified_protocol = self.restore_verification_v1;
@@ -4356,7 +4498,7 @@ impl ShellOwner {
              JOIN command_deduplication AS command ON command.command_id = event.command_id
              JOIN sessions AS session ON session.id = event.session_id
              WHERE session.id = ? AND session.status = 'created' AND session.archived_at IS NULL
-               AND event.event_type = 'session.created' AND command.command_type = 'structure.create.session'
+               AND event.event_type = 'session.created' AND command.command_type IN ('structure.create.session', 'hierarchy.create-agent-sibling')
                AND NOT EXISTS (SELECT 1 FROM session_runs WHERE session_id = session.id))",
             [session_id], |row| row.get(0),
         )?)
@@ -4669,27 +4811,79 @@ impl ShellOwner {
         self.control_terminal(session_id).map(|(run, _)| run)
     }
 
-    pub(crate) fn create_rescue_sibling(
+    pub(crate) fn can_create_agent_sibling(&self, id: &str) -> bool {
+        self.conversation_cards.get(id).is_some_and(|card| {
+            matches!(card.state, EngineState::Ready { idle: true, .. }) && !card.gate.locked()
+        })
+    }
+
+    pub(crate) fn create_agent_sibling(
         &mut self,
         command: &CommandMetadata,
         input: &canvas::CreateShellSiblingInput,
         ids: &canvas::CanvasIds,
         messages: &canvas::CanvasMessages<'_>,
+        resume: Option<&(String, String)>,
     ) -> Result<Value> {
         let session = self
             .session(&input.source_session_id)?
+            .filter(|s| s.archived_at.is_none())
             .context("Session does not exist")?;
-        let kind = match session.kind.as_str() {
+        let provider = resume.map_or(session.kind.as_str(), |(provider, _)| provider.as_str());
+        let kind = match provider {
             "claude-code" => LaunchProfile::ClaudeCode,
             "codex" => LaunchProfile::Codex,
             "antigravity" => LaunchProfile::Antigravity,
             "dsh" => LaunchProfile::Dsh,
             _ => anyhow::bail!("No handoff for a Shell session"),
         };
+        let initial_options = if let Some((_, native_id)) = resume {
+            // A live session already owns its writer. Return to that card,
+            // including across canvases, without launching another process.
+            let owners =
+                sessions::catalog_binding_owners(&self.connection, provider, &[native_id])?;
+            ensure!(
+                owners.len() <= 1,
+                "这条历史关联了多张卡片，请先检查原会话。"
+            );
+            if let Some((_, target, _)) = owners.first() {
+                let scene: String = self
+                    .connection
+                    .query_row(
+                        "SELECT m.scene_id FROM session_canvas_memberships m
+                       JOIN scenes ON scenes.id = m.scene_id
+                      WHERE m.session_id = ?1 AND scenes.archived_at IS NULL
+                      ORDER BY m.scene_id = ?2 DESC LIMIT 1",
+                        rusqlite::params![target, input.scene_id],
+                        |row| row.get(0),
+                    )
+                    .context("原卡片已不在画布中，请刷新后重试。")?;
+                return self.focus_session(
+                    &input.window_id,
+                    &scene,
+                    target,
+                    input.now,
+                    "无法定位原会话",
+                );
+            }
+            Some(canvas::SiblingStart::Resume(native_id))
+        } else if command.command_type == "hierarchy.create-agent-sibling"
+            && session.kind == "codex"
+        {
+            let source = self
+                .conversation_cards
+                .get(&input.source_session_id)
+                .context("请先打开原会话。")?;
+            Some(canvas::SiblingStart::Options(composer::sibling_settings(
+                source,
+            )?))
+        } else {
+            None
+        };
         let profile = canvas::SessionSiblingProfile {
             kind,
             cwd: Some(&session.cwd),
-            permission_mode: None,
+            initial_options,
         };
         canvas::create_session_sibling(
             &mut self.connection,
@@ -5491,6 +5685,7 @@ impl ShellOwner {
             if !self.mode_switches.contains_key(id) {
                 self.conversation_modes.remove(id);
                 self.pending_conversation_starts.remove(id);
+                self.starting_agent_terminals.remove(id);
                 if let Some(card) = self.conversation_cards.remove(id) {
                     self.retired_workers.push((id.clone(), card.worker.retire()));
                 }
@@ -6283,11 +6478,13 @@ impl ShellOwner {
         &mut self,
         root: &Path,
         session_id: &str,
+        permission: &str,
     ) -> Result<()> {
         // The original shell has exited. Persist the view before the next graph
         // can schedule a terminal restart. Inspect will start the provider once.
         let mut record = ConversationModeRecord::load(root, session_id)?;
         record.conversation_mode = ConversationMode::Conversation;
+        record.initial_permission = (permission != "default").then(|| permission.to_owned());
         record.save(root, session_id)?;
         self.conversation_modes.insert(session_id.to_owned());
         self.pending_conversation_starts.insert(session_id.to_owned());
@@ -7168,7 +7365,8 @@ impl ShellOwner {
                 ensure!(transfer.client == client && transfer.settings == saved, UNVERIFIED_RESTORE_MESSAGE);
             }
             let (checked, mode) = ag_handoff::terminal(&saved, &client, plan.environment)?;
-            (checked, mode, Some(ag_handoff::Guard::new(client, saved)))
+            let guard = ag_handoff::Guard::new(client, saved).with_profile(&checked.environment);
+            (checked, mode, Some(guard))
         } else {
             ensure!(self.launching_ag.is_none(), UNVERIFIED_RESTORE_MESSAGE);
             let guard = (self.composer_v1 && self.restore_verification_v1 && !self.conversation_fixtures)
@@ -7800,6 +7998,12 @@ impl ShellOwner {
                     + if fork.is_some() || antigravity.as_ref().is_some_and(|agy| agy.fork_pending)
                     {
                         FORK_IDENTITY_WAIT
+                    } else if matches!(dsh, Some(DshObservation::Resume(..)))
+                        && self.unified_agent_view()
+                    {
+                        // The same CLI can be restored alongside several other
+                        // canvases. Give it the live handoff's identity window.
+                        SWITCH_TIMEOUT
                     } else {
                         identity_wait
                     }
@@ -7857,6 +8061,7 @@ impl ShellOwner {
                 pending_claude_model: None,
                 idle_while_running_since: None,
                 last_submission: None,
+                claude_startup_processes: BTreeSet::new(),
                 resume,
                 claude_fork_rebuild: None,
                 reported_missing: false,
@@ -8082,6 +8287,8 @@ impl ShellOwner {
                 catalog_stop: false,
                 environment_stop: false,
                 provider_startup_pending: permission_starting,
+                promoted_permission: None,
+                terminal_edited: Default::default(),
                 switch_submission_pending: Default::default(),
                 promotion_process_check: None,
                 cwd_capture: None,
@@ -8228,7 +8435,19 @@ impl ShellOwner {
             WorkerCommand::CopySelection { interrupt_if_empty, .. } => *interrupt_if_empty,
             _ => false,
         });
+        let edits_agent = !shell.is_shell
+            && matches!(
+                &command,
+                WorkerCommand::Write { .. }
+                    | WorkerCommand::WriteShellInput { .. }
+                    | WorkerCommand::WriteControlInput { .. }
+                    | WorkerCommand::CopySelection {
+                        interrupt_if_empty: true,
+                        ..
+                    }
+            );
         shell.worker.send(command)?;
+        if edits_agent { shell.terminal_edited.store(true, std::sync::atomic::Ordering::Relaxed); }
         if let Some(guard) = ag_action { guard.queued_action(); }
         if let Some(terminal) = managed_submit { terminal.queued_write(); }
         if submits {
@@ -9986,6 +10205,10 @@ impl ShellOwner {
         let after_submission = hook
             .last_submission
             .is_none_or(|submitted| submitted <= received_at);
+        let idle_start = hook_event == "SessionStart"
+            && confirms
+            && hook.last_submission.is_none()
+            && hook.claude_waiting_since_ms.is_none();
         if let Some(notification) = notification {
             let update_work_status = !confirms && after_submission;
             if update_work_status {
@@ -10047,8 +10270,11 @@ impl ShellOwner {
         if continued || confirms || matches!(hook_event, "UserPromptSubmit" | "Stop") {
             self.observe_claude_transcript(&scope.session_id, events);
         }
-        if permission_confirmed
-            && let Err(error) = self.set_work_status(&scope.session_id, events, |_| Some("idle"))
+        if (permission_confirmed || idle_start)
+            && let Err(error) = self.set_work_status(&scope.session_id, events, |current| {
+                (permission_confirmed || matches!(current, "starting" | "running"))
+                    .then_some("idle")
+            })
         {
             diagnostic(
                 events,
@@ -10807,6 +11033,12 @@ impl ShellOwner {
                     shell.cwd_capture = Some((Instant::now() + Duration::from_millis(180), true));
                 }
                 if let Some(hook) = &mut shell.hook {
+                    if hook.profile == LaunchProfile::ClaudeCode && hook.last_submission.is_none() {
+                        // Remember only processes already present when the
+                        // first prompt was submitted, e.g. persistent MCP servers.
+                        hook.claude_startup_processes =
+                            Self::terminal_children(shell.worker.process_id()).unwrap_or_default();
+                    }
                     hook.last_submission = Some(*submitted_at);
                     hook.claude_waiting_since_ms = None;
                 }
@@ -11792,7 +12024,7 @@ fn write_resume_input(
     let (reply, _) = mpsc::channel();
     if let Err(error) = shell.worker.send(WorkerCommand::Write {
         bytes: bytes.to_vec(),
-        origin: InputOrigin::System,
+        origin: InputOrigin::ProviderStartup,
         reply,
     }) {
         diagnostic(
@@ -12639,6 +12871,7 @@ mod interrupted_switch_recovery_tests {
             ModeSwitch {
                 codex: None,
                 antigravity: None,
+                claude: None,
                 dsh_target: None,
                 source: None,
                 scope: None,

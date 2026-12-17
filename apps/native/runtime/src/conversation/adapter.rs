@@ -63,10 +63,21 @@ pub trait Adapter: Send {
     fn refresh_model_options(&mut self) -> Result<(), AdapterError> {
         Err(AdapterError::unsupported("refresh_model_options"))
     }
+    /// Workers poll for completions while accepting input. Providers with a
+    /// slow catalog can start a read and publish the result on a later poll.
+    fn model_read_pending(&self) -> bool {
+        false
+    }
+    fn request_model_options(&mut self) -> Result<(), AdapterError> {
+        self.refresh_model_options()
+    }
     fn restore_facts(&self) -> Option<super::restore::RestoreFacts> { None }
     /// Runtime-only path from the owning thread handshake. Never sent to the desktop.
     fn codex_rollout(&self) -> Option<&std::path::Path> { None }
     fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
+        None
+    }
+    fn speed_options(&self) -> Option<crate::protocol::ModelOptions> {
         None
     }
     fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
@@ -94,6 +105,9 @@ pub trait Adapter: Send {
     }
     fn review_ready(&self) -> bool {
         false
+    }
+    fn codex_profiles(&self) -> &[crate::protocol::CodexProfile] {
+        &[]
     }
     fn codex_plan_change(&self) -> bool {
         false

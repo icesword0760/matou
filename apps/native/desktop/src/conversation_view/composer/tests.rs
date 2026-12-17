@@ -1276,6 +1276,7 @@ fn verified_unset_effort_is_display_only_and_old_effort_expires() {
                 permission: None,
                 codex_approval_change: false,
                 codex_plan_change: false,
+                codex_profiles: vec![],
                 review_scope: None,
                 codex_goal: None,
                 provider: ProviderId::Codex,
@@ -1287,6 +1288,7 @@ fn verified_unset_effort_is_display_only_and_old_effort_expires() {
                     current: model.into(),
                     values: vec!["a".into(), "b".into()],
                 }),
+                speed: None,
                 reasoning: Some(ModelOptions {
                     source: format!("r-{revision}"),
                     option: "effort".into(),
@@ -1514,12 +1516,14 @@ fn catalog_wire(
             permission: None,
             codex_approval_change: false,
             codex_plan_change: false,
+            codex_profiles: vec![],
             review_scope: None,
             codex_goal: None,
             scope,
             revision,
             provider,
             models: None,
+            speed: None,
             reasoning: None,
             compact: false,
             steer: false,
@@ -2051,7 +2055,16 @@ fn live_catalog_slash_search_keeps_dollar_read_only_and_native_first() {
             assert_eq!(v.composer.rows(&draft, cx).len(), usize::from(native));
         });
         assert!(h.requests.lock().unwrap().is_empty());
-        assert!(h.actions.lock().unwrap().is_empty());
+        let actions = h.actions.lock().unwrap();
+        if name == "model" {
+            // Opening the picker consumes just the slash token. The only
+            // outbound action must be a draft clear, never a submission.
+            assert!(
+                matches!(actions.as_slice(), [ConversationAction::EditDraft { text, .. }] if text.is_empty())
+            );
+        } else {
+            assert!(actions.is_empty());
+        }
     }
 }
 
@@ -2065,6 +2078,7 @@ fn setting_menu(provider: ProviderId, revision: u64, running: bool, model: &str,
         permission: None,
         codex_approval_change: false,
         codex_plan_change: false,
+        codex_profiles: vec![],
         review_scope: None,
         codex_goal: None,
         provider,
@@ -2076,6 +2090,7 @@ fn setting_menu(provider: ProviderId, revision: u64, running: bool, model: &str,
             current: model.into(),
             values: vec!["a".into(), "b".into()],
         }),
+        speed: None,
         reasoning: Some(ModelOptions {
             source: "verified:effort".into(),
             option: "effort".into(),
@@ -2089,6 +2104,108 @@ fn setting_menu(provider: ProviderId, revision: u64, running: bool, model: &str,
         references: false,
         turn: running.then(|| "turn".into()),
     }
+}
+
+#[::core::prelude::v1::test]
+fn vim_is_card_local_and_edits_the_same_unicode_draft_without_sending() {
+    use crate::rename_input::composer_vim::Mode;
+    use matou_native_runtime::protocol::{CommandItem, CommandMenu, ComposerUpdate};
+    let mut h = Harness::new("/vim");
+    h.visual.simulate_keystrokes("end");
+    h.update(|v, _, cx| {
+        v.composer.menu = Some(Menu::Token(0..4));
+        v.receive_composer(
+            ComposerUpdate::Commands {
+                scope: 7,
+                sequence: 7,
+                menu: CommandMenu::Ready(vec![CommandItem {
+                    name: "vim".into(),
+                    description: "Toggle Vim".into(),
+                    panel: false,
+                }]),
+            },
+            cx,
+        );
+    });
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, _, cx| {
+        assert_eq!(v.composer.vim, Mode::Insert);
+        v.input
+            .draft
+            .update(cx, |e, cx| e.complete_word(0..0, "草稿👩‍💻", cx));
+    });
+    h.visual.simulate_keystrokes("escape x 0 l i a");
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "草a稿");
+        assert_eq!(v.composer.vim, Mode::Insert);
+    });
+    h.visual.simulate_keystrokes("escape d d");
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "");
+        v.composer.lose_owner();
+        assert_eq!(v.composer.vim, Mode::Off);
+    });
+    assert!(
+        !h.actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| matches!(a, ConversationAction::SubmitDraft { .. }))
+    );
+}
+
+#[::core::prelude::v1::test]
+fn fast_uses_the_current_threads_speed_options_and_never_sends_a_prompt() {
+    use matou_native_runtime::protocol::{CommandItem, CommandMenu, ComposerUpdate, ModelOptions};
+    let mut h = Harness::new("/fast");
+    h.visual.simulate_keystrokes("end");
+    h.update(|v, _, cx| {
+        let mut catalog = codex_menu(2, false, "a", "low");
+        if let ComposerUpdate::Catalog { speed, .. } = &mut catalog {
+            *speed = Some(ModelOptions {
+                source: "verified:speed".into(),
+                option: "serviceTier".into(),
+                current: "default".into(),
+                values: vec!["default".into(), "priority".into()],
+            });
+        }
+        v.receive_composer(catalog, cx);
+        v.composer.menu = Some(Menu::Token(0..5));
+        v.receive_composer(
+            ComposerUpdate::Commands {
+                scope: 7,
+                sequence: 2,
+                menu: CommandMenu::Ready(vec![CommandItem {
+                    name: "fast".into(),
+                    description: "Set speed".into(),
+                    panel: false,
+                }]),
+            },
+            cx,
+        );
+    });
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, _, cx| {
+        assert!(matches!(v.composer.menu, Some(Menu::Speeds)));
+        assert_eq!(v.composer.rows("", cx).len(), 2);
+        assert_eq!(v.input.draft.read(cx).text, "");
+    });
+    h.visual.simulate_keystrokes("down enter");
+    let requests = h.requests.lock().unwrap();
+    let submitted = requests
+        .iter()
+        .filter_map(|r| match r {
+            ComposerRequest::Submit(op) => Some(op),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(&submitted[..], [op] if op.binding.key.id == "speed-value"
+        && op.binding.key.source == "verified:speed" && op.binding.key.version == "priority"
+        && op.binding.token.is_none() && op.binding.consume.is_empty())
+    );
+    assert!(matches!(h.actions.lock().unwrap().as_slice(),
+        [ConversationAction::EditDraft { text, .. }] if text.is_empty()));
 }
 
 #[::core::prelude::v1::test]
@@ -3601,4 +3718,172 @@ fn image_selection_multiple_typing_batches_only_preview_final_version() {
         matches!(h.requests.lock().unwrap().as_slice(), [ComposerRequest::EditMaterial(r)] if r.version == 3)
     );
     h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "正文"));
+}
+
+#[::core::prelude::v1::test]
+fn mounted_card_waits_for_project_commands_and_retries_without_sending_the_draft() {
+    use matou_native_runtime::protocol::{CommandItem, CommandMenu, ComposerUpdate};
+    let mut h = Harness::new("/model");
+    h.visual.simulate_keystrokes("end");
+    let menu = |sequence, menu| ComposerUpdate::Commands {
+        scope: 7,
+        sequence,
+        menu,
+    };
+    h.update(|v, _, cx| {
+        v.composer.card = Some("project".into());
+        v.composer.menu = Some(Menu::Token(0..6));
+        v.receive_composer(menu(1, CommandMenu::Reading), cx);
+        assert!(v.composer.rows("/model", cx).is_empty());
+    });
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, _, cx| {
+        v.receive_composer(menu(1, CommandMenu::Unavailable), cx);
+        assert!(v.composer.commands.failed && v.composer.rows("/model", cx).is_empty());
+    });
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, _, cx| {
+        assert!(v.composer.commands.reading);
+        assert_eq!(v.input.draft.read(cx).text, "/model");
+        v.receive_composer(
+            menu(
+                2,
+                CommandMenu::Ready(vec![CommandItem {
+                    name: "model".into(),
+                    description: "Pick model".into(),
+                    panel: false,
+                }]),
+            ),
+            cx,
+        );
+        let rows = v.composer.rows("/model", cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(v.composer.entry(rows[0]).native, "model");
+    });
+    let requests = h.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| matches!(r, ComposerRequest::RefreshCommands { scope: 7 }))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| matches!(r, ComposerRequest::Submit(_)))
+    );
+}
+
+#[::core::prelude::v1::test]
+fn native_commands_follow_the_current_card_and_never_confirm_a_replaced_item() {
+    use matou_native_runtime::protocol::{CommandItem, CommandMenu, ComposerUpdate};
+    let mut h = Harness::for_provider("/", ProviderId::Antigravity);
+    let menu = |scope, sequence, name: &str| ComposerUpdate::Commands {
+        scope,
+        sequence,
+        menu: CommandMenu::Ready(vec![CommandItem {
+            name: name.into(),
+            description: "Project action".into(),
+            panel: false,
+        }]),
+    };
+    h.update(|v, w, cx| {
+        v.composer.menu = Some(Menu::Token(0..1));
+        v.receive_composer(menu(7, 1, "rename"), cx);
+        let rows = v.composer.rows("/", cx);
+        assert_eq!(rows.len(), 1);
+        let old = v.composer.row_key(rows[0]);
+        let key = v.composer.key(rows[0]);
+        v.receive_composer(menu(7, 2, "rename"), cx);
+        assert_eq!(v.composer.lookup(&key).unwrap().native, "rename");
+        v.receive_composer(menu(8, 44, "other"), cx);
+        v.receive_composer(menu(7, 3, "resume"), cx);
+        assert!(v.composer.lookup(&key).is_none());
+        v.receive_composer(menu(7, 1, "rename"), cx);
+        v.choose(old, false, w, cx);
+        let rows = v.composer.rows("/", cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(v.composer.entry(rows[0]).native, "resume");
+        assert_eq!(v.input.draft.read(cx).text, "/");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn agent_panel_uses_the_live_selection_and_drops_events_after_escape() {
+    use matou_native_runtime::protocol::{
+        CommandItem, CommandMenu, ComposerUpdate, PanelInput, PanelKey, PanelPage, PanelRow,
+        PanelState,
+    };
+    let mut h = Harness::new("/theme");
+    h.visual.simulate_keystrokes("end");
+    h.update(|v, _, cx| {
+        v.composer.menu = Some(Menu::Token(0..6));
+        v.receive_composer(
+            ComposerUpdate::Commands {
+                scope: 7,
+                sequence: 25,
+                menu: CommandMenu::Ready(vec![CommandItem {
+                    name: "theme".into(),
+                    description: "Choose theme".into(),
+                    panel: true,
+                }]),
+            },
+            cx,
+        );
+    });
+    h.visual.simulate_keystrokes("enter");
+    let id = h
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            ComposerRequest::CommandPanel {
+                scope: 7,
+                request_id,
+                input: PanelInput::Open { name, sequence: 25 },
+            } if name == "theme" => Some(*request_id),
+            _ => None,
+        })
+        .expect("Open the actual command");
+    let page = |request_id| ComposerUpdate::CommandPanel {
+        scope: 7,
+        request_id,
+        state: PanelState::Ready(PanelPage {
+            capture: false,
+            revision: 53,
+            title: "Theme".into(),
+            focus: Some(0),
+            hint: String::new(),
+            rows: vec![PanelRow {
+                label: "Dark".into(),
+                current: true,
+                choice: true,
+            }],
+        }),
+    };
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "");
+        v.receive_composer(page(id), cx);
+    });
+    h.visual.simulate_keystrokes("down escape");
+    h.update(|v, w, cx| {
+        v.receive_composer(page(id), cx);
+        assert!(v.composer.menu.is_none() && v.input.focus.is_focused(w));
+        assert!(v.input.draft.read(cx).text.is_empty());
+    });
+    let requests = h.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| matches!(r, ComposerRequest::CommandPanel{request_id,
+        input:PanelInput::Press{revision:53,key:PanelKey::Down},..} if *request_id==id))
+    );
+    assert!(
+        matches!(requests.last(),Some(ComposerRequest::CommandPanel{request_id,input:PanelInput::Close,..}) if *request_id==id)
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| matches!(r, ComposerRequest::Submit(_)))
+    );
 }

@@ -4,6 +4,7 @@ use super::{AdapterError, EventMeta, ProviderId};
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CheckedAction {
     Permission { from: crate::protocol::PermissionFact },
+    CodexProfile { from: crate::protocol::PermissionFact, target: crate::protocol::CodexProfile },
     ClaudeSetModel {
         model: String,
     },
@@ -15,6 +16,9 @@ pub(crate) enum CheckedAction {
     AntigravityCompact { revision: u64, task: Option<String> },
     AntigravityPlan { revision: u64, task: String },
     AntigravityUsage { revision: u64 },
+    // Owner-only restore of a verified same-session CLI setting. Never
+    // addressable by a draft, menu entry or a caller-supplied option.
+    RestoreAgAuto,
     CodexCompact,
     CodexReview(crate::protocol::ReviewTarget),
     CodexSetting {
@@ -49,6 +53,13 @@ impl CheckedAction {
         let present = |s: &str| !s.trim().is_empty();
         match self {
             Self::Permission { from } => from.plan_change(provider).is_some(),
+            Self::RestoreAgAuto => provider == ProviderId::Antigravity,
+            Self::CodexProfile { from, target } => {
+                provider == ProviderId::Codex
+                    && from
+                        .codex_profile()
+                        .is_some_and(|current| current != *target)
+            }
             Self::ClaudeSetEffort { effort } => provider == ProviderId::Claude && present(effort),
             Self::ClaudeSetModel { model } => provider == ProviderId::Claude && present(model),
             Self::ClaudeReloadPlugins => provider == ProviderId::Claude,
@@ -70,8 +81,11 @@ impl CheckedAction {
             ),
             Self::CodexSetting { option, value } => {
                 provider == ProviderId::Codex
-                    && matches!(option.as_str(), "model" | "effort")
-                    && present(value)
+                    && match option.as_str() {
+                        "serviceTier" => matches!(value.as_str(), "default" | "priority"),
+                        "model" | "effort" => present(value),
+                        _ => false,
+                    }
             }
             Self::CodexCompact | Self::CodexReview(_) => provider == ProviderId::Codex,
             Self::Skill {
@@ -113,6 +127,36 @@ pub struct CheckedOperation {
 }
 
 impl CheckedOperation {
+    pub(crate) fn codex_profile(
+        meta: EventMeta,
+        op_id: String,
+        source: String,
+        from: crate::protocol::PermissionFact,
+        target: crate::protocol::CodexProfile,
+    ) -> Self {
+        Self {
+            meta,
+            op_id,
+            source,
+            action: CheckedAction::CodexProfile { from, target },
+            material: None,
+        }
+    }
+
+    pub(in crate::conversation) fn restore_ag_auto(
+        meta: EventMeta,
+        op_id: String,
+        source: String,
+    ) -> Self {
+        Self {
+            meta,
+            op_id,
+            source,
+            action: CheckedAction::RestoreAgAuto,
+            material: None,
+        }
+    }
+
     pub(crate) fn permission(
         meta: EventMeta, op_id: String, source: String, from: crate::protocol::PermissionFact,
     ) -> Self {

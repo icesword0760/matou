@@ -239,8 +239,8 @@ fn dropped_client_with_stuck_worker_seals_listener() {
         process: Some(process),
         input: None,
         output: mpsc::channel().1,
+        observed: Default::default(),
         private: Some(Workers {
-            observed: Default::default(),
             listener: service.listener.clone(),
             confirmed: false,
             threads: vec![thread::spawn(move || {

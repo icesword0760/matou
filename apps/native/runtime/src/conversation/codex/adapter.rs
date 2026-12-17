@@ -77,6 +77,14 @@ pub struct CodexAdapter {
     reservation: Option<crate::conversation::restore::RestoreFacts>,
     permissions: PermissionSettings,
     approval: approval::Exchange,
+    owned_stdio: bool,
+    // Subscription metadata stays in the worker. Some clients send their
+    // initial account notice after Ready, so verify identity before restoring
+    // controls instead of treating every notice as an account replacement.
+    subscription: Option<managed::Route>,
+    account_check: Option<RequestId>,
+    profiles: Vec<crate::protocol::CodexProfile>,
+    profile_probe: Option<RequestId>,
     skill_session: bool,
     verifier: skill_catalog::Verifier,
     unknown_skill_deadline: Option<Instant>,
@@ -141,6 +149,11 @@ impl CodexAdapter {
             reservation: None,
             permissions: PermissionSettings::default(),
             approval: Default::default(),
+            owned_stdio: false,
+            subscription: None,
+            account_check: None,
+            profiles: Vec::new(),
+            profile_probe: None,
             skill_session: false,
             verifier: Default::default(),
             unknown_skill_deadline: None,
@@ -239,7 +252,9 @@ impl CodexAdapter {
                 if cfg!(windows) && self.managed.is_some() && self.approval.available() {
                     self.sandbox_probe = self.request("windowsSandbox/readiness", Value::Null).ok();
                 }
-                if self.managed.is_some() && self.approval.available() {
+                if (self.managed.is_some() || self.profile_probe.is_some())
+                    && self.approval.available()
+                {
                     self.probe_goal(&thread_id);
                     if !self.plan_presets {
                         self.plan_probe = self.request("collaborationMode/list", json!({})).ok();
@@ -254,8 +269,38 @@ impl CodexAdapter {
         }
     }
 
+    fn account_changed(&mut self) {
+        self.account_check = None;
+        if self.session_id.is_some() && self.subscription.is_some() {
+            // Do not run a nested RPC loop while routing other replies.
+            if let Ok(id) = self.request("account/read", json!({"refreshToken":false})) {
+                self.account_check = Some(id);
+                return;
+            }
+        }
+        self.revoke_account();
+    }
+
+    fn revoke_account(&mut self) {
+        self.subscription = None;
+        self.permission = None;
+        self.approval = Default::default();
+        self.profiles.clear();
+        self.profile_probe = None;
+        self.settings.account_changed();
+        self.models.clear();
+        self.revoke_skills();
+    }
+
     fn handshake(&mut self, expected: Option<&str>) -> Result<(String, Value), AdapterError> {
-        let initialization = self.rpc(
+        let reserved = self
+            .process
+            .as_ref()
+            .and_then(AppServer::reservation)
+            .cloned();
+        let initialization = if let Some((reply, _)) = &reserved {
+            reply.clone()
+        } else { self.rpc(
             "initialize",
             json!({
                 "clientInfo": {"name":"matou", "version":env!("CARGO_PKG_VERSION")},
@@ -263,7 +308,7 @@ impl CodexAdapter {
             }),
             self.startup_timeout,
             "initialize_timeout",
-        )?;
+        )? };
         for field in ["codexHome", "platformFamily", "platformOs", "userAgent"] {
             if initialization[field].as_str().is_none_or(str::is_empty) {
                 return Err(failure(
@@ -273,16 +318,54 @@ impl CodexAdapter {
                 ));
             }
         }
-        self.write(&CodexOutbound::Notification {
-            method: "initialized".into(),
-        })?;
+        if reserved.is_none() {
+            self.write(&CodexOutbound::Notification {
+                method: "initialized".into(),
+            })?;
+        }
         let mut params = self.thread_params(expected)?;
         // A chat can answer native questions in default mode too. Scope this
         // to our thread. Do not change the user's CLI config or switch to Plan.
         params["config"]["features.default_mode_request_user_input"] = json!(true);
         params["config"]["features.send_message_to_user_async"] = json!(true);
         let method = if expected.is_some() { "thread/resume" } else { "thread/start" };
-        let mut reply = self.rpc(method, params, self.startup_timeout, "thread_timeout")?;
+        let mut reply = if let Some((_, mut start)) = reserved {
+            let id = expected.ok_or_else(managed::unverified)?;
+            if start["thread"]["id"] != id {
+                return Err(managed::unverified());
+            }
+            let current = self.rpc(
+                "thread/read",
+                json!({"threadId": id, "includeTurns": false}),
+                self.startup_timeout,
+                "thread_timeout",
+            )?;
+            start["thread"] = current["thread"].clone();
+            start
+        } else {
+            self.rpc(method, params, self.startup_timeout, "thread_timeout")?
+        };
+        if expected.is_none()
+            && self.managed.is_some()
+            && let Some(server) = self.process.as_mut()
+        {
+            server.reserve_empty(&initialization, &reply);
+        }
+        // Startup can announce the account while resolving thread defaults.
+        // Read the selected route after that response, before handing out any
+        // capabilities. Later account changes still revoke or revalidate them.
+        if self.managed.is_some() || self.owned_stdio {
+            self.subscription = self
+                .rpc(
+                    "account/read",
+                    json!({"refreshToken":false}),
+                    self.control_timeout,
+                    "account_timeout",
+                )
+                .ok()
+                .as_ref()
+                .and_then(managed::Route::subscription);
+        }
         let id = reply["thread"]["id"]
             .as_str()
             .filter(|id| !id.trim().is_empty())
@@ -299,15 +382,26 @@ impl CodexAdapter {
         self.permission = super::settings::permission_fact(&reply, "sandbox");
         self.facts = Some(crate::conversation::restore::RestoreFacts::codex(id.to_owned(), &reply, self.permission));
         self.settings.thread_model = reply["model"].as_str().map(str::to_owned);
+        self.settings.observe_tier(&reply);
         self.settings.provider = reply["modelProvider"]
             .as_str()
             .filter(|p| !p.trim().is_empty())
             .map(str::to_owned);
-        // Explicit same-name path selection has only been demonstrated on this CLI.
-        self.skill_session = local_skill::supported_server(&initialization)
-            && reply["thread"]["cliVersion"] == "0.169.1"
+        // Explicit selection requires matching, sufficiently new server and writer versions.
+        // The menu itself is always supplied by the running client.
+        self.skill_session = local_skill::supported_server(&initialization,&reply["thread"]["cliVersion"])
             && reply["thread"]["cwd"].as_str().is_some_and(|cwd| local_skill::same_path(&self.spec.cwd, cwd));
-        self.approval = approval::Exchange::start(&reply, self.skill_session);
+        let same_project = reply["thread"]["cwd"].as_str()
+            .is_some_and(|cwd| local_skill::same_path(&self.spec.cwd, cwd));
+        let can_list = same_project
+            && reply.get("activePermissionProfile").is_some()
+            && (self.managed.is_some() || self.owned_stdio);
+        self.approval = approval::Exchange::start(&reply, self.skill_session || can_list);
+        if can_list && self.approval.available() {
+            self.profile_probe = self
+                .request("permissionProfile/list", json!({"cwd": self.cwd()?}))
+                .ok();
+        }
         self.initialization = Some(initialization);
         let id = id.to_owned();
         Ok((id, reply["thread"]["turns"].take()))
@@ -385,6 +479,12 @@ impl CodexAdapter {
                         None => Ok(result.unwrap_or(Value::Null)),
                     };
                 }
+                // A subscription announces its account during initialization.
+                // Apply that invalidation in wire order. Replaying it after the
+                // newer thread/start or resume reply would revoke fresh grants.
+                Some(CodexInbound::Notification { method, .. }) if method == "account/updated" => {
+                    self.account_changed();
+                }
                 Some(frame) if self.session_id.is_some() => self.route(frame)?,
                 Some(frame) => {
                     if self.buffered.len() >= MAX_POLL_FRAMES {
@@ -457,7 +557,18 @@ impl CodexAdapter {
                 local_skill::same_path(&self.spec.cwd, cwd)
             }));
         let entry = entries.next().ok_or_else(invalid)?;
-        if entries.next().is_some() || !catalog_entries(entry, "errors")?.is_empty() {
+        // A bad plugin returns an error for its own file alongside
+        // unrelated valid skills. Exclude only attributed failures. A
+        // directory-wide or malformed error cannot be disambiguated.
+        let mut excluded = std::collections::HashSet::new();
+        for error in catalog_entries(entry, "errors")? {
+            let path = field(error, "path")?;
+            if !std::path::Path::new(path).is_absolute() {
+                return Err(invalid());
+            }
+            excluded.insert(path);
+        }
+        if entries.next().is_some() {
             return Err(invalid());
         }
         let mut skills = Vec::new();
@@ -482,6 +593,9 @@ impl CodexAdapter {
             let name = field(skill, "name")?;
             let path = field(skill, "path")?;
             let scope = field(skill, "scope")?;
+            if excluded.contains(path) {
+                continue;
+            }
             if name.trim().is_empty()
                 || scope.trim().is_empty()
                 || !std::path::Path::new(path).is_absolute()
@@ -518,8 +632,7 @@ impl CodexAdapter {
     }
 
     fn fetch_provider_models(&mut self, provider: Option<&str>) -> Result<Vec<Value>, AdapterError> {
-        let mut ids = Vec::new();
-        let mut cursors = HashSet::new();
+        let mut pages = models::ModelPages::default();
         let mut cursor = Value::Null;
         loop {
             let mut params = if cursor.is_null() {
@@ -538,27 +651,11 @@ impl CodexAdapter {
                 self.control_timeout,
                 "catalog_timeout",
             )?;
-            for model in catalog_entries(&page, "data")? {
-                if model["hidden"] != true {
-                    field(model, "model")?;
-                }
-                // Settings distinguish explicitly hidden models from absent ones.
-                ids.push(model.clone());
-            }
-            cursor = page["nextCursor"].clone();
-            match cursor.as_str() {
-                None if cursor.is_null() => break,
-                Some(next) if cursors.insert(next.to_owned()) && cursors.len() < 32 => {}
-                _ => {
-                    return Err(failure(
-                        "invalid_catalog",
-                        "Invalid model catalog pagination",
-                        false,
-                    ));
-                }
+            match pages.append(&page)? {
+                Some(next) => cursor = next,
+                None => return Ok(pages.entries),
             }
         }
-        Ok(ids)
     }
 
     pub fn model_ids(&self) -> &[String] {
@@ -707,6 +804,32 @@ impl CodexAdapter {
             return Ok(());
         };
         match frame {
+            CodexInbound::Response { id, result, error }
+                if self.account_check.as_ref() == Some(&id) =>
+            {
+                self.account_check = None;
+                let now = result.as_ref().and_then(managed::Route::subscription);
+                if error.is_some() || now.is_none() || now != self.subscription {
+                    self.revoke_account();
+                }
+                return Ok(());
+            }
+            CodexInbound::Response { id, result, error } if self.settings.awaiting(&id) => {
+                // Catalog failures leave controls unavailable, never fail a turn.
+                let _ = self.settings_response(result.filter(|_| error.is_none()));
+                return Ok(());
+            }
+            CodexInbound::Response { id, result, error }
+                if self.profile_probe.as_ref() == Some(&id) =>
+            {
+                self.profile_probe = None;
+                self.profiles = result
+                    .filter(|_| error.is_none())
+                    .as_ref()
+                    .map(approval::profiles)
+                    .unwrap_or_default();
+                return Ok(());
+            }
             CodexInbound::Response { id, result, error } if self.plan_probe.as_ref() == Some(&id) => {
                 self.plan_probe = None;
                 self.plan_presets = error.is_none() && result.as_ref().is_some_and(approval::has_plan_presets);
@@ -717,7 +840,7 @@ impl CodexAdapter {
                 return Ok(());
             }
             CodexInbound::Notification { ref method, ref params }
-                if params["threadId"] == thread && self.managed.is_some() && self.approval.available()
+                if params["threadId"] == thread && self.controls_available()
                     && matches!(method.as_str(), "thread/goal/updated" | "thread/goal/cleared") =>
             {
                 self.goals.observe(thread, if method == "thread/goal/cleared" { Some(&Value::Null) } else { params.get("goal") });
@@ -751,11 +874,7 @@ impl CodexAdapter {
                 ..
             } if id.starts_with("account:") => return Ok(()),
             CodexInbound::Notification { ref method, .. } if method == "account/updated" => {
-                self.permission = None;
-                self.approval = Default::default();
-                self.settings.account_changed();
-                self.models.clear();
-                self.revoke_skills();
+                self.account_changed();
                 return Ok(());
             }
             CodexInbound::Notification {
@@ -764,6 +883,7 @@ impl CodexAdapter {
             } if method == "thread/settings/updated" && params["threadId"] == thread => {
                 self.approval = Default::default();
                 self.permission = super::settings::permission_fact(&params["threadSettings"], "sandboxPolicy");
+                self.settings.observe_tier(&params["threadSettings"]);
                 self.settings.grant_revision += 1;
                 self.settings.invalidate();
                 return Ok(());
@@ -1046,12 +1166,22 @@ impl Adapter for CodexAdapter {
         }
     }
 
+    fn model_read_pending(&self) -> bool {
+        self.settings.read_pending()
+    }
+    fn request_model_options(&mut self) -> Result<(), AdapterError> {
+        self.start_settings_read()
+    }
     fn refresh_model_options(&mut self) -> Result<(), AdapterError> {
         self.refresh_settings()
     }
     fn model_options(&self) -> Option<crate::protocol::ModelOptions> {
         self.options("model")
     }
+    fn speed_options(&self) -> Option<crate::protocol::ModelOptions> {
+        self.options("serviceTier")
+    }
+
     fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
         self.options("effort")
     }
@@ -1062,7 +1192,12 @@ impl Adapter for CodexAdapter {
         if matches!(op.action(), CheckedAction::SessionGoal { .. }) {
             return Some(self.goals.result(op));
         }
-        if matches!(op.action(), CheckedAction::Permission { .. } | CheckedAction::SessionPlan { .. }) {
+        if matches!(
+            op.action(),
+            CheckedAction::Permission { .. }
+                | CheckedAction::CodexProfile { .. }
+                | CheckedAction::SessionPlan { .. }
+        ) {
             return Some(self.policy_result(op));
         }
         Some(self.setting_result(op))
@@ -1073,7 +1208,7 @@ impl Adapter for CodexAdapter {
     }
     fn material_scope(&self) -> String {
         let scope = format!("{}:{}", self.settings.account_revision, self.settings.grant_revision);
-        if self.managed.is_some() && self.approval.available() {
+        if self.controls_available() {
             format!("codex-approval:{scope}")
         } else { scope }
     }
@@ -1084,13 +1219,20 @@ impl Adapter for CodexAdapter {
         !self.stream.reviewing()
     }
     fn review_ready(&self) -> bool {
-        self.sandbox_ready
+        self.sandbox_ready && self.managed.is_some()
+    }
+    fn codex_profiles(&self) -> &[crate::protocol::CodexProfile] {
+        if self.profile_eligible() {
+            &self.profiles
+        } else {
+            &[]
+        }
     }
     fn codex_plan_change(&self) -> bool {
-        self.plan_presets && self.managed.is_some() && self.approval.available()
+        self.plan_presets && self.controls_available()
     }
     fn codex_goal(&self) -> Option<&crate::protocol::GoalView> {
-        self.goals.view().filter(|v| self.managed.is_some() && self.approval.available()
+        self.goals.view().filter(|v| self.controls_available()
             && (self.sandbox_ready || v.phase != crate::protocol::GoalPhase::None))
     }
     fn supports_interrupt(&self) -> bool {
@@ -1146,7 +1288,7 @@ impl Adapter for CodexAdapter {
             )
         };
         match op.action() {
-            CheckedAction::Permission { .. } | CheckedAction::SessionPlan { .. } =>
+            CheckedAction::Permission { .. } | CheckedAction::CodexProfile { .. } | CheckedAction::SessionPlan { .. } =>
                 self.change_policy(op, &live),
             CheckedAction::CodexSetting { option, value } => {
                 self.apply_setting(op, &live, option, value)
@@ -1377,7 +1519,7 @@ impl Adapter for CodexAdapter {
     }
 
     fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
-        if self.process.is_none() || self.terminal_error.is_some() {
+        if self.account_check.is_some() || self.process.is_none() || self.terminal_error.is_some() {
             return None;
         }
         self.permission
@@ -1403,7 +1545,7 @@ impl Adapter for CodexAdapter {
         if self.skill_request.is_none()
             && (self.discovery.is_none()
                 || self.dirty_skills
-                || retry && matches!(self.discovery.as_deref(), Some(Discovery::Failed)))
+                || retry && !matches!(self.discovery.as_deref(), Some(Discovery::Loading)))
         {
             // A peer invalidating every request must not cause a refresh loop.
             if self.dirty_skills && self.followed_change {
@@ -1418,7 +1560,13 @@ impl Adapter for CodexAdapter {
             self.dirty_skills = false;
             let request = self
                 .cwd()
-                .map(|cwd| json!({"cwds":[cwd]}))
+                .map(|cwd| {
+                    if retry {
+                        json!({"cwds":[cwd],"forceReload":true})
+                    } else {
+                        json!({"cwds":[cwd]})
+                    }
+                })
                 .and_then(|params| self.request("skills/list", params));
             self.discovery = Some(Arc::new(match request {
                 Ok(id) => {
@@ -1477,19 +1625,19 @@ impl Adapter for CodexAdapter {
         self.verifier.cancel();
         self.check_release();
         self.facts = None;
-        if let Some(process) = self.process.as_mut() {
-            process.shutdown()?;
-            self.record_release()?;
-        }
-        self.process = None;
+        self.release_client()?;
         self.settings.account_changed();
         self.settings.provider = None;
+        self.subscription = None;
+        self.account_check = None;
         self.session_id = None;
         self.permission = None;
         self.initialization = None;
         self.skill_session = false;
         self.sandbox_probe = None;
         self.plan_probe = None;
+        self.profiles.clear();
+        self.profile_probe = None;
         self.plan_presets = false;
         self.sandbox_ready = !cfg!(windows);
         self.goals = goals::Goals::default();

@@ -181,6 +181,12 @@ impl SessionController {
         self.adapter.as_mut()?.discovery(retry)
     }
 
+    pub(super) fn model_read_pending(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .is_some_and(|a| a.model_read_pending())
+    }
+
     pub(super) fn refresh_models(&mut self, generation: u64) {
         if generation == self.generation()
             && matches!(self.provider, ProviderId::Claude | ProviderId::Codex | ProviderId::Dsh)
@@ -195,7 +201,7 @@ impl SessionController {
             && self.pending_requests().is_empty()
             && let Some(adapter) = self.adapter.as_mut()
         {
-            let _ = adapter.refresh_model_options();
+            let _ = adapter.request_model_options();
         }
     }
     pub(super) fn path_probe_busy(&self) -> bool {
@@ -243,6 +249,10 @@ impl SessionController {
     pub(super) fn review_ready(&self) -> bool {
         self.adapter.as_ref().is_some_and(|a| a.review_ready())
     }
+    pub(super) fn codex_profiles(&self) -> &[crate::protocol::CodexProfile] {
+        self.adapter.as_ref().map_or(&[], |a| a.codex_profiles())
+    }
+
     pub(super) fn codex_plan_change(&self) -> bool {
         self.adapter.as_ref().is_some_and(|a| a.codex_plan_change())
     }
@@ -264,6 +274,9 @@ impl SessionController {
         // ACP's session revision is independent of image support.
         let source = self.adapter.as_ref()?.material_scope();
         (!source.is_empty()).then_some(source)
+    }
+    pub(super) fn speed_options(&self) -> Option<crate::protocol::ModelOptions> {
+        self.adapter.as_ref()?.speed_options()
     }
     pub(super) fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
         self.adapter.as_ref()?.reasoning_options()

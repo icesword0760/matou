@@ -537,7 +537,12 @@ fn fourcards_shared() -> Result<()> {
                 cx,
             )
         });
-        wiring.inspect(&bridge.commands, g2, id);
+        wiring.inspect(
+            &bridge.commands,
+            g2,
+            id,
+            ProviderProfile::for_provider(agent).ok(),
+        );
     }
     let mut idle = [false; 4];
     let mut restored = [false; 4];

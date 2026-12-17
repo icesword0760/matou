@@ -317,6 +317,24 @@ fn require_started(session: &mut Session, events: &mut Vec<SessionEvent>) -> Res
 }
 
 #[test]
+fn provider_startup_enter_does_not_create_a_turn_but_user_enter_does() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut session = shell(root.path(), "startup-input", 16 * 1024 * 1024)?;
+    let mut events = Vec::new();
+    require_started(&mut session, &mut events)?;
+    session.write_with_origin(b"\r", InputOrigin::ProviderStartup)?;
+    session.write_with_origin(b"printf 'STARTUP_%s\\n' 'DONE'\r", InputOrigin::User)?;
+    collect(&mut session, &mut events, |events, _| {
+        output_has(events, "STARTUP_DONE\r\n")
+    })?;
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, SessionEvent::InputSubmitted(_))).count(),
+        1
+    );
+    session.shutdown()
+}
+
+#[test]
 fn live_shell_persists_output_for_history_screen_resize_and_exit() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut session = shell(root.path(), "live", 16 * 1024 * 1024)?;
