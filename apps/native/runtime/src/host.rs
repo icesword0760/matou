@@ -1189,6 +1189,8 @@ pub enum Command {
         operation_id: Option<String>,
         #[serde(default)]
         origin_canvas_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_workspace: Option<(String, String)>,
     },
     ForkSession {
         scene_id: String,
@@ -14412,11 +14414,18 @@ pub(crate) struct HandoffSubmission<'a> {
     operation_id: Option<&'a str>,
     origin_canvas_id: Option<&'a str>,
     resume_native: bool,
+    target_workspace: Option<&'a (String, String)>,
     native_supplement: Option<&'a str>,
 }
 
 impl<'a> HandoffSubmission<'a> {
     pub(crate) fn from_command(command: &'a Command, data_root: &Path) -> Option<Self> {
+        let target_workspace = match command {
+            Command::SubmitHandoffPreview {
+                target_workspace, ..
+            } => target_workspace.as_ref(),
+            _ => None,
+        };
         let (
             request_id,
             session_id,
@@ -14454,6 +14463,7 @@ impl<'a> HandoffSubmission<'a> {
                 operation_id,
                 origin_canvas_id,
                 resume_native,
+                ..
             } => (
                 request_id,
                 session_id,
@@ -14480,6 +14490,7 @@ impl<'a> HandoffSubmission<'a> {
             operation_id,
             origin_canvas_id,
             resume_native,
+            target_workspace,
             native_supplement: supplement.as_deref().filter(|text| !text.trim().is_empty()),
         })
     }
@@ -14493,6 +14504,9 @@ impl<'a> HandoffSubmission<'a> {
             "contentMode": self.key.content_mode,
             "originCanvasId": self.origin_canvas_id,
         });
+        if let Some(target) = self.target_workspace {
+            hash["targetWorkspace"] = json!(target);
+        }
         if native {
             hash["nativeSupplement"] = json!(self.native_supplement);
         }
@@ -14716,6 +14730,7 @@ pub(crate) fn start_handoff_submission(
             || clock.duration_since(operation.created_at) < Duration::from_secs(600)
     });
     let conversation=owner.has_switched_to_conversation(source);
+    ensure!(request.target_workspace.is_none() || conversation && !request.resume_native,"跨项目交接仅支持会话草稿。");
     if conversation {
         ensure!(!request.resume_native && request.operation_id.is_some() && request.origin_canvas_id.is_some(),
             "请在会话卡预览交接单并确认接收方。");
@@ -14874,7 +14889,15 @@ pub(crate) fn start_handoff_submission(
                 source_session_id:source.clone(),parent_session_id:None,execution_context_id:None,
                 title:None,navigation:Some("preserve".into()),now:now(),
             };
-            owner.create_handoff_draft(&command,&input,&canvas_ids(),&canvas_messages(),&brief)?["created"].clone()
+            owner.create_handoff_draft(
+                &command,
+                &input,
+                &canvas_ids(),
+                &canvas_messages(),
+                &brief,
+                request.target_workspace,
+            )?["created"]
+                .clone()
         };
         let session=created["session"]["id"].as_str().context("Missing handoff card")?;
         record(owner,HandoffPhase::Drafted,Some(session.into()));

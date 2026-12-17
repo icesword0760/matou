@@ -108,6 +108,7 @@ exec /bin/cat >> "$0.$kind-input"
     let source_id = child.session.clone();
     let scene = child.scene.clone();
     let submit = |request_id| Command::SubmitHandoffPreview {
+        target_workspace: None,
         request_id,
         session_id: source_id.clone(),
         target_kind: Some("claude-code".into()),

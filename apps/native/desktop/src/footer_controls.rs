@@ -44,6 +44,8 @@ impl FooterMenu {
 }
 
 pub(super) struct HandoffMenu {
+    pub(super) target_workspace: Option<(String, String)>,
+    pub(super) choosing_workspace: bool,
     pub(super) source_kind: String,
     pub(super) target_kind: String,
     pub(super) supplement: Entity<RenameInput>,
@@ -66,6 +68,7 @@ pub(super) struct HandoffMenu {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct HandoffInputs {
+    pub(super) target_workspace: Option<(String, String)>,
     pub(super) target_kind: String,
     pub(super) supplement: Option<String>,
     pub(super) content_mode: HandoffContentMode,
@@ -131,7 +134,8 @@ impl HandoffMenu {
     pub(super) fn native_resume(&self) -> bool {
         self.operation.as_ref().map_or_else(
             || {
-                self.target_kind == self.source_kind
+                self.target_workspace.is_none()
+                    && self.target_kind == self.source_kind
                     && matches!(self.target_kind.as_str(), "claude-code" | "codex")
                     && self.capabilities["nativeResume"] == true
             },
@@ -147,6 +151,7 @@ impl HandoffMenu {
     ) -> Option<HandoffInputs> {
         let editor = self.supplement.read(cx);
         (!editor.composing()).then(|| HandoffInputs {
+            target_workspace: self.target_workspace.clone(),
             target_kind: self.target_kind.clone(),
             supplement: (!editor.text.trim().is_empty()).then(|| editor.text.clone()),
             content_mode: self.content_mode,
@@ -958,6 +963,8 @@ impl Workspace {
                 }
             });
         HandoffMenu {
+            target_workspace: None,
+            choosing_workspace: false,
             source_kind: source.unwrap_or("claude-code").into(),
             target_kind: target_kind.into(),
             supplement,

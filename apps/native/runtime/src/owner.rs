@@ -5904,12 +5904,45 @@ impl ShellOwner {
             .is_some_and(|hook| hook.codex_handoff.is_some())
     }
 
+    /// Resolve only a mounted root card in the selected, still available
+    /// workspace. A checkout, detached child or stale path cannot be used
+    /// as an implicit destination. The source graph stays untouched.
+    fn project_handoff_target(&self, workspace: &str, expected: &str) -> Result<(String, String)> {
+        let path = Path::new(expected);
+        ensure!(
+            path.is_absolute()
+                && self.workspace_path_target(workspace)? == expected
+                && self
+                    .workspace_path_state(workspace)?
+                    .is_none_or(|s| s.status != "invalid")
+                && matou_native_core::workspace_paths::inspect(path).is_empty(),
+            "目标工作空间已变更或不可访问。"
+        );
+        self.connection.query_row(
+             "SELECT m.scene_id,s.id FROM sessions s
+              JOIN tasks t ON t.id=s.task_id
+              JOIN session_canvas_memberships m ON m.session_id=s.id
+              JOIN scenes sc ON sc.id=m.scene_id AND sc.task_id=t.id
+              JOIN session_mounts sm ON sm.scene_id=sc.id AND sm.session_id=s.id
+              JOIN execution_contexts c ON c.id=s.execution_context_id
+              WHERE t.workspace_id=?1 AND s.cwd=?2 AND c.workspace_id=?1 AND c.cwd=?2
+                AND c.kind='plain-directory' AND c.archived_at IS NULL
+                AND sm.scene_window_id IS NULL AND sm.scene_node_id IS NOT NULL
+                AND s.archived_at IS NULL AND t.archived_at IS NULL AND sc.archived_at IS NULL
+                AND NOT EXISTS(SELECT 1 FROM session_relations_current r
+                    WHERE r.from_session_id=s.id AND r.relation_kind IN ('derived-from','forked-from'))
+              ORDER BY t.last_opened_at DESC,s.last_activity_at DESC,sc.id,s.id LIMIT 1",
+             rusqlite::params![workspace,expected],|r|Ok((r.get(0)?,r.get(1)?)))
+             .context("请先在目标工作空间打开一个使用项目根目录的画布。")
+    }
+
     /// The UI handoff stops at an editable draft. Persist it before making
     /// the card visible. Never route this action through PTY startup or
     /// transfer an approval policy to another provider.
     pub(crate) fn create_handoff_draft(
         &mut self, command:&CommandMetadata, input:&canvas::CreateShellSiblingInput,
         ids:&canvas::CanvasIds, messages:&canvas::CanvasMessages<'_>, brief:&HandoffBrief,
+        destination:Option<&(String,String)>,
     )->Result<Value>{
         let id=&input.source_session_id;
         let source=self.conversation_cards.get(id).context("原会话已关闭。")?;
@@ -5922,14 +5955,29 @@ impl ShellOwner {
         let kind=parse_handoff_profile(&brief.target_kind)?;
         let current=self.session(id)?.filter(|row|row.archived_at.is_none()).context("原会话已移除。")?;
         ensure!(Path::new(&current.cwd)==source.spec.cwd,"目录已变化，请重新预览。");
-        let profile=canvas::SessionSiblingProfile{kind,cwd:Some(&current.cwd),initial_options:None};
+        let mut target=input.clone();
+        let mut path=&current.cwd;
+        if let Some((workspace,expected))=destination{
+            ensure!(matches!(source.state,EngineState::Ready{idle:true,waiting:false,..}) && !source.composer.busy(&source.draft)
+                && !source.outbox.active() && !self.asides.contains_key(id),"请先处理原卡的当前任务或旁聊。");
+            ensure!(self.session_workspace(id)?.as_deref()!=Some(workspace.as_str())
+                && self.handoff_in_main_window(id)?
+                && self.connection.query_row("SELECT EXISTS(SELECT 1 FROM session_canvas_memberships WHERE scene_id=? AND session_id=?)",
+                     rusqlite::params![input.scene_id,id],|r|r.get::<_,bool>(0))?,
+                "来源画布已变化，请重新确认。");
+            let (scene,anchor)=self.project_handoff_target(workspace,expected)?;
+            target.scene_id=scene;
+            target.source_session_id=anchor;
+            path=expected;
+        }
+        let profile=canvas::SessionSiblingProfile{kind,cwd:Some(path),initial_options:None};
         let record=ConversationModeRecord{
             conversation_mode:ConversationMode::Conversation,
             handoff_seed:Some(brief.markdown.clone()),
             ..Default::default()
         };
         record.save(&root,&ids.session_id)?;
-        let created=canvas::create_session_sibling(&mut self.connection,command,input,ids,messages,input.now,&profile);
+        let created=canvas::create_session_sibling(&mut self.connection,command,&target,ids,messages,input.now,&profile);
         if created.is_err(){let _=std::fs::remove_file(conversation_mode_path(&root,&ids.session_id));}
         let created=created?;
         self.conversation_modes.insert(ids.session_id.clone());

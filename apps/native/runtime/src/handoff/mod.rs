@@ -997,7 +997,7 @@ fn render_card_brief(
     if let Some(cwd) = &brief.cwd {
         context.push_str(&format!(
             "\n{} · {}",
-            tr("工作目录", "Directory"),
+            tr("原卡工作目录", "Source folder"),
             excerpt(cwd, 500)
         ));
     }

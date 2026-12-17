@@ -3277,6 +3277,7 @@ impl Workspace {
         let send = self.commands.send_at(
             self.runtime_generation,
             Command::SubmitHandoffPreview {
+                target_workspace: inputs.target_workspace.clone(),
                 request_id,
                 session_id,
                 target_kind: Some(inputs.target_kind.clone()),

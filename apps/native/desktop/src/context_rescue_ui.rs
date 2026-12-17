@@ -325,7 +325,18 @@ impl Workspace {
         window: &Window,
     ) -> Option<&'static str> {
         let locale = self.locale;
-        if self
+        if let Some((id, path)) = &handoff.target_workspace
+            && (self.workspace_invalid(id)
+                || !self
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == *id && w.root_directory == *path && w.archived_at.is_none()))
+        {
+            Some(locale.text(
+                "目标工作空间已变化，请重新选择。",
+                "Workspace changed. Select it again.",
+            ))
+        } else if self
             .detached_session_for_window(window.window_handle())
             .is_some()
             || self.wiring.is_detached(source)
@@ -532,6 +543,19 @@ impl Workspace {
         let operation = handoff.operation.as_ref();
         let locked = handoff.editing_locked();
         let source_kind = handoff.source_kind.as_str();
+        let home=self.hierarchy.as_ref().and_then(|h|h.workspace.as_ref()).map(|w|w.id.as_str());
+        let destinations=self.workspaces.iter().filter(|w|conversation && home!=Some(&w.id)
+            && !self.workspace_invalid(&w.id) && w.archived_at.is_none()).collect::<Vec<_>>();
+        let destination=handoff.target_workspace.as_ref().map(|(id,path)|{
+            destinations.iter().find(|p|&p.id==id && &p.root_directory==path).map_or_else(
+                ||locale.text("目标已变化，请重选","Choose another workspace").to_owned(),|p|p.name.clone())
+        });
+        let selectable = !destinations.is_empty() || destination.is_some();
+        let label = destination.as_ref().map_or_else(
+            || locale.text("当前工作目录", "Current folder").to_owned(),
+            Clone::clone,
+        );
+
         let target_kind = handoff.target_kind.as_str();
         let native_resume = handoff.native_resume();
         let source_label = Self::handoff_agent(source_kind);
@@ -966,6 +990,8 @@ impl Workspace {
 
         let status = match phase {
             Some(HandoffPhase::Drafted)=>Some(locale.text("已准备交接单。打开目标卡核对并手动发送。","Open the target card to review and send the draft.")),
+            None if conversation && handoff.target_workspace.is_some()=>Some(locale.text(
+                "只在目标项目新建草稿，原卡和文件留在这里。新卡使用目标项目的权限与技能。","Only an unsent draft is created there. The original card and files stay here. Target permissions and skills apply.")),
             None if conversation=>Some(locale.text("新卡使用自己的权限。确认只创建草稿，发送后可能产生费用。","A new card uses its own permissions. Only sending may incur usage.")),
             Some(HandoffPhase::CardCreated | HandoffPhase::NotSent) if native_resume => Some(locale.text(
                 "目标卡已创建，首轮未发送。",
@@ -1052,7 +1078,19 @@ impl Workspace {
                             .flex_col()
                             .gap(px(2.))
                             .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(if compact { 15. } else { 21. })).child(ui_text(locale.text("交接当前现场", "Handoff session"))))
-                            .child(div().text_size(px(13.)).text_color(rgba(colors.muted)).child(ui_text(locale.text("保留原卡 · 同目录", "Keep original · Same folder"))))
+                            .when(!selectable, |p|p.child(div().text_size(px(13.)).text_color(rgba(colors.muted)).child(ui_text(locale.text("保留原卡 · 同目录", "Keep original · Same folder")))))
+                            .when(selectable,|p|p.child(
+                                self.popover_action("handoff-project".into(),
+                                    format!("{} · {} ▾",locale.text("交接到","Destination"),label),false,!locked,
+                                    Some(handoff.supplement.read(cx).focus.clone()),window,cx,|this,w,cx|{
+                                        if let Some(h)=this.handoff_menu_mut(w){
+                                            h.choosing_workspace=!h.choosing_workspace;
+                                            h.target_menu=None;
+                                        }
+                                        cx.notify();
+                                    }).border_0().bg(rgba(0)).text_color(rgba(colors.accent))
+                                    .max_w(if compact{px(165.)}else{px(330.)}).overflow_hidden()
+                            ))
                     )
                     .children((redaction_count > 0).then(|| {
                         div()
@@ -1069,6 +1107,23 @@ impl Workspace {
                         }).border_0().bg(rgba(0)).text_color(rgba(colors.muted)).text_size(px(20.)),
                     ),
             )
+            .when(selectable && handoff.choosing_workspace && !locked,|panel|{
+                let choices=std::iter::once((None,locale.text("当前工作目录","Current folder").to_owned()))
+                    .chain(destinations.iter().map(|p|(Some((p.id.clone(),p.root_directory.clone())),format!("{} · {}",p.name,p.root_directory))));
+                panel.child(div().id("handoff-projects").w_full().flex_none().max_h((height*0.26).min(px(162.)))
+                    .overflow_y_scroll().flex().flex_col().gap(px(4.))
+                    .children(choices.enumerate().map(|(i,(choice,name))|{
+                        self.popover_action(format!("handoff-project-{i}"),name,handoff.target_workspace==choice,true,
+                            Some(handoff.supplement.read(cx).focus.clone()),window,cx,move|this,w,cx|{
+                                let Some(h)=this.handoff_menu_mut(w) else{return;};
+                                if h.editing_locked(){return;}
+                                h.target_workspace=choice.clone();
+                                h.choosing_workspace=false;
+                                this.schedule_footer_handoff_brief(w,cx);
+                                cx.notify();
+                            }).w_full().justify_start().overflow_hidden()
+                    })))
+            })
             .when(status.is_some() || block_reason.is_some() || handoff.error.is_some(), |panel| panel.child(status_row))
             .child(body)
             .children(open_target)

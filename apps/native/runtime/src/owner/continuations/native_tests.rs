@@ -280,6 +280,14 @@ fn native_history_roundtrip() -> Result<()> {
         eprintln!("confirmed body, change, removal, no new session");
         return Ok(());
     }
+    if std::env::var_os("MATOU_TEST_PROJECT_HANDOFF").is_some() {
+        let skill = root.join("workspace/.agents/skills/old-project-example");
+        std::fs::create_dir_all(&skill)?;
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: old-project-example\ndescription: Old workspace example\n---\nDo not transfer.",
+        )?;
+    }
     connect(&mut owner, &root, ID)?;
     send(&mut owner, &root, ID, "quartzK91", "Ack 1")?;
     if std::env::var_os("MATOU_TEST_HANDOFF_DRAFT").is_some() {
@@ -313,7 +321,46 @@ fn native_history_roundtrip() -> Result<()> {
             "the brief should only include visible prompts"
         );
         let brief = owner.handoff_previews.insert(key, brief, Instant::now());
+        let destination = if std::env::var_os("MATOU_TEST_PROJECT_HANDOFF").is_some() {
+            let project = home.join("second-project");
+            std::fs::create_dir_all(&project)?;
+            let skill = project.join(".agents/skills/second-project-example");
+            std::fs::create_dir_all(&skill)?;
+            std::fs::write(
+                skill.join("SKILL.md"),
+                "---\nname: second-project-example\ndescription: Local workspace example\n---\nOnly in new project.",
+            )?;
+            let ids = crate::host::hierarchy_ids();
+            let directory = project.to_string_lossy().into_owned();
+            let args = workspaces::CreateWorkspaceInput {
+                window_id: "window".into(),
+                name: "Example B".into(),
+                root_directory: directory.clone(),
+                navigation: Some("preserve".into()),
+                now: now(),
+            };
+            owner.create_workspace(
+                &super::super::command(
+                    "target".into(),
+                    "hierarchy.create-workspace",
+                    "new-project".into(),
+                ),
+                &args,
+                &ids,
+                now(),
+            )?;
+            ensure!(
+                owner
+                    .project_handoff_target(&ids.workspace_id, "not-its-path")
+                    .is_err(),
+                "stale path accepted"
+            );
+            Some((ids.workspace_id, directory))
+        } else {
+            None
+        };
         let command = Command::SubmitHandoffPreview {
+            target_workspace: destination.clone(),
             request_id: 42,
             session_id: ID.into(),
             target_kind: Some(target.into()),
@@ -342,6 +389,17 @@ fn native_history_roundtrip() -> Result<()> {
         assert_eq!(issue(&mut owner)?, recipient);
         assert!(owner.runs(&recipient)?.is_empty());
         connect(&mut owner, &root, &recipient)?;
+        if let Some((project, cwd)) = &destination {
+            ensure!(owner.session_workspace(&recipient)?.as_ref() == Some(project));
+            ensure!(owner.conversation_cards[&recipient].spec.cwd == Path::new(cwd));
+            ensure!(owner.conversation_cards[ID].spec.cwd != Path::new(cwd));
+            poll(&mut owner, &recipient, |o| {
+                let card = &o.conversation_cards[&recipient];
+                let metadata = card.worker.discovery.lock().unwrap();
+                metadata.as_ref().is_some_and(|(_,items)|matches!(items.as_ref(),crate::protocol::Discovery::Ready(commands)
+                    if commands.iter().any(|i|i.name=="second-project-example" && i.skill_ticket.is_some()) && commands.iter().all(|i|i.name!="old-project-example")))
+            })?;
+        }
         let receiving = owner.conversation_cards.get(&recipient).unwrap();
         assert_eq!(receiving.draft.text, brief.markdown);
         assert_ne!(
@@ -372,6 +430,12 @@ fn native_history_roundtrip() -> Result<()> {
             owner.conversation_cards[ID].draft.text,
             "private unsent draft"
         );
+        if let Some((_, cwd)) = &destination {
+            reopen(&mut owner, &root, &recipient)?;
+            ensure!(owner.conversation_cards[&recipient].spec.cwd == Path::new(cwd));
+            send(&mut owner, &root, &recipient, "oliveR17", "Ack 4")?;
+            eprintln!("confirmed target directory, refreshed skill visibility and reopen");
+        }
         owner.shutdown_conversations(true)?;
         eprintln!("confirmed handoff from {kind} to {target}");
         return Ok(());
