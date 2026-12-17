@@ -56,6 +56,8 @@ pub(super) fn recent_records(
 }
 
 pub(super) struct Projection {
+    /// Verified provider anchors keyed by display row; never serialized.
+    pub checkpoints: std::collections::HashMap<String, String>,
     pub rows: Vec<HistoryRow>,
     pub gap: Option<Gap>,
     pub final_reply: Option<String>,

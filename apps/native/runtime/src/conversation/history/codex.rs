@@ -21,8 +21,9 @@ fn final_reply(turns: &[Value], rows: &[HistoryRow]) -> Option<String> {
 
 pub(super) fn project(turns: &Value) -> Projection {
     let Some(turns) = turns.as_array() else {
-        return Projection { rows: vec![], gap: Some(Gap::MissingTranscript), final_reply: None, images: vec![] };
+        return Projection { checkpoints: Default::default(), rows: vec![], gap: Some(Gap::MissingTranscript), final_reply: None, images: vec![] };
     };
+    let mut checkpoints = std::collections::HashMap::new();
     let mut photos = Photos::new();
     let mut rows = Vec::new();
     let mut gap = None;
@@ -86,6 +87,11 @@ pub(super) fn project(turns: &Value) -> Projection {
                 gap.get_or_insert(Gap::TruncatedBackfill);
                 continue;
             };
+            if !final_message && kind == Kind::Assistant && turn["status"] == "completed"
+                && let Some(native) = turn["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256)
+            {
+                checkpoints.insert(id.clone(), native.to_owned());
+            }
             final_message |= kind == Kind::Assistant;
             if kind == Kind::ToolResult && item["type"] != "exitedReviewMode" {
                 payload["turnIndex"] = json!(turn_index);
@@ -111,7 +117,7 @@ pub(super) fn project(turns: &Value) -> Projection {
     }
     rows.reverse();
     let final_reply = final_reply(turns, &rows);
-    Projection { rows, gap, images: photos.items, final_reply }
+    Projection { rows, gap, images: photos.items, final_reply, checkpoints }
 }
 
 fn visible(item: &Value, gap: &mut Option<Gap>, row: &str, photos: &mut Photos) -> Option<(Kind, Value)> {

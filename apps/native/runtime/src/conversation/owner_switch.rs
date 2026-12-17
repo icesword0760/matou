@@ -46,6 +46,10 @@ fn terminal_switch_detects_the_session_job_until_it_exits() -> Result<()> {
 // Only a fixture may use the short timeout.
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn switch_start_deadline(fixture: bool) -> Instant {
+    Instant::now() + if fixture { Duration::from_secs(6) } else { SWITCH_TIMEOUT }
+}
+
 // A private connection may only reuse a preflight for the same card location.
 // Provider session echoes alone do not attest account, permission or model.
 #[derive(Clone, PartialEq, Eq)]
@@ -686,12 +690,7 @@ impl ShellOwner {
             target: mode,
             record,
             phase: SwitchPhase::Start,
-            deadline: Instant::now()
-                + if self.conversation_fixtures {
-                    Duration::from_secs(6)
-                } else {
-                    SWITCH_TIMEOUT
-                },
+            deadline: switch_start_deadline(self.conversation_fixtures),
             stopped_tasks: false,
             checkpoint: None,
             failure: None,
@@ -1740,7 +1739,7 @@ impl ShellOwner {
                             );
                         }
                         switch.phase = SwitchPhase::ReadyTerminal;
-                        switch.deadline = Instant::now() + SWITCH_TIMEOUT;
+                        switch.deadline = switch_start_deadline(self.conversation_fixtures);
                         return Ok(false);
                     }
                 }

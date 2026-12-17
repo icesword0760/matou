@@ -123,6 +123,83 @@ pub struct ReplaySource {
 }
 
 impl ReplaySource {
+    pub(crate) fn continuation_window(self: &Arc<Self>) -> crate::conversation::continuation::Window {
+        use crate::conversation::continuation::Window;
+        match &self.source {
+            Source::Empty => Window::default(),
+            Source::Unavailable(_) => Window { partial: true, ..Default::default() },
+            Source::Rows(data) => Window {
+                rows: data.rows.clone(),
+                partial: data.gap.is_some(),
+                attachments: data.images.iter().map(|image| image.row.clone()).collect(),
+                checkpoints: data.checkpoints.clone(),
+            },
+            Source::Dsh(_) => {
+                let mut window = Window::default();
+                let Some(snapshot) = self.timeline(&self.id) else {
+                    return Window { partial: true, ..window };
+                };
+                let mut indexes = VecDeque::new();
+                let mut position = ReplayPosition::Latest;
+                for _ in 0..5 {
+                    let HistoryResult::Page(mut page) = read_page(&snapshot, &position, &mut indexes) else {
+                        window.partial = true;
+                        break;
+                    };
+                    window.attachments.extend(page.images.into_iter().map(|image| image.row));
+                    page.rows.append(&mut window.rows);
+                    window.rows = page.rows;
+                    window.partial |= page.gap.is_some();
+                    let Some(cursor) = page.earlier else { return window };
+                    position = ReplayPosition::Before(cursor);
+                }
+                window.partial = true;
+                window
+            }
+        }
+    }
+
+    pub(crate) fn claude_checkpoint(root: Option<&Path>, cwd: &Path, session: &str, native: &str) -> Option<String> {
+        let id = native.rsplit_once(':')?.0;
+        let data = super::claude::project(root, cwd, session).ok()?;
+        data.checkpoints.get(&format!("message:{id}")).cloned().or_else(|| {
+            data.checkpoints.values().any(|s| s == id).then(|| id.to_owned())
+        })
+    }
+
+    /// Present an explicitly quoted handoff as separate read-only rows.
+    /// Do not replay synthetic command/permission events into the new owner.
+    pub(crate) fn continued(old: Option<&Arc<Self>>, cut:&crate::conversation::continuation::Cut) -> Arc<Self> {
+        let mut current = old.map(|s| s.continuation_window()).unwrap_or_default();
+        let prefix = cut.handoff();
+        if !prefix.is_empty() && let Some(row) = current.rows.iter_mut().find(|r| r.kind == HistoryItemKind::User)
+            && let Some(text) = row.payload.as_str().and_then(|s| s.strip_prefix(&prefix)) {
+            row.payload = Value::String(text.to_owned());
+        }
+        let mut rows: Vec<_> = cut.rows.iter().enumerate().map(|(i, item)| HistoryRow {
+            id: format!("source:{i}"),
+            kind: if item.user {HistoryItemKind::User} else {HistoryItemKind::Assistant},
+            timestamp_ms:item.time, payload:Value::String(item.text.clone()),
+        }).collect();
+        if cut.provider==ProviderId::Codex
+            && let (Some(mark),Some(row)) = (&cut.checkpoint,rows.last())
+            && row.kind==HistoryItemKind::Assistant
+        {
+            // thread/fork admitted this exact persisted lastTurnId. Selecting
+            // the same answer again must not degrade to a text handoff.
+            current.checkpoints.insert(row.id.clone(),mark.through.clone());
+        }
+        rows.append(&mut current.rows);
+        let (images, final_reply) = match old.map(|s| &s.source) {
+            Some(Source::Rows(data)) => (data.images.clone(), data.final_reply.clone()),
+            _ => (vec![],None),
+        };
+        Arc::new(Self { id:Uuid::new_v4().to_string(), provider:cut.provider, source: Source::Rows(super::projection::Projection {
+            rows, images, final_reply, checkpoints:current.checkpoints,
+            gap:current.partial.then_some(HistoryGapKind::TruncatedBackfill),
+        })})
+    }
+
     pub(crate) fn empty_codex(&self) -> bool {
         self.provider == ProviderId::Codex
             && matches!(&self.source, Source::Rows(rows) if rows.rows.is_empty())

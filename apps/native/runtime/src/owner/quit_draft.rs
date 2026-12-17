@@ -61,6 +61,7 @@ impl ShellOwner {
     }
 
     pub(crate) fn shutdown_conversations(&mut self, orderly: bool) -> Result<()> {
+        for (_, aside) in self.asides.drain() { aside.shutdown()?; }
         for card in self.conversation_cards.values() {
             card.worker.request_shutdown();
         }

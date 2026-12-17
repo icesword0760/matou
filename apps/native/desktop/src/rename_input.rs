@@ -255,6 +255,8 @@ struct DocumentEditor {
 }
 
 pub struct RenameInput {
+    /// Valid only while the owner is acknowledging this exact draft.
+    pub(super) submitted: Option<std::rc::Weak<str>>,
     pub focus: FocusHandle,
     pub text: String,
     pub placeholder: String,
@@ -301,6 +303,7 @@ impl RenameInput {
             session_loader_search_style: false,
             centered_search: false,
             memory_field: None,
+            submitted: None,
             selection: end..end,
             reversed: false,
             marked: None,
@@ -596,6 +599,12 @@ impl RenameInput {
         }
     }
 
+    pub(crate) fn append_conversation_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let at = self.text.len();
+        let separator = if at == 0 || self.text.ends_with('\n') { "" } else { "\n" };
+        self.replace(at..at, &format!("{separator}{text}"), false, cx);
+    }
+
     pub(super) fn complete_word(&mut self, range: Range<usize>, word: &str, cx: &mut Context<Self>) {
         if self.composer_cursor() == Some(range.end) && self.text.get(range.clone()).is_some() {
             self.replace(range, word, false, cx);
@@ -736,10 +745,22 @@ impl RenameInput {
         }
     }
 
+    // The accepted draft may still be painted during a provider round trip.
+    // An immediate append begins the next message. Explicit range edits,
+    // stale receipts, and failed sends retain ordinary editor semantics.
+    fn next_input_range(&mut self, range: Range<usize>, text:&str)->Range<usize> {
+        if let Some(submitted) = self.submitted.take().and_then(|s|s.upgrade())
+            && !text.is_empty() && range.is_empty() && range.end==self.text.len()
+            && self.text==submitted.as_ref() {
+            0..range.end
+        } else {range}
+    }
+
     fn replace(&mut self, range: Range<usize>, text: &str, typing: bool, cx: &mut Context<Self>) {
         if self.document_read_only() {
             return;
         }
+        let range=self.next_input_range(range,text);
         let mut insert: String = if let Some(MemoryField { limit, .. }) = self.memory_field {
             let mut left = limit.saturating_sub(
                 self.text[..range.start].encode_utf16().count()
@@ -1457,6 +1478,7 @@ impl EntityInputHandler for RenameInput {
             .map(|r| self.bytes(r))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection.clone());
+        let range=self.next_input_range(range,text);
         if self.document.is_some()
             && self.text.len() - range.len() + text.len() > INSTRUCTIONS_MAX_BYTES
         {

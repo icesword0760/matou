@@ -95,6 +95,9 @@ impl Composer {
                 {
                     return false;
                 }
+                if e.id == "card-action" {
+                    return matches!(self.menu,Some(Menu::Browse));
+                }
                 if e.id == "agent-panel" && !slash {
                     return false;
                 }
@@ -131,7 +134,7 @@ impl Composer {
         rows.sort_by_key(|&i| {
             let e = &c.entries[i];
             if slash && self.commands.ready() {
-                return (!e.matches(&q), 0, self.commands.rank(&e.native));
+                return (!e.matches(&q), 0, 0, self.commands.rank(&e.native));
             }
             let order = if q.is_empty() {
                 match e.id.as_str() {
@@ -142,7 +145,7 @@ impl Composer {
                     _ => 4,
                 }
             } else { 0 };
-            (!e.matches(&q), e.group(), order)
+            (!e.matches(&q), u8::from(e.id!="card-action"), e.group(), order)
         });
         rows
     }
@@ -171,6 +174,7 @@ impl Composer {
 }
 impl Entry {
     pub(super) fn group(&self) -> u8 {
+        if self.id=="card-action" {return 4;}
         match self.kind {
             Kind::File => 0,
             Kind::Command(_) if matches!(self.native.as_str(), "goal" | "plan" | "feedback") => 0,
@@ -827,6 +831,12 @@ impl ConversationView {
         let Some(e) = self.composer.lookup(&key).cloned() else {
             return;
         };
+        if e.id == "card-action" {
+            if !tab && matches!(self.composer.menu,Some(Menu::Browse)) {
+                self.open_card_action(&e.native, w, cx);
+            }
+            return;
+        }
         if e.id == "agent-panel" && !tab {
             if token.as_ref().is_some_and(|r| {
                 !editor.text[..r.start].trim().is_empty() || !editor.text[r.end..].trim().is_empty()
@@ -1717,6 +1727,9 @@ impl ConversationView {
         use matou_native_runtime::protocol::{ComposerUpdate, OperationOutcome};
         let locale = self.strip_locale;
         match event {
+            ComposerUpdate::Drafts{rows,notice,changed}=>self.receive_drafts(rows,notice,changed,cx),
+            ComposerUpdate::SkillText{scope,request_id,body}=>self.skill_read(scope, request_id,body,cx),
+            ComposerUpdate::Continuation(state) => self.receive_continuation(state, cx),
             ComposerUpdate::Archive { scope, request_id, staged } => {
                 self.complete_archive(scope, request_id, staged, cx);
             }
@@ -2071,6 +2084,9 @@ impl ConversationView {
                             exact_only: false,
                         });
                     }
+                }
+                if self.agent_card_action.is_some() {
+                    continuation::add_card_actions(&mut entries, locale);
                 }
                 if files {
                     entries.push(Entry {

@@ -183,6 +183,7 @@ struct LateMaterial {
 
 #[derive(Default)]
 pub(super) struct Session {
+    skill_text:Option<(u64, mpsc::Receiver<Option<String>>)>,
     subscribed: bool,
     pub(super) last_edit: u64,
     pub(super) cleared: Option<draft_edits::SubmittedDraft>,
@@ -200,7 +201,7 @@ pub(super) struct Session {
     refreshing: Option<mpsc::Receiver<()>>,
     diff: Option<(u64, mpsc::Receiver<crate::protocol::GitChanges>)>,
     archive: Option<(u64, mpsc::Receiver<OperationOutcome>)>,
-    turn: Option<String>,
+    pub(super) turn: Option<String>,
     advertised: Option<String>,
     material_turn: Option<String>,
     sent_items: Vec<Uuid>,
@@ -262,6 +263,7 @@ impl Session {
             )
     }
     pub(super) fn revoke(&mut self) {
+        self.skill_text=None;
         self.cleared = None;
         self.last_edit = 0;
         self.scope = 0;
@@ -487,6 +489,7 @@ impl ConversationCard {
         let mut updates = Vec::new();
         self.catalog(live, &mut updates);
         self.poll_discovery(&mut updates, true);
+        if self.outbox.has_saved() {updates.push(self.outbox.update(None));}
         updates
     }
 
@@ -983,6 +986,28 @@ impl ConversationCard {
     }
 
     pub(super) fn composer_request(&mut self, request: ComposerAction) -> Vec<ConversationUpdate> {
+        if let ComposerAction::SkillText {scope,request_id,skill} = request {
+            let denied=||vec![Composer(ComposerUpdate::SkillText{scope,request_id,body:None})];
+            if !self.hud_ready() || !self.composer.subscribed || scope==0 || self.composer.scope!=scope
+                || self.composer.skill_text.is_some() || self.composer.permission_locked()
+                || !matches!(self.state,EngineState::Ready{idle:true,waiting:false,..}) || request_id==0 {
+                return denied();
+            }
+            let item=if let Some((name,version))=skill {
+                let Some((sequence,ticket))=version.split_once(':') else {return denied()};
+                if sequence!=self.composer.discovery_seq.to_string() || ticket.is_empty()
+                    || !self.live_commands().is_some_and(|rows|rows.iter().filter(|row|
+                        row.name==name && row.skill_ticket.as_deref()==Some(ticket)
+                            && !matches!(row.source,crate::protocol::CommandSource::McpPrompt)).count()==1) { return denied(); }
+                Some((name,ticket.to_owned()))
+            } else {
+                if self.spec.provider!=ProviderId::Claude {return denied();}
+                self.composer.bound=None;
+                None
+            };
+            self.composer.skill_text=Some((request_id,self.worker.skill_text(self.worker_generation,item)));
+            return vec![];
+        }
         if let ComposerAction::StageArchive { key, request_id, folder } = request {
             if let Some(rx) = self.stage_archive(&key, request_id, folder) {
                 self.composer.archive = Some((request_id, rx));
@@ -1637,6 +1662,17 @@ impl ConversationCard {
 
     pub(super) fn poll_composer_with_store(&mut self, updates: &mut Vec<ConversationUpdate>, store: Option<(&Connection, &str)>) {
         self.poll_late_material(updates);
+        if let Some((id,reply))=&self.composer.skill_text {
+            let request_id=*id;
+            if let Some(body)=match reply.try_recv() {
+                Ok(value)=>Some(value),
+                Err(mpsc::TryRecvError::Disconnected)=>Some(None),
+                _=>None,
+            } {
+                self.composer.skill_text=None;
+                updates.push(Composer(ComposerUpdate::SkillText{scope:self.composer.scope,request_id,body}));
+            }
+        }
         if let Some((request_id, state)) = self.composer.menus.poll_panel() {
             updates.push(Composer(ComposerUpdate::CommandPanel {
                 scope: self.composer.scope,

@@ -281,6 +281,19 @@ impl Invocation {
 }
 
 impl AntigravityAdapter {
+    pub(super) fn preview_skill(&self, name:&str, ticket:&str)->Option<String> {
+        let session=self.session.as_ref()?;
+        let verified=session.skills.live.as_ref()?;
+        let grant=verified.scan.grants.get(name)?;
+        if !matches!(session.discovery.as_ref(),Discovery::Ready(items) if items.iter().any(|i|
+            i.name==name && i.source==grant.source && i.skill_ticket.as_deref()==Some(ticket))) {return None;}
+        let check=&verified.check;
+        let current=check.roots.scan(&check.names)?.grants.remove(name)?;
+        if current.path!=grant.path || current.source!=grant.source || current.version!=grant.version {return None;}
+        let file=skill_file::read(grant.path.to_str()?,name)?;
+        (file.version==grant.version).then_some(file.body)
+    }
+
     pub(super) fn send_skill(&mut self, op: &CheckedOperation, name: &str, version: &str, text: &str)
         -> Result<DispatchAck, AdapterError>
     {

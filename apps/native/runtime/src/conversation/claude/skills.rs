@@ -11,6 +11,7 @@ mod prompts;
 
 #[derive(Default)]
 pub(super) struct Skills {
+    can_reload:bool,
     supported: bool,
     plugin_reload: Option<String>,
     prompts: prompts::Prompts,
@@ -125,6 +126,7 @@ impl Skills {
 
     pub(super) fn changed(&mut self, commands: &Value) {
         if !self.supported { return }
+        self.can_reload = compact::builtin(commands, "reload-skills").is_some();
         self.plugin_reload = compact::builtin(commands, "reload-plugins")
             .filter(|cmd| matches!(cmd["argumentHint"].as_str(), Some("[--force]" | "")))
             .map(|_| request_id());
@@ -248,6 +250,51 @@ impl ClaudeAdapter {
                 .chain(self.skills.prompts.names.iter().map(|name| (name.as_str(), CommandSource::McpPrompt)))
         ));
         self.skills.reapply(&mut self.discovery);
+    }
+
+    pub(super) fn preview_skill(&self,name:&str,ticket:&str)->Option<String> {
+        let grant=self.skills.grants.get(name).filter(|g|g.ticket==ticket)?;
+        let leaf=skill_file::plugin_skill(name).map_or(name, |(_,leaf)|leaf);
+        let file=skill_file::read(&grant.path,leaf)?;
+        (file.version==grant.fingerprint).then_some(file.body)
+    }
+
+    pub(super) fn reload_local_skills(&mut self)->Result<(),AdapterError> {
+        let denied=||AdapterError::unsupported("Claude skill refresh");
+        if !self.skills.can_reload || !self.idle() || self.writes_revoked || self.skills.pending.is_some()
+            || self.skills.request.is_some() {return Err(denied());}
+        let previous=self.skills.candidates.clone();
+        let revision=self.grant_revision;
+        self.withdraw_skills();
+        let request=request_id();
+        self.write(&reload_request(request.clone()))?;
+        let (reply,_) = self.wait_for_control_response(&request,self.control_timeout,None)?;
+        let rows=&reply["response"]["skills"];
+        if reply["subtype"]!="success" || !rows.is_array() || revision!=self.grant_revision
+            || self.writes_revoked || !self.idle() {return Err(denied());}
+        let mut candidates=unique(rows);
+        // Only locally verified files may be added. Existing builtins and
+        // server commands keep their own namespace after a catalog refresh.
+        let Some(Discovery::Ready(items))=self.discovery.as_mut().map(Arc::make_mut) else{return Err(denied())};
+        // commands_changed can arrive before the correlated reload reply.
+        // Replace both generations of local candidates, never a builtin.
+        items.retain(|row| !self.skills.candidates.contains_key(&row.name)
+            && !(previous.contains_key(&row.name) && !candidates.contains_key(&row.name)));
+        candidates.retain(|name,_| !items.iter().any(|row|row.name==*name));
+        let cwd=self.spec.cwd.clone();
+        let personal=crate::owner::claude_config_dir_for(&cwd,&self.launch.env);
+        let grants=verify(cwd,personal,self.skills.plugins.clone(),candidates.clone());
+        let mut names:Vec<_>=grants.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            items.push(crate::protocol::DiscoveredCommand {name,source:CommandSource::Session,skill_ticket:None});
+        }
+        self.skills.verification=None;
+        self.skills.refresh=false;
+        self.skills.candidates=candidates;
+        self.skills.grants=grants;
+        self.skills.reapply(&mut self.discovery);
+        Ok(())
     }
 
     pub(super) fn reload_plugins(&mut self, op: &CheckedOperation) -> Result<DispatchAck, AdapterError> {

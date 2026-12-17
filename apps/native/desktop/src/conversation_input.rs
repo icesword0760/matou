@@ -55,7 +55,7 @@ pub(super) struct ConversationInput {
     pub(super) draft: Entity<RenameInput>,
     pub(super) focus: FocusHandle,
     pub(super) state: InputState,
-    pending: Option<String>,
+    pending: Option<std::rc::Rc<str>>,
     notice: Option<&'static str>,
     stopping: bool,
     pub(crate) authority: Option<ConversationDraft>,
@@ -324,7 +324,7 @@ impl ConversationInput {
         };
         if self.authority.is_none()
             && receipt.accepted
-            && self.draft.read(cx).text == sent
+            && self.draft.read(cx).text == sent.as_ref()
             && !self.composing(cx)
         {
             self.draft.update(cx, |editor, cx| editor.clear(cx));
@@ -520,7 +520,11 @@ pub(crate) fn submit(
         // A bound operation has its own correlated result. A generic text
         // receipt cannot settle it or keep the editor locked after reconnect.
         if bound.is_none() {
-            view.input.pending = Some(text);
+            let submitted: std::rc::Rc<str> = text.into();
+            if view.input.authority.is_some() {
+                view.input.draft.update(cx, |e,_| e.submitted = Some(std::rc::Rc::downgrade(&submitted)));
+            }
+            view.input.pending = Some(submitted);
         }
         view.composer_submitted(bound);
         view.input.notice = None;
@@ -585,12 +589,12 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                              "Retrying the interrupted response. Your new draft stays here. Use Stop to end this turn."))
             } else if profile.active_input.is_none() || view.composer_turn_blocked() {
                 (locale.text("本轮结束后可发送", "Send after this turn"),
-                 locale.text("运行中可保留草稿，不能插话或排队。请在本轮结束后发送。",
-                             "Your draft is kept. You can’t steer or queue a message. Send it after this turn."))
+                 locale.text("输入普通文字后可以排到下一轮。也可以保留草稿，稍后再发。",
+                             "Use Queue next for plain text or keep your draft and send later."))
             } else {
                 (locale.text("可补充到当前回合", "Send to this turn"),
-                 locale.text("消息会补充到当前回合，不能排到下一回合。",
-                             "Messages go to this turn and can’t be queued for the next one."))
+                 locale.text("直接发送会补充到当前回合。要稍后发送，请选「排到下一轮」。",
+                             "Send now to steer this turn, or use Queue next."))
             }
         });
     // A receipt must not displace a pending request or an operation failure.
@@ -744,6 +748,7 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
         .pb(px(4.))
         .px(px(crate::conversation_style::COMPOSER_GUTTER))
         .children(conflict)
+        .children(view.continuation_bar(cx))
         .children(view.goal_bar(cx))
         .child(
             div()
@@ -1590,7 +1595,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn immediate_edit_survives_clear_and_external_write_still_conflicts() {
         use matou_native_runtime::protocol::ConversationUpdate::{Draft, DraftEdited, Receipt};
-        for order in ["clear", "edit", "ime", "same", "outside"] {
+        for order in ["clear", "edit", "ime", "same", "outside", "append"] {
             let mut cx = TestAppContext::single();
             let actions = Arc::new(Mutex::new(Vec::new()));
             let log = actions.clone();
@@ -1622,6 +1627,9 @@ mod tests {
                 view.input.draft.update(cx, |e, cx| {
                     if order == "ime" {
                         e.replace_and_mark_text_in_range(Some(0..1), "zhong", None, window, cx);
+                    } else if order=="append" {
+                        e.replace_text_in_range(None, next, window, cx);
+                        assert_eq!(e.text, next, "fast typing must not re-send the previous question");
                     } else {
                         e.replace_text_in_range(Some(0..1), next, window, cx);
                     }

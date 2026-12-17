@@ -70,6 +70,8 @@ impl Commands {
     ) -> bool {
         self.by_name.contains_key(name)
             && (self.rows[self.rank(name)].panel
+                || name=="reload-skills" && provider==ProviderId::Claude
+                || matches!(name,"clear"|"side"|"btw"|"rewind"|"restart"|"reload")
                 || card_action(name, locale).is_some()
                 || matches!(
                     name,
@@ -228,7 +230,7 @@ impl Composer {
         let typed = c
             .entries
             .iter()
-            .filter(|e| e.id != "discovered" && e.id != "local-copy" && e.kind != Kind::Skill)
+            .filter(|e| e.id != "card-action" && e.id != "discovered" && e.id != "local-copy" && e.kind != Kind::Skill)
             .map(|e| e.native.clone())
             .collect::<std::collections::HashSet<_>>();
         if !c.dollar {
@@ -241,6 +243,9 @@ impl Composer {
                 .iter()
                 .any(|e| e.native == "copy" && e.id != "local-copy");
         for row in &mut c.entries {
+            // Local card actions live in the plus menu only. They never
+            // reserve a provider name or conceal a skill with the same name.
+            if row.id == "card-action" {continue;}
             if row.id == "local-copy" {
                 row.native = if native_copy {
                     "copy".into()
@@ -298,6 +303,10 @@ impl Composer {
                 "fast" => locale.text("快速模式", "Fast mode"),
                 "vim" => locale.text("切换 Vim 键位", "Toggle Vim editing"),
                 "rename" => locale.text("重命名", "Rename"),
+                "side" | "btw" => locale.text("临时旁聊", "Side chat"),
+                "reload-skills" => locale.text("重新加载技能","Reload skills"),
+                "restart" | "reload" => locale.text("重新连接会话","Reconnect"),
+                "rewind" => locale.text("从历史消息编辑", "Edit earlier message"),
                 "fork" | "branch" => locale.text("创建分支", "Fork"),
                 "worktree" => locale.text("新工作树", "New worktree"),
                 "pwd" => locale.text("工作目录", "Directory"),
@@ -325,7 +334,7 @@ impl Composer {
                         "当前会话不能更换账号",
                         "Cannot change accounts in this session",
                     ),
-                    "update" | "restart" | "migrate" => {
+                    "update" | "migrate" => {
                         locale.text("运行中无法更新或重启", "Unavailable during the session")
                     }
                     "permission" | "permissions" => {
@@ -377,10 +386,6 @@ fn card_action(name: &str, locale: InterfaceLocale) -> Option<(AgentCardAction, 
         "worktree" => (
             Worktree,
             locale.text("在新工作树创建分支", "Fork to a new worktree"),
-        ),
-        "clear" => (
-            New,
-            locale.text("开始空白会话", "Start with an empty conversation"),
         ),
         "new" => (
             New,
@@ -451,6 +456,9 @@ impl ConversationView {
                 cx.notify();
                 return;
             }
+        }
+        if !live && self.direct_history_command(&name,cx) {
+            return;
         }
         self.composer.feedback = None;
         if live {

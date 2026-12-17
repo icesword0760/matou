@@ -9,7 +9,7 @@ pub(super) struct ConversationHud {
     pub(super) guard: SessionHandoffState,
     git: Option<(PathBuf, Instant, bool)>,
     config: Option<(PathBuf, Instant, Value)>,
-    projects: Option<PathBuf>,
+    pub(super) projects: Option<PathBuf>,
     ag_config: Vec<PathBuf>,
     pub(super) codex: Option<codex_events::Run>,
     pub(super) rollout: Option<PathBuf>,

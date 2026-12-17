@@ -9460,7 +9460,8 @@ impl Workspace {
                 cx,
             ),
             AgentCardAction::Close => self.request_close_session_by_id(id, window, cx),
-            AgentCardAction::New => self.open_agent_sibling(id, None, false, cx),
+            AgentCardAction::New => self.open_agent_sibling(id, None, None, false, cx),
+            AgentCardAction::Branch(ticket) => self.open_agent_sibling(id, None, Some(ticket), false, cx),
         }
     }
 
@@ -9468,6 +9469,7 @@ impl Workspace {
         &mut self,
         id: &str,
         resume: Option<(String, String)>,
+        branch: Option<String>,
         existing: bool,
         cx: &mut Context<Self>,
     ) {
@@ -9479,6 +9481,7 @@ impl Workspace {
             source_session_id: id.to_owned(),
             parent_session_id: self.level_parent().map(str::to_owned),
             resume,
+            branch,
         };
         self.flush_geometry(cx);
         if self
@@ -15684,7 +15687,7 @@ impl Workspace {
             let resume = (state.provider.to_owned(), selected.id.clone());
             let existing = selected.loaded_by.is_some();
             self.close_dialog(window, cx);
-            self.open_agent_sibling(&source, Some(resume), existing, cx);
+            self.open_agent_sibling(&source, Some(resume), None, existing, cx);
             return;
         }
         let takeover_from = state.takeover_from().map(str::to_owned);

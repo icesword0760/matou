@@ -773,6 +773,7 @@ fn three_round_trips_each_append_one_turn_on_both_sides() -> Result<()> {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        fixture.wait_for_terminal_idle()?;
         fixture.switch(Conversation)?;
         assert_eq!(fixture.identity().session_id, id);
     }

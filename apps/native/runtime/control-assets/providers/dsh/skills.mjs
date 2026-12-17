@@ -108,11 +108,12 @@ export function attachSkills(ctx, agent, transport, signal, api) {
       if (pending.expired) pending = undefined
     }
   })
-  return async function invoke({ name, ticket, text }) {
+  return async function invoke({ name, ticket, text, preview }) {
     const row = grants.get(ticket)
     const gestures = typeof text === 'string' && [...text.matchAll(/(?:^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g)]
-    if (!row || row.name !== name || !gestures || gestures.length !== 1
-        || gestures[0][1] !== name || !text.trimStart().startsWith('/' + name) || pending) return
+    if (!row || row.name !== name || pending) return
+    if (!preview && (!gestures || gestures.length !== 1
+        || gestures[0][1] !== name || !text.trimStart().startsWith('/' + name))) return
     const current = await ctx.workingDirectory.ensure(agent, signal)
     if (resolve(current) !== resolve(cwd)) return
     const skill = await ctx.get('skills').get(name, lookup)
@@ -120,6 +121,10 @@ export function attachSkills(ctx, agent, transport, signal, api) {
         || !live() || agent.phase.kind !== 'idle') {
       invalidate()
       return
+    }
+    if (preview === true) {
+      const body = renderSkillContent(skill)
+      return typeof body === 'string' && Buffer.byteLength(body) <= 65536 ? body : undefined
     }
     const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
     const { promise, resolve: finish } = Promise.withResolvers()

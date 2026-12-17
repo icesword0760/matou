@@ -171,6 +171,16 @@ impl SessionController {
         Ok(())
     }
 
+    pub(super) fn skill_text(&mut self, skill:Option<(String,String)>)->Option<String> {
+        if !matches!(self.state(),EngineState::Ready{idle:true,waiting:false,..}) {return None;}
+        let adapter=self.adapter.as_mut()?;
+        match skill {
+            None=>adapter.reload_skills().then(String::new),
+            Some((name,ticket))=>adapter.skill_text(&name,&ticket)
+                .filter(|s|!s.trim().is_empty() && s.len()<=64*1024 && !s.contains('\0')),
+        }
+    }
+
     pub(super) fn discovery(
         &mut self,
         retry: bool,

@@ -308,8 +308,30 @@ pub struct MaterialView {
     pub blocked: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftAction {
+    List,
+    Save,
+    Queue,
+    Take(String),
+    Withdraw(String),
+    Remove(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftStatus { Saved, Queued, Sending, Unconfirmed }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DraftSlot {
+    pub id:String,
+    pub text:String,
+    pub reattach:bool,
+    pub status:DraftStatus,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerAction {
+    SkillText {scope:u64, request_id:u64, skill:Option<(String,String)>},
+    Drafts { scope:u64, generation:String, version:u64, action:DraftAction },
+    Continuation { scope: u64, action: crate::conversation::continuation::Action },
     Refresh,
     StageArchive { key: Key, request_id: u64, folder: String },
     ViewDiff { scope: u64, revision: u64, request_id: u64 },
@@ -705,6 +727,9 @@ pub struct SentImages {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerUpdate {
+    SkillText {scope:u64, request_id:u64, body:Option<String>},
+    Drafts { rows:Vec<DraftSlot>, notice:Option<String>, changed:bool },
+    Continuation(crate::conversation::continuation::Update),
     Archive { scope: u64, request_id: u64, staged: bool },
     Diff { scope: u64, request_id: u64, changes: GitChanges },
     SentImages { scope: u64, images: SentImages },

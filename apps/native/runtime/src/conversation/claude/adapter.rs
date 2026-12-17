@@ -39,6 +39,7 @@ use direct_images::Images;
 
 pub struct ClaudeAdapter {
     managed_launch: bool,
+    branch: Option<(String, String)>,
     reserved_id: Option<Uuid>,
     compaction: compact::Compaction,
     skills: skills::Skills,
@@ -120,6 +121,7 @@ impl ClaudeAdapter {
         Self {
             launch,
             managed_launch: false,
+            branch: None,
             reserved_id: None,
             compaction: Default::default(),
             skills: Default::default(),
@@ -237,12 +239,17 @@ impl ClaudeAdapter {
             self.compaction.just_compacted = compacted;
             (sender, source)
         });
-        self.process = Some(ClaudeProcess::spawn(
-            &self.launch,
-            &self.spec.cwd,
-            flag,
-            &id,
-        )?);
+        let mut launch = self.launch.clone();
+        if let Some((source, through)) = self.branch.take() {
+            if flag != "--session-id" || id == source {
+                return Err(AdapterError::unsupported("Claude branch identity"));
+            }
+            launch.args.extend([
+                "--resume".into(), source.into(), "--resume-session-at".into(),
+                through.into(), "--fork-session".into(),
+            ]);
+        }
+        self.process = Some(ClaudeProcess::spawn(&launch, &self.spec.cwd, flag, &id)?);
         let request_id = request_id();
         let outcome = self
             .write(&ClaudeOutbound::Initialize {
@@ -978,6 +985,22 @@ fn claude_permission(frame: &Value, field: &str) -> Option<crate::protocol::Perm
 }
 
 impl Adapter for ClaudeAdapter {
+    fn skill_text(&mut self,name:&str,ticket:&str)->Option<String> {
+        self.preview_skill(name,ticket)
+    }
+    fn reload_skills(&mut self)->bool {
+        self.reload_local_skills().is_ok()
+    }
+
+    fn fork_from(&mut self, source: &str, through: &str) -> Result<(), AdapterError> {
+        if self.process.is_some() || self.branch.is_some()
+            || [source, through].iter().any(|value| uuid::Uuid::parse_str(value).is_err()) {
+            return Err(AdapterError::unsupported("Unverified history boundary"));
+        }
+        self.branch = Some((source.to_owned(), through.to_owned()));
+        Ok(())
+    }
+
     fn subscribe_resume_history(&mut self) -> Option<std::sync::mpsc::Receiver<ResumeHistory>> {
         let (sender, inbox) = std::sync::mpsc::sync_channel(1);
         self.replay = Some(sender);

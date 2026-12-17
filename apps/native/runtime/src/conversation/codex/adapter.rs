@@ -74,6 +74,7 @@ pub struct CodexAdapter {
     sequence: u64,
     initialization: Option<Value>,
     model: Option<String>,
+    branch: Option<(String, String)>,
     reservation: Option<crate::conversation::restore::RestoreFacts>,
     permissions: PermissionSettings,
     approval: approval::Exchange,
@@ -146,6 +147,7 @@ impl CodexAdapter {
             sequence: 0,
             initialization: None,
             model: None,
+            branch: None,
             reservation: None,
             permissions: PermissionSettings::default(),
             approval: Default::default(),
@@ -239,7 +241,10 @@ impl CodexAdapter {
                 let ready = self.emit(ConversationEvent::Ready);
                 // The existing worker delivers Ready only after connect returns.
                 // History never enters the live stream or consumes a sequence.
-                if self.managed.is_some() && expected.is_some()
+                if expected.is_some()
+                    && (self.managed.is_some() || self.owned_stdio && self.facts.as_ref()
+                        .and_then(|f| f.cwd.as_deref()).is_some_and(|cwd|
+                            crate::conversation::restore::directory_matches(&self.spec.cwd,cwd)))
                     && let (Some(sender), Some(meta)) = (self.replay.take(), ready)
                 {
                     let _ = sender.try_send((meta, ReplaySource::codex(&history)));
@@ -328,7 +333,13 @@ impl CodexAdapter {
         // to our thread. Do not change the user's CLI config or switch to Plan.
         params["config"]["features.default_mode_request_user_input"] = json!(true);
         params["config"]["features.send_message_to_user_async"] = json!(true);
-        let method = if expected.is_some() { "thread/resume" } else { "thread/start" };
+        let branch = self.branch.take();
+        let method = if let Some((source, through)) = &branch {
+            if expected.is_some() || reserved.is_some() { return Err(managed::unverified()); }
+            params["threadId"] = json!(source);
+            params["lastTurnId"] = json!(through);
+            "thread/fork"
+        } else if expected.is_some() { "thread/resume" } else { "thread/start" };
         let mut reply = if let Some((_, mut start)) = reserved {
             let id = expected.ok_or_else(managed::unverified)?;
             if start["thread"]["id"] != id {
@@ -345,7 +356,18 @@ impl CodexAdapter {
         } else {
             self.rpc(method, params, self.startup_timeout, "thread_timeout")?
         };
-        if expected.is_none()
+        if let Some((source, through)) = branch {
+            let child = reply["thread"]["id"].as_str().filter(|s| !s.is_empty() && *s != source)
+                .ok_or_else(managed::unverified)?;
+            // Older servers may silently ignore an unrecognized lastTurnId.
+            // Verify the persisted child before allowing any new message.
+            let page = self.rpc("thread/turns/list", json!({
+                "threadId":child, "sortDirection":"desc", "limit":1
+            }), self.startup_timeout, "fork_timeout")?;
+            if page["data"][0]["id"] != through || page["data"][0]["status"] != "completed" {
+                return Err(managed::unverified());
+            }
+        } else if expected.is_none()
             && self.managed.is_some()
             && let Some(server) = self.process.as_mut()
         {
@@ -461,7 +483,7 @@ impl CodexAdapter {
             }
             let wait = match method {
                 _ if self.path_deadline.is_some() => self.shutdown_signal.wait_slice(remaining)?,
-                "initialize" | "thread/start" | "thread/resume" | "skills/list" | "model/list" => {
+                "initialize" | "thread/start" | "thread/resume" | "thread/fork" | "thread/turns/list" | "skills/list" | "model/list" => {
                     self.shutdown_signal.wait_slice(remaining)?
                 }
                 _ => remaining,
@@ -1102,6 +1124,25 @@ impl CodexAdapter {
 }
 
 impl Adapter for CodexAdapter {
+    fn skill_text(&mut self, name:&str, ticket:&str) -> Option<String> {
+        if !self.drain_available().ok()? || self.verifier.account != Some(self.settings.account_revision) {return None;}
+        let mut matches=self.skills.iter().filter(|s|s.command.name==name && s.locked_version.as_deref()==Some(ticket));
+        let skill=matches.next()?;
+        if matches.next().is_some(){return None;}
+        let personal=local_skill::personal_root(&self.launch);
+        let lease=local_skill::verify(personal.as_deref(),&self.spec.cwd,&skill.scope,name,&skill.path)?;
+        (Some(&lease.version)==skill.fingerprint.as_ref()).then_some(lease.body)
+    }
+
+    fn fork_from(&mut self, source: &str, through: &str) -> Result<(), AdapterError> {
+        if self.process.is_some() || self.branch.is_some()
+            || [source, through].iter().any(|value| uuid::Uuid::parse_str(value).is_err()) {
+            return Err(AdapterError::unsupported("Unverified history boundary"));
+        }
+        self.branch = Some((source.to_owned(), through.to_owned()));
+        Ok(())
+    }
+
     fn subscribe_resume_history(&mut self) -> Option<std::sync::mpsc::Receiver<ResumeHistory>> {
         let (sender, inbox) = std::sync::mpsc::sync_channel(1);
         self.replay = Some(sender);

@@ -11,6 +11,7 @@ mod draft;
 pub(crate) use events::permission_labels;
 mod discovery;
 mod activity;
+mod continuation;
 mod commands;
 mod goal;
 mod feedback;
@@ -72,7 +73,7 @@ pub struct Entry {
 }
 impl Entry {
     fn matches(&self, s: &str) -> bool {
-        !s.is_empty() && (self.native == s || self.aliases.iter().any(|a| a == s))
+        self.id!="card-action" && !s.is_empty() && (self.native == s || self.aliases.iter().any(|a| a == s))
     }
 }
 #[derive(Clone, Default)]
@@ -120,6 +121,9 @@ pub enum Material {
 }
 #[derive(Clone, Debug)]
 pub enum ComposerRequest {
+    SkillText {scope:u64,request_id:u64, skill:Option<(String,String)>},
+    Drafts { scope:u64, generation:String, version:u64, action:matou_native_runtime::protocol::DraftAction },
+    Continuation { scope: u64, action: matou_native_runtime::conversation::continuation::Action },
     Refresh(u64),
     StageArchive { key: Key, request_id: u64, folder: String },
     ViewDiff { key: Key, request_id: u64 },
@@ -171,6 +175,7 @@ struct NextSetting {
 
 #[derive(Default)]
 pub(crate) struct Composer {
+    pub(crate) continuation: continuation::State,
     claude_turn: Option<String>,
     next_setting: Option<NextSetting>,
     applying_setting: Option<(u64, String)>,

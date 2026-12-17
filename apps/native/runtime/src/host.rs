@@ -1266,6 +1266,8 @@ pub enum Command {
         parent_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<(String, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
     CreateShellSibling {
         scene_id: String,
@@ -14915,7 +14917,7 @@ fn navigate(
     let ids = canvas_ids();
     let messages = canvas_messages();
     let agent_sibling = match &command {
-        Command::CreateAgentSibling { resume, .. } => Some(resume.clone()),
+        Command::CreateAgentSibling { resume, branch, .. } => Some((resume.clone(), branch.clone())),
         _ => None,
     };
     match command {
@@ -15129,7 +15131,7 @@ fn navigate(
                 navigation: None,
                 now: time,
             };
-            if let Some(resume) = agent_sibling {
+            if let Some((resume, branch)) = agent_sibling {
                 ensure!(
                     owner.unified_agent_view()
                         && !owner.agent_view_busy()
@@ -15140,12 +15142,13 @@ fn navigate(
                 owner.create_agent_sibling(
                     &metadata(
                         "hierarchy.create-agent-sibling",
-                        &json!({"input":input,"resume":resume}),
+                        &json!({"input":input,"resume":resume,"branch":branch}),
                     ),
                     &input,
                     &ids,
                     &messages,
                     resume.as_ref(),
+                    branch.as_deref(),
                 )?;
             } else {
                 owner.create_shell_sibling(

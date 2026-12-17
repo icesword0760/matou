@@ -89,6 +89,7 @@ fn question_reply(request: &Value, part: &Value, reply: &Value) -> Option<Value>
 
 fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projection {
     let mut gap = (start != 0).then_some(Gap::TruncatedBackfill);
+    let mut checkpoints = HashMap::new();
     let mut rows = Vec::<HistoryRow>::new();
     let mut photos = Photos::new();
     let mut calls = HashMap::<String, usize>::new();
@@ -273,6 +274,17 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
             gap = Some(Gap::TruncatedBackfill);
             break;
         }
+        if !user && !boundary && !has_tool && clipped.is_none()
+            && record["message"]["stop_reason"] == "end_turn"
+            && let Some(uuid) = record["uuid"].as_str().filter(|s| uuid::Uuid::parse_str(s).is_ok())
+        {
+            checkpoints.insert(row.id.clone(), uuid.to_owned());
+            // Streaming text can have a message id before Claude assigns a
+            // journal UUID. Both address this exact verified assistant frame.
+            if let Some(message) = record["message"]["id"].as_str() {
+                checkpoints.insert(format!("message:{message}"), uuid.to_owned());
+            }
+        }
         if verified_reply {
             final_reply = Some(row.id.clone());
         }
@@ -285,6 +297,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         .retain(|image| rows.iter().any(|r| r.id == image.row));
     Projection {
         rows,
+        checkpoints,
         gap,
         final_reply,
         images: photos.items,

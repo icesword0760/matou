@@ -301,6 +301,9 @@ impl ShellOwner {
                 "「{name}」正在连接、处理附件或确认设置。请处理完再重新切换。"
             );
             let record = ConversationModeRecord::load(root, id)?;
+            ensure!(card.is_none_or(|c| !c.continuation.blocks_switch() && !c.outbox.active()) && !record.continuations.blocks_switch()
+                && !self.asides.contains_key(id),
+                "「{name}」有未发送的历史编辑、分支或临时旁聊。请先处理，再重新切换。");
             ensure!(
                 !record.switching && record.switch_failure.is_none(),
                 "「{name}」上次切换未完成，请先恢复这张卡片。"

@@ -58,6 +58,7 @@ struct PathProbe {
 }
 
 enum WorkerRequest {
+    SkillText(u64,Option<(String,String)>,Sender<Option<String>>),
     ProbePaths(PathProbe),
     RestoreAcp(EventMeta, Box<super::restore::RestoreFacts>, Sender<Option<super::restore::RestoreFacts>>),
     ProbeDetach(u64, Sender<Option<super::restore::RestoreFacts>>),
@@ -147,6 +148,7 @@ impl WorkerJoin {
 }
 
 pub struct WorkerHandle {
+    pub(crate) checkpoints: super::checkpoints::Tracker,
     pub(crate) discovery: DiscoverySlot,
     pub(crate) models: ModelSlot,
     pub(crate) supports_materials: bool,
@@ -159,6 +161,12 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    pub(crate) fn skill_text(&self,generation:u64,skill:Option<(String,String)>)->Receiver<Option<String>> {
+        let (send,receive)=mpsc::channel();
+        let _=self.commands.send(WorkerRequest::SkillText(generation,skill,send));
+        receive
+    }
+
     pub(crate) fn probe_paths(&self, generation: u64, scope: String) -> Receiver<Option<super::codex::PathDestination>> {
         let (reply, rx) = mpsc::channel();
         let _ = self.commands.send(WorkerRequest::ProbePaths(PathProbe { generation, scope, reply }));
@@ -292,6 +300,12 @@ impl WorkerHandle {
         let _ = self.send_command(WorkerCommand::Shutdown);
     }
 
+    pub(crate) fn shutdown_result(&self) -> Option<Result<(), ControllerError>> {
+        if matches!(&*self.thread.0.lock().unwrap(), WorkerState::Running(t) if !t.is_finished()) {
+            None
+        } else { Some(self.join_shutdown()) }
+    }
+
     pub(crate) fn join_shutdown(&self) -> Result<(), ControllerError> {
         self.thread.join()
     }
@@ -308,6 +322,7 @@ impl WorkerHandle {
 }
 
 pub struct ConversationWorker {
+    checkpoints: super::checkpoints::Tracker,
     discovery: DiscoverySlot,
     discovering: Option<u64>,
     model_readers: Vec<Sender<()>>,
@@ -333,6 +348,7 @@ impl ConversationWorker {
         provider: ProviderId,
         mut adapter: Box<dyn Adapter>,
     ) -> (WorkerHandle, Receiver<WorkerEvent>) {
+        let checkpoints = super::checkpoints::Tracker::default();
         let shutdown = super::ShutdownSignal::default();
         adapter.set_shutdown_signal(shutdown.clone());
         let discovery: DiscoverySlot = Default::default();
@@ -345,6 +361,7 @@ impl ConversationWorker {
 
         let result = if let Some(card) = CardOwner::claim(&card_id) {
             let worker = Self {
+                checkpoints:checkpoints.clone(),
                 discovery: discovery.clone(),
                 discovering: None,
                 model_readers: Vec::new(),
@@ -387,6 +404,7 @@ impl ConversationWorker {
                 supports_compact,
                 discovery,
                 models,
+                checkpoints,
                 commands: command_tx,
                 thread: WorkerJoin(Mutex::new(thread)),
                 shutdown,
@@ -560,6 +578,13 @@ impl ConversationWorker {
 
     fn dispatch_request(&mut self, request: WorkerRequest) {
         match request {
+            WorkerRequest::SkillText(generation,skill,reply)=>{
+                let text=if generation==self.controller.generation() {
+                    self.controller.skill_text(skill)
+                } else {None};
+                self.publish_discovery(false);
+                let _=reply.send(text);
+            }
             WorkerRequest::ProbePaths(probe) => self.path_probe = Some(probe),
             WorkerRequest::RestoreAcp(meta, target, reply) => {
                 let _ = reply.send(self.restore_acp(meta, &target));
@@ -619,6 +644,10 @@ impl ConversationWorker {
                 if self.material.is_some() || self.readback.is_some() && !stopping {
                     let _ = reply.send(Rejected);
                     return;
+                }
+                if matches!(op.action(),NativeMaterials|Skill{..}|DshPlanTask{..}|AntigravityPlan{..})
+                    && matches!(self.controller.state(),EngineState::Ready{idle:true,..}) {
+                    self.checkpoints.before();
                 }
                 let result = match self.controller.execute_checked(&op) {
                     Ok(ack) if ack.op_id() != op.op_id() => Unknown,
@@ -780,6 +809,7 @@ impl ConversationWorker {
                 ) {
                     Err(ControllerError::NotReady(state))
                 } else {
+                    if input.intent==SendIntent::NewTurn {self.checkpoints.before();}
                     self.controller.send(input)
                 };
                 let _ = reply.send(result);
@@ -1216,6 +1246,11 @@ impl ConversationWorker {
     }
 
     fn publish(&mut self, event: WorkerEvent) {
+        if let WorkerEvent::Envelope(envelope) = &event
+            && let ConversationEvent::TurnEnded{turn_id,reason,..} = &envelope.event
+        {
+            self.checkpoints.after(turn_id,*reason==super::TurnEndReason::Completed);
+        }
         if let WorkerEvent::Envelope(envelope) = &event
             && let Some(images) = self.controller.take_message_images(envelope)
         {

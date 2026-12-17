@@ -19,6 +19,7 @@ pub(super) struct Lease {
     _handles: Vec<File>,
     pub version: Version,
     pub description: String,
+    pub body: String,
 }
 
 pub(super) fn same_path(expected: &Path, reported: &str) -> bool {
@@ -120,12 +121,14 @@ pub(super) fn inspect(path: &str) -> Option<(String, Option<Lease>)> {
         Some("disable-model-invocation" | "hidden" | "disabled") => v.as_bool() == Some(false),
         _ => false,
     });
+    let body = lines.clone().collect::<Vec<_>>().join("\n");
     if !eligible || !valid_name(&name)
         || !lines.any(|line|!line.trim().is_empty())
         || description.as_ref().is_none_or(|s|s.is_empty()||s.len()>4096||s.chars().any(|c|c.is_control()&&c!='\n'))
     { return Some((name,None)); }
     Some((name, Some(Lease {
         _handles: handles,
+        body,
         description: description?,
         version: Version {
             identity,

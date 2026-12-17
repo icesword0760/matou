@@ -945,6 +945,14 @@ impl DshAdapter {
 }
 
 impl Adapter for DshAdapter {
+    fn skill_text(&mut self,name:&str,ticket:&str)->Option<String> {
+        let id=self.session_id.clone()?;
+        let reply=self.rpc("matou/skill-preview",json!({"sessionId":id,"name":name,"ticket":ticket}),
+            self.control_timeout,"skill_preview_timeout").ok()?;
+        if reply["sessionId"]!=id || reply["ticket"]!=ticket {return None;}
+        reply["body"].as_str().map(str::to_owned)
+    }
+
     fn set_shutdown_signal(&mut self, signal: crate::conversation::ShutdownSignal) {
         self.shutdown_signal = signal;
     }

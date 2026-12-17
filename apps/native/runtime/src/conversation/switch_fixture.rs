@@ -29,6 +29,15 @@ impl SwitchFixture {
         for dir in ["workspace", "home"] {
             std::fs::create_dir(root.path().join(dir))?;
         }
+        // The tests model an idle terminal. zsh may briefly have children
+        // while reading system startup files. Wait for its first actual
+        // prompt instead of racing that activity with the switch preflight.
+        std::fs::write(
+            root.path().join("home/.zshrc"),
+            r#"_matou_test_ready() { print -r -- "$$" > "$HOME/.test-ready" }
+precmd_functions+=(_matou_test_ready)
+"#,
+        )?;
         let generation = Uuid::new_v4().to_string();
         let card = format!("switch-{generation}");
         let BootstrapResult::Writable {
@@ -168,6 +177,18 @@ impl SwitchFixture {
             .worker
             .send_command(command)?;
         Ok(())
+    }
+
+    /// A PTY write and even a file produced by a shell command can precede
+    /// the shell's next idle marker. Drive the same observer used by the UI.
+    pub fn wait_for_terminal_idle(&mut self) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.tick()?;
+            let current = self.owner.terminal_activity(&self.card)?;
+            if !current.pending && !current.running {return Ok(());}
+            ensure!(Instant::now() < until, "fixture shell did not become idle");
+        }
     }
 
     pub fn terminal_write(&self, bytes: Vec<u8>) -> Result<()> {
@@ -363,6 +384,7 @@ impl SwitchFixture {
 
 fn launch_fixture_shell(owner: &mut ShellOwner, root: &Path, id: &str) -> Result<()> {
     let home = root.join("home");
+    let ready = home.join(".test-ready");
     owner.launch(
         SessionOptions {
             session_id: id.to_owned(),
@@ -391,5 +413,12 @@ fn launch_fixture_shell(owner: &mut ShellOwner, root: &Path, id: &str) -> Result
         },
         true,
         "Restored shell",
-    )
+    )?;
+    let pid = owner.shells[id].worker.process_id().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&ready).is_ok_and(|value| value.trim() == pid) {
+        ensure!(Instant::now() < deadline, "fixture terminal did not reach its first prompt");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }

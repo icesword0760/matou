@@ -242,6 +242,7 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
     rows.reverse();
     Projection {
         rows,
+        checkpoints: Default::default(),
         gap,
         final_reply,
         images: photos.items,

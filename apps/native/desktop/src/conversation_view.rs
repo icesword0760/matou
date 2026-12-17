@@ -124,8 +124,9 @@ fn flow_gap(previous: Option<FlowKind>, next: FlowKind) -> f32 {
 
 /// Existing workspace operations available to a provider command. The
 /// workspace owns validation, confirmation and the identity of the card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentCardAction {
+    Branch(String),
     Rename,
     Resume,
     Fork,
@@ -135,6 +136,7 @@ pub enum AgentCardAction {
 }
 
 pub struct ConversationView {
+    requests_only: bool,
     pub agent_directory: Option<String>,
     pub agent_card_action: Option<std::rc::Rc<dyn Fn(AgentCardAction, &mut Window, &mut App)>>,
     pub(super) timeline: Timeline,
@@ -201,6 +203,7 @@ impl ConversationView {
             });
         });
         Self {
+            requests_only:false,
             input: ConversationInput::new(&skin, cx),
             engine: EngineState::Stopped,
             history_open: false,
@@ -1297,6 +1300,7 @@ impl ConversationView {
         &self,
         key: SharedString,
         timestamp_ms: Option<u64>,
+        position: Option<String>,
         missing_reply: bool,
         text: String,
         style: ConversationStyle,
@@ -1312,6 +1316,7 @@ impl ConversationView {
         div().flex().items_center().justify_end().gap(px(8.))
             .text_color(rgba(style.tertiary)).text_size(px(13.)).line_height(px(24.))
             .when(missing_reply, |row| row.child(self.missing_reply_note(&style)))
+            .children(position.and_then(|id| self.row_action(id, true, cx)))
             .children(time)
             .when(!text.is_empty(), |row| row.child(
                 Button::new(SharedString::from(format!("{key}:copy")))
@@ -1343,6 +1348,7 @@ impl ConversationView {
         style: ConversationStyle,
         key: SharedString,
         body: &str,
+        position: String,
         images: Vec<crate::conversation_materials::PreviewImage>,
         timestamp_ms: Option<u64>,
         missing_reply: bool,
@@ -1358,7 +1364,7 @@ impl ConversationView {
         } else {
             Self::photo_row(column, style, key.clone(), images, text, cx)
         };
-        column.child(self.message_actions(key, timestamp_ms, missing_reply, body.to_owned(), style, cx))
+        column.child(self.message_actions(key, timestamp_ms, Some(position), missing_reply, body.to_owned(), style, cx))
     }
 
     fn question_reply(
@@ -1409,7 +1415,7 @@ impl ConversationView {
             // the height measured at the wider, unwrapped size.
             .child(div().w(relative(style.user_max_ratio)).max_w(width)
                 .child(user_bubble(style).w_full().child(content)))
-            .child(self.message_actions(key, reply.timestamp_ms, false, reply.clipboard_text(self.strip_locale), style, cx))
+            .child(self.message_actions(key, reply.timestamp_ms, None, false, reply.clipboard_text(self.strip_locale), style, cx))
     }
 
     fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1429,9 +1435,9 @@ impl ConversationView {
             TimelineKind::UserText { text, unanswered, .. } => {
                 let (body, images) = self.sent_content(item.id.generation, &item.id.native_id, text)
                     .unwrap_or_else(|| (text.clone(), Vec::new()));
-                self.user_message(style, item_key, &body, images, item.observed_at_ms, *unanswered, window, cx)
+                self.user_message(style, item_key, &body, format!("live:{}:{}",item.id.generation,item.sequence), images, item.observed_at_ms, *unanswered, window, cx)
             }
-            TimelineKind::AssistantText { text, .. } => assistant_row(
+            TimelineKind::AssistantText { text, streaming } => assistant_row(
                 column,
                 style,
                 div()
@@ -1442,6 +1448,9 @@ impl ConversationView {
                     .min_w_0()
                     .child(conversation_skin::assistant_markdown(
                         item_key, text, &self.skin, window, cx,
+                    ))
+                    .when(!*streaming && !text.trim().is_empty(), |r|r.children(
+                        self.row_action(format!("live:{}:{}",item.id.generation,item.sequence),false,cx)
                     )),
             ),
             TimelineKind::Tool { .. } => {
@@ -1558,6 +1567,10 @@ impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
         conversation_skin::mount(&self.skin, cx);
+        if self.requests_only {
+            return div().w_full().flex().flex_col().min_h_0()
+                .children(self.render_pinned_request(window,cx)).into_any_element();
+        }
         let current = self.displayed_state();
         let attempt = if let Some(host) = self
             .host_statuses
@@ -1568,6 +1581,7 @@ impl Render for ConversationView {
         } else {
             self.latest_worker_event.map(|(generation, _)| generation)
         };
+        if let Some(sheet) = self.continuation_sheet(window,cx) {return sheet;}
         self.sync_composer_focus(window,cx);
         self.strip.sync(current, attempt, window);
         let mut statuses: Vec<_> = self.host_statuses.iter().map(|s| s.state).collect();

@@ -3774,6 +3774,27 @@ fn mounted_card_waits_for_project_commands_and_retries_without_sending_the_draft
 }
 
 #[::core::prelude::v1::test]
+fn local_card_actions_never_create_or_shadow_an_agent_command() {
+    use matou_native_runtime::protocol::{CommandItem,CommandMenu,ComposerUpdate};
+    let mut h=Harness::for_provider("/", ProviderId::Codex);
+    h.update(|v,_,cx|{
+        let catalog=v.composer.catalog.as_mut().unwrap();
+        continuation::add_card_actions(&mut catalog.entries,v.strip_locale);
+        let menu=|sequence,name:&str|ComposerUpdate::Commands{scope:7,sequence,
+            menu:CommandMenu::Ready(vec![CommandItem{name:name.into(),description:String::new(),panel:false}])};
+        v.composer.menu=Some(Menu::Token(0..1));
+        v.receive_composer(menu(1,"clear"),cx);
+        let hits=v.composer.rows("/",cx);
+        assert_eq!(hits.len(),1);
+        assert_eq!(v.composer.key(hits[0]).id,"agent-panel");
+        v.receive_composer(menu(2,"rename"),cx);
+        assert!(!v.composer.rows("/",cx).iter().any(|&i|v.composer.catalog.as_ref().unwrap().entries[i].native=="clear"));
+        v.composer.menu=Some(Menu::Browse);
+        assert!(v.composer.rows("",cx).iter().any(|&i|v.composer.catalog.as_ref().unwrap().entries[i].native=="clear"));
+    });
+}
+
+#[::core::prelude::v1::test]
 fn native_commands_follow_the_current_card_and_never_confirm_a_replaced_item() {
     use matou_native_runtime::protocol::{CommandItem, CommandMenu, ComposerUpdate};
     let mut h = Harness::for_provider("/", ProviderId::Antigravity);

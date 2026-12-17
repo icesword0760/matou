@@ -1268,6 +1268,10 @@ async fn initialize_agent(
 }
 
 impl Adapter for AntigravityAdapter {
+    fn skill_text(&mut self,name:&str,ticket:&str)->Option<String> {
+        self.preview_skill(name,ticket)
+    }
+
     fn subscribe_resume_history(&mut self) -> Option<Receiver<ResumeHistory>> {
         self.catalog_root.as_ref()?;
         let (sender, receiver) = mpsc::sync_channel(1);

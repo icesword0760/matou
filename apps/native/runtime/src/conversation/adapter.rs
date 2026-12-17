@@ -45,6 +45,16 @@ impl ShutdownSignal {
 }
 
 pub trait Adapter: Send {
+    /// Read a verified local skill as text without invoking it.
+    fn skill_text(&mut self, _name:&str, _ticket:&str) -> Option<String> {None}
+    fn reload_skills(&mut self) -> bool {false}
+
+    /// Supply a frozen, provider-verified boundary before the first Start.
+    /// Resume never replays a fork or replaces its original thread.
+    fn fork_from(&mut self, _source: &str, _through: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::unsupported("Native history branch"))
+    }
+
     fn set_shutdown_signal(&mut self, _signal: ShutdownSignal) {}
 
     /// Private history is paired with the exact Ready event of this resume.

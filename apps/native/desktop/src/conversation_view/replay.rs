@@ -209,6 +209,14 @@ impl ReplayTimeline {
         })
     }
 
+    pub(super) fn prompts(&self) -> Vec<(String,String)> {
+        self.entries.rows.iter().filter_map(|r|{
+            let ReplayRow::Plain(row)=r else {return None};
+            if row.kind!=HistoryItemKind::User {return None;}
+            Some((row.id.clone(),replay_text(row)?.to_owned()))
+        }).collect()
+    }
+
     pub(super) fn final_reply(&self, provider: ProviderId) -> Option<&str> {
         let binding = self.binding.as_ref()?;
         if self.disconnected || self.reply_expired || binding.provider != provider {
@@ -244,7 +252,7 @@ impl ReplayTimeline {
 }
 
 impl ConversationView {
-    fn reset_history(&mut self) {
+    pub(super) fn reset_history(&mut self) {
         self.composer.clear_reply();
         self.timeline = Timeline::default();
         self.live_rows = LiveRows::default();
@@ -1012,7 +1020,7 @@ impl ConversationView {
                     message_row(&style).child(assistant_row(
                         message_column(&style),
                         style,
-                        markdown,
+                        div().child(markdown).children(self.row_action(id.to_owned(),false,cx)),
                     ))
                 } else {
                     framed().child(assistant_row(div(), style, markdown))
@@ -1025,11 +1033,11 @@ impl ConversationView {
                 {
                     let images = photos.iter().map(|(_, image)| image.clone()).collect();
                     return message_row(&style).child(self.user_message(
-                        style, key, &body, images, row.timestamp_ms, missing, window, cx,
+                        style, key, &body, id.to_owned(), images, row.timestamp_ms, missing, window, cx,
                     ));
                 }
                 return message_row(&style).child(self.user_message(
-                    style, key, text, Vec::new(), row.timestamp_ms, missing, window, cx,
+                    style, key, text, id.to_owned(), Vec::new(), row.timestamp_ms, missing, window, cx,
                 ));
             }
             let frame = framed().when(missing, |f| f.child(self.missing_reply_note(&style)));

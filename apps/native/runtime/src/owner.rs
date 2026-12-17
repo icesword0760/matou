@@ -772,6 +772,8 @@ pub mod switch_fixture;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct ConversationModeRecord {
+    #[serde(default, skip_serializing_if = "continuations::Book::empty")]
+    continuations: continuations::Book,
     #[serde(default)]
     conversation_mode: ConversationMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1046,6 +1048,8 @@ mod control_tests;
 mod draft_edits;
 mod control;
 mod composer;
+mod continuations;
+mod outbox;
 mod changes;
 mod quit_draft;
 #[cfg(test)]
@@ -1148,6 +1152,8 @@ fn conversation_failure_kind(error: &anyhow::Error) -> &'static str {
 }
 
 struct ConversationCard {
+    outbox: outbox::Outbox,
+    continuation: continuations::State,
     hud: Option<conversation_hud::ConversationHud>,
     worker: ConversationWorkerHandle,
     events: mpsc::Receiver<ConversationWorkerEvent>,
@@ -1446,6 +1452,8 @@ impl ConversationCard {
             events,
             spec,
             worker_generation: 0,
+            outbox: Default::default(),
+            continuation: continuations::State::load(record),
             ready_provider: None,
             ready_card_id: None,
             ready_generation: None,
@@ -1577,6 +1585,7 @@ impl ConversationCard {
             }
             (plan, _) => (real_adapter_with_plan(plan, spec.clone())?, None),
         };
+        record.continuations.configure(adapter.as_mut(), resume.as_deref(), &spec)?;
         let resume_history = resume.as_ref().and_then(|_| adapter.subscribe_resume_history());
         let (worker, events) =
             conversation::ConversationWorker::spawn(spec.card_id.clone(), provider, adapter);
@@ -1589,6 +1598,8 @@ impl ConversationCard {
             events,
             spec,
             worker_generation: 0,
+            outbox: Default::default(),
+            continuation: continuations::State::load(record),
             ready_provider: None,
             ready_card_id: None,
             ready_generation: None,
@@ -1764,7 +1775,7 @@ impl ConversationCard {
             .send_checked(
                 self.worker_generation,
                 SendInput {
-                    text,
+                    text: self.continuation.prepare_text(text),
                     attachments: Vec::new(),
                     intent,
                 },
@@ -1827,6 +1838,7 @@ impl ConversationCard {
                         && self.spec.provider == meta.provider && self.identity.as_ref() == Some(&meta.session_id)
                         && self.worker_generation == meta.generation && images.generation == meta.generation
                     {
+                        self.continuation.images.insert((images.generation,images.message.clone()));
                         updates.push(ConversationUpdate::Composer(crate::protocol::ComposerUpdate::SentImages {
                             scope: self.composer.scope, images,
                         }));
@@ -1889,6 +1901,7 @@ impl ConversationCard {
                             }
                         }
                         self.draft.generation = Uuid::new_v4().to_string();
+                        self.add_context_rows(&envelope.meta.session_id);
                         self.composing = false;
                         updates.push(ConversationUpdate::Draft(self.draft.clone()));
                     }
@@ -2621,6 +2634,7 @@ pub struct ShellOwner {
     /// Live events survive a conversation-to-terminal handoff so the history
     /// surface can still show the messages that have not reached a provider
     /// transcript yet.
+    asides: HashMap<String, continuations::Aside>,
     conversation_timelines: HashMap<String, Timeline>,
     conversation_replay: ReplayReads,
     mode_switches: HashMap<String, ModeSwitch>,
@@ -3115,6 +3129,7 @@ impl ShellOwner {
             pending_conversation_starts: HashSet::new(),
             conversation_cards: HashMap::new(),
             retired_workers: Vec::new(),
+            asides: HashMap::new(),
             conversation_timelines: HashMap::new(),
             conversation_replay: ReplayReads::default(),
             mode_switches: HashMap::new(),
@@ -3710,6 +3725,8 @@ impl ShellOwner {
                 let managed_root = (self.composer_v1 && self.restore_verification_v1 && (!needs_restore || cold_codex))
                     .then_some(root);
                 let mut card = ConversationCard::real(stored, &record, plan, binding.as_ref(), managed_root)?;
+                card.continuation.set_root(root);
+                card.outbox=outbox::Outbox::load(root,card_id);
                 if empty_acp {
                     // A normal resume starts as used. This specific binding
                     // has no first turn yet, pending the matching replay.
@@ -4006,7 +4023,8 @@ impl ShellOwner {
                     self.conversation_modes.insert(card_id.into());
                     let saved_draft = record.draft.clone().unwrap_or_default();
                     let inspected = self.conversation_card(root, card_id).map(|card| {
-                        let mut drained: Vec<_> = card.inspect_replay().collect();
+                        let mut drained = card.continuation.project(card.resume_expected.is_some());
+                    drained.extend(card.inspect_replay());
                         if !verified_protocol { drained.extend(card.poll_events(false, 128)); }
                         drained.extend(card.gate.status.clone().map(ConversationUpdate::Restore));
                         (drained, card.draft.clone(), card.state)
@@ -4043,7 +4061,8 @@ impl ShellOwner {
             if mode == ConversationMode::Conversation {
                 self.conversation_modes.insert(card_id.into());
                 let inspected = self.conversation_card(root, card_id).map(|card| {
-                    let mut drained: Vec<_> = card.inspect_replay().collect();
+                    let mut drained = card.continuation.project(card.resume_expected.is_some());
+                    drained.extend(card.inspect_replay());
                     if !verified_protocol { drained.extend(card.poll_events(false, 128)); }
                     drained.extend(card.gate.status.clone().map(ConversationUpdate::Restore));
                     drained.extend(card.permission_notice());
@@ -4107,6 +4126,28 @@ impl ShellOwner {
         {
             if let Some(card) = self.conversation_cards.remove(card_id) {
                 let _ = card.worker.shutdown();
+            }
+        }
+        if let ConversationAction::Composer(crate::protocol::ComposerAction::Drafts {scope,generation,version,action})=action {
+            let card=self.conversation_card(root,card_id)?;
+            return card.manage_drafts(scope,&generation,version,action);
+        }
+        if let ConversationAction::Composer(crate::protocol::ComposerAction::Continuation { scope, action }) = action {
+            return Ok(self.continue_action(root,card_id,scope,action));
+        }
+        if self.conversation_cards.get(card_id).is_some_and(|c| c.continuation.replacing()) {
+            return Ok(vec![ConversationFault::BUSY.update()]);
+        }
+        if let ConversationAction::SubmitDraft{generation,version,operation} = &action
+            && let Some(c) = self.conversation_cards.get(card_id)
+            && (c.continuation.staged() || c.continuation.needs_text())
+        {
+            if operation.is_some() {
+                return Ok(vec![ConversationUpdate::Error {code:"CONTINUATION_TEXT".into(),
+                    message:"请先发送普通文字来开始新的一段。".into()}]);
+            }
+            if c.continuation.staged() {
+                return self.replace_on_submit(root,card_id,generation,*version);
             }
         }
         let card = self.conversation_card(root, card_id)?;
@@ -4541,13 +4582,17 @@ impl ShellOwner {
     }
 
     fn poll_conversations(&mut self) -> Vec<OwnerEvent> {
-        let mut events = Vec::new();
+        let mut events = self.poll_asides();
         let ids: Vec<String> = self.conversation_cards.keys().cloned().collect();
         for card_id in ids {
             self.poll_path_destination(&card_id);
             let Some(mut card) = self.conversation_cards.remove(&card_id) else {
                 continue;
             };
+            if self.poll_replacement(&card_id, &mut card, &mut events) {
+                self.conversation_cards.insert(card_id,card);
+                continue;
+            }
             let staging = self.mode_switches.get(&card_id).is_some_and(|switch| {
                 matches!(
                     switch.phase,
@@ -4581,6 +4626,25 @@ impl ShellOwner {
                 match self.persist_conversation_identity(&card_id, &mut card, &ready, true) {
                     Ok(domain_events) => {
                         events.extend(domain_events);
+                        card.worker.checkpoints.enable(self.exclusive_directory(&card_id,&card.spec.cwd).ok());
+                        let replacing = card.continuation.launching;
+                        match card.continuation_ready() {
+                            Ok(mut extra) => {
+                                if replacing {
+                                    self.conversation_timelines.remove(&card_id);
+                                    self.conversation_replay.remove(&card_id);
+                                }
+                                extra.append(&mut updates);
+                                updates = extra;
+                            }
+                            Err(error) => {
+                                card.continuation.first_send = false;
+                                card.continuation.launching = false;
+                                card.stop_restore(RestoreReason::BaselineMissing);
+                                updates.clear();
+                                updates.push(ConversationUpdate::Error {code:"CONTINUATION_FAILED".into(),message:error.to_string()});
+                            }
+                        }
                         if card.spec.provider == ProviderId::Codex
                             && !card.launch_metadata["codexPermissionPending"].is_null()
                             && let Some((old, now)) = card.gate.previous.as_ref().zip(card.gate.current.as_ref())
@@ -4607,6 +4671,8 @@ impl ShellOwner {
                     }),
                 }
             }
+            card.advance_queue(&mut updates);
+            card.advance_continuation(&mut updates);
             self.record_conversation_updates(&card_id, &updates);
             if self
                 .mode_switches
@@ -5631,7 +5697,8 @@ impl ShellOwner {
 
     pub(crate) fn can_create_agent_sibling(&self, id: &str) -> bool {
         self.conversation_cards.get(id).is_some_and(|card| {
-            matches!(card.state, EngineState::Ready { idle: true, .. }) && !card.gate.locked()
+            matches!(card.state, EngineState::Ready { .. }) && !card.gate.locked()
+                && !card.continuation.replacing() && !card.composer.permission_locked()
         })
     }
 
@@ -5642,11 +5709,13 @@ impl ShellOwner {
         ids: &canvas::CanvasIds,
         messages: &canvas::CanvasMessages<'_>,
         resume: Option<&(String, String)>,
+        branch: Option<&str>,
     ) -> Result<Value> {
         let session = self
             .session(&input.source_session_id)?
             .filter(|s| s.archived_at.is_none())
             .context("Session does not exist")?;
+        ensure!(branch.is_none() || resume.is_none(), "不能同时载入和创建分支。");
         let provider = resume.map_or(session.kind.as_str(), |(provider, _)| provider.as_str());
         let kind = match provider {
             "claude-code" => LaunchProfile::ClaudeCode,
@@ -5703,7 +5772,21 @@ impl ShellOwner {
             cwd: Some(&session.cwd),
             initial_options,
         };
-        canvas::create_session_sibling(
+        let marker = if let Some(ticket) = branch {
+            let source = &input.source_session_id;
+            let cut = self.take_offer(source,ticket)?;
+            ensure!(cut.purpose == conversation::continuation::Purpose::Branch
+                && cut.cwd == Path::new(&session.cwd), "分支来源已变化。");
+            let root = self.conversation_cards[source].continuation.branch_root()?;
+            let mut record = ConversationModeRecord {
+                conversation_mode: ConversationMode::Conversation,
+                ..Default::default()
+            };
+            record.continuations.start(cut);
+            record.save(&root, &ids.session_id)?;
+            Some(conversation_mode_path(&root,&ids.session_id))
+        } else {None};
+        let created = canvas::create_session_sibling(
             &mut self.connection,
             command,
             input,
@@ -5711,7 +5794,9 @@ impl ShellOwner {
             messages,
             input.now,
             &profile,
-        )
+        );
+        if created.is_err() && let Some(path) = marker { let _ = std::fs::remove_file(path); }
+        created
     }
 
     pub(crate) fn codex_handoff_waiting_for_trust(&self, session_id: &str) -> bool {

@@ -113,6 +113,8 @@ pub struct TimelineRequest {
 
 #[derive(Default)]
 pub struct Timeline {
+    latest_replies: HashMap<(u64, String), TimelineItemId>,
+    checkpoints: HashMap<TimelineItemId, String>,
     items: Vec<TimelineItem>,
     positions: HashMap<TimelineItemId, usize>,
     seen: BTreeSet<(u64, u64)>,
@@ -193,6 +195,16 @@ impl Timeline {
                     *unanswered = true;
                     self.row_revision += 1;
                 }
+                if let Some(id) = self.latest_replies.remove(&(meta.generation, turn_id.clone()))
+                    && reason == super::TurnEndReason::Completed
+                {
+                    let native = if meta.provider == ProviderId::Claude {
+                        id.native_id.clone()
+                    } else {
+                        turn_id.clone()
+                    };
+                    self.checkpoints.insert(id, native);
+                }
                 self.process_groups.end_turn(&meta, turn_id, reason, detail);
             }
             CompactionBoundary => self.insert_compaction_boundary(&meta),
@@ -251,6 +263,9 @@ impl Timeline {
                     return;
                 }
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
+                if role == MessageRole::Assistant {
+                    self.latest_replies.insert((meta.generation, turn_id.clone()), id.clone());
+                }
                 if role == MessageRole::Assistant && !text.trim().is_empty() {
                     self.process_groups.assistant_visible(&id, &meta);
                 } else if role == MessageRole::User && !self.positions.contains_key(&id) {
@@ -696,6 +711,17 @@ impl Timeline {
         }
         rows.reverse();
         (rows, gap)
+    }
+
+    pub(crate) fn continuation_window(&self, first: u64, generation: u64) -> super::continuation::Window {
+        let (rows, gap) = self.replay_rows(first, generation);
+        let mut window = super::continuation::Window { rows, partial: gap.is_some(), ..Default::default() };
+        for item in self.items.iter().rev().take_while(|item| item.id.generation >= first) {
+            if item.id.generation <= generation && let Some(native) = self.checkpoints.get(&item.id) {
+                window.checkpoints.insert(format!("live:{}:{}", item.id.generation, item.sequence), native.clone());
+            }
+        }
+        window
     }
 
     pub fn anchor_after(&self, id: &TimelineItemId) -> Option<usize> {

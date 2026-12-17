@@ -1,4 +1,6 @@
 mod adapter;
+pub mod continuation;
+pub(crate) mod checkpoints;
 pub mod restore;
 pub mod antigravity;
 pub mod claude;

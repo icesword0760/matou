@@ -192,7 +192,7 @@ export function apply(ctx) {
     }
     if (option === 'skill') {
       check(before.official && before.permission)
-      const messageId = await invokeSkill(p)
+      const messageId = await invokeSkill({ name: p.name, ticket: p.ticket, text: p.text })
       if (messageId === null) return { id, status: 'unknown' }
       return { id, status: messageId ? 'accepted' : 'rejected', messageId }
     }
@@ -328,6 +328,12 @@ export function apply(ctx) {
         return state
       }
       live(sessionId)
+      if (method === 'matou/skill-preview') {
+        idle(sessionId)
+        const body = await invokeSkill({ name: p.name, ticket: p.ticket, preview: true })
+        check(typeof body === 'string')
+        return { sessionId, ticket: p.ticket, body }
+      }
       if (method === 'matou/status') return await snapshot(sessionId)
       if (method === 'matou/detach') {
         idle(sessionId)

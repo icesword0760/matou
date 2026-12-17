@@ -52,10 +52,13 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
             "dsh-feedback" => "icons/send.svg",
             "compact" | "compact-task" => "icons/compact.svg",
             "codex-review" => "icons/search.svg",
-            "agent-panel" => match entry.native.as_str() {
+            "agent-panel" | "card-action" => match entry.native.as_str() {
                 "theme" | "color" => "icons/palette.svg",
                 "keybindings" | "keymap" => "icons/keyboard.svg",
-                "new" | "clear" => "icons/plus.svg",
+                "new" => "icons/plus.svg",
+                "clear" => "icons/history.svg",
+                "drafts" => "icons/document.svg",
+                "side" | "btw" => "icons/layers.svg",
                 "rename" => "icons/pencil.svg",
                 "resume" | "recap" | "rewind" => "icons/history.svg",
                 "fork" | "branch" | "worktree" => "icons/git-branch.svg",
@@ -1093,6 +1096,7 @@ impl ConversationView {
             let title = match e.id.as_str() {
                 "permission-value" => locale.text("权限", "Permissions"),
                 _ => match group {
+                    4 => locale.text("本卡会话","Conversation"),
                     0 if matches!(menu, Menu::Token(_)) => locale.text("指令", "Commands"),
                     0 => locale.text("添加", "Add"),
                     1 => locale.text("指令", "Commands"),
@@ -1129,6 +1133,7 @@ impl ConversationView {
                 add(None, spacer(n));
             }
             let key = self.composer.row_key(i);
+            let preview_key = key.clone();
             let folder_key = key.clone();
             let disabled = e.disabled.is_some() || e.exact_only;
             let review_setup = e.id == "codex-review" && e.disabled.is_some();
@@ -1233,6 +1238,15 @@ impl ConversationView {
                             .child(reason.to_owned()),
                     )
                 });
+            let row=row.when(e.kind==Kind::Skill && !disabled && e.source!="mcp" && e.version.contains(':'),|r| {
+                r.child(Button::new(("skill-body",n)).small().ghost()
+                    .label(locale.text("预览","Preview"))
+                    .tooltip(locale.text("查看正文，不调用技能","Read without invoking"))
+                    .on_click(cx.listener(move |v,_,_,cx| {
+                        cx.stop_propagation();
+                        v.request_skill_text(Some(preview_key.clone()),false,cx);
+                    })))
+            });
             add(Some(n), row.into_any_element());
         }
         if range.end < row_count {
