@@ -77,7 +77,7 @@ impl Composer {
         let Some(c) = self.catalog.as_mut() else {
             return;
         };
-        c.entries.retain(|e| !matches!(e.id.as_str(), "agent-panel" | "discovered" | "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "dsh-goal" | "dsh-feedback" | "dsh-archive")
+        c.entries.retain(|e| !matches!(e.id.as_str(), "agent-panel" | "discovered" | "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "native-goal" | "dsh-goal" | "dsh-feedback" | "dsh-archive")
             && !e.source.starts_with("acp-compact:") && !matches!(e.id.as_str(), "acp-plan" | "acp-usage" | "claude-plugins")
             && !(e.id == "session-plan" && c.provider == ProviderId::Dsh));
         let Some((seq, Discovery::Ready(items))) = &self.discovery else {
@@ -110,6 +110,7 @@ impl Composer {
                 continue;
             }
             let source = match item.source {
+                CommandSource::ClaudeRename { .. } => continue,
                 CommandSource::ClaudePlugins { ref ticket } => {
                     if c.provider == ProviderId::Claude && name == "reload-plugins" && counts["reload-plugins"] == 1
                         && !ticket.is_empty() && c.control.permission.is_some()
@@ -206,6 +207,27 @@ impl Composer {
                             label: locale.text("反馈", "Feedback").into(), source: format!("dsh-feedback:{seq}"),
                             version: preview.version(), aliases: vec![], detail: detail.into(),
                             kind: Kind::Command(Args::Optional), disabled: None, exact_only: false,
+                        });
+                    }
+                    continue;
+                }
+                CommandSource::NativeGoal(ref view) => {
+                    if matches!(c.provider, ProviderId::Claude | ProviderId::Antigravity)
+                        && name == "goal"
+                        && counts["goal"] == 1
+                        && c.control.permission.is_some()
+                    {
+                        c.entries.push(Entry {
+                            id: "native-goal".into(),
+                            native: "goal".into(),
+                            label: locale.text("目标", "Goal").into(),
+                            source: format!("native-goal:{seq}"),
+                            version: view.ticket.clone(),
+                            aliases: vec![],
+                            detail: goal::summary(view, locale),
+                            kind: Kind::Command(Args::Optional),
+                            disabled: None,
+                            exact_only: false,
                         });
                     }
                     continue;
@@ -372,7 +394,7 @@ impl Composer {
 impl Entry {
     pub(super) fn source_label(&self, locale: InterfaceLocale) -> &str {
         match (self.id.as_str(), self.source.as_str()) {
-            ("compact" | "compact-task" | "session-plan" | "acp-plan" | "acp-usage" | "claude-plugins" | "dsh-goal" | "codex-goal" | "codex-review", _) => locale.text("当前会话", "This session"),
+            ("compact" | "compact-task" | "session-plan" | "acp-plan" | "acp-usage" | "claude-plugins" | "dsh-goal" | "native-goal" | "codex-goal" | "codex-review", _) => locale.text("当前会话", "This session"),
             ("codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill", "repo") => locale.text("当前项目", "Project"),
             ("codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill", "user") => locale.text("个人", "Personal"),
             ("dsh-skill", "extension") => locale.text("自定义", "Custom"),
@@ -383,5 +405,16 @@ impl Entry {
             (_, "path") if self.kind == Kind::Reference => locale.text("路径", "Path"),
             _ => &self.source,
         }
+    }
+}
+
+impl ConversationView{
+    pub(crate) fn title_ticket(&self)->Option<(u64,String)> {
+        let c=self.composer.catalog.as_ref()?;
+        if c.provider!=ProviderId::Claude || self.locked() || !self.permission_idle(){return None;}
+        let (_,Discovery::Ready(entries))=self.composer.discovery.as_ref()? else{return None};
+        let mut rows=entries.iter().filter(|e|e.name=="rename");
+        let CommandSource::ClaudeRename{ticket}=&rows.next()?.source else{return None};
+        rows.next().is_none().then(||(c.scope,ticket.clone()))
     }
 }

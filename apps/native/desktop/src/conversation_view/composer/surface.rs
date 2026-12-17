@@ -46,7 +46,7 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
         Kind::Model => return model_icon(color).into_any_element(),
         Kind::Permission => return permission_icon(color).into_any_element(),
         Kind::Command(_) => match entry.id.as_str() {
-            "dsh-goal" | "codex-goal" => "icons/target.svg",
+            "dsh-goal" | "codex-goal" | "native-goal" => "icons/target.svg",
             "session-plan" | "acp-plan" => "icons/plan.svg",
             "acp-usage" => "icons/graph-ring.svg",
             "dsh-feedback" => "icons/send.svg",

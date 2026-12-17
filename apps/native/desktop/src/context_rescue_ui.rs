@@ -360,6 +360,7 @@ impl Workspace {
     fn handoff_modes(
         &self,
         handoff: &HandoffMenu,
+        conversation: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -369,6 +370,14 @@ impl Workspace {
         let full_available = handoff.capabilities["fullTranscript"] == true;
         let compact = window.viewport_size().width < px(440.);
         let hint = match handoff.content_mode {
+            Mode::Brief if conversation => locale.text(
+                "仅带本段首尾的已完成问答，不含附件和工具记录。",
+                "First and last completed exchanges only. No attachments or tool history.",
+            ),
+            Mode::Recent if conversation => locale.text(
+                "带最近 6 轮已完成问答，长消息会截短。",
+                "Up to 6 completed exchanges. Long messages are shortened.",
+            ),
             Mode::Brief => locale.text(
                 "先发目标、最新要求和进度，细节可回查。",
                 "Send the goal, latest request and progress. Details can be looked up.",
@@ -388,6 +397,7 @@ impl Workspace {
             (Mode::Full, "full", locale.text("完整对话", "Full chat")),
         ]
         .into_iter()
+        .filter(|(mode, _, _)| !conversation || *mode != Mode::Full)
         .map(|(mode, id, label)| {
             self.popover_action(
                 format!("footer-handoff-mode-{id}"),
@@ -454,7 +464,7 @@ impl Workspace {
                     ),
             )
             .child(handoff_paragraph(hint).text_size(px(12.)).text_color(muted))
-            .children((!full_available).then(|| {
+            .children((!conversation && !full_available).then(|| {
                 let reason = full_transcript_reason(
                     locale,
                     &handoff.capabilities,
@@ -517,6 +527,7 @@ impl Workspace {
         let matching = inputs
             .as_ref()
             .and_then(|inputs| handoff.matching_snapshot(inputs));
+        let conversation = self.conversation.visible_view(source_session).is_some();
         let block_reason = self.handoff_block_reason(source_session, handoff, window);
         let operation = handoff.operation.as_ref();
         let locked = handoff.editing_locked();
@@ -670,7 +681,7 @@ impl Workspace {
                     )).text_color(rgba(colors.muted))),
             );
         } else {
-            body = body.child(self.handoff_modes(handoff, window, cx));
+            body = body.child(self.handoff_modes(handoff, conversation, window, cx));
             if matches!(source_kind, "claude-code" | "codex")
                 && target_kind == source_kind && handoff.error.is_none()
                 && let Some(reason) = handoff.capabilities["nativeResumeReason"].as_str()
@@ -852,7 +863,6 @@ impl Workspace {
         }
 
 
-        let conversation=self.conversation.visible_view(source_session).is_some();
         let same_agent = source_kind == target_kind;
         let phase = operation.map(|operation| operation.phase);
         let retry = matches!(

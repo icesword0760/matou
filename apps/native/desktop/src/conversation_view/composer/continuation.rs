@@ -387,6 +387,9 @@ impl ConversationView {
             }
             "side" | "btw" => self.point(Purpose::Aside, None, cx),
             "rewind" => self.composer.continuation.sheet = Some(Sheet::Rewind),
+            "rename" if self.agent_card_action.is_some() => {
+                self.composer.continuation.deferred = Some(AgentCardAction::Rename);
+            }
             "resume" if self.agent_card_action.is_some() => {
                 self.composer.continuation.deferred = Some(AgentCardAction::Resume);
             }

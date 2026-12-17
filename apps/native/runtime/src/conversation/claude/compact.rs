@@ -152,12 +152,14 @@ impl ClaudeAdapter {
         }
         let input = &request.payload["input"];
         let response = if self.compaction.pending.is_some()
+            || self.local.running() && !self.local.admits(input, &self.spec.cwd)
             || input["hook_event_name"] != "UserPromptSubmit"
             || input["session_id"] != self.session_id
             || input["prompt"].as_str().is_some_and(|p| p.split_whitespace().next() == Some("/compact"))
         {
             if let Some(pending) = &mut self.compaction.pending { pending.step = Step::Blocked; }
-            json!({"decision":"block","reason":"Matou expected the built-in compact command"})
+            self.local.block();
+            json!({"decision":"block","reason":"Matou expected a built-in command"})
         } else {
             json!({})
         };

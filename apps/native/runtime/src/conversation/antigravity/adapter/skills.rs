@@ -341,7 +341,7 @@ impl AntigravityAdapter {
         }
         let request = Invocation {
             id: op.op_id().to_owned(), root, session, cwd: self.spec.cwd.clone(), path: grant.path.clone(),
-            text: text.to_owned(), offset, lease, next: Instant::now(),
+            text: super::quote_goal(text.to_owned()), offset, lease, next: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(8), result: None,
         };
         self.publish_guarded(text.to_owned(), Some(revision))?;

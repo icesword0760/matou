@@ -139,7 +139,7 @@ impl Composer {
             let order = if q.is_empty() {
                 match e.id.as_str() {
                     "file" | "project-file" | "compact" | "compact-task" => 0,
-                    "dsh-goal" | "codex-goal" | "permission" => 1,
+                    "dsh-goal" | "codex-goal" | "native-goal" | "permission" => 1,
                     "session-plan" | "acp-plan" | "model" => 2,
                     "dsh-feedback" | "dsh-archive" | "local-export" => 3,
                     _ => 4,
@@ -1728,6 +1728,16 @@ impl ConversationView {
         let locale = self.strip_locale;
         match event {
             ComposerUpdate::Drafts{rows,notice,changed}=>self.receive_drafts(rows,notice,changed,cx),
+            ComposerUpdate::TitleSynced{scope,confirmed}=>{
+                if self.composer.catalog.as_ref().is_some_and(|c|c.scope==scope){
+                    self.composer.feedback=Some(if confirmed {
+                        self.strip_locale.text("卡片和 Claude 会话均已改名","Renamed the card and Claude session")
+                    } else {
+                        self.strip_locale.text("卡片已改名，未确认 Claude 会话名称","Card renamed. Claude session name unconfirmed.")
+                    }.into());
+                    cx.notify();
+                }
+            }
             ComposerUpdate::SkillText{scope,request_id,body}=>self.skill_read(scope, request_id,body,cx),
             ComposerUpdate::Continuation(state) => self.receive_continuation(state, cx),
             ComposerUpdate::Archive { scope, request_id, staged } => {
@@ -2414,6 +2424,8 @@ impl ConversationView {
                         locale.text("已压缩，后续任务已送达", "Compacted. Follow-up delivered."),
                     OperationOutcome::Applied if original.binding.key.id == "compact" =>
                         locale.text("当前会话已压缩", "Session history compacted."),
+                    OperationOutcome::Accepted if original.binding.key.id=="native-goal" =>
+                        locale.text("目标已提交。可停止当前轮，未确认目标完成。","Objective sent. You can stop the turn. Completion is unconfirmed."),
                     OperationOutcome::Applied if original.goal.is_some() =>
                         goal::feedback(original.goal.as_ref().unwrap().choice(), locale),
                     OperationOutcome::Applied if original.binding.sends_plan_task() =>

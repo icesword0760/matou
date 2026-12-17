@@ -4,6 +4,17 @@ use gpui_component::{Sizable, button::{Button, ButtonVariants}};
 use matou_native_runtime::protocol::{CommandSource, Discovery, GoalChoice, GoalDecision, GoalInput, GoalPhase, GoalUsage, GoalView};
 
 pub(super) fn summary(view: &GoalView, l: InterfaceLocale) -> String {
+    if let GoalUsage::Native { can_query } = view.usage {
+        return match (can_query, view.phase) {
+            (true, GoalPhase::None) => l.text("设置或查询目标", "Set or inspect goal"),
+            (true, GoalPhase::Active) => l.text("目标已设置", "Goal set"),
+            (true, GoalPhase::Complete) => l.text("目标已完成", "Goal completed"),
+            (true, _) => l.text("可查询原生目标", "Check goal in Claude"),
+            (false, GoalPhase::Active) => l.text("本轮目标", "Goal for this task"),
+            (false, _) => l.text("设置目标，确认后执行", "Set goal and confirm to run"),
+        }
+        .into();
+    }
     let label = match view.phase {
         GoalPhase::None => return l.text("设置或查看目标", "Set or view a goal").into(),
         GoalPhase::Active => l.text("进行中", "Active"),
@@ -17,6 +28,7 @@ pub(super) fn summary(view: &GoalView, l: InterfaceLocale) -> String {
         GoalPhase::Complete => l.text("已完成", "Complete"),
     };
     match view.usage {
+        GoalUsage::Native {..} => label.into(),
         GoalUsage::Rounds { rounds, limit } => format!("{label} · {rounds}/{limit}{}", l.text(" 轮", " rounds")),
         GoalUsage::Tokens { used, budget: Some(limit) } => format!("{label} · {used}/{limit} tokens"),
         GoalUsage::Tokens { used, budget: None } => format!("{label} · {used} tokens · {}", l.text("未设上限", "No budget")),
@@ -25,6 +37,11 @@ pub(super) fn summary(view: &GoalView, l: InterfaceLocale) -> String {
 
 pub(super) fn feedback(choice: GoalChoice, l: InterfaceLocale) -> &'static str {
     match choice {
+        GoalChoice::Read => l.text(
+            "已读取目标状态，可用 /goal 查看",
+            "Goal status refreshed. Inspect it with /goal.",
+        ),
+        GoalChoice::StartNative => l.text("已确认设置目标", "Goal confirmed."),
         GoalChoice::Start(_) | GoalChoice::StartTokens(_) => l.text("目标已设置，可用 /goal 查看", "Goal set. View it with /goal."),
         GoalChoice::ExtendTokens => l.text("预算已增加，尚未恢复", "Budget increased. Still on hold."),
         GoalChoice::Edit => l.text("目标已修改，尚未恢复", "Goal updated. Still on hold."),
@@ -51,10 +68,16 @@ pub(super) struct Panel {
 
 impl Composer {
     pub(super) fn current_goal(&self) -> Option<(Key, &GoalView)> {
-        let index = self.catalog.as_ref()?.entries.iter().position(|e| matches!(e.id.as_str(), "dsh-goal" | "codex-goal"))?;
+        let index = self
+            .catalog
+            .as_ref()?
+            .entries
+            .iter()
+            .position(|e| matches!(e.id.as_str(), "dsh-goal" | "codex-goal" | "native-goal"))?;
         let key = self.key(index);
         let view = self.goal(&key)?;
-        (!matches!(view.phase, GoalPhase::None | GoalPhase::Complete)).then_some((key, view))
+        (!matches!(view.phase, GoalPhase::None | GoalPhase::Complete) && !view.objective.is_empty())
+            .then_some((key, view))
     }
     fn goal(&self, key: &Key) -> Option<&GoalView> {
         self.lookup(key)?;
@@ -63,7 +86,7 @@ impl Composer {
         }
         let (_, Discovery::Ready(items)) = self.discovery.as_ref()? else { return None };
         items.iter().find_map(|item| match &item.source {
-            CommandSource::DshGoal(view) if view.ticket == key.version => Some(view),
+            CommandSource::DshGoal(view) | CommandSource::NativeGoal(view) if view.ticket == key.version => Some(view),
             _ => None,
         })
     }
@@ -110,6 +133,8 @@ impl ConversationView {
                 .child(button("goal-cancel", "icons/x.svg", l.text("取消编辑", "Cancel edit"), Dock::Cancel, cx));
         } else {
             let title = match view.phase {
+                _ if matches!(view.usage, GoalUsage::Native { can_query:false }) => l.text("本轮目标","Task objective"),
+                _ if matches!(view.usage, GoalUsage::Native { can_query:true }) => l.text("原生目标","Claude goal"),
                 GoalPhase::Active => l.text("进行中的目标", "Ongoing goal"),
                 GoalPhase::Blocked if view.allows(GoalChoice::Extend) => l.text("已达轮次上限", "Limit reached"),
                 GoalPhase::BudgetLimited if view.allows(GoalChoice::Resume) => l.text("等待恢复", "On hold"),
@@ -135,6 +160,9 @@ impl ConversationView {
                 actions = actions.child(button("goal-clear", "icons/trash-2.svg",
                     l.text("清除目标", "Clear goal"), Dock::Change(GoalChoice::Clear), cx));
             }
+            if matches!(view.usage, GoalUsage::Native {..}) {
+                actions = actions.child(button("goal-inspect","icons/chevron-down.svg",l.text("查看目标","View goal"), Dock::Inspect,cx));
+            } else {
             actions = actions.child(if view.phase == GoalPhase::Active {
                 button("goal-pause", "icons/pause.svg", l.text("暂停目标", "Pause goal"),
                     Dock::Change(GoalChoice::Pause), cx)
@@ -148,6 +176,7 @@ impl ConversationView {
                 button("goal-resume", "icons/play.svg", l.text("恢复目标", "Resume goal"),
                     Dock::Change(GoalChoice::Resume), cx)
             });
+            }
         }
         Some(div().w_full().max_w(px(style.composer_width)).px(px(16.)).pb(px(6.)).child(bar.child(actions)))
     }
@@ -234,7 +263,18 @@ impl ConversationView {
         match input {
             GoalInput::View if op.goal.is_none() => {
                 let can_write = text.is_empty() || op.binding.token.is_some();
-                if view.phase == GoalPhase::None {
+                if let GoalUsage::Native { can_query } = view.usage {
+                    p.detail = match (can_query,view.phase) {
+                        (true,GoalPhase::None) => l.text("确认后 Claude 会自行继续执行，可能多次消耗额度。可随时查询。","Claude may run multiple paid requests after confirmation. Check here for updates.").into(),
+                        (true,_) => format!("{}\n{}",view.objective,l.text("停止本轮会保留目标。","Stopping the turn does not clear the goal. Check for the latest state.")),
+                        (false,GoalPhase::Active) => format!("{}\n{}",view.objective,l.text("可停止本轮。Agent 未提供目标暂停和完成状态。","You can stop this task. No goal pause or completion status is available.")),
+                        (false,_) => l.text("输入目标并确认后才执行。此 Agent 不提供目标进度查询。","Enter an objective and confirm to run. Goal status is unavailable.").into(),
+                    };
+                    if view.allows(Read) {
+                        p.buttons
+                            .push((l.text("查询状态", "Check status"), Confirm(Read)));
+                    }
+                } else if view.phase == GoalPhase::None {
                     p.title = l.text("尚未设置目标", "No goal set").into();
                     p.detail = if view.token_goal() {
                         l.text("输入 /goal 和目标内容。确认预算后才会开始。", "Type /goal and your objective. Confirm the token budget to start.")
@@ -242,7 +282,7 @@ impl ConversationView {
                         l.text("输入 /goal 和目标内容。确认轮次后才会开始。", "Type /goal and your objective. Confirm the round limit to start.")
                     }.into();
                 }
-                if can_write && (view.allows(Start(1)) || view.allows(StartTokens(2_000))) {
+                if can_write && (view.allows(StartNative) || view.allows(Start(1)) || view.allows(StartTokens(2_000))) {
                     p.buttons.push((l.text("填写新目标", "Write a new goal"), Write(false)));
                 }
                 if can_write && view.allows(Edit) {
@@ -257,6 +297,14 @@ impl ConversationView {
                 ] {
                     if view.allows(choice) { p.buttons.push((label, Ask(choice))); }
                 }
+            }
+            GoalInput::New(body) if view.allows(StartNative) => {
+                p.title = l.text("开始自动执行目标？", "Start this goal?").into();
+                p.detail=format!("{}\n{body}",l.text("可能连续请求模型并产生费用。此处无法限制轮次和用量，可停止当前轮。","This may incur repeated charges. No round or usage limit can be set here. You can stop the current turn."));
+                p.buttons.push((
+                    l.text("确认并开始", "Confirm and start"),
+                    Confirm(StartNative),
+                ));
             }
             GoalInput::New(body) if view.allows(StartTokens(2_000)) => {
                 p.title = l.text("累计用量达到多少后暂停？", "When should Codex pause?").into();

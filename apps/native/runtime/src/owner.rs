@@ -4164,6 +4164,11 @@ impl ShellOwner {
                 return self.replace_on_submit(root,card_id,generation,*version);
             }
         }
+        if let ConversationAction::Composer(crate::protocol::ComposerAction::SyncTitle {scope,title,..})=&action
+            && !self.connection.query_row("SELECT EXISTS (SELECT 1 FROM sessions WHERE id=? AND title=? AND title_source='manual')",
+                rusqlite::params![card_id,title],|r|r.get::<_,bool>(0))? {
+            return Ok(vec![ConversationUpdate::Composer(crate::protocol::ComposerUpdate::TitleSynced{scope:*scope,confirmed:false})]);
+        }
         let card = self.conversation_card(root, card_id)?;
         if card.gate.locked() {return Ok(vec![ConversationFault::NOT_READY.update()]);}
         match action {

@@ -553,6 +553,7 @@ fn resolve_draft_conflict(view: &mut ConversationView, keep: bool, cx: &mut Cont
 pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<ConversationView>) -> Div {
     let locale = view.strip_locale;
     let notice = view.input.notice.map(|msg| match msg {
+        "未发送，请检查指令或引用，草稿已保留" => locale.text(msg,"Not sent. Check commands or references. Draft kept."),
         "送达未确认" => locale.text(msg, "Delivery unconfirmed"),
         "已排队到下一回合" => locale.text(msg, "Queued for the next turn"),
         "已插话" => locale.text(msg, "Sent to the current turn"),

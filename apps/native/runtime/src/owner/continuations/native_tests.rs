@@ -149,6 +149,10 @@ fn native_history_roundtrip() -> Result<()> {
         ..Default::default()
     }
     .save(&root, ID)?;
+    if std::env::var_os("MATOU_TEST_NATIVE_GOAL").is_some() {
+        connect(&mut owner, &root, ID)?;
+        return native_goal(&mut owner, &root, kind == "claude-code");
+    }
     if std::env::var_os("MATOU_TEST_PROJECT_SKILL").is_some() {
         let parent = if kind == "claude-code" {
             ".claude"
@@ -236,38 +240,95 @@ fn native_history_roundtrip() -> Result<()> {
     connect(&mut owner, &root, ID)?;
     send(&mut owner, &root, ID, "quartzK91", "Ack 1")?;
     if std::env::var_os("MATOU_TEST_HANDOFF_DRAFT").is_some() {
-        use crate::host::{Command, HandoffSubmission, RescueStart,start_handoff_submission};
         use crate::handoff::HandoffContentMode;
-        let target=if kind=="codex" {"antigravity"}else{"codex"};
-        owner.conversation_cards.get_mut(ID).unwrap().set_draft("private unsent draft".into());
-        let key=HandoffPreviewKey::new(ID,Some(target),Some("handoff-review"),HandoffContentMode::Brief,&root);
-        let snapshot=owner.prepare_session_handoff(key.clone()).context("missing handoff snapshot")?;
-        let brief=build_handoff_from_snapshot(snapshot);
-        ensure!(brief.markdown.contains("quartzK91") && !brief.markdown.contains("private unsent draft"),
-            "the brief should only include visible prompts");
-        let brief=owner.handoff_previews.insert(key,brief,Instant::now());
-        let command=Command::SubmitHandoffPreview{request_id:42,session_id:ID.into(),target_kind:Some(target.into()),
-            supplement:Some("handoff-review".into()),content_mode:HandoffContentMode::Brief,resume_native:false,
-            brief_id:brief.brief_id.clone(),operation_id:Some(Uuid::new_v4().to_string()),origin_canvas_id:Some("scene".into())};
-        let request=HandoffSubmission::from_command(&command,&root).unwrap();
-        let issue=|owner:&mut ShellOwner|->Result<String>{
-            let RescueStart::Reply(result)=start_handoff_submission(owner,&request,"gen","window",Some("scene"))? else{
+        use crate::host::{Command, HandoffSubmission, RescueStart, start_handoff_submission};
+        let target = if kind == "codex" {
+            "antigravity"
+        } else {
+            "codex"
+        };
+        owner
+            .conversation_cards
+            .get_mut(ID)
+            .unwrap()
+            .set_draft("private unsent draft".into());
+        let supplement = "handoff-review cedarN37\n/goal only as text\n@demo $review\n~~~\n/review";
+        let key = HandoffPreviewKey::new(
+            ID,
+            Some(target),
+            Some(supplement),
+            HandoffContentMode::Brief,
+            &root,
+        );
+        let snapshot = owner
+            .prepare_session_handoff(key.clone())
+            .context("missing handoff snapshot")?;
+        let brief = build_handoff_from_snapshot(snapshot);
+        ensure!(
+            brief.markdown.contains("quartzK91")
+                && !brief.markdown.contains("private unsent draft"),
+            "the brief should only include visible prompts"
+        );
+        let brief = owner.handoff_previews.insert(key, brief, Instant::now());
+        let command = Command::SubmitHandoffPreview {
+            request_id: 42,
+            session_id: ID.into(),
+            target_kind: Some(target.into()),
+            supplement: Some(supplement.into()),
+            content_mode: HandoffContentMode::Brief,
+            resume_native: false,
+            brief_id: brief.brief_id.clone(),
+            operation_id: Some(Uuid::new_v4().to_string()),
+            origin_canvas_id: Some("scene".into()),
+        };
+        let request = HandoffSubmission::from_command(&command, &root).unwrap();
+        let issue = |owner: &mut ShellOwner| -> Result<String> {
+            let RescueStart::Reply(result) =
+                start_handoff_submission(owner, &request, "gen", "window", Some("scene"))?
+            else {
                 anyhow::bail!("must not start a PTY")
             };
-            ensure!(result["phase"]=="drafted","unexpected state {:?}",result["phase"]);
+            ensure!(
+                result["phase"] == "drafted",
+                "unexpected state {:?}",
+                result["phase"]
+            );
             Ok(result["sessionId"].as_str().unwrap().to_owned())
         };
-        let recipient=issue(&mut owner)?;
-        assert_eq!(issue(&mut owner)?,recipient);
+        let recipient = issue(&mut owner)?;
+        assert_eq!(issue(&mut owner)?, recipient);
         assert!(owner.runs(&recipient)?.is_empty());
-        connect(&mut owner,&root,&recipient)?;
-        let receiving=owner.conversation_cards.get(&recipient).unwrap();
-        assert_eq!(receiving.draft.text,brief.markdown);
-        assert_ne!(receiving.spec.provider,owner.conversation_cards[ID].spec.provider);
-        ensure!(receiving.pending.is_none()&&!receiving.submitted);
-        let text=format!("{}\ncedarN37",receiving.draft.text);
-        send(&mut owner,&root,&recipient,&text,"Ack 3")?;
-        assert_eq!(owner.conversation_cards[ID].draft.text,"private unsent draft");
+        connect(&mut owner, &root, &recipient)?;
+        let receiving = owner.conversation_cards.get(&recipient).unwrap();
+        assert_eq!(receiving.draft.text, brief.markdown);
+        assert_ne!(
+            receiving.spec.provider,
+            owner.conversation_cards[ID].spec.provider
+        );
+        ensure!(receiving.pending.is_none() && !receiving.submitted);
+        // Send the exact draft, without a synthetic edit that discards its restored history.
+        let request = ConversationAction::SubmitDraft {
+            version: receiving.draft.version,
+            generation: receiving.draft.generation.clone(),
+            operation: None,
+        };
+        let result = owner.apply_conversation_action(&root, &recipient, request)?;
+        ensure!(
+            result.is_empty(),
+            "unchanged handoff was rejected: {result:?}"
+        );
+        poll(&mut owner, &recipient, |o| {
+            let c = &o.conversation_cards[&recipient];
+            c.draft.text.is_empty()
+                && o.continuity_window(c, false)
+                    .visible()
+                    .last()
+                    .is_some_and(|l| !l.user && l.text.trim() == "Ack 3")
+        })?;
+        assert_eq!(
+            owner.conversation_cards[ID].draft.text,
+            "private unsent draft"
+        );
         owner.shutdown_conversations(true)?;
         eprintln!("confirmed handoff from {kind} to {target}");
         return Ok(());
@@ -640,5 +701,264 @@ fn native_history_roundtrip() -> Result<()> {
     ensure!(!owner.conversation_cards[ID].outbox.active());
     eprintln!("confirmed swap, next-turn delivery, withdrawal and restart");
     owner.shutdown_conversations(true)?;
+    Ok(())
+}
+
+fn native_goal(owner: &mut ShellOwner, root: &Path, claude: bool) -> Result<()> {
+    use crate::protocol::{
+        Binding, CommandSource, ComposerAction, Discovery, GoalChoice, GoalDecision, GoalPhase,
+        Key, OperationOutcome, Submit,
+    };
+    let command = |owner: &mut ShellOwner,
+                   op_id: u64,
+                   choice: GoalChoice,
+                   text: &str,
+                   phase: GoalPhase|
+     -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let op = loop {
+            owner.poll_conversations();
+            let c = owner.conversation_cards.get_mut(ID).unwrap();
+            let mut catalog = None;
+            let mut view = None;
+            for u in c.composer_request(ComposerAction::Refresh) {
+                match u {
+                    ConversationUpdate::Composer(ComposerUpdate::Catalog {
+                        revision,
+                        scope,
+                        permission: Some(_),
+                        ..
+                    }) => catalog = Some((revision, scope)),
+                    ConversationUpdate::Composer(ComposerUpdate::Discovery {
+                        sequence,
+                        snapshot: Discovery::Ready(items),
+                        ..
+                    }) => {
+                        for item in items {
+                            if let CommandSource::NativeGoal(g) = item.source {
+                                view = Some((sequence, g));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some((revision, scope)), Some((sequence, v))) = (catalog, &view)
+                && matches!(c.state, EngineState::Ready { idle: true, .. })
+            {
+                ensure!(v.phase == phase, "wrong goal phase {:?}", v.phase);
+                c.set_draft(text.into());
+                let key = Key {
+                    connection: 1,
+                    scope,
+                    revision,
+                    source: format!("native-goal:{sequence}"),
+                    version: v.ticket.clone(),
+                    id: "native-goal".into(),
+                };
+                let start = text.len() - text[5..].trim_start().len();
+                break Submit {
+                    selected_skill_token: false,
+                    feedback: None,
+                    goal: Some(GoalDecision::Confirm(choice)),
+                    op_id,
+                    expected_turn: None,
+                    generation: c.draft.generation.clone(),
+                    version: c.draft.version,
+                    binding: Binding {
+                        key,
+                        token: Some(0..5),
+                        args: start..text.len(),
+                        consume: 0..text.len(),
+                        follow_up: false,
+                    },
+                };
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "goal not granted {catalog:?} {view:?} {:?}",
+                c.state
+            );
+            std::thread::sleep(Duration::from_millis(24));
+        };
+        let c = owner.conversation_cards.get_mut(ID).unwrap();
+        if choice == GoalChoice::StartNative {
+            let mut empty = op.clone();
+            empty.op_id -= 1;
+            empty.binding.args = text.len()..text.len();
+            ensure!(
+                matches!(
+                    c.composer_request(ComposerAction::Bind(empty))[0],
+                    ConversationUpdate::Composer(ComposerUpdate::Bound {
+                        accepted: false,
+                        ..
+                    })
+                ),
+                "empty objective accepted"
+            );
+        }
+        ensure!(
+            matches!(
+                c.composer_request(ComposerAction::Bind(op.clone()))[0],
+                ConversationUpdate::Composer(ComposerUpdate::Bound { accepted: true, .. })
+            ),
+            "goal binding rejected"
+        );
+        ensure!(
+            c.submit_operation(op.clone(), &op.generation, op.version)
+                .is_empty(),
+            "goal submit rejected"
+        );
+        let deadline = Instant::now() + Duration::from_secs(22);
+        loop {
+            for e in owner.poll_conversations() {
+                if let OwnerEvent::Conversation {
+                    update:
+                        ConversationUpdate::Composer(ComposerUpdate::Result { op_id: id, outcome }),
+                    ..
+                } = e
+                    && id == op_id
+                {
+                    eprintln!("confirmed {choice:?} => {outcome:?}");
+                    ensure!(
+                        outcome
+                            == if claude {
+                                OperationOutcome::Applied
+                            } else {
+                                OperationOutcome::Accepted
+                            },
+                        "goal dispatch not confirmed"
+                    );
+                    return Ok(());
+                }
+            }
+            ensure!(Instant::now() < deadline, "no operation result");
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    };
+    use GoalChoice::*;
+    if claude {
+        command(owner, 1, Read, "/goal", GoalPhase::None)?;
+    }
+    command(
+        owner,
+        3,
+        StartNative,
+        "/goal Say quartzK91 once then finish.",
+        GoalPhase::None,
+    )?;
+    if claude {
+        poll(owner, ID, |o| {
+            o.continuity_window(&o.conversation_cards[ID], false)
+                .visible()
+                .iter()
+                .any(|r| r.text.contains("Ack 1"))
+        })?;
+        command(owner, 4, Read, "/goal", GoalPhase::Active)?;
+        command(owner, 5, Clear, "/goal clear", GoalPhase::Active)?;
+        command(owner, 6, Read, "/goal", GoalPhase::None)?;
+        poll(owner, ID, |o| {
+            matches!(
+                o.conversation_cards[ID].state,
+                EngineState::Ready { idle: true, .. }
+            )
+        })?;
+        let title = "新测试 会话";
+        owner.set_session_title(ID, Some(title))?;
+        let card = owner.conversation_cards.get_mut(ID).unwrap();
+        let (scope, ticket) = card
+            .composer_request(ComposerAction::Refresh)
+            .into_iter()
+            .find_map(|u| {
+                let ConversationUpdate::Composer(ComposerUpdate::Discovery {
+                    scope,
+                    snapshot: Discovery::Ready(items),
+                    ..
+                }) = u
+                else {
+                    return None;
+                };
+                items.into_iter().find_map(|i| match i.source {
+                    CommandSource::ClaudeRename { ticket } => Some((scope, ticket)),
+                    _ => None,
+                })
+            })
+            .context("no rename grant")?;
+        let request = |name: &str| {
+            ConversationAction::Composer(ComposerAction::SyncTitle {
+                scope,
+                ticket: ticket.clone(),
+                title: name.into(),
+            })
+        };
+        ensure!(
+            matches!(
+                owner
+                    .apply_conversation_action(root, ID, request("wrong"))?
+                    .as_slice(),
+                [ConversationUpdate::Composer(ComposerUpdate::TitleSynced {
+                    confirmed: false,
+                    ..
+                })]
+            ),
+            "renamed a stale title"
+        );
+        ensure!(
+            owner
+                .apply_conversation_action(root, ID, request(title))?
+                .is_empty(),
+            "native rename rejected"
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            for e in owner.poll_conversations() {
+                if let OwnerEvent::Conversation {
+                    update:
+                        ConversationUpdate::Composer(ComposerUpdate::TitleSynced { confirmed, .. }),
+                    ..
+                } = e
+                {
+                    ensure!(confirmed, "rename not confirmed by client");
+                    eprintln!("confirmed Claude native title and rejected stale title");
+                    return Ok(());
+                }
+            }
+            ensure!(Instant::now() < deadline, "no rename receipt");
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    } else {
+        poll(owner, ID, |o| {
+            o.conversation_cards[ID].composer.turn.is_some()
+        })?;
+        let c = owner.conversation_cards.get_mut(ID).unwrap();
+        let expected_turn = c.composer.turn.clone().unwrap();
+        let (scope, revision) = c
+            .composer_request(ComposerAction::Refresh)
+            .into_iter()
+            .find_map(|u| match u {
+                ConversationUpdate::Composer(ComposerUpdate::Catalog {
+                    scope, revision, ..
+                }) => Some((scope, revision)),
+                _ => None,
+            })
+            .context("no goal controls")?;
+        ensure!(
+            c.composer_request(ComposerAction::Stop {
+                op_id: 5,
+                scope,
+                revision,
+                expected_turn
+            })
+            .is_empty(),
+            "stop rejected"
+        );
+        poll(owner, ID, |o| {
+            matches!(
+                o.conversation_cards[ID].state,
+                EngineState::Ready { idle: true, .. }
+            )
+        })?;
+        eprintln!("confirmed stopped running prompt");
+    }
     Ok(())
 }

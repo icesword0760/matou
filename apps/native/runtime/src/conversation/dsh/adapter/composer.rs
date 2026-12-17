@@ -33,7 +33,7 @@ fn recorded(old: &GoalView, next: &GoalView, choice: GoalChoice, objective: &str
         Edit => next.phase == old.phase && next.objective == objective && retained,
         Extend => next.phase == old.phase && next.objective == old.objective
             && limit.checked_add(3).is_some_and(|limit| next.usage == GoalUsage::Rounds { rounds, limit }),
-        StartTokens(_) | ExtendTokens => false,
+        Read | StartNative | StartTokens(_) | ExtendTokens => false,
         Pause | Resume => retained && next.objective == old.objective
             && next.phase == if choice == Pause { GoalPhase::Paused } else { GoalPhase::Active },
         Clear => next.phase == GoalPhase::None,
@@ -341,7 +341,10 @@ impl DshAdapter {
                 op.check_target(live, &current.ticket, op.action())?;
                 let (action, rounds) = match choice {
                     GoalChoice::Start(n) => ("start", *n),
-                    GoalChoice::StartTokens(_) | GoalChoice::ExtendTokens => return Err(denied()),
+                    GoalChoice::Read
+                    | GoalChoice::StartNative
+                    | GoalChoice::StartTokens(_)
+                    | GoalChoice::ExtendTokens => return Err(denied()),
                     GoalChoice::Edit => ("edit", 0),
                     GoalChoice::Pause => ("pause", 0),
                     GoalChoice::Resume => ("resume", 0),

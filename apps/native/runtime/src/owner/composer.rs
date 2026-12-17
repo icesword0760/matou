@@ -183,6 +183,7 @@ struct LateMaterial {
 
 #[derive(Default)]
 pub(super) struct Session {
+    title_sync:Option<mpsc::Receiver<OperationOutcome>>,
     review:Option<(u64,mpsc::Receiver<Option<crate::protocol::ChangeReport>>)>,
     skill_text:Option<(u64, mpsc::Receiver<Option<String>>)>,
     subscribed: bool,
@@ -297,7 +298,7 @@ impl Session {
         self.permission_ticket.is_some()
     }
     pub(super) fn busy(&self, draft: &ConversationDraft) -> bool {
-        self.stop.is_some()
+        self.stop.is_some() || self.title_sync.is_some()
             || self.pending.as_ref().is_some_and(|(op, _)| !op.changes_policy())
             || self.uncertain.iter().any(|op| {
                 op.generation == draft.generation
@@ -581,6 +582,16 @@ impl ConversationCard {
                 let view = self.composer.menu.codex_goal.as_ref()?;
                 if self.permission_source(&live).is_none() || live.codex_goal.as_ref() != Some(view)
                     || !view.token_goal() { return None; }
+                view
+            }
+            (ProviderId::Claude | ProviderId::Antigravity, "native-goal")
+                if key.source == format!("native-goal:{}", self.composer.discovery_seq)
+                    && self.composer.permission.is_some()
+                    && self.composer.uncertain.is_empty() =>
+            {
+                let mut items = self.live_commands()?.iter().filter(|i| i.name == "goal");
+                let CommandSource::NativeGoal(view) = &items.next()?.source else { return None };
+                if items.next().is_some() || view.usage != (crate::protocol::GoalUsage::Native {can_query:self.spec.provider==ProviderId::Claude}) { return None; }
                 view
             }
             (ProviderId::Dsh, "dsh-goal") if key.source == format!("dsh-goal:{}", self.composer.discovery_seq) => {
@@ -988,6 +999,28 @@ impl ConversationCard {
     }
 
     pub(super) fn composer_request(&mut self, request: ComposerAction) -> Vec<ConversationUpdate> {
+        if let ComposerAction::SyncTitle {
+            scope,
+            ticket,
+            title,
+        } = request
+        {
+            use crate::protocol::CommandSource;
+            let denied=||vec![Composer(ComposerUpdate::TitleSynced{scope,confirmed:false})];
+            if self.spec.provider!=ProviderId::Claude || !self.hud_ready() || scope==0 || self.composer.scope!=scope
+                || !self.composer.subscribed || self.composer.busy(&self.draft) || self.composer.permission_locked()
+                || !matches!(self.state,EngineState::Ready{idle:true,waiting:false,..}) || self.validate_delivery().is_err()
+                || !self.live_commands().is_some_and(|items|items.iter().filter(|i|i.name=="rename")
+                        .map(|i|&i.source).eq([&CommandSource::ClaudeRename{ticket:ticket.clone()}])) {
+                return denied();
+            }
+            let Some(session_id)=self.identity.clone() else{return denied()};
+            let meta=conversation::EventMeta{card_id:self.spec.card_id.clone(),session_id,provider:self.spec.provider,
+                generation:self.worker_generation,sequence:0};
+            let Ok(rx)=self.worker.operation(conversation::CheckedOperation::claude_title(meta,Uuid::new_v4().to_string(),ticket,title)) else{return denied()};
+            self.composer.title_sync=Some(rx);
+            return vec![];
+        }
         if let ComposerAction::SkillText {scope,request_id,skill} = request {
             let denied=||vec![Composer(ComposerUpdate::SkillText{scope,request_id,body:None})];
             if !self.hud_ready() || !self.composer.subscribed || scope==0 || self.composer.scope!=scope
@@ -1673,6 +1706,17 @@ impl ConversationCard {
 
     pub(super) fn poll_composer_with_store(&mut self, updates: &mut Vec<ConversationUpdate>, store: Option<(&Connection, &str)>) {
         self.poll_late_material(updates);
+        if let Some(reply)=&self.composer.title_sync {
+            let confirmed=match reply.try_recv(){
+                Ok(outcome)=>Some(outcome==OperationOutcome::Applied),
+                Err(mpsc::TryRecvError::Disconnected)=>Some(false),
+                _=>None,
+            };
+            if let Some(confirmed)=confirmed{
+                self.composer.title_sync=None;
+                updates.push(Composer(ComposerUpdate::TitleSynced{scope:self.composer.scope,confirmed}));
+            }
+        }
         if let Some((id,reply))=&self.composer.skill_text {
             let request_id=*id;
             if let Some(body)=match reply.try_recv() {
@@ -1915,7 +1959,7 @@ impl ConversationCard {
         }
         let consume = (outcome == OperationOutcome::Accepted
             && (same_batch || op.expected_turn.is_some()
-                || (matches!(op.binding.key.id.as_str(), "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "codex-review" | "acp-plan") && op.consumes_draft()))
+                || (matches!(op.binding.key.id.as_str(), "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "codex-review" | "acp-plan" | "native-goal") && op.consumes_draft()))
             || outcome == OperationOutcome::CompactedTaskUnknown && op.binding.token.is_some()
             || matches!(outcome, OperationOutcome::Usage(_)) && op.binding.key.id == "acp-usage"
                 && op.binding.token.is_some()

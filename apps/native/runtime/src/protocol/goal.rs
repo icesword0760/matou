@@ -27,12 +27,24 @@ pub struct GoalView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum GoalUsage {
-    Rounds { rounds: u32, limit: u32 },
-    Tokens { used: u64, budget: Option<u64> },
+    /// The provider runs its own loop without a client-enforced budget.
+    Native {
+        can_query: bool,
+    },
+    Rounds {
+        rounds: u32,
+        limit: u32,
+    },
+    Tokens {
+        used: u64,
+        budget: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GoalChoice {
+    StartNative,
+    Read,
     Start(u8),
     Edit,
     Pause,
@@ -68,6 +80,15 @@ pub enum GoalInput<'a> {
 }
 
 impl GoalView {
+    pub(crate) fn native(ticket: String, can_query: bool) -> Self {
+        Self {
+            ticket,
+            phase: GoalPhase::None,
+            objective: String::new(),
+            usage: GoalUsage::Native { can_query },
+        }
+    }
+
     pub fn token_goal(&self) -> bool {
         matches!(self.usage, GoalUsage::Tokens { .. })
     }
@@ -95,6 +116,18 @@ impl GoalView {
             Paused | Inactive | Blocked | BudgetLimited | UsageLimited
         );
         let (rounds, limit) = match self.usage {
+            GoalUsage::Native { can_query } => {
+                return match choice {
+                    Read => can_query,
+                    StartNative => self.phase == None,
+                    Clear => {
+                        can_query
+                            && matches!(self.phase, Active | Complete | Inactive)
+                            && !self.objective.is_empty()
+                    }
+                    _ => false,
+                };
+            }
             GoalUsage::Rounds { rounds, limit } => (rounds, limit),
             GoalUsage::Tokens { used, budget } => {
                 return match choice {
@@ -110,7 +143,7 @@ impl GoalView {
         };
         match choice {
             Start(1 | 3 | 10) => matches!(self.phase, None | Complete),
-            Start(_) | StartTokens(_) | ExtendTokens => false,
+            Start(_) | StartTokens(_) | StartNative | Read | ExtendTokens => false,
             Pause => matches!(self.phase, Active | Inactive),
             Resume => stopped && rounds < limit,
             Clear => stopped || self.phase == Complete,
@@ -178,9 +211,10 @@ impl<'a> GoalInput<'a> {
             return None;
         }
         match (self, choice) {
-            (Self::New(text), Start(_) | StartTokens(_)) | (Self::Edit(text), Edit) => Some(text),
+            (Self::New(text), Start(_) | StartTokens(_) | StartNative)
+            | (Self::Edit(text), Edit) => Some(text),
             (Self::Control(expected), actual) if expected == actual => Some(""),
-            (Self::View, Pause | Resume | Extend | ExtendTokens | Clear) => Some(""),
+            (Self::View, Pause | Resume | Extend | ExtendTokens | Clear | Read) => Some(""),
             _ => None,
         }
     }

@@ -38,6 +38,9 @@ impl ServerBuild {
             "compact" if builtin(entries, name, COMPACT) => CommandSource::AntigravityCompact { revision },
             "plan" if builtin(entries, name, "Plan carefully before executing a task.") =>
                 CommandSource::AntigravityPlan { revision },
+            "goal" if matches!(self, Self::V1_5_32) && revision != 0
+                && builtin(entries, name, "Run until the specified goal is completely finished.") =>
+                CommandSource::NativeGoal(crate::protocol::GoalView::native(revision.to_string(),false)),
             "usage" if matches!(self, Self::V1_5_31 | Self::V1_5_32)
                 && builtin(entries, name, "Show session token usage and account quota") =>
                 CommandSource::AntigravityUsage { revision },

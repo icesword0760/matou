@@ -264,7 +264,7 @@ impl CodexAdapter {
                 params["status"] = json!("paused");
             }
             Clear => method = "thread/goal/clear",
-            Start(_) | Extend => return Err(denied()),
+            Read | StartNative | Start(_) | Extend => return Err(denied()),
         }
         let result = self.rpc(method, params, self.control_timeout, DELIVERY_UNKNOWN);
         if let Err(error) = &result

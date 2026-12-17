@@ -7,6 +7,7 @@ mod protocol;
 mod session;
 
 pub use adapter::AntigravityAdapter;
+pub(super) use adapter::quote_goal;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigOutcome {
     Pending,

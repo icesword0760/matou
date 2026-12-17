@@ -169,7 +169,7 @@ pub struct Submit {
 
 impl Key {
     pub fn is_goal(&self) -> bool {
-        matches!(self.id.as_str(), "dsh-goal" | "codex-goal")
+        matches!(self.id.as_str(), "dsh-goal" | "codex-goal" | "native-goal")
     }
 }
 
@@ -329,6 +329,7 @@ pub struct DraftSlot {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerAction {
+    SyncTitle {scope:u64, ticket:String, title:String},
     ReadChange {scope:u64, request_id:u64, range:ChangeRange},
     SkillText {scope:u64, request_id:u64, skill:Option<(String,String)>},
     Drafts { scope:u64, generation:String, version:u64, action:DraftAction },
@@ -531,11 +532,13 @@ pub struct DiscoveredCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandSource {
     Session, Project, Personal, System, Admin, Skill, AmbiguousSkill, Plugin, McpPrompt,
+    ClaudeRename {ticket:String},
     ClaudePlugins { ticket: String },
     AntigravityCompact { revision: u64 },
     AntigravityPlan { revision: u64 },
     AntigravityUsage { revision: u64 },
     DshPlan { active: bool },
+    NativeGoal(GoalView),
     DshGoal(GoalView),
     DshFeedback(FeedbackPreview),
     DshArchive { offset: u64 },
@@ -751,6 +754,7 @@ pub struct SentImages {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ComposerUpdate {
+    TitleSynced {scope:u64,confirmed:bool},
     Change {scope:u64, request_id:u64, result:Option<ChangeReport>},
     SkillText {scope:u64, request_id:u64, body:Option<String>},
     Drafts { rows:Vec<DraftSlot>, notice:Option<String>, changed:bool },

@@ -111,6 +111,7 @@ impl Commands {
                         | "acp-plan"
                         | "acp-compact"
                         | "claude-plugins"
+                        | "native-goal"
                         | "dsh-goal"
                         | "dsh-feedback"
                 )

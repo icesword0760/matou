@@ -175,6 +175,7 @@ fn content(value: Value) -> Result<(Vec<ContentBlock>, String), AdapterError> {
                     return Err(unavailable());
                 }
                 has_text |= !text.trim().is_empty();
+                let text = super::quote_goal(text);
                 display.push_str(&text);
                 blocks.push(ContentBlock::Text(TextContent::new(text)));
             }

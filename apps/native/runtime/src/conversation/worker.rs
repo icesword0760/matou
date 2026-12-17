@@ -640,17 +640,33 @@ impl ConversationWorker {
                 // of that same operation. Leave its readback in place.
                 let stopping = matches!(op.action(), Turn { guidance: None, .. })
                     && self.readback.as_ref().is_some_and(|pending|
-                        matches!(pending.op.action(), CodexCompact | ClaudeCompact { .. } | AntigravityCompact { .. } | Skill { .. }));
+                        matches!(pending.op.action(), CodexCompact | ClaudeCompact { .. } | AntigravityCompact { .. } | Skill { .. } | SessionGoal { .. }));
                 if self.material.is_some() || self.readback.is_some() && !stopping {
                     let _ = reply.send(Rejected);
                     return;
                 }
-                if matches!(op.action(),NativeMaterials|Skill{..}|DshPlanTask{..}|AntigravityPlan{..})
+                if matches!(op.action(), NativeMaterials | Skill{..} | DshPlanTask{..} | AntigravityPlan{..}
+                    | SessionGoal {choice: crate::protocol::GoalChoice::StartNative, ..})
                     && matches!(self.controller.state(),EngineState::Ready{idle:true,..}) {
                     self.checkpoints.before();
                 }
                 let result = match self.controller.execute_checked(&op) {
                     Ok(ack) if ack.op_id() != op.op_id() => Unknown,
+                    Ok(ack)
+                        if ack.accepted()
+                            && matches!(op.action(), SessionGoal { .. } | ClaudeRename(_))
+                            && self.controller.provider() == ProviderId::Claude =>
+                    {
+                        self.readback = Some(Readback {
+                            op,
+                            reply,
+                            deadline: Instant::now() + Duration::from_secs(15),
+                        });
+                        self.publish_state();
+                        return;
+                    }
+                    Ok(ack) if ack.accepted() && matches!(op.action(), SessionGoal{..})
+                        && self.controller.provider()==ProviderId::Antigravity => Accepted,
                     Ok(ack)
                         if matches!(
                             op.action(),

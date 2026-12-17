@@ -31,6 +31,8 @@ const PERMISSION_FIELDS: [&str; 3] = ["permissionMode", "permission_mode", "curr
 mod models;
 #[path = "compact.rs"]
 mod compact;
+#[path = "local.rs"]
+mod local;
 #[path = "skills.rs"]
 mod skills;
 #[path = "direct_images.rs"]
@@ -41,6 +43,7 @@ pub struct ClaudeAdapter {
     managed_launch: bool,
     branch: Option<(String, String)>,
     reserved_id: Option<Uuid>,
+    local: local::Local,
     compaction: compact::Compaction,
     skills: skills::Skills,
     replay: Option<std::sync::mpsc::SyncSender<ResumeHistory>>,
@@ -123,6 +126,7 @@ impl ClaudeAdapter {
             managed_launch: false,
             branch: None,
             reserved_id: None,
+            local: Default::default(),
             compaction: Default::default(),
             skills: Default::default(),
             replay: None,
@@ -208,6 +212,7 @@ impl ClaudeAdapter {
         self.writes_revoked = false;
         self.permission = None;
         self.initialization = None;
+        self.local = Default::default();
         self.compaction = Default::default();
         self.skills = Default::default();
         self.discovery = None;
@@ -277,6 +282,7 @@ impl ClaudeAdapter {
                     id.clone(), &reply, &self.launch.args, self.permission,
                 ));
                 if flag == "--session-id" { self.arm_images(&reply); }
+                self.local.initialize(&reply,flag=="--resume");
                 self.compaction.initialize(&reply);
                 self.skills.initialize(&reply);
                 self.update_commands(&reply["commands"]);
@@ -518,11 +524,14 @@ impl ClaudeAdapter {
             ClaudeInbound::Unknown(frame) if frame["type"] == "command_lifecycle"
                 && frame["session_id"] == self.session_id && frame["isReplay"] != true
                 && frame["parent_tool_use_id"].is_null() => {
+                    self.local.lifecycle(&frame);
                     self.compaction.lifecycle(&frame);
                     self.skills.lifecycle(&frame);
                 }
             // Local command notices are reported by the operation, never as
             // assistant replies that could also become the last copied answer.
+            ClaudeInbound::Assistant(frame) if self.local.running()
+                && frame.get("local_command_source").is_some() => self.observe_local(&frame),
             ClaudeInbound::Assistant(frame) if self.compaction.running()
                 && frame.get("local_command_source").is_some() => {}
             ClaudeInbound::Assistant(frame) => {
@@ -779,7 +788,7 @@ impl ClaudeAdapter {
                 commands.as_array().into_iter().flatten().filter_map(Value::as_str)
                     .map(|name| (name, crate::protocol::CommandSource::Session))
             ));
-            self.skills.reapply(&mut self.discovery);
+            self.reapply_commands();
         }
         if let Some(capabilities) = frame["capabilities"].as_array() {
             self.capabilities = capabilities
@@ -818,6 +827,7 @@ impl ClaudeAdapter {
         };
         self.stream = ClaudeStream::default();
         let interrupted = self.interrupting_turn.take().as_deref() == Some(&turn_id);
+        self.local.finish();
         if self.compaction.finish(frame, &self.session_id, interrupted) {
             self.emit(ConversationEvent::CompactionBoundary);
         }
@@ -1216,6 +1226,12 @@ impl Adapter for ClaudeAdapter {
                 Some(crate::protocol::OperationOutcome::Unknown)
             };
         }
+        if matches!(
+            op.action(),
+            CheckedAction::SessionGoal { .. } | CheckedAction::ClaudeRename(_)
+        ) {
+            return self.local.outcome(op);
+        }
         if matches!(op.action(), CheckedAction::ClaudeCompact { .. }) {
             return if op.check_connection(&self.live_meta()).is_ok() {
                 self.compaction.outcome(op)
@@ -1296,6 +1312,12 @@ impl Adapter for ClaudeAdapter {
         }
         if matches!(op.action(), CheckedAction::ClaudeReloadPlugins) {
             return self.reload_plugins(op);
+        }
+        if let CheckedAction::ClaudeRename(title) = op.action() {
+            return self.start_title(op, title);
+        }
+        if let CheckedAction::SessionGoal { choice, objective } = op.action() {
+            return self.start_goal(op, *choice, objective);
         }
         if let CheckedAction::ClaudeCompact { summary } = op.action() {
             return self.start_compact(op, summary);

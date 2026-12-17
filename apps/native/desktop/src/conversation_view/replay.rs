@@ -1015,12 +1015,20 @@ impl ConversationView {
         if let Some(text) = replay_text(row) {
             if kind == HistoryItemKind::Assistant {
                 let markdown =
-                    conversation_skin::assistant_markdown(key, text, &self.skin, window, cx);
+                    conversation_skin::assistant_markdown(key.clone(), text, &self.skin, window, cx);
                 return if inline {
                     message_row(&style).child(assistant_row(
                         message_column(&style),
                         style,
-                        div().child(markdown).children(self.row_action(id.to_owned(),false,cx)),
+                        div().child(markdown).child(self.message_actions(
+                            key,
+                            None,
+                            Some((id.to_owned(), false)),
+                            false,
+                            text.into(),
+                            style,
+                            cx,
+                        )),
                     ))
                 } else {
                     framed().child(assistant_row(div(), style, markdown))

@@ -137,6 +137,7 @@ impl AntigravityAdapter {
         let root = self.catalog_root.as_ref().ok_or_else(unavailable)?;
         let file = Catalog::new(root).resume_file(&self.spec.cwd, s.id()).ok_or_else(no_history)?;
         let command = task.map_or_else(|| "/compact".into(), |text| format!("/compact {text}"));
+        let command = super::quote_goal(command);
         let boundary = Boundary::capture(file, command.clone())?;
         self.publish_guarded(command, Some(revision))?;
         let session = self.session.as_mut().ok_or_else(unavailable)?;

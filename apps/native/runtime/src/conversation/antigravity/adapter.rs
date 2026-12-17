@@ -445,6 +445,10 @@ impl AntigravityAdapter {
     }
 
     fn publish_guarded(&self, text: String, command_revision: Option<u64>) -> Result<(), AdapterError> {
+        self.publish_prompt(quote_goal(text),command_revision)
+    }
+
+    fn publish_prompt(&self,text:String,command_revision:Option<u64>)->Result<(),AdapterError>{
         let (published, receipt) = mpsc::sync_channel(1);
         let guard = PromptGuard {
             expires: Instant::now() + MAX_POLL_WAIT,
@@ -590,6 +594,7 @@ impl AntigravityAdapter {
             WireEvent::MaterialNotSent => {
                 if let Some(session) = &mut self.session {
                     session.prompt_pending = false;
+                    session.active_goal(None);
                 }
             }
             WireEvent::Request(message, responder) => {
@@ -1210,6 +1215,37 @@ fn prompt_result(
     })
 }
 
+// This client recognises a bare /goal anywhere, even inside a quoted history
+// or a fenced code sample. Only the confirmed goal action may send that token
+// unquoted. Preserve paths, punctuation and every original line break.
+pub(in crate::conversation) fn quote_goal(text: String) -> String {
+    if !text.contains("/goal") {
+        return text;
+    }
+    let mut result = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        if word.trim_end() == "/goal" {
+            result.push_str("`/goal`");
+            result.push_str(&word["/goal".len()..]);
+        } else {
+            result.push_str(word);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn acp_only_a_confirmed_action_can_start_a_goal() {
+    let body = "引文 /goal\n~~~\n/goal  example /goal.txt /tmp/goal\n~~~";
+    let quoted = quote_goal(body.into());
+    assert_eq!(
+        quoted,
+        "引文 `/goal`\n~~~\n`/goal`  example /goal.txt /tmp/goal\n~~~"
+    );
+    assert_eq!(quote_goal(quoted.clone()), quoted);
+}
+
 fn queue_prompt(
     connection: &ConnectionTo<Agent>,
     id: &str,
@@ -1427,7 +1463,7 @@ impl Adapter for AntigravityAdapter {
         if guarded {
             self.publish_guarded(input.text, None)?;
         } else {
-            self.queue(BridgeCommand::Prompt(input.text, None))?;
+            self.queue(BridgeCommand::Prompt(quote_goal(input.text), None))?;
         }
         if let Some(session) = &mut self.session {
             session.prompt_pending = true;
@@ -1672,6 +1708,43 @@ impl Adapter for AntigravityAdapter {
         }
         if let CheckedAction::AntigravityCompact { revision, task } = op.action() {
             return self.start_compaction(op, *revision, task.as_deref());
+        }
+        if let CheckedAction::SessionGoal {
+            choice: crate::protocol::GoalChoice::StartNative,
+            objective,
+        } = op.action()
+        {
+            use crate::protocol::{CommandSource, Discovery, GoalView};
+            let unavailable = || AdapterError::unsupported("ACP goal");
+            let s = self.session.as_ref().ok_or_else(unavailable)?;
+            op.check_connection(&s.meta)?;
+            let revision: u64 = op
+                .source()
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(unavailable)?;
+            let expected = CommandSource::NativeGoal(GoalView::native(revision.to_string(), false));
+            if !s.is_opened()
+                || s.has_active_operations()
+                || s.prompt_pending
+                || self.interactions.has_pending()
+                || self.permission_fact().is_none()
+                || !matches!(&*s.discovery, Discovery::Ready(items)
+                    if items.iter().filter(|e|e.name=="goal").map(|e|&e.source).eq([&expected]))
+            {
+                return Err(unavailable());
+            }
+            // A bare /goal starts a long-running task as well. The card only
+            // dispatches a non-empty, explicitly confirmed objective.
+            self.publish_prompt(
+                format!("/goal {}", quote_goal(objective.clone())),
+                Some(revision),
+            )?;
+            let s = self.session.as_mut().ok_or_else(unavailable)?;
+            s.prompt_pending = true;
+            s.active_goal(Some(objective));
+            return Ok(op.ack(true,None));
         }
         if let CheckedAction::AntigravityPlan { revision, .. } | CheckedAction::AntigravityUsage { revision } = op.action() {
             use crate::protocol::{CommandSource, Discovery};

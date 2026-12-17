@@ -12,6 +12,7 @@ pub(crate) enum CheckedAction {
         effort: String,
     },
     ClaudeCompact { summary: Option<String> },
+    ClaudeRename(String),
     ClaudeReloadPlugins,
     AntigravityCompact { revision: u64, task: Option<String> },
     AntigravityPlan { revision: u64, task: String },
@@ -62,6 +63,9 @@ impl CheckedAction {
             }
             Self::ClaudeSetEffort { effort } => provider == ProviderId::Claude && present(effort),
             Self::ClaudeSetModel { model } => provider == ProviderId::Claude && present(model),
+            Self::ClaudeRename(text)=>provider==ProviderId::Claude && present(text)
+                && text.len()<=512 && text==text.trim() && !text.chars().any(char::is_control)
+                && !text.starts_with(['-','/']),
             Self::ClaudeReloadPlugins => provider == ProviderId::Claude,
             Self::ClaudeCompact { summary } => provider == ProviderId::Claude
                 && summary.as_deref().is_none_or(|s| present(s) && !s.contains(['\r', '\n', '\0'])),
@@ -107,6 +111,18 @@ impl CheckedAction {
                     .is_some_and(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_alphanumeric())),
             Self::DshFeedback { preview, note } => provider == ProviderId::Dsh
                 && note.valid() && preview.include_history == note.include_history,
+            Self::SessionGoal { choice, objective } if matches!(provider, ProviderId::Claude | ProviderId::Antigravity) => {
+                use crate::protocol::GoalChoice::*;
+                match choice {
+                    StartNative => present(objective) && objective.trim() == objective
+                        && objective.len() <= 16*1024 && !objective.contains('\0')
+                        && !objective.lines().any(|line|line.trim_start().starts_with('/'))
+                        && !matches!(objective.split_whitespace().next().unwrap_or("").to_ascii_lowercase().as_str(),
+                            "clear"|"resume"|"stop"|"cancel"|"pause"|"status"|"show"|"edit"|"off"|"reset"),
+                    Clear | Read => provider == ProviderId::Claude && objective.is_empty(),
+                    _ => false,
+                }
+            }
             Self::SessionPlan { .. } | Self::SessionGoal { .. } =>
                 matches!(provider, ProviderId::Dsh | ProviderId::Codex),
             Self::DshSetting { option, value } => provider == ProviderId::Dsh
@@ -348,6 +364,9 @@ impl CheckedOperation {
     pub(crate) fn dsh_feedback(meta: EventMeta, id: String, source: String,
         preview: crate::protocol::FeedbackPreview, note: crate::protocol::FeedbackNote) -> Self {
         Self { op_id: id, meta, source, action: CheckedAction::DshFeedback { preview, note }, material: None }
+    }
+    pub(crate) fn claude_title(meta: EventMeta, id: String, source:String, title:String)->Self{
+        Self{op_id:id, meta, source,action:CheckedAction::ClaudeRename(title),material:None}
     }
     pub(crate) fn session_plan(meta: EventMeta, id: String, source: String, active: bool) -> Self {
         Self { op_id: id, meta, source, action: CheckedAction::SessionPlan { active }, material: None }

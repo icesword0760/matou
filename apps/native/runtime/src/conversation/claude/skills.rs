@@ -240,7 +240,13 @@ impl ClaudeAdapter {
         internal
     }
 
+    pub(super) fn reapply_commands(&mut self) {
+        self.skills.reapply(&mut self.discovery);
+        self.expose_local();
+    }
+
     pub(super) fn update_commands(&mut self, commands: &Value) {
+        self.local.changed(commands);
         self.skills.changed(commands);
         self.discovery = Some(super::super::super::composer::catalog::announced(
             commands.as_array().into_iter().flatten()
@@ -249,7 +255,7 @@ impl ClaudeAdapter {
                 .map(|name| (name, CommandSource::Session))
                 .chain(self.skills.prompts.names.iter().map(|name| (name.as_str(), CommandSource::McpPrompt)))
         ));
-        self.skills.reapply(&mut self.discovery);
+        self.reapply_commands();
     }
 
     pub(super) fn preview_skill(&self,name:&str,ticket:&str)->Option<String> {
@@ -293,7 +299,7 @@ impl ClaudeAdapter {
         self.skills.refresh=false;
         self.skills.candidates=candidates;
         self.skills.grants=grants;
-        self.skills.reapply(&mut self.discovery);
+        self.reapply_commands();
         Ok(())
     }
 
@@ -346,7 +352,7 @@ impl ClaudeAdapter {
             let handle = self.skills.verification.take().unwrap();
             if !self.skills.refresh {
                 self.skills.grants = handle.join().unwrap_or_default();
-                self.skills.reapply(&mut self.discovery);
+                self.reapply_commands();
             }
         }
         if self.skills.refresh {
@@ -362,7 +368,7 @@ impl ClaudeAdapter {
     pub(super) fn skill_catalog_reply(&mut self, frame: &Value) {
         let reply = &frame["response"];
         if self.matches_session(&frame["session_id"]) && self.skills.prompts.receive(reply) {
-            self.skills.reapply(&mut self.discovery);
+            self.reapply_commands();
             return;
         }
         let Some(id) = &self.skills.request else { return; };
@@ -387,7 +393,7 @@ impl ClaudeAdapter {
                 if row.skill_ticket.take().is_some() { row.source = CommandSource::Session; }
             }
         }
-        self.skills.reapply(&mut self.discovery);
+        self.reapply_commands();
     }
 
     pub(super) fn start_skill(&mut self, op: &CheckedOperation, name: &str, ticket: &str, text: &str)

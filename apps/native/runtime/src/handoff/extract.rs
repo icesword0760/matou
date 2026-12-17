@@ -152,7 +152,7 @@ pub(crate) fn visible_turns(rows:&[crate::conversation::continuation::Line], sec
             let turn=TurnSpan{index:conversation.turn_count,user,assistant:Some(message.clone()),end:offset};
             conversation.stop=Some(StopPoint::Assistant{turn:turn.index,message});
             if conversation.first.is_none(){conversation.first=Some(turn);}
-            else{conversation.recent.push_back(turn);}
+            else{conversation.recent.push_back(turn); if conversation.recent.len()>RECENT_TURNS {conversation.recent.pop_front();}}
         }
     }
     conversation.coverage_notes.push(if english {

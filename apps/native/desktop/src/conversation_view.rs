@@ -625,6 +625,8 @@ impl ConversationView {
                 };
                 if !self.finish_request(Some(message)) {
                     let notice = match &error {
+                        ControllerError::Adapter(error) if matches!(error.code.as_str(),"COMPOSER_COMMAND_UNAVAILABLE"|"COMPOSER_INPUT_REJECTED") =>
+                            Some("未发送，请检查指令或引用，草稿已保留"),
                         ControllerError::Adapter(error) if error.code == "WAITING_FOR_ANSWER" => {
                             Some("请先处理待答请求，草稿已保留")
                         }
@@ -1313,7 +1315,7 @@ impl ConversationView {
         &self,
         key: SharedString,
         timestamp_ms: Option<u64>,
-        position: Option<String>,
+        position: Option<(String, bool)>,
         missing_reply: bool,
         text: String,
         style: ConversationStyle,
@@ -1323,13 +1325,13 @@ impl ConversationView {
         let tip = if copied {
             self.strip_locale.text("已复制", "Copied")
         } else {
-            self.strip_locale.text("复制", "Copy")
+            self.strip_locale.text("复制原文", "Copy original text")
         };
         let time = timestamp_ms.and_then(|ms| message_time(ms, self.strip_locale));
-        div().flex().items_center().justify_end().gap(px(8.))
+        div().flex().items_center().when(position.as_ref().is_none_or(|(_,user)|*user),|d|d.justify_end()).gap(px(8.))
             .text_color(rgba(style.tertiary)).text_size(px(13.)).line_height(px(24.))
             .when(missing_reply, |row| row.child(self.missing_reply_note(&style)))
-            .children(position.and_then(|id| self.row_action(id, true, cx)))
+            .children(position.and_then(|(id,user)| self.row_action(id, user, cx)))
             .children(time)
             .when(!text.is_empty(), |row| row.child(
                 Button::new(SharedString::from(format!("{key}:copy")))
@@ -1377,7 +1379,15 @@ impl ConversationView {
         } else {
             Self::photo_row(column, style, key.clone(), images, text, cx)
         };
-        column.child(self.message_actions(key, timestamp_ms, Some(position), missing_reply, body.to_owned(), style, cx))
+        column.child(self.message_actions(
+            key,
+            timestamp_ms,
+            Some((position, true)),
+            missing_reply,
+            body.to_owned(),
+            style,
+            cx,
+        ))
     }
 
     fn question_reply(
@@ -1460,10 +1470,15 @@ impl ConversationView {
                     .w_full()
                     .min_w_0()
                     .child(conversation_skin::assistant_markdown(
-                        item_key, text, &self.skin, window, cx,
+                        item_key.clone(),
+                        text,
+                        &self.skin,
+                        window,
+                        cx,
                     ))
-                    .when(!*streaming && !text.trim().is_empty(), |r|r.children(
-                        self.row_action(format!("live:{}:{}",item.id.generation,item.sequence),false,cx)
+                    .when(!*streaming && !text.trim().is_empty(), |r|r.child(
+                        self.message_actions(item_key, None, Some((format!("live:{}:{}",item.id.generation,item.sequence), false)),
+                            false,text.clone(),style,cx)
                     )),
             ),
             TimelineKind::Tool { .. } => {

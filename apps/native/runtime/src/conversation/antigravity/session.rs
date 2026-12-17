@@ -221,6 +221,20 @@ impl Session {
         }
     }
 
+    /// ACP confirms delivery of a prompt, not the objective's eventual success.
+    /// Retire the activity indicator at the end of this prompt, never mark it complete.
+    pub(super) fn active_goal(&mut self, objective: Option<&str>) {
+        use crate::protocol::{CommandSource, Discovery, GoalPhase};
+        let Discovery::Ready(items) = &*self.discovery else {return};
+        let Some(index)=items.iter().position(|i|matches!(&i.source,CommandSource::NativeGoal(v)
+            if (v.phase==GoalPhase::Active)!=objective.is_some())) else {return};
+        let Discovery::Ready(items)=std::sync::Arc::make_mut(&mut self.discovery) else {return};
+        if let CommandSource::NativeGoal(view)=&mut items[index].source {
+            view.phase=if objective.is_some(){GoalPhase::Active}else{GoalPhase::None};
+            view.objective=objective.unwrap_or_default().into();
+        }
+    }
+
     pub fn finish_prompt(
         &mut self,
         result: Result<super::adapter::PromptResult, AdapterError>,
@@ -228,6 +242,7 @@ impl Session {
         journal: impl FnOnce(&str) -> Option<std::fs::File>,
     ) {
         self.prompt_pending = false;
+        self.active_goal(None);
         self.retry_watch = None;
         if let Some(q) = self.usage_query.as_mut().filter(|q| q.pending()) {
             q.finish(&result);
