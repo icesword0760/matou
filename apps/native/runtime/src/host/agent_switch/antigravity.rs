@@ -102,6 +102,7 @@ pub(super) fn inspect(
             &binding,
             &effective_metadata,
             &original,
+            false,
         )
         .ok();
         let (limit, plan_and_digest) = match oauth_info {
@@ -179,7 +180,12 @@ pub(super) fn inspect(
                 result["officialWindowUnknown"] = json!(cap.is_none());
                 let (catalog, catalog_loading) = match &plan_and_digest {
                     Some((digest, plan)) => {
-                        match official_agy::lookup_or_refresh_catalog(plan, &options.shell_home, digest)
+                        match official_agy::lookup_or_refresh_catalog(
+                            plan,
+                            &options.shell_home,
+                            &options.data_root,
+                            digest,
+                        )
                         {
                             CatalogLookup::Ready(cat) => (Some(cat), false),
                             CatalogLookup::Loading => (None, true),
@@ -353,11 +359,15 @@ pub(super) fn begin(
             &binding,
             &effective_metadata,
             &original,
+            true,
         )?;
         official_digest = Some(digest.clone());
-        if let CatalogLookup::Ready(cat) =
-            official_agy::lookup_or_refresh_catalog(&plan, &options.shell_home, &digest)
-        {
+        if let CatalogLookup::Ready(cat) = official_agy::lookup_or_refresh_catalog(
+            &plan,
+            &options.shell_home,
+            &options.data_root,
+            &digest,
+        ) {
             active_catalog = Some(cat);
         }
 
@@ -596,6 +606,7 @@ fn begin_compact(
             &binding,
             effective_metadata,
             &original,
+            true,
         )?
         .0
         .context("Unknown subscription")?;
@@ -667,6 +678,7 @@ fn begin_compact(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn oauth_check_with_plan(
     owner: &ShellOwner,
     options: &LaunchOptions,
@@ -676,6 +688,7 @@ pub(super) fn oauth_check_with_plan(
     binding: &ProviderBinding,
     effective_metadata: &Value,
     from: &AgentTarget,
+    require_live: bool,
 ) -> Result<(Option<u64>, String, antigravity_launch::LaunchPlan)> {
     use antigravity_launch as agy;
     ensure!(ProviderConfigStore::AGY_MANAGED, "Unverified platform");
@@ -714,15 +727,19 @@ pub(super) fn oauth_check_with_plan(
         inherited_environment: environment,
         run_environment: Default::default(),
     })?;
+    let owner_digest = owner.agy_oauth_identity(session);
+    let known = effective_metadata["agentOAuthIdentity"]
+        .as_str()
+        .or(owner_digest.as_deref());
+    let digest = if require_live {
+        official_agy::live_oauth_identity(&plan, &options.shell_home)
+    } else {
+        official_agy::lookup_oauth_identity(&plan, &options.shell_home, &options.data_root, known)
+    }
+    .context("Google OAuth unavailable")?;
     let Some((model, window)) = agy::official_binding(effective_metadata) else {
-        let digest = plan
-            .oauth_identity_with_budget(Duration::from_secs(3))
-            .context("Google OAuth unavailable")?;
         return Ok((None, digest, plan));
     };
-    let digest = plan
-        .oauth_identity_with_budget(Duration::from_secs(3))
-        .context("Google OAuth unavailable")?;
     ensure!(
         effective_metadata["agentOAuthIdentity"] == digest,
         "Google OAuth identity unconfirmed"

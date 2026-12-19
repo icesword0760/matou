@@ -263,10 +263,12 @@ pub(super) fn bound_target(metadata: &Value) -> Result<Option<AgentTarget>> {
 }
 
 impl ModelSwitch {
+    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         owner: &mut ShellOwner,
         options: &LaunchOptions,
         store: &ProviderConfigStore,
+        preinspected: Option<&Value>,
         session_id: &str,
         request_id: u64,
         expected_run: &str,
@@ -281,7 +283,14 @@ impl ModelSwitch {
             "Unsupported compaction"
         );
         if session.kind == "codex" {
-            let inspect_menu = inspect(owner, options, store, session_id)?;
+            let owned_menu;
+            let inspect_menu = match preinspected {
+                Some(menu) => menu,
+                None => {
+                    owned_menu = inspect(owner, options, store, session_id)?;
+                    &owned_menu
+                }
+            };
             if inspect_menu["officialCodex"] == true {
                 return official_codex::begin_model_switch(
                     owner,

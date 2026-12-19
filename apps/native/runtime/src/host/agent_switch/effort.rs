@@ -69,10 +69,12 @@ pub(super) fn describe(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::host) fn change(
     owner: &mut ShellOwner,
     options: &LaunchOptions,
     store: &ProviderConfigStore,
+    menu: &Value,
     session: &str,
     request_id: u64,
     run: &str,
@@ -82,7 +84,6 @@ pub(in crate::host) fn change(
     role: Option<String>,
     level: Option<String>,
 ) -> Result<Option<PermissionChange>> {
-    let menu = inspect(owner, options, store, session)?;
     let levels = menu["effortOptions"]
         .as_array()
         .context("当前会话暂不能调整推理强度")?;
@@ -100,8 +101,8 @@ pub(in crate::host) fn change(
     if let Some(lvl) = level.as_deref()
         && hot::try_set_effort(
             owner,
-            options,
             store,
+            menu,
             session,
             run,
             binding_id,
@@ -165,7 +166,7 @@ pub(in crate::host) fn change(
         .context("Missing binding")?;
     if agent == "claude-code" {
         if menu["liveModel"]==true {
-            return direct::change(owner,options,store,session,run,binding_id,revision,&target,request_id,level).map(Some);
+            return direct::change(owner,store,menu,session,run,binding_id,revision,&target,request_id,level).map(Some);
         }
         let role = role.context("Missing role")?;
         owner

@@ -41,9 +41,10 @@ const BUSY_SETTINGS_ERROR: &str = "另一张 Antigravity 卡片正在切换官�
 
 const INSPECT_TIMEOUT: Duration = Duration::from_millis(600);
 const ECHO_SETTLE: Duration = Duration::from_millis(160);
+const ECHO_POST_SETTLE: Duration = Duration::from_millis(80);
 const ECHO_TIMEOUT: Duration = Duration::from_millis(1500);
 const CONFIRM_TIMEOUT: Duration = Duration::from_millis(3800);
-const POLL_INTERVAL: Duration = Duration::from_millis(40);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn locked_settings_paths() -> &'static Mutex<HashSet<PathBuf>> {
     static LOCKED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -201,7 +202,7 @@ enum Phase {
     },
     WaitingEcho {
         sent_at: Instant,
-        echo_seen: bool,
+        echo_seen_at: Option<Instant>,
     },
     AwaitingConfirm {
         submitted_at: Instant,
@@ -281,7 +282,7 @@ impl OfficialSwitcher {
     pub(super) fn try_start_model(
         owner: &mut ShellOwner,
         options: &LaunchOptions,
-        store: &ProviderConfigStore,
+        menu: &Value,
         session_id: &str,
         request_id: u64,
         run_id: &str,
@@ -290,7 +291,6 @@ impl OfficialSwitcher {
         target: &AgentTarget,
         sequence: u64,
     ) -> Result<Option<Self>> {
-        let menu = agent_switch::inspect(owner, options, store, session_id)?;
         let Some(agent) = menu["agent"].as_str() else {
             return Ok(None);
         };
@@ -370,7 +370,7 @@ impl OfficialSwitcher {
     pub(super) fn try_start_effort(
         owner: &mut ShellOwner,
         options: &LaunchOptions,
-        store: &ProviderConfigStore,
+        menu: &Value,
         session_id: &str,
         request_id: u64,
         run_id: &str,
@@ -380,7 +380,6 @@ impl OfficialSwitcher {
         level: Option<&str>,
         sequence: u64,
     ) -> Result<Option<Self>> {
-        let menu = agent_switch::inspect(owner, options, store, session_id)?;
         let Some(agent) = menu["agent"].as_str() else {
             return Ok(None);
         };
@@ -478,16 +477,25 @@ impl OfficialSwitcher {
             ensure!(b.id == binding_id, "会话已变化，请重新选择");
             Some(b)
         };
-        let (digest, plan) = official_agy::ensure_live_oauth_identity(
-            owner,
-            options,
-            Path::new(&session.cwd),
-            session_id,
+        let plan = official_agy::status_plan(owner, options, Path::new(&session.cwd))
+            .context("Google OAuth 身份未确认")?;
+        let owner_digest = owner.agy_oauth_identity(session_id);
+        let known_digest = owner_digest.as_deref().or_else(|| {
+            binding
+                .as_ref()
+                .and_then(|b| b.metadata["agentOAuthIdentity"].as_str())
+        });
+        let digest = official_agy::lookup_oauth_identity(
+            &plan,
+            &options.shell_home,
+            &options.data_root,
+            known_digest,
         )
         .context("Google OAuth 身份未确认")?;
         let catalog = match official_agy::lookup_or_refresh_catalog(
             &plan,
             &options.shell_home,
+            &options.data_root,
             &digest,
         ) {
             CatalogLookup::Ready(cat) => cat,
@@ -682,7 +690,7 @@ impl OfficialSwitcher {
                         }
                         self.phase = Phase::WaitingEcho {
                             sent_at: Instant::now(),
-                            echo_seen: false,
+                            echo_seen_at: None,
                         };
                     }
                     PromptState::HasDraft => {
@@ -707,15 +715,23 @@ impl OfficialSwitcher {
                     }
                 }
             }
-            Phase::WaitingEcho { sent_at, echo_seen } => {
-                let echoed = match &self.kind {
-                    Kind::Antigravity { .. } => agy_command_echoed(&rows, &self.command_text),
-                    Kind::Codex { .. } => codex_command_echoed(&rows, &self.command_text),
-                };
-                if echoed {
-                    *echo_seen = true;
+            Phase::WaitingEcho {
+                sent_at,
+                echo_seen_at,
+            } => {
+                if echo_seen_at.is_none() {
+                    let echoed = match &self.kind {
+                        Kind::Antigravity { .. } => agy_command_echoed(&rows, &self.command_text),
+                        Kind::Codex { .. } => codex_command_echoed(&rows, &self.command_text),
+                    };
+                    if echoed {
+                        *echo_seen_at = Some(Instant::now());
+                    }
                 }
-                if *echo_seen && sent_at.elapsed() >= ECHO_SETTLE {
+                if let Some(seen_at) = *echo_seen_at
+                    && sent_at.elapsed() >= ECHO_SETTLE
+                    && seen_at.elapsed() >= ECHO_POST_SETTLE
+                {
                     if let Err(err) = write_pty(owner, id, b"\r") {
                         self.phase = Phase::Failed {
                             reason: None,
@@ -780,8 +796,14 @@ impl OfficialSwitcher {
                     };
                 }
             }
-            Phase::WaitingEcho { sent_at, echo_seen } => {
-                if echo_seen && sent_at.elapsed() >= ECHO_SETTLE {
+            Phase::WaitingEcho {
+                sent_at,
+                echo_seen_at,
+            } => {
+                if let Some(seen_at) = echo_seen_at
+                    && sent_at.elapsed() >= ECHO_SETTLE
+                    && seen_at.elapsed() >= ECHO_POST_SETTLE
+                {
                     if let Err(err) = write_pty(owner, id, b"\r") {
                         self.phase = Phase::Failed {
                             reason: None,

@@ -7763,12 +7763,25 @@ fn run_writable_domain(
                                     "Automatic compaction is no longer safe"
                                 );
                             }
+                            let preinspected = if effort_change.is_some() || !compact {
+                                Some(agent_switch::inspect(
+                                    owner,
+                                    &options,
+                                    &switch_store,
+                                    &session_id,
+                                )?)
+                            } else {
+                                None
+                            };
                             if let Some((role, level)) = effort_change {
+                                let menu = preinspected
+                                    .as_ref()
+                                    .expect("effort change always inspects menu once");
                                 if let Some(switcher) =
                                     official_switcher::OfficialSwitcher::try_start_effort(
                                         owner,
                                         &options,
-                                        &switch_store,
+                                        menu,
                                         &session_id,
                                         request,
                                         &run,
@@ -7785,6 +7798,7 @@ fn run_writable_domain(
                                     owner,
                                     &options,
                                     &switch_store,
+                                    menu,
                                     &session_id,
                                     request,
                                     &run,
@@ -7798,12 +7812,12 @@ fn run_writable_domain(
                                     None => Ok(SwitchOutcome::Done),
                                 };
                             }
-                            if !compact
-                                && let Some(switcher) =
+                            if let Some(menu) = preinspected.as_ref() {
+                                if let Some(switcher) =
                                     official_switcher::OfficialSwitcher::try_start_model(
                                         owner,
                                         &options,
-                                        &switch_store,
+                                        menu,
                                         &session_id,
                                         request,
                                         &run,
@@ -7812,14 +7826,13 @@ fn run_writable_domain(
                                         &target,
                                         sequence.get(&session_id).copied().unwrap_or(0),
                                     )?
-                            {
-                                return Ok(SwitchOutcome::OfficialInPlace(switcher));
-                            }
-                            if !compact
-                                && agent_switch::hot::try_switch_model(
+                                {
+                                    return Ok(SwitchOutcome::OfficialInPlace(switcher));
+                                }
+                                if agent_switch::hot::try_switch_model(
                                     owner,
-                                    &options,
                                     &switch_store,
+                                    menu,
                                     &session_id,
                                     &run,
                                     &binding,
@@ -7827,40 +7840,33 @@ fn run_writable_domain(
                                     &target,
                                 )?
                                 .is_some()
-                            {
-                                return Ok(SwitchOutcome::Done);
-                            }
-                            if !compact
-                                && target.source == "claude-code"
-                                && owner
-                                    .session(&session_id)?
-                                    .is_some_and(|s| s.kind == "claude-code")
-                                && agent_switch::inspect(
-                                    owner,
-                                    &options,
-                                    &switch_store,
-                                    &session_id,
-                                )?["liveModel"]
-                                    == true
-                            {
-                                return agent_switch::direct::change(
-                                    owner,
-                                    &options,
-                                    &switch_store,
-                                    &session_id,
-                                    &run,
-                                    &binding,
-                                    revision,
-                                    &target,
-                                    request,
-                                    None,
-                                )
-                                .map(SwitchOutcome::Restart);
+                                {
+                                    return Ok(SwitchOutcome::Done);
+                                }
+                                if target.source == "claude-code"
+                                    && menu["agent"] == "claude-code"
+                                    && menu["liveModel"] == true
+                                {
+                                    return agent_switch::direct::change(
+                                        owner,
+                                        &switch_store,
+                                        menu,
+                                        &session_id,
+                                        &run,
+                                        &binding,
+                                        revision,
+                                        &target,
+                                        request,
+                                        None,
+                                    )
+                                    .map(SwitchOutcome::Restart);
+                                }
                             }
                             return ModelSwitch::begin(
                                 owner,
                                 &options,
                                 &switch_store,
+                                preinspected.as_ref(),
                                 &session_id,
                                 request,
                                 &run,
@@ -10443,7 +10449,6 @@ fn run_writable_domain(
         if let Some(id) = focused_session.as_ref()
             && sessions.contains(id)
             && !agy_catalog_warmed.contains(id)
-            && let Some(digest) = owner.agy_oauth_identity(id)
             && let Ok(Some(session)) = owner.session(id)
             && session.kind == "antigravity"
             && let Ok(plan) = agent_switch::official_agy::status_plan(
@@ -10453,11 +10458,20 @@ fn run_writable_domain(
             )
         {
             agy_catalog_warmed.insert(id.clone());
-            let _ = agent_switch::official_agy::lookup_or_refresh_catalog(
-                &plan,
-                &options.shell_home,
-                &digest,
-            );
+            if let Some(digest) = owner.agy_oauth_identity(id) {
+                let _ = agent_switch::official_agy::lookup_or_refresh_catalog(
+                    &plan,
+                    &options.shell_home,
+                    &options.data_root,
+                    &digest,
+                );
+            } else {
+                agent_switch::official_agy::warm_oauth_and_catalog(
+                    &plan,
+                    &options.shell_home,
+                    &options.data_root,
+                );
+            }
         }
         let next_agy_catalog_rev = agent_switch::official_agy::catalog_revision();
         if next_agy_catalog_rev != agy_catalog_rev {
@@ -10552,28 +10566,6 @@ fn run_writable_domain(
             true
         });
         let mut finished_official = Vec::new();
-        for (id, switcher) in &mut official_switchers {
-            switcher.tick(owner, id);
-            if switcher.is_finished() {
-                finished_official.push(id.clone());
-            } else if sessions.contains(id) && switcher.needs_screen_poll() {
-                dirty.insert(id.clone());
-            }
-        }
-        for id in finished_official {
-            if let Some(switcher) = official_switchers.remove(&id) {
-                let run = switcher.run().to_owned();
-                let (succeeded, result) = switcher.finish(owner, &id);
-                views.remove(&id);
-                if sessions.contains(&id) && owner.model_run(&id) == Some(run.as_str()) {
-                    dirty.insert(id.clone());
-                }
-                if succeeded {
-                    graph_dirty = true;
-                }
-                model_results.push(result);
-            }
-        }
         views.retain(|session_id, pending| match pending.receive.try_recv() {
             Ok(Ok((screen, modes, selection))) => {
                 if let Some(picker)=pickers.get_mut(session_id) {
@@ -10584,6 +10576,9 @@ fn run_writable_domain(
                 }
                 if let Some(switcher) = official_switchers.get_mut(session_id) {
                     switcher.frame(owner, session_id, &screen, pending.sequence);
+                    if switcher.is_finished() {
+                        finished_official.push(session_id.clone());
+                    }
                     return false;
                 }
                 if send
@@ -10613,6 +10608,30 @@ fn run_writable_domain(
                 false
             }
         });
+        for (id, switcher) in &mut official_switchers {
+            switcher.tick(owner, id);
+            if switcher.is_finished() {
+                if !finished_official.contains(id) {
+                    finished_official.push(id.clone());
+                }
+            } else if sessions.contains(id) && switcher.needs_screen_poll() {
+                dirty.insert(id.clone());
+            }
+        }
+        for id in finished_official {
+            if let Some(switcher) = official_switchers.remove(&id) {
+                let run = switcher.run().to_owned();
+                let (succeeded, result) = switcher.finish(owner, &id);
+                views.remove(&id);
+                if sessions.contains(&id) && owner.model_run(&id) == Some(run.as_str()) {
+                    dirty.insert(id.clone());
+                }
+                if succeeded {
+                    graph_dirty = true;
+                }
+                model_results.push(result);
+            }
+        }
         for session_id in dirty.clone() {
             let bypass_delivery = official_switchers.contains_key(&session_id)
                 || pickers.contains_key(&session_id);
@@ -13647,16 +13666,37 @@ fn prepare_launch(
                             .is_some_and(|(t, _, _)| t.source != antigravity_launch::OAUTH)
                             && antigravity_launch::official_binding(&metadata).is_none()
                             && let Some(digest) = launch.oauth_identity_with_budget(Duration::from_secs(3))
-                            && let Some(pair) = agent_switch::verified_official(&root, &shell_home, &digest)?
-                            && !windows.contains_key(pair["model"].as_str().unwrap_or_default())
                         {
-                            launch.preferences["agentOAuthIdentity"] = json!(digest);
-                            launch.preferences["agentOfficial"] = pair;
+                            agent_switch::official_agy::record_oauth_identity(
+                                &launch.executable,
+                                &shell_home,
+                                Some(&digest),
+                            );
+                            if let Some(pair) = agent_switch::verified_official(&root, &shell_home, &digest)?
+                                && !windows.contains_key(pair["model"].as_str().unwrap_or_default())
+                            {
+                                launch.preferences["agentOAuthIdentity"] = json!(digest);
+                                launch.preferences["agentOfficial"] = pair;
+                            }
                         }
                     } else if verify_source {
                         launch.verify_transport()?;
                     }
                     launch.bind_native_identity(&metadata)?;
+                    if let Some(digest) = launch.preferences["agentOAuthIdentity"]
+                        .as_str()
+                        .or_else(|| launch.preferences["oauthCandidate"].as_str())
+                        && launch
+                            .route
+                            .as_ref()
+                            .is_none_or(|(t, _, _)| t.source == antigravity_launch::OAUTH)
+                    {
+                        agent_switch::official_agy::record_oauth_identity(
+                            &launch.executable,
+                            &shell_home,
+                            Some(digest),
+                        );
+                    }
                     if launch.route.is_some()
                         && let Some(search) = store.agent_search("antigravity", (!fresh_default).then_some(&metadata))?
                     {

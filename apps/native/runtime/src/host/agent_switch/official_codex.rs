@@ -11,10 +11,12 @@
 use super::*;
 use matou_native_core::provider_config::default_concrete_effort;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::UNIX_EPOCH,
 };
 
 /// Sentinel hash distinguishing native official Codex launches from third-party endpoints.
@@ -126,24 +128,82 @@ pub(crate) fn codex_home(env: &BTreeMap<OsString, OsString>, shell_home: &Path) 
         .unwrap_or_else(|| shell_home.join(".codex"))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified_nanos: u128,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => Self {
+                exists: true,
+                len: meta.len(),
+                modified_nanos: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos()),
+            },
+            Err(_) => Self::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodexCacheKey {
+    home: PathBuf,
+    models_stamp: FileStamp,
+    config_stamp: FileStamp,
+}
+
+fn codex_catalog_cache() -> &'static Mutex<HashMap<CodexCacheKey, Option<Arc<OfficialCodexCatalog>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<CodexCacheKey, Option<Arc<OfficialCodexCatalog>>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) fn load_catalog(
     env: &BTreeMap<OsString, OsString>,
     shell_home: &Path,
-) -> Option<OfficialCodexCatalog> {
+) -> Option<Arc<OfficialCodexCatalog>> {
     let home = codex_home(env, shell_home);
-    let cache_text = fs::read_to_string(home.join("models_cache.json")).ok()?;
-    let models = parse_models_cache(&cache_text);
-    if models.is_empty() {
+    let models_path = home.join("models_cache.json");
+    let config_path = home.join("config.toml");
+    let key = CodexCacheKey {
+        models_stamp: FileStamp::of(&models_path),
+        config_stamp: FileStamp::of(&config_path),
+        home,
+    };
+    if !key.models_stamp.exists {
         return None;
     }
-    let config_text = fs::read_to_string(home.join("config.toml")).unwrap_or_default();
-    let (config_model, config_effort, config_context_window) = parse_config_toml(&config_text);
-    Some(OfficialCodexCatalog {
-        models,
-        config_model,
-        config_effort,
-        config_context_window,
-    })
+    let cache = codex_catalog_cache();
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let parsed = (|| -> Option<Arc<OfficialCodexCatalog>> {
+        let cache_text = fs::read_to_string(&models_path).ok()?;
+        let models = parse_models_cache(&cache_text);
+        if models.is_empty() {
+            return None;
+        }
+        let config_text = fs::read_to_string(&config_path).unwrap_or_default();
+        let (config_model, config_effort, config_context_window) = parse_config_toml(&config_text);
+        Some(Arc::new(OfficialCodexCatalog {
+            models,
+            config_model,
+            config_effort,
+            config_context_window,
+        }))
+    })();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // Evict stale stamps for the same codex home so the cache stays bounded.
+    guard.retain(|k, _| k.home != key.home);
+    guard.insert(key, parsed.clone());
+    parsed
 }
 
 fn parse_models_cache(text: &str) -> Vec<OfficialCodexModel> {
@@ -806,5 +866,48 @@ model_reasoning_effort = "max"
         assert!(!is_native_meta(&json!({
             "providerConfigId": "legacy-third-party-uuid"
         })));
+    }
+
+    #[test]
+    fn load_catalog_caches_by_file_stamp_and_reloads_when_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_dir = dir.path().join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("models_cache.json"),
+            json!({
+                "models": [{
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "context_window": 272000,
+                    "default_reasoning_level": "high",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            codex_dir.join("config.toml"),
+            "model = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+
+        let env = BTreeMap::new();
+        let first = load_catalog(&env, dir.path()).expect("initial catalog");
+        let second = load_catalog(&env, dir.path()).expect("cached catalog");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.config_effort.as_deref(), Some("low"));
+
+        fs::write(
+            codex_dir.join("config.toml"),
+            "model = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"high\"\n",
+        )
+        .unwrap();
+        let reloaded = load_catalog(&env, dir.path()).expect("reloaded catalog");
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+        assert_eq!(reloaded.config_effort.as_deref(), Some("high"));
     }
 }

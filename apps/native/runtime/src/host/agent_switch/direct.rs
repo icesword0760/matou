@@ -139,10 +139,11 @@ pub(super) fn describe(
     Some(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::host) fn change(
     owner: &mut ShellOwner,
-    options: &LaunchOptions,
     store: &ProviderConfigStore,
+    menu: &Value,
     session: &str,
     run: &str,
     binding_id: &str,
@@ -151,7 +152,6 @@ pub(in crate::host) fn change(
     request_id: u64,
     effort: Option<String>,
 ) -> Result<PermissionChange> {
-    let menu = inspect(owner, options, store, session)?;
     ensure!(
         menu["liveModel"] == true
             && menu["workStatus"] == "idle"

@@ -161,17 +161,17 @@ fn resolve_target_effort(
 /// Attempt a zero-restart same-provider model hot-swap on a third-party API-key
 /// proxy. Returns `Ok(Some(()))` if applied in-place, `Ok(None)` if the request
 /// should proceed through the normal restart path, or `Err` on validation failure.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::host) fn try_switch_model(
     owner: &mut ShellOwner,
-    options: &LaunchOptions,
     store: &ProviderConfigStore,
+    menu: &Value,
     session: &str,
     run: &str,
     binding_id: &str,
     revision: u64,
     target: &AgentTarget,
 ) -> Result<Option<()>> {
-    let menu = inspect(owner, options, store, session)?;
     let Some(agent) = menu["agent"].as_str() else {
         return Ok(None);
     };
@@ -313,10 +313,11 @@ pub(in crate::host) fn try_switch_model(
 /// Attempt a zero-restart effort hot-change on a third-party API-key proxy.
 /// Returns `Ok(Some(()))` if applied in-place, or `Ok(None)` if this card
 /// requires a CLI restart (e.g. official OAuth or non-proxied direct CLI).
+#[allow(clippy::too_many_arguments)]
 pub(in crate::host) fn try_set_effort(
     owner: &mut ShellOwner,
-    options: &LaunchOptions,
     store: &ProviderConfigStore,
+    menu: &Value,
     session: &str,
     run: &str,
     binding_id: &str,
@@ -325,7 +326,6 @@ pub(in crate::host) fn try_set_effort(
     role: Option<&str>,
     level: &str,
 ) -> Result<Option<()>> {
-    let menu = inspect(owner, options, store, session)?;
     let Some(agent) = menu["agent"].as_str() else {
         return Ok(None);
     };

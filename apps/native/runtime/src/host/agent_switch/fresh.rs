@@ -94,7 +94,12 @@ pub(super) fn describe(
         let (catalog, catalog_loading) = if let Some(digest) = meta["agentOAuthIdentity"].as_str()
             && let Ok(plan) = official_agy::status_plan(owner, options, Path::new(session_cwd))
         {
-            match official_agy::lookup_or_refresh_catalog(&plan, &options.shell_home, digest) {
+            match official_agy::lookup_or_refresh_catalog(
+                &plan,
+                &options.shell_home,
+                &options.data_root,
+                digest,
+            ) {
                 CatalogLookup::Ready(cat) => (Some(cat), false),
                 CatalogLookup::Loading => (None, true),
                 CatalogLookup::Unavailable => (None, false),
@@ -192,8 +197,12 @@ pub(super) fn begin(
     let active_catalog = if agent == "antigravity"
         && let Some(digest) = original["agentOAuthIdentity"].as_str()
         && let Ok(plan) = official_agy::status_plan(owner, options, Path::new(&session_cwd))
-        && let CatalogLookup::Ready(cat) =
-            official_agy::lookup_or_refresh_catalog(&plan, &options.shell_home, digest)
+        && let CatalogLookup::Ready(cat) = official_agy::lookup_or_refresh_catalog(
+            &plan,
+            &options.shell_home,
+            &options.data_root,
+            digest,
+        )
     {
         Some(cat)
     } else {
