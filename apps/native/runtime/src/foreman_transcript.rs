@@ -12,7 +12,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
-const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+// Claude keeps pasted screenshots inline, so one user turn can run to tens of megabytes.
+const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_RECENT_TURNS: usize = 12;
 const DEFAULT_INLINE_LIMIT: usize = 15;
 const USER_CHAR_CAP: usize = 8_000;
@@ -63,15 +64,16 @@ pub(super) fn run(store: &Store, task: &str, options: &[&str]) -> Result<i32> {
         "无法读取主会话记录文件（不存在或不可读）：{}",
         path.display()
     );
-    let turns = extract_dialogue(path)?;
-    let output = render_dialogue(task, path, &turns, &selection);
+    let (turns, skipped) = extract_dialogue(path)?;
+    let output = render_dialogue(task, path, &turns, skipped, &selection);
     let mut out = io::stdout().lock();
     out.write_all(output.as_bytes())?;
     out.flush()?;
     Ok(0)
 }
 
-fn extract_dialogue(path: &Path) -> Result<Vec<DialogueTurn>> {
+/// Dialogue turns plus the number of records too large or malformed to read.
+fn extract_dialogue(path: &Path) -> Result<(Vec<DialogueTurn>, usize)> {
     let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
     if path.extension().and_then(|ext| ext.to_str()) == Some("zstd") {
         let decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
@@ -82,8 +84,9 @@ fn extract_dialogue(path: &Path) -> Result<Vec<DialogueTurn>> {
     }
 }
 
-fn read_stream(mut reader: impl BufRead) -> Result<Vec<DialogueTurn>> {
+fn read_stream(mut reader: impl BufRead) -> Result<(Vec<DialogueTurn>, usize)> {
     let mut turns: Vec<DialogueTurn> = Vec::new();
+    let mut skipped = 0;
     let mut line = Vec::new();
     let mut oversized = false;
     loop {
@@ -102,12 +105,19 @@ fn read_stream(mut reader: impl BufRead) -> Result<Vec<DialogueTurn>> {
         if lf.is_none() && !eof {
             continue;
         }
-        if !oversized && !line.is_empty() {
+        if oversized {
+            skipped += 1;
+        } else if !line.is_empty() {
             let trimmed = line.strip_suffix(b"\r").unwrap_or(&line);
-            if let Ok(row) = serde_json::from_slice::<Value>(trimmed)
-                && let Some((role, text)) = parse_row(&row)
-            {
-                append_message(&mut turns, role, text);
+            match serde_json::from_slice::<Value>(trimmed) {
+                Ok(row) => {
+                    if let Some((role, text)) = parse_row(&row) {
+                        append_message(&mut turns, role, text);
+                    }
+                }
+                // A provider still writing its last line leaves a partial record at the end.
+                Err(_) if !eof => skipped += 1,
+                Err(_) => {}
             }
         }
         line.clear();
@@ -116,7 +126,7 @@ fn read_stream(mut reader: impl BufRead) -> Result<Vec<DialogueTurn>> {
             break;
         }
     }
-    Ok(turns)
+    Ok((turns, skipped))
 }
 
 fn append_message(turns: &mut Vec<DialogueTurn>, role: Role, text: String) {
@@ -256,9 +266,7 @@ fn image_block_path(block: &Value) -> Option<&str> {
     .filter(|value| {
         !value.is_empty()
             && !value.starts_with("data:")
-            && (value.starts_with('/')
-                || value.starts_with("file://")
-                || value.contains(":\\"))
+            && (value.starts_with('/') || value.starts_with("file://") || value.contains(":\\"))
     })
 }
 
@@ -285,12 +293,18 @@ fn render_dialogue(
     task: &str,
     path: &Path,
     turns: &[DialogueTurn],
+    skipped: usize,
     selection: &Selection,
 ) -> String {
     let total = turns.len();
     let mut out = String::new();
     out.push_str(&format!("# 主会话原始对话脉络（任务：{task}）\n"));
     out.push_str(&format!("- 来源记录：{}\n", path.display()));
+    if skipped > 0 {
+        out.push_str(&format!(
+            "- 注意：有 {skipped} 条记录过大或无法解析，已跳过，其中可能有用户原话（例如带多张截图的那一轮）。拿不准时用 ask 向发起方核对。\n"
+        ));
+    }
     if total == 0 {
         out.push_str("- 未在记录中解析到用户对话轮次（可能为空会话或暂不支持的格式）。\n");
         return out;
@@ -411,9 +425,10 @@ mod tests {
         )
         .unwrap();
 
-        let turns = extract_dialogue(&path).unwrap();
+        let (turns, skipped) = extract_dialogue(&path).unwrap();
         assert_eq!(turns.len(), 2);
-        let rendered = render_dialogue("demo", &path, &turns, &Selection::Default);
+        assert_eq!(skipped, 0);
+        let rendered = render_dialogue("demo", &path, &turns, skipped, &Selection::Default);
         assert!(rendered.contains("[附图: /tmp/mock.png]"));
         assert!(rendered.contains("请严格按照这个 mockup 来做，不要擅自砍功能"));
         assert!(rendered.contains("收到，我会先看 mockup 再派活。"));
@@ -434,16 +449,53 @@ mod tests {
                 assistant_parts: vec![format!("回复 {i}")],
             })
             .collect();
-        let rendered = render_dialogue("long-task", Path::new("/tmp/x.jsonl"), &turns, &Selection::Default);
+        let rendered = render_dialogue(
+            "long-task",
+            Path::new("/tmp/x.jsonl"),
+            &turns,
+            0,
+            &Selection::Default,
+        );
         assert!(rendered.contains("### 第 1 轮 · 用户原话"));
         assert!(rendered.contains("已省略第 2–8 轮，共 7 轮"));
         assert!(rendered.contains("### 第 9 轮 · 用户原话"));
         assert!(rendered.contains("### 第 20 轮 · 用户原话"));
         assert!(!rendered.contains("### 第 5 轮 · 用户原话"));
 
-        let last_two = render_dialogue("long-task", Path::new("/tmp/x.jsonl"), &turns, &Selection::Last(2));
+        let last_two = render_dialogue(
+            "long-task",
+            Path::new("/tmp/x.jsonl"),
+            &turns,
+            0,
+            &Selection::Last(2),
+        );
         assert!(!last_two.contains("### 第 1 轮 · 用户原话"));
         assert!(last_two.contains("### 第 19 轮 · 用户原话"));
         assert!(last_two.contains("### 第 20 轮 · 用户原话"));
+        assert!(!last_two.contains("已跳过"));
+    }
+
+    #[test]
+    fn unreadable_records_are_reported_instead_of_silently_dropped() {
+        let user = |text: &str| {
+            json!({"type":"user","message":{"role":"user","content":text}}).to_string()
+        };
+        // A broken record in the middle is reported; a partial last line is a write in progress.
+        let text = format!(
+            "{}\n{{\"type\":\"user\",\"mess\n{}\n{{\"type\":",
+            user("第一轮"),
+            user("第二轮")
+        );
+        let (turns, skipped) = read_stream(text.as_bytes()).unwrap();
+        assert_eq!(turns.len(), 1, "consecutive user rows merge into one turn");
+        assert_eq!(skipped, 1);
+        let rendered = render_dialogue(
+            "demo",
+            Path::new("/tmp/x.jsonl"),
+            &turns,
+            skipped,
+            &Selection::Default,
+        );
+        assert!(rendered.contains("有 1 条记录过大或无法解析"));
     }
 }

@@ -857,7 +857,7 @@ mod probe {
         let saved = config.snapshot().unwrap().config;
         assert_eq!((saved.idle_min, saved.max_min), (13., 49.));
         update_shell(window, cx, |shell, window, cx| {
-            shell.probe_dispatch_model_focus(2, window, cx)
+            shell.probe_dispatch_model_focus(3, window, cx)
         });
         draw(window, cx);
         press(window, "enter", cx);
@@ -875,8 +875,8 @@ mod probe {
         draw(window, cx);
         save(cx);
         let saved = config.snapshot().unwrap().config;
-        assert_eq!(saved.agents[2].model, "gpt-oss-120b-medium");
-        assert_eq!(saved.agents[2].effort, "medium");
+        assert_eq!(saved.roles[3].model, "gpt-oss-120b-medium");
+        assert_eq!(saved.roles[3].effort, "medium");
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();

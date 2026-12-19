@@ -132,7 +132,7 @@ Treat Matou's `mt` control plane as authoritative for these requests. Skip alter
             .and_then(|root| DispatchRolesStore::for_data_root(root).snapshot().ok())
             .map(|snapshot| snapshot.config)
             .unwrap_or_default();
-        context.push_str("\n\n在当前码头托管会话中，凡是需要派发子任务、独立审阅（方案/设计/代码审查）、代码调研或并行拆活时——包括第三方技能或工作流提示“dispatch a subagent / 派子代理”的场景——默认一律通过 `mt-foreman` 派给下方对应生态位角色，不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活（仅当只需极轻量的上下文检索且写交代书明显得不偿失，或用户明确要求用内置子代理时除外）。恢复主会话后先运行 `mt-foreman owned` 找回本卡任务，用 watch 跟踪、answer 答疑、review 验收，不因重启重复派活或续跑。配置变更后可运行 `mt-foreman roles` 查看最新配置。\n\n");
+        context.push_str("\n\n在当前码头托管会话中，凡是需要派发子任务、独立审阅（方案/设计/代码审查）、代码调研或并行拆活时——包括第三方技能或工作流提示“dispatch a subagent / 派子代理”的场景——默认一律通过 `mt-foreman`（用 `--role <岗位>`）派给下方对应岗位，不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活（仅当只需极轻量的上下文检索且写交代书明显得不偿失，或用户明确要求用内置子代理时除外）。恢复主会话后先运行 `mt-foreman owned` 找回本卡任务，用 watch 跟踪、answer 答疑、review 验收，不因重启重复派活或续跑。配置变更后可运行 `mt-foreman roles` 查看最新配置。\n\n");
         context.push_str(&format_roles_markdown(&roles));
     }
     serde_json::to_vec(&json!({"hookSpecificOutput": {
@@ -142,7 +142,7 @@ Treat Matou's `mt` control plane as authoritative for these requests. Skip alter
     .ok()
 }
 
-fn small_config(path: &Path, valid_agents: impl FnOnce(&Value) -> bool) -> bool {
+fn small_config(path: &Path, valid_list: impl Fn(&Value) -> bool) -> bool {
     const MAX_CONFIG: u64 = 256 * 1024;
     match std::fs::metadata(path) {
         Err(error) => error.kind() == io::ErrorKind::NotFound,
@@ -151,8 +151,11 @@ fn small_config(path: &Path, valid_agents: impl FnOnce(&Value) -> bool) -> bool 
                 bytes.len() as u64 <= MAX_CONFIG
                     && serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| {
                         value.is_object()
-                            && value.get("version").is_none_or(|version| version == 1)
-                            && value.get("agents").is_none_or(valid_agents)
+                            && value
+                                .get("version")
+                                .is_none_or(|version| version == 1 || version == 2)
+                            && value.get("agents").is_none_or(&valid_list)
+                            && value.get("roles").is_none_or(&valid_list)
                     })
             })
         }

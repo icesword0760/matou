@@ -85,16 +85,20 @@ impl Demo {
                 "Audit payment logs, verify retry behavior, and summarize findings.",
             ),
             self.text(
+                "只读核对边界反例与验收结果，不直接修改业务代码。",
+                "Read-only audit of edge cases and verification evidence without editing production code.",
+            ),
+            self.text(
                 "验证结账流程、演练回调重放并记录异常。",
                 "Verify checkout, exercise webhook replay, and document failures.",
             ),
         ];
-        for (agent, role) in dispatch.agents.iter_mut().zip(roles) {
-            agent.role = role.into();
+        for (item, role) in dispatch.roles.iter_mut().zip(roles) {
+            item.role = role.into();
         }
-        dispatch.agents[1].model = "deepseek-v4-pro".into();
-        dispatch.agents[1].effort = "max".into();
-        dispatch.agents[2].model = "carbon".into();
+        dispatch.roles[1].model = "deepseek-v4-pro".into();
+        dispatch.roles[1].effort = "max".into();
+        dispatch.roles[3].model = "carbon".into();
         DispatchRolesStore::for_data_root(&root)
             .save(dispatch)
             .unwrap();
