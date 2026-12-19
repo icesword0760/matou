@@ -222,6 +222,49 @@ fn reports_system_browser_failure_after_automatic_fallback() -> Result<()> {
 }
 
 #[test]
+fn login_trace_classifies_failures_without_recording_private_values() -> Result<()> {
+    let fixture = Fixture::new("", LOGIN_TIMEOUT)?;
+    let service = &fixture.service;
+    service.begin_settings(1)?;
+    let kind = SubscriptionProvider::ChatGpt;
+    let start = service.start_login(1, kind, false)?;
+    let state = fixture.state(&start.attempt_id);
+    let path = fixture
+        .root
+        .path()
+        .join("model-router/logs/login-codex.log");
+    fixture.request(
+        kind,
+        false,
+        "GET",
+        "/auth/callback?state=wrong&code=private",
+    )?;
+    fixture.request(
+        kind,
+        false,
+        "GET",
+        &format!("/auth/callback?state={state}&code=private"),
+    )?;
+    assert_eq!(
+        service.login_status(1, &start.attempt_id)?.status,
+        Status::Failed
+    );
+    let trace = fs::read_to_string(&path)?;
+    assert!(trace.contains("callback state_mismatch http=400"));
+    assert!(trace.contains("forward rejected http=400"));
+    assert!(!trace.contains(&state) && !trace.contains("private"));
+    let next = service.start_login(1, kind, false)?;
+    let attempts = service.login_attempts.lock().unwrap();
+    attempts[&next.attempt_id].callback.as_ref().unwrap().trace.exchange_error(
+        "Failed to exchange authorization code for tokens: token exchange failed with status 403: private");
+    assert_eq!(
+        fs::read_to_string(path)?,
+        "login started\nexchange upstream_rejected http=403\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn codex_callback_draft_relogin_rollback_and_delete() -> Result<()> {
     let fixture = Fixture::new("", LOGIN_TIMEOUT)?;
     let service = &fixture.service;

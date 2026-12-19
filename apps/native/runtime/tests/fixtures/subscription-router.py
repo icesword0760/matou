@@ -89,7 +89,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def raw_response(self, status, data, headers=(), chunked=False):
         self.send_response(status)
-        self.send_header("x-cpa-version", "8.0.68" if mode == "wrong-version" else "8.0.69")
+        # The bundled router registers the callback outside the versioned middleware.
+        if self.path != "/v8/management/oauth/callback":
+            self.send_header("x-cpa-version", "8.0.68" if mode == "wrong-version" else "8.0.69")
         self.send_header("Content-Type", "text/event-stream" if self.path == "/v1/responses" and status == 200 else "application/json")
         if chunked:
             self.send_header("Transfer-Encoding", "chunked")
@@ -180,7 +182,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.response(409, {})
                 if "error" in body:
                     record.update(status="error", error=body["error"])
-                    return self.response(200, {})
+                    return self.response(200, {"status": "ok"})
                 provider = record["provider"]
                 code = body["code"]
                 if code not in ("first", "second", "ambiguous"):
@@ -197,7 +199,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 record.update(status="ok")
                 if provider == "codex":
                     record["auth_id"] = ref
-                return self.response(200, {})
+                return self.response(200, {"status": "ok"})
             if route == "requests/api-call":
                 account = next((read_credential(p.name) for p in credentials.glob("*.json")
                                 if read_credential(p.name)["auth_index"] == body["auth_index"]), None)

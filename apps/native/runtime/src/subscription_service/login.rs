@@ -252,6 +252,7 @@ impl SubscriptionService {
                 .context("Invalid subscription sign-in response")?;
             callback::validate_authorization_url(provider, authorization, state, port)?;
             let listener = callback::Callback::start(
+                &self.root,
                 listeners,
                 provider,
                 state.into(),
@@ -304,13 +305,14 @@ impl SubscriptionService {
         if !matches!(attempt.status, Status::Waiting | Status::Exchanging) {
             return Ok(attempt.view(id));
         }
-        let accepted = attempt
+        let Some(callback) = attempt
             .callback
             .as_ref()
-            .is_some_and(|callback| callback.accepted.load(Ordering::Acquire));
-        if !accepted {
+            .filter(|c| c.accepted.load(Ordering::Acquire))
+        else {
             return Ok(attempt.view(id));
-        }
+        };
+        let trace = callback.trace.clone();
         attempt.stop_browser();
         attempt.status = Status::Exchanging;
         if attempt
@@ -328,7 +330,8 @@ impl SubscriptionService {
         let client = ManagementClient::new(&attempt.connection);
         let status = match client.oauth_status(&attempt.state) {
             Ok(status) => status,
-            Err(_) => {
+            Err(error) => {
+                trace.router_error("status", &error);
                 self.finish_attempt(
                     attempt,
                     Status::Failed,
@@ -341,18 +344,24 @@ impl SubscriptionService {
             Some("wait") => {}
             Some("ok") => {
                 if self.prepare_draft(attempt, &status).is_err() {
+                    trace.record("account", "draft_failed", None);
                     self.finish_attempt(
                         attempt,
                         Status::Failed,
                         "Could not read the signed-in account or its models. Try again.",
                     )?;
+                } else {
+                    trace.record("account", "ready", None);
                 }
             }
-            _ => self.finish_attempt(
-                attempt,
-                Status::Failed,
-                "Sign-in was not completed. Try again.",
-            )?,
+            _ => {
+                trace.exchange_error(status["error"].as_str().unwrap_or_default());
+                self.finish_attempt(
+                    attempt,
+                    Status::Failed,
+                    "Sign-in was not completed. Try again.",
+                )?;
+            }
         }
         Ok(attempt.view(id))
     }
