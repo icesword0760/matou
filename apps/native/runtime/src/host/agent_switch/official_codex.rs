@@ -436,7 +436,7 @@ pub(super) fn inspect_native(
     result["model"] = json!(current_slug);
     result["used"] = json!(used);
     let in_place = interactive
-        && result["workStatus"] == "idle"
+        && matches!(result["workStatus"].as_str(), Some("idle" | "error"))
         && owner.official_tui_ready(id, run);
     if interactive && !levels.is_empty() {
         result["effortOptions"] = json!(levels);

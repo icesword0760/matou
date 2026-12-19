@@ -9806,6 +9806,11 @@ fn run_writable_domain(
                         history_gap: owner.recovery_history_gap(&id),
                     })?;
                 } else {
+                    if let Err(error) = &result {
+                        let _ = send.send_blocking(Event::Diagnostic(format!(
+                            "Model switch failed: {error:#}"
+                        )));
+                    }
                     sessions.remove(&id);
                     dirty.remove(&id);
                     views.remove(&id);

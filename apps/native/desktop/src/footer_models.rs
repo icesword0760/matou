@@ -153,9 +153,13 @@ fn waiting_for_agent(status: &Value) -> bool {
 }
 
 fn is_hot_model_row(menu: &Value, group: &Value, model: &Value) -> bool {
-    menu["workStatus"] == "idle"
+    let status_ok = if model["hotSwap"] == true || model["officialInPlace"] == true {
+        matches!(menu["workStatus"].as_str(), Some("idle" | "error"))
+    } else {
+        false
+    };
+    status_ok
         && menu["reason"].is_null()
-        && (model["hotSwap"] == true || model["officialInPlace"] == true)
         && model["fits"] == true
         && group["source"] == menu["current"]["source"]
         && group["providerId"] == menu["current"]["providerId"]
@@ -407,7 +411,9 @@ fn confirmation(menu: &Value, choice: &Value, request_id: u64) -> Option<Command
     }
     if let Some(level) = choice.get("sessionEffort") {
         let options = menu["effortOptions"].as_array()?;
-        if menu["workStatus"] != "idle"
+        let effort_status_ok = menu["workStatus"] == "idle"
+            || (menu["workStatus"] == "error" && menu["hotEffort"] == true);
+        if !effort_status_ok
             || choice["target"] != menu["current"]
             || choice["role"] != menu["currentRole"]
             || level == &menu["currentEffort"]
@@ -1189,7 +1195,9 @@ impl Workspace {
             }
         }
         body = body.child(list);
-        if menu["workStatus"] == "idle"
+        let effort_status_ok = menu["workStatus"] == "idle"
+            || (menu["workStatus"] == "error" && menu["hotEffort"] == true);
+        if effort_status_ok
             && let Some(levels) = menu["effortOptions"].as_array().filter(|v| !v.is_empty())
         {
             let live = menu["hotEffort"] == true
@@ -1518,6 +1526,39 @@ mod tests {
             confirmation(&agy, &agy_choice, 61),
             Some(Command::ConfirmAgentModelSwitch { target, .. })
                 if target.source == "agy-google-oauth" && target.model == "gemini-4-carbon-high"
+        ));
+
+        // Third-party hot-swap and hot-effort remain available when workStatus is "error"
+        // (e.g. immediately after a failed upstream request).
+        let failed_tp = json!({
+            "sessionId": "card",
+            "bindingId": "b1",
+            "runId": "r1",
+            "revision": 7,
+            "agent": "antigravity",
+            "workStatus": "error",
+            "used": 0,
+            "hotEffort": true,
+            "current": {"source": "claude-code", "providerId": "deepseek", "model": "deepseek-flash"},
+            "effortOptions": ["none", "low", "high", "max"],
+            "currentEffort": "high",
+            "groups": [{
+                "source": "claude-code",
+                "providerId": "deepseek",
+                "name": "DeepSeek",
+                "endpoint": "https://api.deepseek.com/v1",
+                "models": [
+                    {"id": "deepseek-flash", "contextWindow": 1048576, "fits": true, "hotSwap": true},
+                    {"id": "deepseek-v4-pro", "contextWindow": 1048576, "fits": true, "hotSwap": true}
+                ]
+            }]
+        });
+        let ds = &failed_tp["groups"][0];
+        assert_eq!(action(&failed_tp, ds, &ds["models"][1]), Action::InPlace);
+        let eff_choice = json!({"target": failed_tp["current"], "sessionEffort": "low"});
+        assert!(matches!(
+            confirmation(&failed_tp, &eff_choice, 62),
+            Some(Command::SetSessionEffort { level: Some(level), .. }) if level == "low"
         ));
 
         // Official Codex with TUI-ready officialInPlace + hotEffort

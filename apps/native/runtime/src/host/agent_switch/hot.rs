@@ -50,8 +50,7 @@ pub(super) fn annotate_menu(
     menu: &mut Value,
 ) {
     normalize_concrete_effort(menu);
-    if menu["workStatus"] != "idle"
-        || !menu["reason"].is_null()
+    if !matches!(menu["workStatus"].as_str(), Some("idle" | "error"))
         || !owner.has_hot_proxy(id, run, agent)
     {
         return;
@@ -70,6 +69,9 @@ pub(super) fn annotate_menu(
         .is_some_and(|levels| !levels.is_empty())
     {
         menu["hotEffort"] = json!(true);
+    }
+    if !menu["reason"].is_null() {
+        return;
     }
     let used = menu["used"].as_u64().unwrap_or(0);
     let claude_direct = agent == "claude-code" && menu["liveModel"] == true;
@@ -201,7 +203,7 @@ pub(in crate::host) fn try_switch_model(
         return Ok(None);
     }
     ensure!(
-        menu["workStatus"] == "idle"
+        matches!(menu["workStatus"].as_str(), Some("idle" | "error"))
             && menu["reason"].is_null()
             && menu["runId"] == run
             && menu["bindingId"] == binding_id
@@ -334,8 +336,7 @@ pub(in crate::host) fn try_set_effort(
         .as_array()
         .context("当前会话暂不能调整推理强度")?;
     ensure!(
-        menu["workStatus"] == "idle"
-            && menu["reason"].is_null()
+        matches!(menu["workStatus"].as_str(), Some("idle" | "error"))
             && menu["runId"] == run
             && menu["bindingId"] == binding_id
             && menu["revision"] == revision

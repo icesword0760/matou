@@ -11,13 +11,18 @@ pub(super) fn describe(
     if menu["officialEffortOnly"] == true || menu["officialCodex"] == true {
         return Ok(());
     }
-    if menu["workStatus"] != "idle" || !menu["revision"].is_u64() {
+    if !menu["revision"].is_u64() {
         return Ok(());
     }
     let agent = menu["agent"].as_str().context("Missing agent")?;
     let Some(run) = menu["runId"].as_str() else {
         return Ok(());
     };
+    let hot_proxy = owner.has_hot_proxy(id, run, agent);
+    let status_ok = menu["workStatus"] == "idle" || (hot_proxy && menu["workStatus"] == "error");
+    if !status_ok {
+        return Ok(());
+    }
     let Ok(target) = serde_json::from_value::<AgentTarget>(menu["current"].clone()) else {
         return Ok(());
     };
@@ -40,9 +45,8 @@ pub(super) fn describe(
         };
         status
     } else {
-        if !menu["reason"].is_null()
-            || !menu["used"].is_u64()
-            || target.source == antigravity_launch::OAUTH
+        if target.source == antigravity_launch::OAUTH
+            || (!hot_proxy && (!menu["reason"].is_null() || !menu["used"].is_u64()))
         {
             return Ok(());
         }

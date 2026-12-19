@@ -1203,7 +1203,9 @@ fn codex_preflight(
         return None;
     }
     let used = owner.codex_switch_usage(id, run, b, status == "error")?;
-    codex_fits(&route, route.capacity, used).then_some((route, used))
+    let fits = codex_fits(&route, route.capacity, used)
+        || (owner.has_hot_proxy(id, run, "codex") && used < route.capacity);
+    fits.then_some((route, used))
 }
 
 fn dsh_preflight(

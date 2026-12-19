@@ -455,7 +455,7 @@ pub(crate) fn populate_official_group(
     let mut effort_options: Vec<String> = Vec::new();
     let mut effort_targets = serde_json::Map::new();
     let in_place = current_official_model.is_some()
-        && menu["workStatus"] == "idle"
+        && matches!(menu["workStatus"].as_str(), Some("idle" | "error"))
         && menu["runId"]
             .as_str()
             .is_some_and(|run| owner.official_tui_ready(session_id, run));

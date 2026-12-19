@@ -6004,10 +6004,21 @@ impl ShellOwner {
             .as_ref()
             .filter(|h| h.antigravity.is_some())
             .context("Not an Antigravity card")?;
-        hook.hud
-            .context_usage()
-            .0
-            .context("Current context usage unknown")
+        if let Some(used) = hook.hud.context_usage().0 {
+            return Ok(used);
+        }
+        let agy = hook.antigravity.as_ref().context("Not an Antigravity card")?;
+        let pct = hook.hud.snapshot(now() as f64).context_percent;
+        // After a failed first turn (0% reported, no completed assistant turn yet),
+        // usage is legitimately 0 tokens rather than unknown.
+        if pct == Some(0.0)
+            || (!agy.run.can_fork()
+                && hook.hud.context_usage().1.is_some()
+                && pct.is_none_or(|p| p == 0.0))
+        {
+            return Ok(0);
+        }
+        anyhow::bail!("Current context usage unknown")
     }
 
     pub(crate) fn launch_antigravity(

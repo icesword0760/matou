@@ -238,7 +238,7 @@ fn launch_keeps_original_identity_and_only_exports_a_run_token() {
     assert!(argv.iter().any(|arg| arg.contains(&router.base_url)));
     assert!(
         argv.iter()
-            .any(|arg| arg.ends_with(".remote_compaction=\"unsupported\""))
+            .any(|arg| arg.ends_with(".capabilities.remote_compaction=\"unsupported\""))
     );
     assert!(!argv.iter().any(|arg| arg.contains(&router.token)
         || arg.contains(".invalid")

@@ -54,9 +54,18 @@ fn title_matches(display: &str, model: &str) -> bool {
 }
 
 fn compatible_version(version: &str) -> bool {
-    version.strip_prefix("0.169.")
-        .and_then(|patch| patch.parse::<u32>().ok().filter(|n| n.to_string()==patch))
-        .is_some_and(|patch| patch>=1)
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut parts = core.split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let parse = |s: &str| s.parse::<u32>().ok().filter(|n| n.to_string() == s);
+    let (Some(maj), Some(min), Some(pat)) = (parse(maj), parse(min), parse(pat)) else {
+        return false;
+    };
+    (maj, min, pat) >= (0, 169, 1)
 }
 
 impl Live {
@@ -114,7 +123,12 @@ impl Live {
 
 // Ignore neither unreadable subtrees nor ambiguous prefixes. Only open the
 // matched thread, and only inspect a bounded tail of completed turn metadata.
-fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(PathBuf, u64)> {
+fn verify(
+    shell: &RunningShell,
+    id: &str,
+    require_failure: bool,
+    allow_failed_native: bool,
+) -> Option<(PathBuf, u64)> {
     let hook = shell.hook.as_ref()?;
     let live = hook.codex_model.as_ref()?;
     let (prefix, display) = live.title.as_ref()?;
@@ -158,7 +172,13 @@ fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(Path
         return None;
     }
     let used = verified_usage_with_settings(
-        &tail, start != 0, id, model, &provider, require_failure,
+        &tail,
+        start != 0,
+        id,
+        model,
+        &provider,
+        require_failure,
+        allow_failed_native && crate::host::agent_switch::official_codex::is_native_meta(meta),
         |row| live.permission.as_ref().is_none_or(|expected| {
             expected.matches(row, live.started, &shell.cwd, &meta["reasoningEffort"])
         }),
@@ -175,7 +195,7 @@ fn verified_usage(
     provider: &str,
     require_failure: bool,
 ) -> Option<u64> {
-    verified_usage_with_settings(tail, partial, id, model, provider, require_failure, |_| true)
+    verified_usage_with_settings(tail, partial, id, model, provider, require_failure, false, |_| true)
 }
 
 fn verified_usage_with_settings(
@@ -185,6 +205,7 @@ fn verified_usage_with_settings(
     model: &str,
     provider: &str,
     require_failure: bool,
+    allow_failed_native: bool,
     check: impl Fn(&Value) -> bool,
 ) -> Option<u64> {
     if !tail.ends_with(b"\n") {
@@ -243,6 +264,9 @@ fn verified_usage_with_settings(
         return None;
     }
     if failed {
+        if allow_failed_native {
+            return Some(used.unwrap_or(0));
+        }
         return if !partial && provider == crate::codex_launch::STABLE_PROVIDER {
             failed_turn::budget(tail, id, model, provider)
         } else {
@@ -296,7 +320,7 @@ impl ShellOwner {
         {
             return None;
         }
-        let (path, used) = verify(shell, &b.provider_session_id, require_failure)?;
+        let (path, used) = verify(shell, &b.provider_session_id, require_failure, false)?;
         (h.codex.as_ref()?.transcript_path()?.canonicalize().ok()? == path).then_some(used)
     }
 
@@ -342,7 +366,7 @@ impl ShellOwner {
                 continue;
             }
             let model = model.to_owned();
-            let Some((path, _)) = verify(shell, &id, false) else {
+            let Some((path, _)) = verify(shell, &id, false, true) else {
                 continue;
             };
             let payload = json!({"transcript_path":path});
@@ -491,8 +515,15 @@ mod tests {
         assert_eq!(live.version, Some(true));
         live.ingest("\x1b]2;other\x07");
         assert!(live.title.is_none());
+        let mut newer = Live::default();
+        newer.ingest("OpenAI Codex (v0.179.0)\x1b]0;01a1ddc1-88fd-7fc1-8c66-ab8d3... | deepseek-flash\x07");
+        assert_eq!(newer.version, Some(true));
+        assert!(newer.empty_model("deepseek-flash"));
+        assert!(compatible_version("0.180.0-beta.1"));
+        assert!(compatible_version("1.0.0"));
+        assert!(!compatible_version("0.169.0"));
         let mut wrong = Live::default();
-        wrong.ingest("OpenAI Codex (v0.170.0) old message (v0.169.1)");
+        wrong.ingest("OpenAI Codex (v0.168.9) old message (v0.169.1)");
         assert_eq!(wrong.version, Some(false));
         let file = |suffix| root.join(format!("rollout-test-{prefix}{suffix}.jsonl"));
         std::fs::write(file("8719da8"), "")?;

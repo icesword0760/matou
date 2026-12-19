@@ -59,6 +59,7 @@ pub(super) fn describe(
     let levels = matou_native_core::provider_config::effort_options(row, "claude-code", current)
         .unwrap_or_default();
     let idle = menu["workStatus"] == "idle";
+    let hot_ready = matches!(menu["workStatus"].as_str(), Some("idle" | "error"));
     for m in models.iter_mut() {
         let model = m["id"].as_str()?;
         let destination = AgentTarget { model: model.into(), ..original.clone() };
@@ -81,7 +82,7 @@ pub(super) fn describe(
         let compatible = projection.literal_context_window(model).is_some()
             && !matou_native_core::provider_launch::is_claude_gateway_selector(model);
         m["fits"] = if compatible {
-            json!(idle && fits)
+            json!(hot_ready && fits)
         } else {
             Value::Null
         };
@@ -132,7 +133,7 @@ pub(super) fn describe(
     menu["currentEndpoint"] = group["endpoint"].clone();
     menu["groups"] = json!([group]);
     menu["currentEffort"] = json!(effort);
-    if idle && !levels.is_empty() {
+    if hot_ready && !levels.is_empty() {
         menu["effortOptions"] = json!(levels);
     }
     Some(())

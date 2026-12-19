@@ -797,3 +797,74 @@ fn hot_target_rewrites_model_and_effort_without_restarting_adapter() {
     assert_eq!(dsh_req["thinking"]["type"], "disabled");
     assert!(dsh_req.get("reasoning_effort").is_none());
 }
+
+#[test]
+fn agy_1_6_gemini_protobuf_tool_schema_normalizes_for_strict_chat_providers() {
+    let (route, listener) = fixture();
+    let adapter = ChatAdapter::start("antigravity", &route, &Default::default()).unwrap();
+    let server = mock(
+        listener,
+        json!({"choices":[{"message":{"content":"schema-ok"},"finish_reason":"stop"}]}).to_string(),
+    );
+    let body = json!({
+        "contents": [{"role": "user", "parts": [{"text": "MARKER"}]}],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "update_steps",
+                "description": "Update task checklist",
+                "parameters": {
+                    "type": "OBJECT",
+                    "propertyOrdering": ["steps", "ByteOffset", "type"],
+                    "properties": {
+                        "ByteOffset": {
+                            "type": "INTEGER",
+                            "nullable": true,
+                            "minimum": "0"
+                        },
+                        "type": {
+                            "type": "STRING",
+                            "minLength": "1"
+                        },
+                        "steps": {
+                            "type": "ARRAY",
+                            "minItems": "1",
+                            "maxItems": "12",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "done": {"type": "BOOLEAN"}
+                                }
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }
+            }]
+        }]
+    });
+    let res = send(
+        &adapter.base_url,
+        "/v1beta/models/deepseek-chat:generateContent",
+        &format!("Authorization: Bearer {}", adapter.token),
+        body,
+    );
+    assert!(res.contains("schema-ok"), "{res}");
+    let upstream = server.join().unwrap();
+    let params = &upstream["tools"][0]["function"]["parameters"];
+    assert_eq!(params["type"], "object");
+    assert!(params.get("propertyOrdering").is_none());
+    assert_eq!(params["properties"]["ByteOffset"]["type"], json!(["integer", "null"]));
+    assert!(params["properties"]["ByteOffset"].get("nullable").is_none());
+    assert_eq!(params["properties"]["ByteOffset"]["minimum"], json!(0.0));
+    // A property literally named "type" must remain an object schema, not get lowercased into a string.
+    assert_eq!(params["properties"]["type"]["type"], "string");
+    assert_eq!(params["properties"]["type"]["minLength"], json!(1));
+    assert_eq!(params["properties"]["steps"]["type"], "array");
+    assert_eq!(params["properties"]["steps"]["minItems"], json!(1));
+    assert_eq!(params["properties"]["steps"]["maxItems"], json!(12));
+    assert_eq!(params["properties"]["steps"]["items"]["type"], "object");
+    assert_eq!(
+        params["properties"]["steps"]["items"]["properties"]["done"]["type"],
+        "boolean"
+    );
+}

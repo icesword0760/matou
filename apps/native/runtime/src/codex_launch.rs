@@ -400,7 +400,7 @@ fn managed_provider_for_card(
         }
         overrides.push("shell_environment_policy.set.MATOU_CODEX_ROUTE_KEY=\"\"".into());
         overrides.push(format!(
-            "model_providers.{name}.remote_compaction=\"unsupported\""
+            "model_providers.{name}.capabilities.remote_compaction=\"unsupported\""
         ));
         overrides.push(format!("model_providers.{name}.supports_websockets=false"));
     }

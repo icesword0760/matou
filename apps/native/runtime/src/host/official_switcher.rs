@@ -252,7 +252,7 @@ impl OfficialSwitcher {
     fn card_still_idle(&self, owner: &ShellOwner, id: &str) -> bool {
         owner.model_card_status(id).is_ok_and(|(run, status)| {
             run == self.run_id
-                && (status == "idle"
+                && (matches!(status.as_str(), "idle" | "error")
                     || (matches!(self.kind, Kind::Codex { .. })
                         && self.binding.is_none()
                         && status == "starting"))
@@ -294,7 +294,9 @@ impl OfficialSwitcher {
         let Some(agent) = menu["agent"].as_str() else {
             return Ok(None);
         };
-        if menu["workStatus"] != "idle" || !menu["reason"].is_null() {
+        if !matches!(menu["workStatus"].as_str(), Some("idle" | "error"))
+            || !menu["reason"].is_null()
+        {
             return Ok(None);
         }
         let is_official_agy = agent == "antigravity"
@@ -382,7 +384,7 @@ impl OfficialSwitcher {
         let Some(agent) = menu["agent"].as_str() else {
             return Ok(None);
         };
-        if menu["workStatus"] != "idle"
+        if !matches!(menu["workStatus"].as_str(), Some("idle" | "error"))
             || !menu["reason"].is_null()
             || menu["hotEffort"] != true
         {
@@ -1228,6 +1230,9 @@ fn codex_prompt_state(rows: &[String]) -> PromptState {
         if lower.contains("select model")
             || lower.contains("select reasoning")
             || lower.contains("esc to cancel")
+            || lower.contains("esc back")
+            || lower.contains("enter select")
+            || lower.contains("enter confirm")
             || lower.contains("enter to confirm")
             || lower.contains("trust this folder")
             || lower.contains("do you trust")

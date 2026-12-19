@@ -167,6 +167,7 @@ mod tests {
                 "model",
                 "provider",
                 false,
+                false,
                 |r| expected.matches(r, 100, "/project", &json!("high")),
             )
             .is_some()
