@@ -5182,7 +5182,7 @@ fn run_writable_domain(
     // Startup parking is independent from the existing path-repair rebuild queue.
     let mut startup_deferred = HashSet::new();
     for (session_id, workspace_id, automatic) in
-        owner.startup_recovery_candidates(scene_id.as_deref())?
+        owner.startup_recovery_candidates(scene_id.as_deref(), &options.shell_home)?
     {
         if automatic && startup_order.len() < 16 {
             startup_order.insert(session_id.clone(), startup_order.len());
@@ -13589,6 +13589,8 @@ fn prepare_launch(
                             && matou_native_core::dispatch_model_catalog::antigravity_model_available(
                                 cwd, &environment, model,
                             ) != Some(false))
+                    } else if route.is_none() && matches!(mode, AntigravityMode::Resume(_)) {
+                        antigravity_launch::native_resume_model(&metadata)
                     } else {
                         model
                     };

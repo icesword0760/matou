@@ -390,6 +390,9 @@ impl Store {
                     .unwrap_or_else(|| json!({"verdict": "pending"})),
             );
         }
+        if let Some((_, decisions)) = worker_decisions(&directory, &state) {
+            view.insert("decisions".into(), json!(decisions));
+        }
         copy_fields(&state["options"], &mut view, &["model"]);
         if agent == "agy" {
             let effort = state["options"]["model"].as_str().and_then(|model| {
@@ -805,14 +808,23 @@ fn final_text(directory: &Path, task: &str, state: &Value) -> String {
     let mut result = format!("{when} {final_line}");
     if status != "stopped" {
         let (path, reply) = last_reply(state);
-        if status == "completed"
-            && review.is_none()
-            && let Some(round) = turns(state).last().and_then(|turn| turn["n"].as_u64())
-            && let Ok(template) =
-                fs::read_to_string(directory.join(format!("turn-{round}.report.md")))
-            && let Some(notice) = field_notice("交活报告", &template, &reply)
-        {
-            result.push_str(&format!("\n{when} ⚠ {notice}"));
+        if status == "completed" && review.is_none() {
+            if let Some(round) = turns(state).last().and_then(|turn| turn["n"].as_u64())
+                && let Ok(template) =
+                    fs::read_to_string(directory.join(format!("turn-{round}.report.md")))
+                && let Some(notice) = field_notice("交活报告", &template, &reply)
+            {
+                result.push_str(&format!("\n{when} ⚠ {notice}"));
+            }
+            if let Some((decisions_path, decisions)) = worker_decisions(directory, state) {
+                result.push_str(&format!(
+                    "\n{when} --- 协作者记录的内部取舍（{}） ---\n{decisions}",
+                    decisions_path.display()
+                ));
+            }
+            result.push_str(&format!(
+                "\n{when} 💡 验收提醒：先对照用户原意与基准核查真实产物，最后再看下方自检报告查漏。"
+            ));
         }
         if status == "completed" || !reply.trim().is_empty() {
             let name = agent_name(state);
@@ -835,6 +847,31 @@ fn final_text(directory: &Path, task: &str, state: &Value) -> String {
 // Tasks created before project storage keep their original, single directory.
 fn materials<'a>(dir: &'a Path, state: &'a Value) -> &'a Path {
     state["artifactsDir"].as_str().map(Path::new).unwrap_or(dir)
+}
+
+fn worker_decisions(directory: &Path, state: &Value) -> Option<(PathBuf, String)> {
+    let primary = materials(directory, state).join("decisions.md");
+    let candidates = if primary.parent() == Some(directory) {
+        vec![primary]
+    } else {
+        vec![primary, directory.join("decisions.md")]
+    };
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = if let Some((at, _)) = trimmed.char_indices().nth(1500) {
+            format!("{}…（完整内容见 {}）", &trimmed[..at], path.display())
+        } else {
+            trimmed.to_owned()
+        };
+        return Some((path, body));
+    }
+    None
 }
 
 fn mailbox_path(directory: &Path, kind: &str, file: &str) -> PathBuf {

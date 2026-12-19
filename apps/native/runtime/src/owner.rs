@@ -3655,8 +3655,9 @@ impl ShellOwner {
     }
 
     pub(crate) fn startup_recovery_candidates(
-        &self,
+        &mut self,
         scene_id: Option<&str>,
+        shell_home: &Path,
     ) -> Result<Vec<(String, String, bool)>> {
         let mut query = self.connection.prepare(
             "SELECT sessions.id, tasks.workspace_id, sessions.kind, sessions.status,
@@ -3698,6 +3699,7 @@ impl ShellOwner {
             ))
         })?;
         let mut candidates = Vec::new();
+        let mut legacy_retries = Vec::new();
         for row in rows {
             let (id, workspace, kind, status, has_run, automatic, worktree_path) = row?;
             if worktree_path
@@ -3713,10 +3715,25 @@ impl ShellOwner {
                 continue;
             }
             if kind == "antigravity" {
+                let binding = self.antigravity_binding(&id)?;
+                // Failed restores normally stay parked across restarts. Retry only
+                // cards parked by the old missing-account check, never a user exit.
+                if let Some(binding) = &binding
+                    && binding.restore_state == "failed"
+                    && antigravity_launch::legacy_google_binding(&binding.metadata, shell_home)
+                    && self.connection.query_row(
+                        "SELECT restore_error IS ?2 AND resume_state = 'failed'
+                            AND validated_at IS NOT NULL AND user_exited_at IS NULL
+                         FROM provider_bindings WHERE id = ?1",
+                        [&binding.id, antigravity_launch::UNCONFIRMED_ACCOUNT], |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    legacy_retries.push(id.clone());
+                    candidates.push((id, workspace, true));
+                    continue;
+                }
                 if self.pending_antigravity_fork(&id)?.is_some()
-                    || self
-                        .antigravity_binding(&id)?
-                        .is_some_and(|binding| binding.resumable)
+                    || binding.is_some_and(|binding| binding.resumable)
                     || self.unbound_provider_can_start_fresh(&id, "antigravity")?
                 {
                     candidates.push((id, workspace, true));
@@ -3768,6 +3785,10 @@ impl ShellOwner {
             {
                 candidates.push((id, workspace, false));
             }
+        }
+        drop(query);
+        for id in legacy_retries {
+            self.change_antigravity_restore(&id, ClaudeRestore::Retry)?;
         }
         Ok(candidates)
     }

@@ -140,7 +140,12 @@ done
     }
 
     fn start_with_commands(&self, overrides: &[&str]) -> Result<RuntimeHost> {
-        RuntimeHost::start_with_offline_fixtures(
+        let (options, fixtures) = self.launch_options(overrides);
+        RuntimeHost::start_with_offline_fixtures(options, fixtures)
+    }
+
+    fn launch_options(&self, overrides: &[&str]) -> (LaunchOptions, OfflineFixtures) {
+        (
             LaunchOptions {
                 data_root: self.data.clone(),
                 workspace: self.cwd.clone(),
@@ -967,6 +972,71 @@ fn restart_opens_never_bound_card_then_resumes_its_binding_without_workspace_uri
     host.shutdown()?;
     assert_eq!(fs::read_dir(&fixture.traces)?.count(), 3);
     Ok(())
+}
+
+#[test]
+fn legacy_google_resume_retries_the_parked_card_and_pins_only_after_confirmation() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new()?;
+    f.write_history("Older conversation")?;
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    f.run(1)?.status(SOURCE, "idle")?;
+    identity(&host, &session, "confirmed")?;
+    host.shutdown()?;
+
+    // Reproduce the persisted state left by versions that failed before spawning agy.
+    let db = rusqlite::Connection::open(f.data.join("matou.sqlite"))?;
+    let root = f.shell_home.join(".gemini/antigravity-cli");
+    let profile = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
+    let previous_error = "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.";
+    let legacy = json!({
+        "provider":"antigravity", "cwd":f.cwd, "model":"Gemini 4 Neon (High)",
+        "agentOfficialRoot":profile, "agentOfficial":{"model":"Gemini 4 Neon (High)","contextWindow":1048576},
+        "restoreFailure":"startup"
+    });
+    assert_eq!(db.execute(
+        "UPDATE provider_bindings SET resume_state='failed',restore_state='failed',
+         invalidated_at=updated_at,restore_error=?1,metadata_json=?2 WHERE session_id=?3",
+        rusqlite::params![previous_error, legacy.to_string(), session],
+    )?, 1);
+    let read_pin = || db.query_row(
+        "SELECT json_extract(metadata_json,'$.agentOAuthIdentity') FROM provider_bindings
+         WHERE session_id=?1 AND provider_session_id=?2",
+        [&session, SOURCE], |row| row.get::<_,Option<String>>(0),
+    );
+    fs::write(&f.executable, fs::read_to_string(&f.executable)?
+        .replace("echo 1.5.30", "echo 1.6.1")
+        .replace("Not signed in.", "Signed in as local (Google OAuth)."))?;
+    let start = || {
+        let (options, mut fixtures) = f.launch_options(&[]);
+        let env = fixtures.provider_environment.as_mut().unwrap();
+        env.remove(std::ffi::OsStr::new("GEMINI_API_KEY"));
+        env.remove(std::ffi::OsStr::new("AGY_LLM_GATEWAY_HEADERS"));
+        RuntimeHost::start_with_offline_fixtures(options, fixtures)
+    };
+    let mut host = start()?;
+    assert_eq!(ready(&host)?.1, session);
+    let restored = f.run(2)?;
+    assert_eq!(restored.resume_arg(), Some(SOURCE));
+    assert!(restored.args.windows(2).any(|args| args == ["--model", "gemini-4-neon-high"]));
+    assert_eq!(read_pin()?, None);
+    restored.transport_window(SOURCE, "Gemini Neon (High)", "idle", 1048576, 6)?;
+    assert_eq!(identity(&host, &session, "confirmed")?["restoreState"], "none");
+    let pin = read_pin()?.context("missing account after confirmed resume")?;
+    assert_eq!(pin.len(), 64);
+    host.shutdown()?;
+
+    let mut host = start()?;
+    assert_eq!(ready(&host)?.1, session);
+    let next = f.run(3)?;
+    assert_eq!(next.resume_arg(), Some(SOURCE));
+    assert!(next.args.windows(2).any(|args| args == ["--model", "gemini-4-neon-high"]));
+    next.status(SOURCE, "idle")?;
+    assert_eq!(identity(&host, &session, "confirmed")?["providerSessionId"], SOURCE);
+    assert_eq!(read_pin()?, Some(pin));
+    host.shutdown()
 }
 
 #[test]
