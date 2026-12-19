@@ -906,6 +906,31 @@ mod tests {
 // interpreted as a URL or passed to the CLI.
 pub(crate) const OAUTH: &str = "agy-google-oauth";
 pub(crate) const OFFICIAL: &str = "Google OAuth";
+pub(crate) const UNCONFIRMED_ACCOUNT: &str =
+    "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.";
+
+// Early native cards recorded the local catalog and official model together,
+// before they could record the account. A present but unusable pin is not legacy.
+pub(crate) fn legacy_google_binding(metadata: &Value, home: &Path) -> bool {
+    metadata.get("agentOAuthIdentity").is_none()
+        && metadata.get("providerSource").is_none()
+        && official_binding(metadata).is_some()
+        && metadata["agentOfficialRoot"]
+            == endpoint_hash(&home.join(".gemini/antigravity-cli").to_string_lossy())
+}
+
+// The native status line renamed the same official model in agy 1.6.
+// Neither display label is a valid --model argument. Only translate a known
+// pair on an official card, never a gateway label or a later model change.
+pub(crate) fn native_resume_model(metadata: &Value) -> Option<&str> {
+    let model = metadata["model"].as_str()?;
+    match (official_binding(metadata), model) {
+        (Some(("Gemini 4 Neon (High)", _)), "Gemini 4 Neon (High)" | "Gemini Neon (High)") => {
+            Some("gemini-4-neon-high")
+        }
+        _ => Some(model),
+    }
+}
 
 // Only the previous schema encoded the model implicitly. Never combine a
 // partial new observation with a legacy window or a gateway's current model.
@@ -1051,7 +1076,7 @@ impl LaunchPlan {
         // A cold version check can exceed three seconds under concurrent load.
         let timeout = if args == ["--version"] {
             Duration::from_secs(6)
-        } else if self.profile.is_some() {
+        } else if self.profile.is_some() || (official && matches!(self.mode, LaunchMode::Resume(_))) {
             Duration::from_secs(3)
         } else {
             Duration::from_millis(900)
@@ -1074,6 +1099,12 @@ impl LaunchPlan {
         if self.local_status(&["--version"], true).ok()? != VERIFIED_AGY {
             return None;
         }
+        self.google_login_identity()
+    }
+
+    // Native resume only needs the exact login status. Managed model switching
+    // also depends on the CLI's version-specific transport and window reports.
+    fn google_login_identity(&self) -> Option<String> {
         let status = self.local_status(&["login", "--status"], true).ok()?;
         let name = status.strip_prefix("Signed in as ")?.strip_suffix(" (Google OAuth).")?;
         (!name.is_empty() && name.trim() == name && !name.chars().any(char::is_control))
@@ -1098,28 +1129,44 @@ impl LaunchPlan {
             return Ok(());
         }
         let pinned = metadata.get("agentOAuthIdentity");
-        let requires_identity = pinned.is_some() || official_binding(metadata).is_some()
-            || metadata["providerSource"] == OAUTH || self.route.is_some();
-        let local_profile = env_value(&self.environment,"HOME").map(Path::new).is_some_and(|home| {
-            home.is_absolute() && crate::antigravity_catalog::catalog_root(home, &self.environment)
-                == home.join(".gemini/antigravity-cli")
-        });
-        if !requires_identity && self.environment.keys().any(|key| override_key(key)) {
+        let requires_identity = pinned.is_some()
+            || official_binding(metadata).is_some()
+            || metadata["providerSource"] == OAUTH
+            || self.route.is_some();
+        let local_home = env_value(&self.environment, "HOME")
+            .map(Path::new)
+            .filter(|home| {
+                home.is_absolute()
+                    && crate::antigravity_catalog::catalog_root(home, &self.environment)
+                        == home.join(".gemini/antigravity-cli")
+            });
+        let overridden = self.environment.keys().any(|key| override_key(key));
+        if !requires_identity && overridden {
             // Inherited settings may be ignored by the CLI. Carry only a
             // candidate until the independent statusline attests OAuth.
-            if local_profile && let Some(digest) = self.oauth_identity() {
+            if local_home.is_some() && let Some(digest) = self.oauth_identity() {
                 self.preferences["oauthCandidate"] = json!(digest);
             }
             return Ok(());
         }
-        let digest = if local_profile && !self.environment.keys().any(|key| override_key(key)) {
-            if self.profile.is_some() || self.verify_source {
-                self.preferences["agentOAuthIdentity"].as_str().map(str::to_owned)
-            } else { self.oauth_identity() }
-        } else { None };
+        let native_resume = matches!(self.mode, LaunchMode::Resume(_))
+            && self.route.is_none()
+            && self.profile.is_none()
+            && !self.verify_source;
+        let digest = if local_home.is_none() || overridden {
+            None
+        } else if self.profile.is_some() || self.verify_source {
+            self.preferences["agentOAuthIdentity"].as_str().map(str::to_owned)
+        } else if native_resume && requires_identity {
+            self.google_login_identity()
+        } else {
+            self.oauth_identity()
+        };
         if requires_identity {
-            ensure!(digest.is_some() && pinned.and_then(Value::as_str) == digest.as_deref(),
-                "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.");
+            let account = digest.as_deref().context(UNCONFIRMED_ACCOUNT)?;
+            let legacy = native_resume
+                && local_home.is_some_and(|home| legacy_google_binding(metadata, home));
+            ensure!(legacy || pinned.and_then(Value::as_str) == Some(account), UNCONFIRMED_ACCOUNT);
         }
         if let Some(digest) = digest {
             self.preferences["agentOAuthIdentity"] = json!(digest);
@@ -1284,6 +1331,47 @@ mod status_tests {
             search: None,
             route: None,
         }
+    }
+
+    #[test]
+    fn legacy_google_resume_uses_only_the_original_local_profile() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let status = |login: &str| fs::write(home.join("agy"), format!(
+            "case \"$3\" in --version) echo 1.6.1;; login) echo '{login}';; *) exit 1;; esac"
+        ));
+        status("Signed in as first (Google OAuth).")?;
+        let resume = || {
+            let mut launch = plan(home);
+            launch.mode = LaunchMode::Resume("original".into());
+            launch
+        };
+        let old = json!({
+            "agentOfficialRoot": endpoint_hash(&home.join(".gemini/antigravity-cli").to_string_lossy()),
+            "agentOfficial":{"model":"official-b","contextWindow":128000}
+        });
+        let mut launch = resume();
+        launch.bind_native_identity(&old)?;
+        let saved = &launch.preferences["agentOAuthIdentity"];
+        assert!(saved.as_str().is_some_and(|value| value.len() == 64));
+        let mut bound = old.clone();
+        bound["agentOAuthIdentity"] = saved.clone();
+        resume().bind_native_identity(&bound)?;
+        status("Signed in as second (Google OAuth).")?;
+        assert!(resume().bind_native_identity(&bound).is_err());
+        assert!(plan(home).bind_native_identity(&old).is_err());
+        for (key, value) in [
+            ("agentOfficialRoot", json!("foreign")),
+            ("agentOAuthIdentity", Value::Null),
+            ("providerSource", json!(OAUTH)),
+        ] {
+            let mut invalid = old.clone();
+            invalid[key] = value;
+            assert!(resume().bind_native_identity(&invalid).is_err(), "{key}");
+        }
+        status("Not signed in.")?;
+        assert!(resume().bind_native_identity(&old).is_err());
+        Ok(())
     }
 
     #[test]
