@@ -128,6 +128,8 @@ struct AntigravityObservation {
     /// even if the cold-start OAuth login probe timed out. Promoted to `empty_route` as
     /// soon as OAuth identity is confirmed on demand.
     observed_native: Option<(String, String, u64)>,
+    /// Most recent verified official Google OAuth statusline `(raw_model_id, window, received_at)`.
+    last_official_status: Option<(String, u64, Instant)>,
     setup_output: Option<String>,
     setup_approval: Option<crate::provider_resume::AgySetupApproval>,
     initializing: bool,
@@ -338,9 +340,18 @@ struct HotOverride {
     window: u64,
 }
 
+struct OfficialCodexOverride {
+    model: String,
+    effort: Option<String>,
+    window: u64,
+}
+
 struct RunHook {
     codex_model: Option<codex_model::Live>,
     hot_override: Option<HotOverride>,
+    official_codex_override: Option<OfficialCodexOverride>,
+    official_tui_ready: bool,
+    official_tui_tail: String,
     model_root: PathBuf,
     _registration: Registration,
     profile: LaunchProfile,
@@ -482,6 +493,16 @@ impl RunHook {
                 hud["model"]=json!(model);
                 hud["effort"]=self.launch_metadata["agentEffort"].clone();
             }
+        } else if let Some(ov) = &self.official_codex_override {
+            if safe(&ov.model) {
+                hud["model"] = json!(ov.model);
+            }
+            if let Some(level) = &ov.effort {
+                hud["effort"] = json!(level);
+            }
+            if ov.window > 0 {
+                hud["contextWindowSize"] = json!(ov.window);
+            }
         } else if self.launch_metadata["providerSource"] == crate::codex_launch::NATIVE {
             if hud["model"].is_null()
                 && let Some(model) = self.launch_metadata["model"]
@@ -504,6 +525,34 @@ impl RunHook {
             hud["model"] = json!(model);
         }
         Some(hud)
+    }
+
+    fn observe_official_tui(&mut self, data: &str) {
+        if self.official_tui_ready {
+            return;
+        }
+        static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+                .expect("terminal escape pattern")
+        });
+        let plain = ANSI.replace_all(data, "");
+        self.official_tui_tail.push_str(&plain);
+        let cut = self
+            .official_tui_tail
+            .ceil_char_boundary(self.official_tui_tail.len().saturating_sub(2048));
+        self.official_tui_tail.drain(..cut);
+        let ready = match self.profile {
+            LaunchProfile::Antigravity => self.official_tui_tail.contains("Antigravity CLI"),
+            LaunchProfile::Codex => {
+                self.official_tui_tail.contains("OpenAI Codex")
+                    || self.official_tui_tail.contains("Ask Codex to do anything")
+            }
+            _ => false,
+        };
+        if ready {
+            self.official_tui_ready = true;
+            self.official_tui_tail.clear();
+        }
     }
 
 
@@ -5202,6 +5251,33 @@ impl ShellOwner {
             .is_some_and(|hook| hook.claude_picker_ready && hook.deadline.is_none())
     }
 
+    pub(crate) fn official_tui_ready(&self, session: &str, run: &str) -> bool {
+        self.shells
+            .get(session)
+            .filter(|shell| {
+                !shell.ended && !shell.retiring && !shell.worker.is_finished() && shell.run_id == run
+            })
+            .and_then(|shell| shell.hook.as_ref())
+            .is_some_and(|hook| hook.official_tui_ready && hook.deadline.is_none())
+    }
+
+    pub(crate) fn agy_observed_official_status(
+        &self,
+        session: &str,
+        run: &str,
+    ) -> Option<(String, u64, Instant)> {
+        let shell = self.shells.get(session).filter(|s| {
+            !s.ended && !s.retiring && !s.worker.is_finished() && s.run_id == run
+        })?;
+        shell
+            .hook
+            .as_ref()?
+            .antigravity
+            .as_ref()?
+            .last_official_status
+            .clone()
+    }
+
     pub(crate) fn initial_claude_effort(&self, id: &str) -> Option<&str> {
         let hook = self.shells.get(id)?.hook.as_ref()?;
         hook.launch_metadata["effort"].is_null().then_some(hook.claude_initial_effort.as_deref())?
@@ -5474,15 +5550,19 @@ impl ShellOwner {
         }
         let safe = |value: &str| safe_hook_text(value, &hook.secrets).is_some();
         let hud = hook.codex.as_ref().map(|c| c.hud_projection(safe));
-        let model = hud
+        let model = hook
+            .official_codex_override
             .as_ref()
-            .and_then(|h| h["model"].as_str())
+            .map(|ov| ov.model.as_str())
+            .or_else(|| hud.as_ref().and_then(|h| h["model"].as_str()))
             .or_else(|| hook.launch_metadata["model"].as_str())
             .filter(|m| !m.is_empty() && safe(m))
             .map(str::to_owned);
-        let effort = hud
+        let effort = hook
+            .official_codex_override
             .as_ref()
-            .and_then(|h| h["effort"].as_str())
+            .and_then(|ov| ov.effort.as_deref())
+            .or_else(|| hud.as_ref().and_then(|h| h["effort"].as_str()))
             .or_else(|| hook.launch_metadata["agentEffort"].as_str())
             .or_else(|| hook.launch_metadata["reasoningEffort"].as_str())
             .filter(|v| !v.is_empty())
@@ -5718,6 +5798,160 @@ impl ShellOwner {
             )? {
                 self.pending.push(OwnerEvent::Domain(commit));
             }
+        }
+        self.context_cards_changed = true;
+        Ok(())
+    }
+
+    pub(crate) fn apply_official_agy_in_place(
+        &mut self,
+        session: &str,
+        run: &str,
+        binding: Option<&ProviderBinding>,
+        slug: &str,
+        display_name: &str,
+        window: u64,
+    ) -> Result<()> {
+        let official_hash = antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL);
+        let shell = self
+            .shells
+            .get_mut(session)
+            .filter(|s| !s.ended && !s.retiring && !s.worker.is_finished() && s.run_id == run)
+            .context("Official Antigravity card no longer running")?;
+        let hook = shell.hook.as_mut().context("Missing Antigravity hook")?;
+        let agy = hook.antigravity.as_mut().context("Missing Antigravity state")?;
+        let official_root = antigravity_launch::endpoint_hash(&agy.catalog_root.to_string_lossy());
+        let oauth_identity = hook.launch_metadata["agentOAuthIdentity"]
+            .as_str()
+            .or(agy.oauth_candidate.as_deref())
+            .map(str::to_owned);
+
+        hook.launch_metadata["providerSource"] = json!(antigravity_launch::OAUTH);
+        hook.launch_metadata["providerConfigId"] = json!("");
+        hook.launch_metadata["model"] = json!(slug);
+        hook.launch_metadata["expectedModel"] = json!(slug);
+        hook.launch_metadata["expectedModelDisplay"] = json!(display_name);
+        hook.launch_metadata["agentEndpointHash"] = json!(official_hash);
+        hook.launch_metadata["agentEffort"] = Value::Null;
+        hook.launch_metadata["agentOfficialRoot"] = json!(official_root);
+        hook.launch_metadata["agentOfficial"] = json!({
+            "model": slug,
+            "displayName": display_name,
+            "contextWindow": window,
+        });
+        if let Some(digest) = &oauth_identity {
+            hook.launch_metadata["agentOAuthIdentity"] = json!(digest);
+        }
+        agy.official_window = Some(window);
+        if agy.run.untouched() && agy.binding.is_none() {
+            agy.empty_route = Some((slug.to_owned(), official_hash.clone(), window));
+        } else {
+            agy.live_route = Some((slug.to_owned(), official_hash.clone(), window));
+        }
+        hook.hud.ingest_provider(
+            &json!({
+                "model": {"id": display_name},
+                "context_window": {"context_window_size": window},
+            }),
+            now() as f64,
+        );
+        if let Some(binding) = binding {
+            let mut patch = json!({
+                "providerSource": antigravity_launch::OAUTH,
+                "providerConfigId": "",
+                "model": slug,
+                "expectedModel": slug,
+                "expectedModelDisplay": display_name,
+                "agentEndpointHash": official_hash,
+                "agentEffort": Value::Null,
+                "agentOfficialRoot": official_root,
+                "agentOfficial": {
+                    "model": slug,
+                    "displayName": display_name,
+                    "contextWindow": window,
+                },
+            });
+            if let Some(digest) = &oauth_identity {
+                patch["agentOAuthIdentity"] = json!(digest);
+            }
+            let id = (self.next_id)();
+            let commit = sessions::record_official_card_selection(
+                &mut self.connection,
+                &command(id.clone(), "agent-switch.official-agy-selection", id),
+                session,
+                run,
+                &self.generation,
+                binding,
+                &patch,
+                now(),
+            )?;
+            self.pending.push(OwnerEvent::Domain(commit));
+        }
+        self.context_cards_changed = true;
+        Ok(())
+    }
+
+    pub(crate) fn apply_official_codex_in_place(
+        &mut self,
+        session: &str,
+        run: &str,
+        binding: Option<&ProviderBinding>,
+        slug: &str,
+        effort: Option<String>,
+        window: u64,
+    ) -> Result<()> {
+        let shell = self
+            .shells
+            .get_mut(session)
+            .filter(|s| !s.ended && !s.retiring && !s.worker.is_finished() && s.run_id == run)
+            .context("Official Codex card no longer running")?;
+        let hook = shell.hook.as_mut().context("Missing Codex hook")?;
+        hook.official_codex_override = Some(OfficialCodexOverride {
+            model: slug.to_owned(),
+            effort: effort.clone(),
+            window,
+        });
+        hook.launch_metadata["provider"] = json!("codex");
+        hook.launch_metadata["providerSource"] = json!(crate::codex_launch::NATIVE);
+        hook.launch_metadata["providerConfigId"] = json!("");
+        hook.launch_metadata["model"] = json!(slug);
+        hook.launch_metadata["agentEndpointHash"] =
+            json!(crate::host::agent_switch::official_codex::OFFICIAL_HASH);
+        hook.launch_metadata["agentViaChat"] = Value::Null;
+        hook.launch_metadata["agentEffort"] = json!(effort);
+        hook.launch_metadata["reasoningEffort"] = json!(effort);
+        hook.launch_metadata["agentContextWindow"] = json!(window);
+        hook.hud.ingest_provider(
+            &json!({
+                "model": {"id": slug},
+                "context_window": {"context_window_size": window},
+            }),
+            now() as f64,
+        );
+        if let Some(binding) = binding {
+            let patch = json!({
+                "provider": "codex",
+                "providerSource": crate::codex_launch::NATIVE,
+                "providerConfigId": "",
+                "model": slug,
+                "agentEndpointHash": crate::host::agent_switch::official_codex::OFFICIAL_HASH,
+                "agentViaChat": Value::Null,
+                "agentEffort": effort,
+                "reasoningEffort": effort,
+                "agentContextWindow": window,
+            });
+            let id = (self.next_id)();
+            let commit = sessions::record_official_card_selection(
+                &mut self.connection,
+                &command(id.clone(), "agent-switch.official-codex-selection", id),
+                session,
+                run,
+                &self.generation,
+                binding,
+                &patch,
+                now(),
+            )?;
+            self.pending.push(OwnerEvent::Domain(commit));
         }
         self.context_cards_changed = true;
         Ok(())
@@ -6426,6 +6660,7 @@ impl ShellOwner {
                         live_route: None,
                         empty_route: None,
                         observed_native: None,
+                        last_official_status: None,
                         setup_approval: None,
                         setup_output: (matches!(mode, AntigravityMode::Fresh)
                             && launch_metadata["expectedModel"].is_string()).then(String::new),
@@ -6638,6 +6873,9 @@ impl ShellOwner {
                 codex_model: (profile == LaunchProfile::Codex && options.launch.argv.iter().any(|arg|arg == crate::codex_launch::MODEL_TITLE))
                     .then(codex_model::Live::default),
                 hot_override: None,
+                official_codex_override: None,
+                official_tui_ready: false,
+                official_tui_tail: String::new(),
                 _registration: registration,
                 profile,
                 codex_resume,
@@ -7579,6 +7817,12 @@ impl ShellOwner {
                 && window > 0)
                 .then(|| (model.to_owned(), digest.to_owned(), window))
         })();
+        if source == antigravity_events::Source::Statusline
+            && let Some((model, hash, window)) = &live
+            && hash == &antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL)
+        {
+            agy.last_official_status = Some((model.clone(), *window, received_at));
+        }
         if source == antigravity_events::Source::Statusline {
             agy.empty_route = None;
             if empty
@@ -7840,6 +8084,7 @@ impl ShellOwner {
                 "agentSharedWindow",
                 "agentWindows",
                 "agentOfficial",
+                "agentOfficialRoot",
                 "expectedModelDisplay",
                 "agentOAuthIdentity",
                 "agentAutoCompaction",
@@ -9734,6 +9979,13 @@ impl ShellOwner {
                     }
                 }
             }
+            if let Some((_, model, level, _)) = reply.last_selection()
+                && let Some(ov) = &hook.official_codex_override
+                && ov.model == model
+                && ov.effort.as_deref() == level
+            {
+                hook.official_codex_override = None;
+            }
             codex.accept_hud(reply);
             if interrupted {
                 let mut events=vec![];
@@ -10360,6 +10612,12 @@ impl ShellOwner {
         shell.last_output = Some(Instant::now());
         if let Some(live) = shell.hook.as_mut().and_then(|h| h.codex_model.as_mut()) {
             live.ingest(data);
+        }
+        if let Some(hook) = &mut shell.hook
+            && !hook.official_tui_ready
+            && matches!(hook.profile, LaunchProfile::Antigravity | LaunchProfile::Codex)
+        {
+            hook.observe_official_tui(data);
         }
         if let Some(hook) = &mut shell.hook
             && let Some(startup) = &mut hook.codex_handoff

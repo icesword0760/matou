@@ -79,7 +79,7 @@ pub(super) fn describe(
             official_codex::load_catalog(&owner.launch_environment(), &options.shell_home)
     {
         let idle = result["workStatus"] == "idle";
-        let official_group = official_codex::official_group_json(owner, id, &catalog, 0, idle);
+        let official_group = official_codex::official_group_json(owner, id, &catalog, 0, idle, false);
         if let Some(groups) = result["groups"].as_array_mut() {
             groups.retain(|g| g["source"] != crate::codex_launch::NATIVE);
             groups.push(official_group);

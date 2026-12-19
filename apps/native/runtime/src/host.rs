@@ -5,6 +5,7 @@
 //! transport and additional windows remain separate migration work.
 pub(crate) mod agent_switch;
 mod claude_picker;
+mod official_switcher;
 mod agy_compact;
 mod project_session_catalog;
 use agent_switch::ModelSwitch;
@@ -5270,6 +5271,7 @@ fn run_writable_domain(
     let mut quota_applies = HashSet::<String>::new();
     let mut scroll_requests = HashMap::<String, u64>::new();
     let mut pickers = HashMap::<String, claude_picker::Picker>::new();
+    let mut official_switchers = HashMap::<String, official_switcher::OfficialSwitcher>::new();
     let mut frame_delivery = HashMap::<String, FrameDelivery>::new();
     let mut operations = Vec::<WorkerOperation>::new();
     let mut shell_submissions = HashMap::<String, PendingShellSubmission>::new();
@@ -6618,11 +6620,21 @@ fn run_writable_domain(
             if let Command::Input { session_id, .. } | Command::Resize { session_id, .. }
                 | Command::Scroll { session_id, .. } | Command::ScrollTo { session_id, .. }
                 | Command::CopySelection { session_id, .. } = &command
-                && let Some(picker) = pickers.get_mut(session_id) {
-                picker.interrupt();
-                // The UI normally locks input. Do not deliver already queued
-                // keystrokes to a hidden menu (especially Enter or a paste).
-                if matches!(command,Command::Input{..}|Command::CopySelection{..}) {continue;}
+            {
+                if let Some(picker) = pickers.get_mut(session_id) {
+                    picker.interrupt();
+                    // The UI normally locks input. Do not deliver already queued
+                    // keystrokes to a hidden menu (especially Enter or a paste).
+                    if matches!(command, Command::Input { .. } | Command::CopySelection { .. }) {
+                        continue;
+                    }
+                }
+                if let Some(switcher) = official_switchers.get_mut(session_id) {
+                    switcher.interrupt();
+                    if matches!(command, Command::Input { .. } | Command::CopySelection { .. }) {
+                        continue;
+                    }
+                }
             }
             if let Command::Input { session_id, .. } | Command::CopySelection { session_id, .. } =
                 &command
@@ -7625,6 +7637,7 @@ fn run_writable_domain(
                     let result = (|| -> Result<()> {
                         ensure!(sessions.contains(&session_id)
                             && !pickers.contains_key(&session_id)
+                            && !official_switchers.contains_key(&session_id)
                             && !permission_changes.contains_key(&session_id)
                             && !environment_changes.contains_key(&session_id)
                             && !recovering.contains_key(&session_id)
@@ -7708,10 +7721,17 @@ fn run_writable_domain(
                     {
                         continue;
                     }
-                    let changing_effort=effort_change.is_some();
-                    let attempt = (|| -> Result<Option<PermissionChange>> {
+                    enum SwitchOutcome {
+                        Restart(PermissionChange),
+                        OfficialInPlace(official_switcher::OfficialSwitcher),
+                        Done,
+                    }
+                    let changing_effort = effort_change.is_some();
+                    let attempt = (|| -> Result<SwitchOutcome> {
                         ensure!(
                             !permission_changes.contains_key(&session_id)
+                                && !pickers.contains_key(&session_id)
+                                && !official_switchers.contains_key(&session_id)
                                 && !pending_launch.contains(&session_id)
                                 && !recovering.contains_key(&session_id)
                                 && !launch_retries.contains_key(&session_id)
@@ -7743,8 +7763,57 @@ fn run_writable_domain(
                                     "Automatic compaction is no longer safe"
                                 );
                             }
-                            if let Some((role,level)) = effort_change {
-                                return agent_switch::effort::change(owner,&options,&switch_store,&session_id,request,&run,&binding,revision,target,role,level);
+                            if let Some((role, level)) = effort_change {
+                                if let Some(switcher) =
+                                    official_switcher::OfficialSwitcher::try_start_effort(
+                                        owner,
+                                        &options,
+                                        &switch_store,
+                                        &session_id,
+                                        request,
+                                        &run,
+                                        &binding,
+                                        revision,
+                                        &target,
+                                        level.as_deref(),
+                                        sequence.get(&session_id).copied().unwrap_or(0),
+                                    )?
+                                {
+                                    return Ok(SwitchOutcome::OfficialInPlace(switcher));
+                                }
+                                return match agent_switch::effort::change(
+                                    owner,
+                                    &options,
+                                    &switch_store,
+                                    &session_id,
+                                    request,
+                                    &run,
+                                    &binding,
+                                    revision,
+                                    target,
+                                    role,
+                                    level,
+                                )? {
+                                    Some(change) => Ok(SwitchOutcome::Restart(change)),
+                                    None => Ok(SwitchOutcome::Done),
+                                };
+                            }
+                            if !compact
+                                && let Some(switcher) =
+                                    official_switcher::OfficialSwitcher::try_start_model(
+                                        owner,
+                                        &options,
+                                        &switch_store,
+                                        &session_id,
+                                        request,
+                                        &run,
+                                        &binding,
+                                        revision,
+                                        &target,
+                                        sequence.get(&session_id).copied().unwrap_or(0),
+                                    )?
+                            {
+                                return Ok(SwitchOutcome::OfficialInPlace(switcher));
                             }
                             if !compact
                                 && agent_switch::hot::try_switch_model(
@@ -7759,11 +7828,34 @@ fn run_writable_domain(
                                 )?
                                 .is_some()
                             {
-                                return Ok(None);
+                                return Ok(SwitchOutcome::Done);
                             }
-                            if !compact && target.source=="claude-code" && owner.session(&session_id)?.is_some_and(|s|s.kind=="claude-code")
-                                && agent_switch::inspect(owner,&options,&switch_store,&session_id)?["liveModel"]==true {
-                                return agent_switch::direct::change(owner,&options,&switch_store,&session_id,&run,&binding,revision,&target,request,None).map(Some);
+                            if !compact
+                                && target.source == "claude-code"
+                                && owner
+                                    .session(&session_id)?
+                                    .is_some_and(|s| s.kind == "claude-code")
+                                && agent_switch::inspect(
+                                    owner,
+                                    &options,
+                                    &switch_store,
+                                    &session_id,
+                                )?["liveModel"]
+                                    == true
+                            {
+                                return agent_switch::direct::change(
+                                    owner,
+                                    &options,
+                                    &switch_store,
+                                    &session_id,
+                                    &run,
+                                    &binding,
+                                    revision,
+                                    &target,
+                                    request,
+                                    None,
+                                )
+                                .map(SwitchOutcome::Restart);
                             }
                             return ModelSwitch::begin(
                                 owner,
@@ -7777,7 +7869,7 @@ fn run_writable_domain(
                                 target,
                                 compact,
                             )
-                            .map(Some);
+                            .map(SwitchOutcome::Restart);
                         }
                         let profile = owner.session(&session_id)?.and_then(|session| {
                             match session.kind.as_str() {
@@ -7806,7 +7898,7 @@ fn run_writable_domain(
                                 .unwrap_or("default")
                                 == mode
                         }) {
-                            return Ok(None);
+                            return Ok(SwitchOutcome::Done);
                         }
                         let fresh_route = if binding.is_none() && matches!(profile, LaunchProfile::Antigravity | LaunchProfile::Codex) {
                             owner.route_for_permission_change(&session_id, &mode)?
@@ -7815,7 +7907,7 @@ fn run_writable_domain(
                             binding.as_ref().map(|b|owner.claude_permission_state(&session_id,b)).transpose()?
                         } else {None};
                         let stopped = owner.stop_for_permission_change(&session_id)?;
-                        Ok(Some(PermissionChange {
+                        Ok(SwitchOutcome::Restart(PermissionChange {
                             claude_carry,
                             fresh_route,
                             switch: None,
@@ -7826,7 +7918,7 @@ fn run_writable_domain(
                         }))
                     })();
                     match attempt {
-                        Ok(Some(change)) => {
+                        Ok(SwitchOutcome::Restart(change)) => {
                             if change.binding.is_none() {
                                 failed_launches.remove(&session_id);
                             }
@@ -7850,11 +7942,16 @@ fn run_writable_domain(
                                 history_gap: None,
                             })?;
                         }
-                        Ok(None) if model_id.is_some() => {
+                        Ok(SwitchOutcome::OfficialInPlace(switcher)) => {
+                            views.remove(&session_id);
+                            dirty.insert(session_id.clone());
+                            official_switchers.insert(session_id, switcher);
+                        }
+                        Ok(SwitchOutcome::Done) if model_id.is_some() => {
                             graph_dirty = true;
                             model_results.push(json!({"requestId":model_id,"sessionId":session_id,"state":if changing_effort {"effort-set"} else {"model-set"}}));
                         }
-                        Ok(None) => {
+                        Ok(SwitchOutcome::Done) => {
                             permission_results.push(permission_result(&session_id, &mode, None))
                         }
                         Err(error) if model_id.is_some() => model_results.push(json!({
@@ -10449,12 +10546,39 @@ fn run_writable_domain(
             }
             true
         });
+        let mut finished_official = Vec::new();
+        for (id, switcher) in &mut official_switchers {
+            switcher.tick(owner, id);
+            if switcher.is_finished() {
+                finished_official.push(id.clone());
+            } else if sessions.contains(id) && switcher.needs_screen_poll() {
+                dirty.insert(id.clone());
+            }
+        }
+        for id in finished_official {
+            if let Some(switcher) = official_switchers.remove(&id) {
+                let run = switcher.run().to_owned();
+                let (succeeded, result) = switcher.finish(owner, &id);
+                views.remove(&id);
+                if sessions.contains(&id) && owner.model_run(&id) == Some(run.as_str()) {
+                    dirty.insert(id.clone());
+                }
+                if succeeded {
+                    graph_dirty = true;
+                }
+                model_results.push(result);
+            }
+        }
         views.retain(|session_id, pending| match pending.receive.try_recv() {
             Ok(Ok((screen, modes, selection))) => {
                 if let Some(picker)=pickers.get_mut(session_id) {
                     // Keep consuming PTY output on this card only. The desktop
                     // keeps its last frame, so no synthetic Applied is necessary.
                     picker.frame(owner,session_id,&screen,pending.sequence);
+                    return false;
+                }
+                if let Some(switcher) = official_switchers.get_mut(session_id) {
+                    switcher.frame(owner, session_id, &screen, pending.sequence);
                     return false;
                 }
                 if send
@@ -10485,10 +10609,13 @@ fn run_writable_domain(
             }
         });
         for session_id in dirty.clone() {
+            let bypass_delivery = official_switchers.contains_key(&session_id)
+                || pickers.contains_key(&session_id);
             if views.contains_key(&session_id)
-                || frame_delivery
-                    .get(&session_id)
-                    .is_some_and(FrameDelivery::blocks_view)
+                || (!bypass_delivery
+                    && frame_delivery
+                        .get(&session_id)
+                        .is_some_and(FrameDelivery::blocks_view))
             {
                 continue;
             }
@@ -10508,6 +10635,7 @@ fn run_writable_domain(
             dirty.remove(&session_id);
         }
     };
+    drop(official_switchers);
     drop(pending_background_stops);
     drop(environment_changes);
     drop(wiring.live_egress.take());

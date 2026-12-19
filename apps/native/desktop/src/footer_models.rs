@@ -33,6 +33,10 @@ impl ModelFeedback {
             "claude-picker-unavailable"
         } else if state == "blocked" && result["reason"] == "claude-selection-unconfirmed" {
             "claude-selection-unconfirmed"
+        } else if state == "blocked" && result["reason"] == "official-draft-present" {
+            "official-draft-present"
+        } else if state == "blocked" && result["reason"] == "official-modal-open" {
+            "official-modal-open"
         } else {
             state
         }
@@ -112,6 +116,14 @@ impl ModelFeedback {
                 "Claude 尚未确认切换结果，请用 /model 核对。",
                 "Claude hasn’t confirmed the change. Check /model.",
             ),
+            "official-draft-present" => l.text(
+                "检测到输入框中有未发送草稿，请先清空或复制后再切换模型。",
+                "Unsent draft detected in the prompt. Clear or copy it before switching models.",
+            ),
+            "official-modal-open" => l.text(
+                "终端正处于弹窗或非空闲状态，请先关闭弹窗或回到输入框后再切换。",
+                "A terminal dialog or non-idle overlay is open. Return to the prompt before switching.",
+            ),
             "blocked" => l.text(
                 "未切换，请重新检查当前会话。",
                 "Switch blocked. Check the current session.",
@@ -143,7 +155,7 @@ fn waiting_for_agent(status: &Value) -> bool {
 fn is_hot_model_row(menu: &Value, group: &Value, model: &Value) -> bool {
     menu["workStatus"] == "idle"
         && menu["reason"].is_null()
-        && model["hotSwap"] == true
+        && (model["hotSwap"] == true || model["officialInPlace"] == true)
         && model["fits"] == true
         && group["source"] == menu["current"]["source"]
         && group["providerId"] == menu["current"]["providerId"]
@@ -1451,6 +1463,133 @@ mod tests {
         ));
         let null_effort = json!({"target": m["current"], "sessionEffort": Value::Null});
         assert!(confirmation(&m, &null_effort, 43).is_none());
+    }
+
+    #[test]
+    fn official_in_place_flags_enable_zero_modal_switching_while_cross_provider_keeps_restart() {
+        // Official Antigravity with TUI-ready officialInPlace + hotEffort
+        let agy = json!({
+            "sessionId": "card",
+            "bindingId": "fresh:r1",
+            "runId": "r1",
+            "revision": 7,
+            "agent": "antigravity",
+            "workStatus": "idle",
+            "used": 0,
+            "hotEffort": true,
+            "officialEffortOnly": true,
+            "current": {"source": "agy-google-oauth", "providerId": "", "model": "gemini-4-neon-high"},
+            "effortOptions": ["low", "medium", "high", "xhigh"],
+            "currentEffort": "high",
+            "groups": [
+                {
+                    "source": "claude-code",
+                    "providerId": "deepseek",
+                    "name": "DeepSeek",
+                    "endpoint": "https://api.deepseek.com",
+                    "models": [
+                        {"id": "deepseek-flash", "contextWindow": 1048576, "fits": true}
+                    ]
+                },
+                {
+                    "source": "agy-google-oauth",
+                    "providerId": "",
+                    "name": "Google OAuth",
+                    "endpoint": "Google OAuth",
+                    "models": [
+                        {"id": "gemini-4-neon-high", "displayName": "Gemini Neon", "contextWindow": 1048576, "fits": true, "officialInPlace": true},
+                        {"id": "gemini-4-carbon-high", "displayName": "Gemini Carbon", "contextWindow": 1048576, "fits": true, "officialInPlace": true}
+                    ]
+                }
+            ]
+        });
+        let oauth = &agy["groups"][1];
+        let deepseek = &agy["groups"][0];
+        assert_eq!(action(&agy, oauth, &oauth["models"][0]), Action::Current);
+        assert_eq!(action(&agy, oauth, &oauth["models"][1]), Action::InPlace);
+        assert_eq!(action(&agy, deepseek, &deepseek["models"][0]), Action::Restart);
+        let agy_choice = json!({
+            "name": "Google OAuth",
+            "endpoint": "Google OAuth",
+            "target": target(oauth, &oauth["models"][1])
+        });
+        assert!(super::is_hot_model_choice(&agy, &agy_choice));
+        assert!(matches!(
+            confirmation(&agy, &agy_choice, 61),
+            Some(Command::ConfirmAgentModelSwitch { target, .. })
+                if target.source == "agy-google-oauth" && target.model == "gemini-4-carbon-high"
+        ));
+
+        // Official Codex with TUI-ready officialInPlace + hotEffort
+        let codex = json!({
+            "sessionId": "card",
+            "bindingId": "fresh:r1",
+            "runId": "r1",
+            "revision": 9,
+            "agent": "codex",
+            "officialCodex": true,
+            "freshCard": true,
+            "workStatus": "idle",
+            "used": 0,
+            "hotEffort": true,
+            "currentEndpoint": "",
+            "current": {"source": "codex-native", "providerId": "", "model": "gpt-6.3-astra"},
+            "effortOptions": ["low", "medium", "high", "xhigh", "max"],
+            "currentEffort": "high",
+            "groups": [
+                {
+                    "source": "claude-code",
+                    "providerId": "deepseek",
+                    "name": "DeepSeek",
+                    "endpoint": "https://api.deepseek.com/v1",
+                    "models": [
+                        {"id": "deepseek-v4-pro", "contextWindow": 1048576, "fits": true}
+                    ]
+                },
+                {
+                    "source": "codex-native",
+                    "providerId": "",
+                    "name": "OpenAI 官方",
+                    "endpoint": "",
+                    "official": true,
+                    "models": [
+                        {"id": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra", "contextWindow": 872000, "fits": true, "officialInPlace": true},
+                        {"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "contextWindow": 872000, "fits": true, "officialInPlace": true}
+                    ]
+                }
+            ]
+        });
+        let official = &codex["groups"][1];
+        let tp = &codex["groups"][0];
+        assert_eq!(action(&codex, official, &official["models"][1]), Action::InPlace);
+        assert_eq!(action(&codex, tp, &tp["models"][0]), Action::Restart);
+        let codex_choice = json!({
+            "name": "OpenAI 官方",
+            "endpoint": "",
+            "target": target(official, &official["models"][1])
+        });
+        assert!(super::is_hot_model_choice(&codex, &codex_choice));
+        assert!(matches!(
+            confirmation(&codex, &codex_choice, 62),
+            Some(Command::ConfirmAgentModelSwitch { target, .. })
+                if target.source == "codex-native" && target.model == "gpt-6.2-sol"
+        ));
+
+        // Draft guard blocked reason renders an explicit user-facing notice.
+        let mut fb = super::ModelFeedback {
+            request: 63,
+            compact_models: None,
+            state: "switching".into(),
+            error: None,
+        };
+        fb.accept(&json!({
+            "requestId": 63,
+            "state": "blocked",
+            "reason": "official-draft-present",
+            "error": "检测到输入框中有未发送草稿，请先清空或复制后再切换模型"
+        }));
+        assert_eq!(fb.state, "official-draft-present");
+        assert!(fb.display_label(InterfaceLocale::Chinese).contains("未发送草稿"));
     }
 
     #[test]

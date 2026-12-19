@@ -220,6 +220,7 @@ fn strip_effort_suffix(display_name: &str, effort: Option<&str>) -> String {
 
 fn known_official_window(slug: &str) -> u64 {
     if slug.starts_with("gemini-4-")
+        || slug.starts_with("gemini-helium-")
         || slug.starts_with("gemini-3.")
         || slug.starts_with("gemini-2.5-")
         || slug.starts_with("gemini-pro-orchestrator")
@@ -453,6 +454,11 @@ pub(crate) fn populate_official_group(
     let mut current_effort: Option<String> = None;
     let mut effort_options: Vec<String> = Vec::new();
     let mut effort_targets = serde_json::Map::new();
+    let in_place = current_official_model.is_some()
+        && menu["workStatus"] == "idle"
+        && menu["runId"]
+            .as_str()
+            .is_some_and(|run| owner.official_tui_ready(session_id, run));
 
     if let Some(catalog) = catalog
         && !catalog.is_empty()
@@ -505,15 +511,20 @@ pub(crate) fn populate_official_group(
             } else {
                 chosen.context_window
             };
-            rows.push(json!({
+            let fits = used < capacity;
+            let mut row = json!({
                 "id": chosen.slug,
                 "displayName": family.display_name,
                 "officialDisplay": chosen.display_name,
                 "officialFamily": family.id,
                 "effort": chosen.effort,
                 "contextWindow": capacity,
-                "fits": used < capacity,
-            }));
+                "fits": fits,
+            });
+            if in_place && fits {
+                row["officialInPlace"] = json!(true);
+            }
+            rows.push(row);
         }
         // Keep the active official model visible even if it was absent from `agy models`.
         if let Some(active_id) = current_official_model
@@ -563,6 +574,9 @@ pub(crate) fn populate_official_group(
         menu["currentEffort"] = json!(current_effort);
         menu["officialEffortTargets"] = Value::Object(effort_targets);
         menu["officialEffortOnly"] = json!(true);
+        if in_place {
+            menu["hotEffort"] = json!(true);
+        }
     }
 }
 

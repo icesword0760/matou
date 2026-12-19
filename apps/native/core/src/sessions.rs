@@ -2521,6 +2521,71 @@ pub fn record_hot_card_selection(
     })
 }
 
+/// Persist a verified in-place official subscription model/effort switch on a
+/// bound Antigravity or Codex card so cold restarts restore the active choice.
+pub fn record_official_card_selection(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    session_id: &str,
+    run: &str,
+    generation: &str,
+    binding: &ProviderBinding,
+    patch: &Value,
+    now: i64,
+) -> Result<DomainCommit> {
+    execute(db, command, now, |tx, events| {
+        let session = require_session(tx, session_id)?;
+        let current = match session.kind.as_str() {
+            "codex" => codex_binding(tx, session_id)?,
+            "antigravity" => antigravity_binding(tx, session_id)?,
+            _ => None,
+        }
+        .context("Missing official card binding")?;
+        ensure!(
+            current.id == binding.id
+                && current.resumable
+                && current.restore_state == "none"
+                && session.archived_at.is_none()
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_runs WHERE id=? AND runtime_generation=?
+                 AND profile=? AND status='running' AND id=(SELECT id FROM session_runs
+                 WHERE session_id=? ORDER BY ordinal DESC LIMIT 1))",
+                    params![run, generation, session.kind, session_id],
+                    |row| row.get::<_, bool>(0)
+                )?,
+            "Official in-place selection no longer owns the card"
+        );
+        let mut metadata = current.metadata;
+        if let (Some(dest), Some(src)) = (metadata.as_object_mut(), patch.as_object()) {
+            for (k, v) in src {
+                dest.insert(k.clone(), v.clone());
+            }
+        }
+        tx.execute(
+            "UPDATE provider_bindings SET metadata_json=?,updated_at=? WHERE id=?",
+            params![serde_json::to_string(&metadata)?, now, current.id],
+        )?;
+        let payload = json!({
+            "sessionId": session_id,
+            "runId": run,
+            "provider": session.kind,
+            "providerSessionId": current.provider_session_id,
+            "bindingId": current.id,
+            "metadata": patch,
+            "restoreState": "none",
+            "restoreError": null,
+        });
+        events.push(session_event(
+            command,
+            "provider-binding.recorded",
+            &session,
+            now,
+            payload.clone(),
+        ));
+        Ok(payload)
+    })
+}
+
 
 
 pub fn record_claude_identity(

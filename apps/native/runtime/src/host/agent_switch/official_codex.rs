@@ -307,6 +307,7 @@ pub(super) fn official_group_json(
     catalog: &OfficialCodexCatalog,
     used: u64,
     interactive: bool,
+    in_place: bool,
 ) -> Value {
     let mut models = Vec::with_capacity(catalog.models.len());
     for entry in &catalog.models {
@@ -319,19 +320,24 @@ pub(super) fn official_group_json(
             .filter(|v| entry.supported_efforts.iter().any(|s| s == v));
         let effort = remembered.or_else(|| catalog.default_effort_for(entry));
         let window = catalog.effective_window(entry);
+        let fits_bool = window > 0 && used < window;
         let fits = if interactive {
-            json!(window > 0 && used < window)
+            json!(fits_bool)
         } else {
             Value::Null
         };
-        models.push(json!({
+        let mut row = json!({
             "id": entry.slug,
             "displayName": entry.display_name,
             "contextWindow": window,
             "effort": effort,
             "supportedEfforts": entry.supported_efforts,
             "fits": fits,
-        }));
+        });
+        if interactive && in_place && fits_bool {
+            row["officialInPlace"] = json!(true);
+        }
+        models.push(row);
     }
     json!({
         "source": crate::codex_launch::NATIVE,
@@ -429,12 +435,18 @@ pub(super) fn inspect_native(
     result["currentEndpoint"] = json!("");
     result["model"] = json!(current_slug);
     result["used"] = json!(used);
+    let in_place = interactive
+        && result["workStatus"] == "idle"
+        && owner.official_tui_ready(id, run);
     if interactive && !levels.is_empty() {
         result["effortOptions"] = json!(levels);
+        if in_place {
+            result["hotEffort"] = json!(true);
+        }
     }
     result["currentEffort"] = json!(current_effort);
 
-    let official_group = official_group_json(owner, id, &catalog, used, interactive);
+    let official_group = official_group_json(owner, id, &catalog, used, interactive, in_place);
     if let Some(groups) = result["groups"].as_array_mut() {
         // Fresh native cards can also switch cleanly to any configured third-party
         // Codex provider (no thread header has been written yet).

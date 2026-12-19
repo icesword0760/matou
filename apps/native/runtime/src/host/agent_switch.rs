@@ -868,11 +868,10 @@ fn inspect_catalog(
                 .and_then(|i| projection.role_target(i))
             && claude_stamp(store, Some(revision), &projection, &from, role, used).is_some()
         {
-            // A role picker stays inside one already verified API connection.
+            // A role picker stays inside one already verified connection/account.
             // Changing account, endpoint or context budget still needs a restart.
             let picker = owner.claude_picker_ready(id, &run)
-                && original.connection.subscription.is_none()
-                && original.connection.official_oauth.is_none();
+                && original.connection.subscription.is_none();
             let mut native = Vec::new();
             result["used"] = json!(used);
             if used==0 {result["freshCard"]=json!(true);}
@@ -906,6 +905,8 @@ fn inspect_catalog(
                     group["models"][0]["fits"] = json!(used < window);
                     group["models"][0]["contextWindow"] = json!(window);
                     let same = picker && from.source == target.source && from.provider_id == target.provider_id
+                        && original.connection.official_oauth.as_ref().map(|o| o.identity())
+                            == active.connection.official_oauth.as_ref().map(|o| o.identity())
                         && original.context_window == active.context_window && used < window;
                     if same && !native.contains(&json!(target.model)) {
                         native.push(json!(target.model));

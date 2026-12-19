@@ -49,6 +49,8 @@ pub enum InputOrigin {
     StartupConfirmation,
     /// Navigation inside a verified Claude picker, never chat input.
     PickerControl,
+    /// Native `/model ...` command for official Antigravity/Codex in-place switching.
+    OfficialModelCommand,
 }
 
 #[derive(Debug, Serialize)]
@@ -639,6 +641,17 @@ impl Session {
         if origin == InputOrigin::PickerControl {
             ensure!(matches!(bytes, b"\x1bp" | b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"s" | b"\x1b"),
                 "Invalid model picker input");
+            return process.write(bytes);
+        }
+        if origin == InputOrigin::OfficialModelCommand {
+            let valid = bytes == b"\r"
+                || (bytes.starts_with(b"/model ")
+                    && bytes.len() <= 160
+                    && bytes.iter().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b' ' | b'/' | b'-' | b'_' | b'.' | b'=')
+                    }));
+            ensure!(valid, "Invalid official model command input");
             return process.write(bytes);
         }
         self.display_terminal

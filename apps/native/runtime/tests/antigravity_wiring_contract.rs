@@ -4155,7 +4155,7 @@ fn subscription_catalog(f: &Fixture, port: u16, official: &str, gateway: &str, c
     let script=fs::read_to_string(&f.executable)?.replace("set -eu",r#"set -eu
 if [ "$1" = --gemini_dir ]; then test "$2" = "$HOME/.gemini"; shift 2; fi
 case "$1" in
- --version) if [ -f wrong-version ]; then echo 1.6.0; else echo 1.5.31; fi; exit 0;;
+ --version) if [ -f wrong-version ]; then echo 2.0.0; else echo 1.5.31; fi; exit 0;;
  login)
    test "$2" = --status
    if [ -n "${AGY_LLM_GATEWAY_URL:-}" ]; then echo "Signed in via Enterprise LLM Gateway ($AGY_LLM_GATEWAY_URL)."
@@ -6208,6 +6208,472 @@ exec /bin/sleep 60
     let m2 = inspect(824)?;
     assert_eq!(m2["current"]["model"], "gpt-6.2-sol");
     assert_eq!(m2["currentEffort"], "high");
+
+    // Security red line: ~/.codex/config.toml is NEVER mutated!
+    assert_eq!(fs::read_to_string(codex_home.join("config.toml"))?, config_toml);
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn official_agy_in_place_switches_model_effort_restores_settings_and_guards_drafts() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let _routes = subscription_catalog(&f, 19013, "Gemini Neon (High)", "deepseek-flash", 50000, true)?;
+
+    // Seed ~/.gemini/antigravity-cli/settings.json with an existing global default model.
+    let settings_dir = f.shell_home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&settings_dir)?;
+    let settings_path = settings_dir.join("settings.json");
+    fs::write(
+        &settings_path,
+        r#"{"model": "Gemini Neon (High)", "selectedAuthType": "oauth"}"#,
+    )?;
+
+    // Interactive mock agy 1.6.1 TUI:
+    // - handles --version (1.6.1), login --status, and models
+    // - renders real `Antigravity CLI 1.6.1` banner + bordered `> Auto mode:...` box
+    // - on `/model <slug>` line, overwrites settings.json ("model" + adds trustedWorkspaces),
+    //   prints `⎿  Model set to <display>` and redraws clean prompt
+    // - echoes typed draft characters inside the prompt box so the draft guard observes them.
+    let trace_commands = f.traces.join("agy-commands.log");
+    let mock_py = f.traces.join("mock_agy.py");
+    let py_script = format!(
+        r#"import json, os, sys, termios, tty
+
+args = sys.argv[1:]
+for a in args:
+    if a == "--version":
+        print("1.6.1")
+        sys.exit(0)
+if "login" in args:
+    print("Signed in as fixture (Google OAuth).")
+    sys.exit(0)
+if "models" in args:
+    print("Fetching available models...")
+    print("gemini-4-neon-high\tGemini Neon (High)")
+    print("gemini-4-neon-low\tGemini Neon (Low)")
+    print("gemini-4-carbon-high\tGemini Carbon (High)")
+    print("gemini-4-carbon-low\tGemini Carbon (Low)")
+    sys.exit(0)
+
+trace_root = os.environ["AGY_TEST_TRACES"]
+token = os.environ["MATOU_PROVIDER_HOOK_TOKEN"]
+run_dir = os.path.join(trace_root, token)
+os.makedirs(run_dir, exist_ok=True)
+with open(os.path.join(run_dir, "cwd"), "w") as fp:
+    fp.write(os.path.realpath(os.getcwd()) + "\n")
+with open(os.path.join(run_dir, "args"), "w") as fp:
+    fp.write("\n".join(args) + "\n")
+with open(os.path.join(run_dir, "launch"), "w") as fp:
+    fp.write(
+        "\n".join([
+            os.environ["HOME"],
+            os.environ["MATOU_PROVIDER_HOOK_URL"],
+            token,
+            os.environ["MATOU_ANTIGRAVITY_SYSTEM_MESSAGE_FILE"],
+        ])
+        + "\n"
+    )
+open(os.path.join(run_dir, "ready"), "w").close()
+
+settings_path = {settings_path:?}
+cmd_log = {cmd_log:?}
+display_map = {{
+    "gemini-4-neon-high": "Gemini Neon (High)",
+    "gemini-4-neon-low": "Gemini Neon (Low)",
+    "gemini-4-carbon-high": "Gemini Carbon (High)",
+    "gemini-4-carbon-low": "Gemini Carbon (Low)",
+}}
+history = []
+buf = ""
+
+def render():
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.write("Antigravity CLI 1.6.1\r\n")
+    for h in history[-6:]:
+        sys.stdout.write(h + "\r\n")
+    sys.stdout.write("────────────────────────────────────────────────────────────\r\n")
+    if buf:
+        sys.stdout.write(f"> {{buf}}\r\n")
+    else:
+        sys.stdout.write("> Auto mode: edits & safe commands auto-approved.\r\n")
+    sys.stdout.write("────────────────────────────────────────────────────────────\r\n")
+    sys.stdout.flush()
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    render()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch:
+            break
+        if ch in (b"\r", b"\n"):
+            cmd = buf.strip()
+            buf = ""
+            with open(cmd_log, "a") as fp:
+                fp.write(cmd + "\n")
+            if cmd.startswith("/model "):
+                slug = cmd.split(None, 1)[1].strip()
+                disp = display_map.get(slug, slug)
+                with open(settings_path, "r") as fp:
+                    doc = json.load(fp)
+                doc["model"] = disp
+                doc["trustedWorkspaces"] = ["/tmp/preserved"]
+                with open(settings_path, "w") as fp:
+                    json.dump(doc, fp)
+                history.append(f"⎿  Model set to {{disp}}")
+            render()
+        elif ch == b"\x15":
+            buf = ""
+            render()
+        elif ch in (b"\x7f", b"\x08"):
+            buf = buf[:-1]
+            render()
+        elif 32 <= ch[0] < 127:
+            buf += ch.decode("ascii")
+            render()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#,
+        settings_path = settings_path.display().to_string(),
+        cmd_log = trace_commands.display().to_string(),
+    );
+    fs::write(&mock_py, py_script)?;
+    fs::write(
+        &f.executable,
+        format!("#!/bin/sh\nexec /usr/bin/python3 '{}' \"$@\"\n", mock_py.display()),
+    )?;
+
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?.trim().to_owned();
+    let status = json!({
+        "version": "1.6.1",
+        "product": "antigravity",
+        "cwd": cwd,
+        "model": {"id": "Gemini Neon (High)"},
+        "context_window": {"context_window_size": 1_048_576, "used_percentage": 0},
+        "agent_state": "idle",
+        "cycle_mode": "auto"
+    });
+    first.run_native_hook(&first.statusline, "statusline", status)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    let mut req = 940u64;
+    let m0 = wait(|| {
+        req += 1;
+        send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+        let m = model_result(&host, req, "menu")?;
+        let has_in_place = m["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["source"] == "agy-google-oauth")
+            .flat_map(|g| g["models"].as_array().into_iter().flatten())
+            .any(|row| row["id"] == "gemini-4-carbon-high" && row["officialInPlace"] == true);
+        Ok((has_in_place && m["hotEffort"] == true).then_some(m))
+    })?;
+    let run_id = m0["runId"].as_str().unwrap().to_owned();
+    let binding_id = m0["bindingId"].as_str().unwrap().to_owned();
+    let revision = m0["revision"].as_u64().unwrap();
+
+    // 1. Official model switch Neon -> Carbon High happens IN-PLACE with ZERO restart!
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "gemini-4-carbon-high".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "model-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m1 = model_result(&host, req, "menu")?;
+    assert_eq!(m1["runId"], run_id, "Official agy switch must NOT restart CLI");
+    assert_eq!(m1["current"]["model"], "gemini-4-carbon-high");
+    assert_eq!(m1["currentEffort"], "high");
+    let ready_runs = fs::read_dir(&f.traces)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("ready").is_file())
+        .count();
+    assert_eq!(ready_runs, 1, "No 2nd agy process may be spawned");
+
+    // Verify Decision 1A: settings.json "model" restored while "trustedWorkspaces" preserved!
+    let saved_settings: Value = serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
+    assert_eq!(saved_settings["model"], "Gemini Neon (High)");
+    assert_eq!(saved_settings["selectedAuthType"], "oauth");
+    assert_eq!(saved_settings["trustedWorkspaces"], json!(["/tmp/preserved"]));
+
+    // 2. Same-model effort switch Carbon High -> Carbon Low happens IN-PLACE with ZERO restart!
+    req += 1;
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(m1["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, req, "effort-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m2 = model_result(&host, req, "menu")?;
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "gemini-4-carbon-low");
+    assert_eq!(m2["currentEffort"], "low");
+
+    // Verify settings.json "model" is STILL restored!
+    let saved_settings2: Value = serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
+    assert_eq!(saved_settings2["model"], "Gemini Neon (High)");
+    assert_eq!(saved_settings2["trustedWorkspaces"], json!(["/tmp/preserved"]));
+
+    // 3. Decision 2A: Typing draft text blocks switching with ZERO bytes written to CLI!
+    let cmds_before = fs::read_to_string(&trace_commands)?;
+    input(&host, &session, b"unsent user draft")?;
+    std::thread::sleep(Duration::from_millis(250));
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id,
+            revision,
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "gemini-4-neon-high".into(),
+            },
+        },
+    )?;
+    let blocked = model_result(&host, req, "blocked")?;
+    assert_eq!(blocked["reason"], "official-draft-present", "{blocked}");
+    assert_eq!(
+        fs::read_to_string(&trace_commands)?,
+        cmds_before,
+        "Draft guard must NEVER submit anything to CLI"
+    );
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn official_codex_in_place_switches_model_effort_and_guards_drafts() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let codex_home = f.shell_home.join(".codex");
+    fs::create_dir_all(&codex_home)?;
+    let config_toml = "model_provider = \"openai\"\nmodel = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"low\"\nmodel_context_window = 872000\n";
+    fs::write(codex_home.join("config.toml"), config_toml)?;
+    fs::write(
+        codex_home.join("models_cache.json"),
+        json!({
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "context_window": 272000,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "max"}]
+                },
+                {
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "visibility": "list",
+                    "priority": 2,
+                    "context_window": 500000,
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+
+    let cmd_log = f.traces.join("codex-commands.log");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, termios, tty
+
+trace_root = {trace_root:?}
+n = 1
+while os.path.exists(os.path.join(trace_root, f"codex-run-{{n}}")):
+    n += 1
+with open(os.path.join(trace_root, f"codex-run-{{n}}"), "w") as fp:
+    fp.write("\n".join(sys.argv[1:]))
+
+cmd_log = {cmd_log:?}
+history = []
+buf = ""
+
+def render():
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.write("OpenAI Codex (v0.169.1)\r\n")
+    for h in history[-6:]:
+        sys.stdout.write(h + "\r\n")
+    if buf:
+        sys.stdout.write(f"» {{buf}}\r\n")
+        sys.stdout.write("  tab to queue message\r\n")
+    else:
+        sys.stdout.write("» Ask Codex to do anything\r\n")
+        sys.stdout.write("  ← for agents · ? for shortcuts\r\n")
+    sys.stdout.flush()
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    render()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch:
+            break
+        if ch in (b"\r", b"\n"):
+            cmd = buf.strip()
+            buf = ""
+            with open(cmd_log, "a") as fp:
+                fp.write(cmd + "\n")
+            if cmd.startswith("/model "):
+                parts = cmd.split()
+                slug = parts[1] if len(parts) > 1 else ""
+                eff = ""
+                for p in parts[2:]:
+                    if p.startswith("--reasoning="):
+                        eff = p.split("=", 1)[1]
+                history.append(f"• Model changed to {{slug}} {{eff}} for this session only".replace("  ", " "))
+            render()
+        elif ch == b"\x15":
+            buf = ""
+            render()
+        elif ch in (b"\x7f", b"\x08"):
+            buf = buf[:-1]
+            render()
+        elif 32 <= ch[0] < 127:
+            buf += ch.decode("ascii")
+            render()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#,
+        trace_root = f.traces.display().to_string(),
+        cmd_log = cmd_log.display().to_string(),
+    );
+    fs::write(&f.executable, script)?;
+
+    let mut host = f.start_with_commands(&["MATOU_CODEX_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, b"codex\r")?;
+    graph(&host, |g| node(g, &session)["currentMode"] == "codex")?;
+
+    let mut req = 960u64;
+    let m0 = wait(|| {
+        req += 1;
+        send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+        let m = model_result(&host, req, "menu")?;
+        let has_in_place = m["groups"][0]["models"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["id"] == "gpt-6.2-sol" && r["officialInPlace"] == true));
+        Ok((m["officialCodex"] == true && m["hotEffort"] == true && has_in_place).then_some(m))
+    })?;
+    let run_id = m0["runId"].as_str().unwrap().to_owned();
+    let binding_id = m0["bindingId"].as_str().unwrap().to_owned();
+    let revision = m0["revision"].as_u64().unwrap();
+
+    // 1. Official model switch gpt-6.3-astra -> gpt-6.2-sol happens IN-PLACE!
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "codex-native".into(),
+                provider_id: String::new(),
+                model: "gpt-6.2-sol".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "model-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m1 = model_result(&host, req, "menu")?;
+    assert_eq!(m1["runId"], run_id, "Official Codex switch must NOT restart CLI");
+    assert_eq!(m1["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m1["currentEffort"], "low");
+    assert!(!f.traces.join("codex-run-2").exists(), "No 2nd codex process may be spawned");
+
+    // 2. Same-model effort switch low -> high on gpt-6.2-sol happens IN-PLACE!
+    req += 1;
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(m1["current"].clone())?,
+            role: None,
+            level: Some("high".into()),
+        },
+    )?;
+    model_result(&host, req, "effort-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m2 = model_result(&host, req, "menu")?;
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m2["currentEffort"], "high");
+
+    // 3. Decision 2A: Typing draft text blocks switching with ZERO bytes submitted!
+    let cmds_before = fs::read_to_string(&cmd_log)?;
+    input(&host, &session, b"unsent codex draft")?;
+    std::thread::sleep(Duration::from_millis(250));
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id,
+            revision,
+            target: AgentTarget {
+                source: "codex-native".into(),
+                provider_id: String::new(),
+                model: "gpt-6.3-astra".into(),
+            },
+        },
+    )?;
+    let blocked = model_result(&host, req, "blocked")?;
+    assert_eq!(blocked["reason"], "official-draft-present", "{blocked}");
+    assert_eq!(fs::read_to_string(&cmd_log)?, cmds_before);
 
     // Security red line: ~/.codex/config.toml is NEVER mutated!
     assert_eq!(fs::read_to_string(codex_home.join("config.toml"))?, config_toml);

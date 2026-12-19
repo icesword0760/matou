@@ -1015,9 +1015,21 @@ mod windows_probe;
 pub(crate) fn verified_version(version: &str) -> bool {
     // The CLI version is only a compatibility floor. The live payload must
     // still attest the model, transport, working directory and capacity.
-    version.strip_prefix("1.5.")
-        .and_then(|patch| patch.parse::<u32>().ok().filter(|n| n.to_string()==patch))
-        .is_some_and(|patch| patch>=30)
+    let mut parts = version.split('.');
+    let parse = |part: Option<&str>| -> Option<u32> {
+        let s = part?;
+        let n = s.parse::<u32>().ok()?;
+        (n.to_string() == s).then_some(n)
+    };
+    let (Some(major), Some(minor), Some(patch), None) = (
+        parse(parts.next()),
+        parse(parts.next()),
+        parse(parts.next()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    major == 1 && ((minor == 5 && patch >= 30) || minor >= 6)
 }
 
 impl LaunchPlan {
@@ -1415,7 +1427,9 @@ mod status_tests {
             ("1.5.30", "Signed in as   (Google OAuth).", false),
             ("1.5.30", "Signed in as fixture\t (Google OAuth).", false),
             ("1.5.31", "Signed in as fixture (Google OAuth).", true),
-            ("1.6.0", "Signed in as fixture (Google OAuth).", false),
+            ("1.6.0", "Signed in as fixture (Google OAuth).", true),
+            ("1.6.1", "Signed in as fixture (Google OAuth).", true),
+            ("2.0.0", "Signed in as fixture (Google OAuth).", false),
             (
                 "1.5.30",
                 "Signed in via Enterprise LLM Gateway (http://127.0.0.1).",
@@ -1437,7 +1451,9 @@ mod status_tests {
     #[test]
     fn agy_compatible_patch_still_requires_the_status_contract() {
         assert!(verified_version("1.5.32"));
-        for version in ["1.5.29", "1.5.31-beta", "1.6.0", "1.5.31.extra", "1.5.+33"] {
+        assert!(verified_version("1.6.0"));
+        assert!(verified_version("1.6.1"));
+        for version in ["1.5.29", "1.5.31-beta", "2.0.0", "1.5.31.extra", "1.5.+33"] {
             assert!(!verified_version(version));
         }
     }
