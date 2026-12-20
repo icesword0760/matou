@@ -180,6 +180,9 @@ pub(super) fn inspect(
                 result["officialWindowUnknown"] = json!(cap.is_none());
                 let (catalog, catalog_loading) = match &plan_and_digest {
                     Some((digest, plan)) => {
+                        if owner.agy_oauth_identity(id).as_deref() != Some(digest.as_str()) {
+                            owner.confirm_agy_oauth(id, digest);
+                        }
                         match official_agy::lookup_or_refresh_catalog(
                             plan,
                             &options.shell_home,
@@ -547,9 +550,7 @@ pub(super) fn begin(
     );
     let stop = owner.stop_for_provider_relaunch(session_id)?;
     let mut binding = binding;
-    if let Some(digest) = official_digest
-        && binding.metadata["agentOAuthIdentity"].is_null()
-    {
+    if let Some(digest) = official_digest {
         binding.metadata["agentOAuthIdentity"] = json!(digest);
     }
     if binding.metadata["agentOfficial"].is_null() && effective_metadata["agentOfficial"].is_object()
@@ -741,7 +742,8 @@ pub(super) fn oauth_check_with_plan(
         return Ok((None, digest, plan));
     };
     ensure!(
-        effective_metadata["agentOAuthIdentity"] == digest,
+        effective_metadata["agentOAuthIdentity"] == digest
+            || agy::recoverable_google_binding(effective_metadata, &options.shell_home),
         "Google OAuth identity unconfirmed"
     );
     // Allow live native `/model` changes on an official card while keeping strict

@@ -916,17 +916,29 @@ mod tests {
 // interpreted as a URL or passed to the CLI.
 pub(crate) const OAUTH: &str = "agy-google-oauth";
 pub(crate) const OFFICIAL: &str = "Google OAuth";
-pub(crate) const UNCONFIRMED_ACCOUNT: &str =
+pub(crate) const LEGACY_UNCONFIRMED_ACCOUNT: &str =
     "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.";
+pub(crate) const UNCONFIRMED_ACCOUNT: &str =
+    "未检测到已登录的 Google 账号，请先在 Antigravity 登录或新建会话。Google OAuth login unconfirmed.";
 
-// Early native cards recorded the local catalog and official model together,
-// before they could record the account. A present but unusable pin is not legacy.
-pub(crate) fn legacy_google_binding(metadata: &Value, home: &Path) -> bool {
-    metadata.get("agentOAuthIdentity").is_none()
-        && metadata.get("providerSource").is_none()
-        && official_binding(metadata).is_some()
-        && metadata["agentOfficialRoot"]
-            == endpoint_hash(&home.join(".gemini/antigravity-cli").to_string_lossy())
+// Official Antigravity conversations live in the local CLI SQLite catalog and
+// are not account-locked by the CLI. Any valid local official card (legacy or
+// previously pinned to another Google account) may resume under the currently
+// signed-in local Google account, while foreign roots or corrupted pins stay blocked.
+pub(crate) fn recoverable_google_binding(metadata: &Value, home: &Path) -> bool {
+    let pinned = metadata.get("agentOAuthIdentity");
+    if !pinned.is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+        return false;
+    }
+    let expected_root = endpoint_hash(&home.join(".gemini/antigravity-cli").to_string_lossy());
+    let root_ok = match metadata.get("agentOfficialRoot") {
+        Some(value) => value.as_str() == Some(expected_root.as_str()),
+        None => pinned.is_some() || metadata["providerSource"] == OAUTH,
+    };
+    root_ok
+        && (official_binding(metadata).is_some()
+            || pinned.is_some()
+            || metadata["providerSource"] == OAUTH)
 }
 
 // The native status line renamed the same official model in agy 1.6.
@@ -1221,13 +1233,6 @@ impl LaunchPlan {
         self.oauth_identity().is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn check_oauth_identity(&self, metadata: &Value) -> Result<()> {
-        let digest = self.oauth_identity().context("Google OAuth unavailable")?;
-        ensure!(metadata["agentOAuthIdentity"] == digest, "Google OAuth identity unconfirmed");
-        Ok(())
-    }
-
     pub(crate) fn bind_native_identity(&mut self, metadata: &Value) -> Result<()> {
         // A gateway may have an optional return destination. Do not prevent
         // resuming that gateway when its unrelated Google login is signed out.
@@ -1272,9 +1277,14 @@ impl LaunchPlan {
         };
         if requires_identity {
             let account = digest.as_deref().context(UNCONFIRMED_ACCOUNT)?;
-            let legacy = native_resume
-                && local_home.is_some_and(|home| legacy_google_binding(metadata, home));
-            ensure!(legacy || pinned.and_then(Value::as_str) == Some(account), UNCONFIRMED_ACCOUNT);
+            let account_matches = pinned.and_then(Value::as_str) == Some(account);
+            let local_rebind = local_home.is_some_and(|home| {
+                recoverable_google_binding(metadata, home)
+                    && (matches!(self.mode, LaunchMode::Resume(_) | LaunchMode::Fork(_))
+                        || metadata["freshPermission"].is_string()
+                        || self.route.is_some())
+            });
+            ensure!(account_matches || local_rebind, UNCONFIRMED_ACCOUNT);
         }
         if let Some(digest) = digest {
             self.preferences["agentOAuthIdentity"] = json!(digest);
@@ -1466,12 +1476,16 @@ mod status_tests {
         bound["agentOAuthIdentity"] = saved.clone();
         resume().bind_native_identity(&bound)?;
         status("Signed in as second (Google OAuth).")?;
-        assert!(resume().bind_native_identity(&bound).is_err());
+        let mut switched = resume();
+        switched.bind_native_identity(&bound)?;
+        let rebound = &switched.preferences["agentOAuthIdentity"];
+        assert!(rebound.as_str().is_some_and(|value| value.len() == 64));
+        assert_ne!(rebound, saved);
+        assert!(!rebound.to_string().contains("second"));
         assert!(plan(home).bind_native_identity(&old).is_err());
         for (key, value) in [
             ("agentOfficialRoot", json!("foreign")),
             ("agentOAuthIdentity", Value::Null),
-            ("providerSource", json!(OAUTH)),
         ] {
             let mut invalid = old.clone();
             invalid[key] = value;
@@ -1479,11 +1493,12 @@ mod status_tests {
         }
         status("Not signed in.")?;
         assert!(resume().bind_native_identity(&old).is_err());
+        assert!(resume().bind_native_identity(&bound).is_err());
         Ok(())
     }
 
     #[test]
-    fn agy_status_rejects_another_valid_account_on_restore() -> Result<()> {
+    fn agy_status_rebinds_to_current_google_account_on_restore() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut launch = plan(root.path());
         let status = |name: &str| fs::write(root.path().join("agy"), format!(
@@ -1492,7 +1507,6 @@ mod status_tests {
         status("first-fixture")?;
         let old = json!({"agentOfficial":{"model":"official-b","contextWindow":128000}});
         assert!(launch.bind_native_identity(&old).is_err());
-        assert!(launch.check_oauth_identity(&old).is_err());
         launch.bind_native_identity(&Value::Null)?;
         let binding = launch.preferences.clone();
         assert_eq!(binding["agentOAuthIdentity"].as_str().unwrap().len(), 64);
@@ -1500,9 +1514,17 @@ mod status_tests {
         launch.mode = LaunchMode::Resume("fixture".into());
         launch.bind_native_identity(&binding)?;
         status("second-fixture")?;
+        launch.bind_native_identity(&binding)?;
+        let second = launch.preferences["agentOAuthIdentity"].as_str().unwrap().to_owned();
+        assert_eq!(second.len(), 64);
+        assert_ne!(second, binding["agentOAuthIdentity"].as_str().unwrap());
+        assert!(!second.contains("second-fixture"));
+        fs::write(
+            root.path().join("agy"),
+            "case \"$3\" in --version) echo '1.5.30';; login) echo 'Not signed in.';; *) exit 1;; esac",
+        )?;
         let error = launch.bind_native_identity(&binding).unwrap_err();
         assert!(!error.to_string().contains("fixture"));
-        assert!(launch.check_oauth_identity(&binding).is_err());
         status("first-fixture")?;
         launch.environment.insert("AGY_LLM_GATEWAY_URL".into(), "http://127.0.0.1".into());
         assert!(launch.bind_native_identity(&binding).is_err());

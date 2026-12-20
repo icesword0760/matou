@@ -1035,7 +1035,44 @@ fn legacy_google_resume_retries_the_parked_card_and_pins_only_after_confirmation
     assert!(next.args.windows(2).any(|args| args == ["--model", "gemini-4-neon-high"]));
     next.status(SOURCE, "idle")?;
     assert_eq!(identity(&host, &session, "confirmed")?["providerSessionId"], SOURCE);
-    assert_eq!(read_pin()?, Some(pin));
+    assert_eq!(read_pin()?, Some(pin.clone()));
+    host.shutdown()?;
+
+    // Reproduce a card previously parked by the old cross-account check when
+    // the local Google login changed from Account A to Account B.
+    let stale_pin = format!("{:x}", Sha256::digest(b"agy-google-oauth\0previous-account"));
+    let parked = json!({
+        "provider":"antigravity", "cwd":f.cwd, "model":"Gemini Neon (High)",
+        "agentOfficialRoot":profile,
+        "agentOfficial":{"model":"Gemini 4 Neon (High)","contextWindow":1048576},
+        "agentOAuthIdentity":stale_pin,
+        "restoreFailure":"startup"
+    });
+    assert_eq!(db.execute(
+        "UPDATE provider_bindings SET resume_state='failed',restore_state='failed',
+         invalidated_at=updated_at,restore_error=?1,metadata_json=?2 WHERE session_id=?3",
+        rusqlite::params![previous_error, parked.to_string(), session],
+    )?, 1);
+    fs::write(&f.executable, fs::read_to_string(&f.executable)?
+        .replace("Signed in as local (Google OAuth).", "Signed in as switched (Google OAuth)."))?;
+    let mut host = start()?;
+    assert_eq!(ready(&host)?.1, session);
+    let rebound = f.run(4)?;
+    assert_eq!(rebound.resume_arg(), Some(SOURCE));
+    assert!(rebound.args.windows(2).any(|args| args == ["--model", "gemini-4-neon-high"]));
+    assert_eq!(read_pin()?, Some(stale_pin.clone()));
+    rebound.transport_window(SOURCE, "Gemini Neon (High)", "idle", 524288, 6)?;
+    assert_eq!(identity(&host, &session, "confirmed")?["restoreState"], "none");
+    let new_pin = read_pin()?.context("missing rebound account after confirmed resume")?;
+    assert_eq!(new_pin.len(), 64);
+    assert_ne!(new_pin, stale_pin);
+    assert_ne!(new_pin, pin);
+    let refreshed_window: Option<i64> = db.query_row(
+        "SELECT json_extract(metadata_json,'$.agentOfficial.contextWindow') FROM provider_bindings
+         WHERE session_id=?1 AND provider_session_id=?2",
+        [&session, SOURCE], |row| row.get(0),
+    )?;
+    assert_eq!(refreshed_window, Some(524288));
     host.shutdown()
 }
 
@@ -4494,7 +4531,7 @@ echo AGY_FIXTURE_READY"#);
         assert!(turbo.input_log().is_empty());
         return host.shutdown();
     }
-    fs::write(f.cwd.join("changed-login"), "")?;
+    fs::write(f.cwd.join("logout"), "")?;
     routes.switch(&host, &session, &lowered, &routes.one, 780)?;
     model_result(&host, 780, "restoring-original")?;
     let rollback = f.run(if chat { 3 } else { 4 })?;
@@ -4502,7 +4539,8 @@ echo AGY_FIXTURE_READY"#);
     model_result(&host, 780, "restored")?;
     let restored = inspect(781)?;
     assert_eq!(restored["currentEffort"], "low");
-    fs::remove_file(f.cwd.join("changed-login"))?;
+    fs::remove_file(f.cwd.join("logout"))?;
+    fs::write(f.cwd.join("changed-login"), "")?;
     routes.switch(&host, &session, &restored, &routes.one, 782)?;
     model_result(&host, 782, "switching")?;
     let back = f.run(if chat { 4 } else { 5 })?;
@@ -4515,6 +4553,7 @@ echo AGY_FIXTURE_READY"#);
     back.run_native_hook(&back.statusline, "statusline", native)?;
     model_result(&host, 782, "switched")?;
     assert_eq!(inspect(783)?["current"], json!(routes.one));
+    fs::remove_file(f.cwd.join("changed-login"))?;
     runs.push(rollback);
     runs.push(back);
     for run in &runs {
@@ -4583,7 +4622,7 @@ fn subscription_roundtrip(official: &str, window: u64, gateway: &str, capacity: 
     let first = f.run(1)?;
     first.transport_window(SOURCE, official, "idle", window, 50)?;
     let original = identity(&host, &session, "confirmed")?;
-    for (n, name) in [(81, "wrong-version"), (82, "logout"), (95, "changed-login")] {
+    for (n, name) in [(81, "wrong-version"), (82, "logout")] {
         let flag = f.cwd.join(name);
         fs::write(&flag, "")?;
         routes.switch(&host, &session, &original, &routes.two, n)?;

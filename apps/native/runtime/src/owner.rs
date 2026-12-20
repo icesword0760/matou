@@ -3716,16 +3716,22 @@ impl ShellOwner {
             }
             if kind == "antigravity" {
                 let binding = self.antigravity_binding(&id)?;
-                // Failed restores normally stay parked across restarts. Retry only
-                // cards parked by the old missing-account check, never a user exit.
+                // Failed restores normally stay parked across restarts. Retry cards
+                // parked by an account check (missing login or legacy cross-account
+                // rejection) once a valid local login is available, never a user exit.
                 if let Some(binding) = &binding
                     && binding.restore_state == "failed"
-                    && antigravity_launch::legacy_google_binding(&binding.metadata, shell_home)
+                    && antigravity_launch::recoverable_google_binding(&binding.metadata, shell_home)
                     && self.connection.query_row(
-                        "SELECT restore_error IS ?2 AND resume_state = 'failed'
+                        "SELECT restore_error IN (?2, ?3) AND resume_state = 'failed'
                             AND validated_at IS NOT NULL AND user_exited_at IS NULL
                          FROM provider_bindings WHERE id = ?1",
-                        [&binding.id, antigravity_launch::UNCONFIRMED_ACCOUNT], |row| row.get::<_, bool>(0),
+                        [
+                            &binding.id,
+                            antigravity_launch::UNCONFIRMED_ACCOUNT,
+                            antigravity_launch::LEGACY_UNCONFIRMED_ACCOUNT,
+                        ],
+                        |row| row.get::<_, bool>(0),
                     )?
                 {
                     legacy_retries.push(id.clone());
@@ -5542,9 +5548,7 @@ impl ShellOwner {
         let had = hook.launch_metadata["agentOAuthIdentity"].as_str() == Some(digest)
             && agy.empty_route.is_some();
         agy.oauth_candidate = Some(digest.to_owned());
-        if hook.launch_metadata["agentOAuthIdentity"].is_null() {
-            hook.launch_metadata["agentOAuthIdentity"] = json!(digest);
-        }
+        hook.launch_metadata["agentOAuthIdentity"] = json!(digest);
         if agy.empty_route.is_none()
             && agy.run.untouched()
             && hook.last_submission.is_none()
@@ -6109,14 +6113,28 @@ impl ShellOwner {
                 metadata[key] = v.clone();
             }
         }
-        let target_official_window = antigravity_launch::official_binding(&metadata)
-            .map(|(_, window)| window)
-            .or_else(|| {
-                binding
-                    .as_ref()
-                    .and_then(|b| antigravity_launch::official_binding(&b.metadata))
-                    .map(|(_, window)| window)
+        let account_changed = !plan.verify_source
+            && binding.as_ref().is_some_and(|b| {
+                matches!(
+                    (
+                        b.metadata["agentOAuthIdentity"].as_str(),
+                        metadata["agentOAuthIdentity"].as_str(),
+                    ),
+                    (Some(old), Some(new)) if old != new
+                )
             });
+        let target_official_window = if account_changed {
+            None
+        } else {
+            antigravity_launch::official_binding(&metadata)
+                .map(|(_, window)| window)
+                .or_else(|| {
+                    binding
+                        .as_ref()
+                        .and_then(|b| antigravity_launch::official_binding(&b.metadata))
+                        .map(|(_, window)| window)
+                })
+        };
         self.launch_run(
             SessionOptions {
                 session_id: session_id.to_owned(),

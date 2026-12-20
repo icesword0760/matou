@@ -324,7 +324,7 @@ struct OAuthKey {
     executable: PathBuf,
     exe_stamp: FileStamp,
     profile_dir: PathBuf,
-    auth_stamps: (FileStamp, FileStamp),
+    auth_stamps: (FileStamp, FileStamp, FileStamp),
 }
 
 impl OAuthKey {
@@ -336,6 +336,7 @@ impl OAuthKey {
             auth_stamps: (
                 FileStamp::of(&profile_dir.join("oauth_creds.json")),
                 FileStamp::of(&profile_dir.join("google_accounts.json")),
+                FileStamp::of(&profile_dir.join("antigravity-unified-session")),
             ),
             profile_dir,
         }
