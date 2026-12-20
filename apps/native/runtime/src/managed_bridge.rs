@@ -79,7 +79,7 @@ impl ManagedBridge {
             token: token.clone(),
             gemini: agent == "antigravity",
             model: route.target.model.clone(),
-            capacity: route.capacity,
+            capacity: route.context_window.unwrap_or(route.capacity),
             effort: route.effort.clone(),
             prefix: route
                 .subscription_prefix()
@@ -526,6 +526,24 @@ pub(crate) fn relay_sensitive(
         .header(header::CONTENT_TYPE, "text/event-stream")
         .body(Events(rx, task).boxed_unsync())
         .unwrap()
+}
+pub(crate) fn sanitize_value(value: &mut Value, prefix: &str, model: &str, secrets: &[String]) {
+    sanitize(value, prefix, model, secrets);
+}
+pub(crate) fn sanitize_sse(
+    data: &[u8],
+    prefix: &str,
+    model: &str,
+    secrets: &[String],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    for line in data.split_inclusive(|b| *b == b'\n') {
+        if !line.ends_with(b"\n") {
+            return None;
+        }
+        out.extend_from_slice(&rewrite_event_sensitive(line, prefix, model, secrets)?);
+    }
+    Some(out)
 }
 #[cfg(test)]
 fn rewrite_event(bytes: &[u8], prefix: &str, model: &str) -> Option<Vec<u8>> {

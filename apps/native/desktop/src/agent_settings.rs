@@ -4,7 +4,7 @@ use super::*;
 #[path = "agent_allocation.rs"]
 mod allocation;
 use allocation::*;
-use matou_native_core::provider_config::{preset_chat_endpoint, chat_fallback, CODEX_SUBSCRIPTION, ProviderConfigStore, managed_subscription_catalog};
+use matou_native_core::provider_config::{preset_chat_endpoint, chat_fallback, ANTIGRAVITY_SUBSCRIPTION, CODEX_SUBSCRIPTION, ProviderConfigStore, managed_subscription_catalog};
 use matou_native_desktop::provider_context_editor::compact_tokens;
 
 const AGY_MANAGED: bool = ProviderConfigStore::AGY_MANAGED;
@@ -87,7 +87,11 @@ fn window_options(
     l: InterfaceLocale,
 ) -> Vec<(String, Value)> {
     if agent == "antigravity" {
-        let mut options = vec![(l.text("模型默认", "Model default").into(), Value::Null)];
+        let max_label = compact_tokens(limit);
+        let mut options = vec![(
+            format!("{} · {max_label}", l.text("默认", "Default")),
+            Value::Null,
+        )];
         for (label, n) in [
             ("128K", 128_000),
             ("256K", 256_000),
@@ -97,6 +101,16 @@ fn window_options(
             if n <= limit {
                 options.push((label.into(), json!(n)));
             }
+        }
+        if !options.iter().any(|(lbl, v)| *v == limit || *lbl == max_label) {
+            options.push((max_label, json!(limit)));
+        }
+        if let Some(n) = current
+            && n > 0
+            && n <= limit
+            && !options.iter().any(|(_, v)| *v == n)
+        {
+            options.push((compact_tokens(n), json!(n)));
         }
         return options;
     }
@@ -2163,19 +2177,28 @@ impl SettingsShell {
         let mut models = Vec::new();
         let mut selected = Value::Null;
         let mut selected_name = follow.to_string();
-        for provider in &self.providers.shared {
-            if codex && !eligible_endpoint(provider) {
+        for provider in &primary_sources {
+            let is_sub = matches!(
+                provider["cli"].as_str(),
+                Some(CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION)
+            );
+            if codex && !is_sub && !eligible_endpoint(provider) {
                 continue;
             }
             let Some(items) = catalog_models(provider, agent, protocol) else {
                 continue;
             };
             let target = |m: &Value| json!({"source":provider["cli"],"providerId":provider["id"],"model":m["id"]});
-            let title = channel_name(provider, &self.providers.shared);
-            options.push((title.to_string(), target(&items[0])));
+            let title = channel_name(provider, &primary_sources);
+            let label = if is_sub {
+                format!("{title} · {}", route_badge(provider, agent, locale))
+            } else {
+                title.clone()
+            };
+            options.push((label, target(&items[0])));
             if provider["cli"] == summary["source"] && provider["id"] == summary["providerId"] {
                 selected = target(&items[0]);
-                selected_name = title.to_string();
+                selected_name = title;
                 models.extend(
                     items
                         .iter()
@@ -4658,8 +4681,25 @@ mod tests {
         for cap in [1_000_000, 1_048_576] {
             let options =
                 super::window_options("antigravity", cap, None, super::InterfaceLocale::Chinese);
+            assert_eq!(options[0], ("默认 · 1M".into(), Value::Null));
             assert_eq!(options.last().unwrap(), &("1M".into(), json!(1_000_000)));
         }
+        let astra = super::window_options(
+            "antigravity",
+            872_000,
+            None,
+            super::InterfaceLocale::Chinese,
+        );
+        assert_eq!(
+            astra,
+            vec![
+                ("默认 · 872K".into(), Value::Null),
+                ("128K".into(), json!(128_000)),
+                ("256K".into(), json!(256_000)),
+                ("512K".into(), json!(512_000)),
+                ("872K".into(), json!(872_000)),
+            ]
+        );
         let choices = super::window_options(
             "codex",
             200_000,
@@ -4915,11 +4955,116 @@ mod unified_route_tests {
     fn both_ready_managed_accounts_are_available_to_every_agent() {
         for provider in ["codex", "antigravity"] {
             let account = json!({"cli":"claude-code","id":"account","kind":"subscription","name":"Work",
-                "subscription":{"provider":provider,"account":{"status":"ready"},"modelMetadata":[{"id":"gemini-demo","contextWindow":200000}] }});
+                "subscription":{"provider":provider,"account":{"status":"ready"},"modelMetadata":[
+                    {"id":"gemini-demo","contextWindow":272000,"maxContextWindow":872000}
+                ]}});
             for (agent, _, protocol) in TABS {
                 let row = managed_subscription_catalog(&account, agent).unwrap();
-                assert_eq!(catalog_models(&row, agent, protocol).unwrap().len(), 1);
+                let models = catalog_models(&row, agent, protocol).unwrap();
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0]["contextWindow"], 872000);
             }
+        }
+    }
+
+    #[test]
+    fn non_claude_search_and_compaction_pickers_include_managed_subscriptions() {
+        use gpui::{TestAppContext, size};
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|window, cx| SettingsShell::new(commands, window, cx));
+        let request = drain()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::GetProviderSettings { request_id } => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        let snapshot = json!({
+            "revision": 1,
+            "providers": {
+                "claude-code": [
+                    {"id": "anthropic-official", "builtIn": true, "cli": "claude-code", "name": "Anthropic 官方"},
+                    {
+                        "id": "chatgpt-sub", "cli": "claude-code", "kind": "subscription", "name": "ChatGPT",
+                        "subscription": {
+                            "provider": "codex",
+                            "account": {"status": "ready", "email": "fixture@example.invalid"},
+                            "modelMetadata": [{
+                                "id": "gpt-6.3-astra",
+                                "contextWindow": 272000,
+                                "maxContextWindow": 872000,
+                                "supportedEfforts": ["low", "medium", "high", "xhigh"]
+                            }]
+                        }
+                    },
+                    {
+                        "id": "ds", "cli": "claude-code", "name": "DeepSeek",
+                        "endpoint": "https://api.deepseek.com/anthropic", "hasApiKey": true,
+                        "model": "deepseek-flash",
+                        "agentCatalogs": {"dsh": {"protocol": "openai-completions", "endpoint": "https://api.deepseek.com/v1", "models": [{"id": "deepseek-flash", "contextWindow": 1048576}]}}
+                    },
+                    {
+                        "id": "oc", "cli": "claude-code", "name": "opencode",
+                        "endpoint": "https://opencode.ai/inference/go/anthropic", "hasApiKey": true,
+                        "model": "deepseek-v4.1-flash",
+                        "agentCatalogs": {"dsh": {"protocol": "openai-completions", "endpoint": "https://opencode.ai/inference/go/v1", "models": [{"id": "deepseek-v4.1-flash", "contextWindow": 1048576}]}}
+                    }
+                ],
+                "codex": []
+            },
+            "agentSettings": {
+                "antigravity": {
+                    "allocation": {
+                        "defaultIndex": 0,
+                        "rows": [{"target": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}}],
+                        "webSearch": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"},
+                        "compaction": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}
+                    }
+                },
+                "codex": {
+                    "allocation": {
+                        "defaultIndex": 0,
+                        "rows": [{"target": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}}],
+                        "webSearch": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"},
+                        "compaction": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}
+                    }
+                },
+                "dsh": {
+                    "allocation": {
+                        "defaultIndex": 0,
+                        "rows": [{"target": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}}],
+                        "webSearch": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"},
+                        "compaction": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}
+                    }
+                }
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(1400.)));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.receive(
+                    ProviderSettingsReply {
+                        request_id: request,
+                        result: ProviderSettingsResult::Snapshot(snapshot),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(SETTINGS_ANIMATION_MS + 10));
+        for tab in 1..4 {
+            cx.update(|window, app| {
+                view.update(app, |shell, _| shell.agents.tab = tab);
+                window.refresh();
+                window.draw(app).clear();
+            });
+            // Trigger rendering of search & compaction pickers with saved subscription targets.
+            assert!(cx.debug_bounds("agent-search").is_some(), "tab {tab}");
+            assert!(cx.debug_bounds("agent-summary").is_some(), "tab {tab}");
         }
     }
 }

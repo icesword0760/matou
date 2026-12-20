@@ -3356,7 +3356,7 @@ fn exact_search_provider<'a>(config:&'a Value, assignment:&ClaudeRoleAssignment,
     }
     let (provider, metadata) = exact_api_provider(config, assignment, native_catalog)?;
     ensure!(
-        !provider.is_subscription() && !provider.via_chat && provider.upstream_protocol.is_none(),
+        !provider.via_chat && provider.upstream_protocol.is_none(),
         "Web search requires a native endpoint"
     );
     Ok((provider, metadata))

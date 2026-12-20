@@ -13604,7 +13604,7 @@ fn prepare_launch(
                     let mut launch = antigravity_launch::prepare_with_access(antigravity_launch::LaunchInput {
                         cwd, settings_path: None, model, permission, mode,
                         inherited_environment: environment, run_environment: Default::default(),
-                    },route,access)?;
+                    },route,access.clone())?;
                     if ProviderConfigStore::AGY_MANAGED && (launch.route.is_some() || summary.is_some()) {
                         if launch.route.is_none() {
                             launch.native_summary_profile(&shell_home)?;
@@ -13704,7 +13704,7 @@ fn prepare_launch(
                     if launch.route.is_some()
                         && let Some(search) = store.agent_search("antigravity", (!fresh_default).then_some(&metadata))?
                     {
-                        crate::agent_search::antigravity(&search, &mut launch)?;
+                        crate::agent_search::antigravity_with_access(&search, &mut launch, access.clone())?;
                     }
                     Ok(PreparedLaunch::Antigravity(launch, permission))
                 })();
@@ -13794,8 +13794,21 @@ fn prepare_launch(
                             verify_dsh_summary(&plan, &data_root, &config_dump, route)?;
                         }
                         let search = if route.is_some() {
-                            store.agent_search("dsh", prior)?
-                        } else { None };
+                            store
+                                .agent_search("dsh", prior)?
+                                .map(|s| {
+                                    let router = crate::agent_search::start_dsh(
+                                        &s,
+                                        &config_dump,
+                                        &plan.environment,
+                                        access.clone(),
+                                    )?;
+                                    Ok::<_, anyhow::Error>((s, router))
+                                })
+                                .transpose()?
+                        } else {
+                            None
+                        };
                         let bridges = crate::dsh_bridges::Bridges::prepare(
                             route.as_ref(), &plan.environment, access.as_ref(),
                         )?;

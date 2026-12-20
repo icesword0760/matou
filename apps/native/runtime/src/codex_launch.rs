@@ -276,7 +276,15 @@ pub(crate) fn prepare_for_card(
         store
             .agent_search("codex", binding)?
             .as_ref()
-            .map(|s| crate::agent_search::codex(s, metadata, &mut argv, &mut environment))
+            .map(|s| {
+                crate::agent_search::codex_with_access(
+                    s,
+                    metadata,
+                    &mut argv,
+                    &mut environment,
+                    access.cloned(),
+                )
+            })
             .transpose()?
     } else {
         None

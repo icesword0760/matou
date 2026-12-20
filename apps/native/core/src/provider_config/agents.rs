@@ -349,11 +349,14 @@ pub fn managed_subscription_catalog(row: &Value, agent: &str) -> Option<Value> {
         {
             continue;
         }
-        let Some(limit) = model["contextWindow"]
-            .as_u64()
-            .filter(|n| *n > 0 && i64::try_from(*n).is_ok())
-        else {
-            continue;
+        let valid_limit = |v: &Value| v.as_u64().filter(|n| *n > 0 && i64::try_from(*n).is_ok());
+        let limit = match (
+            valid_limit(&model["contextWindow"]),
+            valid_limit(&model["maxContextWindow"]),
+        ) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => continue,
         };
         let mut item = json!({"id":name,"contextWindow":limit});
         if let Some(levels) = model["supportedEfforts"].as_array() {
@@ -1134,7 +1137,9 @@ fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64, via_chat: b
     }
     if let Some(n) = choice.context_window {
         ensure!(
-            (agent != "antigravity" || matches!(n, 128_000 | 256_000 | 512_000 | 1_000_000))
+            (agent != "antigravity"
+                || n == capacity
+                || matches!(n, 128_000 | 256_000 | 512_000 | 1_000_000))
                 && n > 0
                 && n <= capacity
                 && i64::try_from(n).is_ok(),
@@ -1298,9 +1303,9 @@ fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<Ag
         if agent == "codex" {
             ensure!(
                 (route.is_managed_subscription() || codex_compaction_endpoint(&route.endpoint))
-                    && !summary.is_managed_subscription()
-                    && codex_compaction_endpoint(&summary.endpoint),
-                "Separate Codex compaction requires a managed primary and an API summary destination"
+                    && (summary.is_managed_subscription()
+                        || codex_compaction_endpoint(&summary.endpoint)),
+                "Separate Codex compaction requires managed primary and summary destinations"
             );
         }
         if let Some(level) = &choice.compaction_effort {
@@ -1623,7 +1628,7 @@ impl ProviderConfigStore {
     }
 
     pub fn agy_summary(&self, saved: Option<&Value>) -> Result<Option<AgentRoute>> {
-        let state = self.read()?;
+        let state = self.routing_state()?;
         let (target, level) = if let Some(meta) = saved {
             (&meta["agentCompaction"], &meta["agentCompactionEffort"])
         } else {

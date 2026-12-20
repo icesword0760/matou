@@ -51,8 +51,8 @@ pub(crate) struct Router {
     _bridges: Vec<crate::chat_adapter::ChatAdapter>,
     primary_bridge: bool,
     primary_hot: Option<Arc<RwLock<HotPrimary>>>,
-    pub(super) base_url: String,
-    pub(super) token: String,
+    pub(crate) base_url: String,
+    pub(crate) token: String,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -145,7 +145,7 @@ impl Router {
         Self::start_with_access(route, env, None)
     }
 
-    pub(super) fn start_with_access(
+    pub(crate) fn start_with_access(
         route: &AgentRoute,
         env: &BTreeMap<OsString, OsString>,
         access: Option<&SubscriptionAccess>,
@@ -164,10 +164,6 @@ impl Router {
     ) -> Result<Option<Self>> {
         let mut bridges = Vec::new();
         let summary = route.compaction.as_deref();
-        ensure!(
-            !summary.is_some_and(|s| s.is_managed_subscription()),
-            "Invalid compaction receiver"
-        );
         if summary.is_none() && !route.is_managed_subscription() {
             if route.needs_adapter() {
                 let bridge = crate::chat_adapter::ChatAdapter::start_with_proxy(
@@ -322,12 +318,13 @@ async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
         let state = state.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let subscription = match &state.primary.receiver {
-                Receiver::Subscription(_, binding) if !binding.is_revoked() => {
-                    Some(binding.clone())
-                }
-                _ => None,
-            };
+            let bindings: Vec<_> = std::iter::once(&state.primary.receiver)
+                .chain(state.summary.as_ref().map(|summary| &summary.receiver))
+                .filter_map(|receiver| match receiver {
+                    Receiver::Subscription(_, binding) => Some(binding.clone()),
+                    Receiver::Api(..) => None,
+                })
+                .collect();
             let service = service_fn(move |req| {
                 let state = state.clone();
                 async move { Ok::<_, Infallible>(state.forward(req).await.unwrap_or_else(failure)) }
@@ -338,8 +335,28 @@ async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
                 .header_read_timeout(Duration::from_secs(10))
                 .serve_connection(TokioIo::new(socket), service);
             let exchange = timeout(Duration::from_secs(1800), connection);
-            if let Some(binding) = subscription {
-                let mut revoked = std::pin::pin!(binding.cancelled());
+            if bindings.is_empty() {
+                let _ = exchange.await;
+            } else {
+                let revoked = async {
+                    if bindings.iter().any(|binding| binding.is_revoked()) {
+                        return;
+                    }
+                    let mut futures: Vec<_> = bindings
+                        .iter()
+                        .map(|binding| Box::pin(binding.cancelled()))
+                        .collect();
+                    std::future::poll_fn(|cx| {
+                        for future in &mut futures {
+                            if future.as_mut().poll(cx).is_ready() {
+                                return std::task::Poll::Ready(());
+                            }
+                        }
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                };
+                let mut revoked = std::pin::pin!(revoked);
                 let mut exchange = std::pin::pin!(exchange);
                 std::future::poll_fn(|cx| {
                     if revoked.as_mut().poll(cx).is_ready() {
@@ -349,8 +366,6 @@ async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
                     }
                 })
                 .await;
-            } else {
-                let _ = exchange.await;
             }
         });
     }
@@ -376,10 +391,12 @@ struct Turn {
 }
 
 impl State {
-    fn allowed(&self) -> bool {
-        match &self.primary.receiver {
+    fn allowed_for(target: &Destination) -> bool {
+        match &target.receiver {
             Receiver::Api(..) => true,
-            Receiver::Subscription(access, binding) => access.allowed_binding(binding) && !binding.is_revoked(),
+            Receiver::Subscription(access, binding) => {
+                access.allowed_binding(binding) && !binding.is_revoked()
+            }
         }
     }
 
@@ -422,10 +439,10 @@ impl State {
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
         .to_bytes();
-        if !self.allowed() {
+        let (target, body) = self.payload(compact, raw).ok_or(bad)?;
+        if !Self::allowed_for(target) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let (target, body) = self.payload(compact, raw).ok_or(bad)?;
         let failed = StatusCode::BAD_GATEWAY;
         let local_uri;
         let mut secrets = Vec::new();
@@ -506,7 +523,7 @@ impl State {
                 .await
                 .ok()?
             };
-            if !self.allowed() {
+            if !Self::allowed_for(target) {
                 return None;
             }
             Some((sender.send_request(outbound).await.ok()?, driver))
@@ -525,6 +542,37 @@ impl State {
         if let Receiver::Subscription(_, binding) = &target.receiver {
             // The engine uses internal model names. Strip those from each SSE
             // event before returning the response to the child process.
+            if compact {
+                let _driver = driver;
+                let data = timeout(
+                    Duration::from_secs(300),
+                    Limited::new(response.into_body(), MAX_BODY).collect(),
+                )
+                .await
+                .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                .map_err(|_| failed)?
+                .to_bytes();
+                let sanitized = crate::managed_bridge::sanitize_sse(
+                    &data,
+                    binding.model_prefix(),
+                    &target.model,
+                    &secrets,
+                )
+                .ok_or(failed)?;
+                if !valid_summary(&sanitized) {
+                    return Err(failed);
+                }
+                let mut reply = Response::new(
+                    Full::new(Bytes::from(sanitized))
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                );
+                reply.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok(reply);
+            }
             let turn_state = response.headers().get("x-codex-turn-state").filter(|value| {
                 value.to_str().is_ok_and(|text| {
                     !text.contains("matou-chatgpt/") && !text.contains("matou-antigravity/")

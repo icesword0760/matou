@@ -115,17 +115,46 @@ impl SettingsShell {
         let mut source = Value::Null;
         let mut messages_search = false;
         let mut dedicated = None;
-        for p in &self.providers.shared {
-            let Some(cat) = matou_native_core::provider_config::search_catalog(p, agent) else {continue};
-            let Some(items) = cat["models"].as_array().filter(|ms| !ms.is_empty()) else {
+        let primary_sources = main_sources(agent, &self.providers);
+        for p in primary_sources.iter() {
+            let is_sub = matches!(
+                p["cli"].as_str(),
+                Some(CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION)
+            );
+            let cat = if is_sub {
+                None
+            } else {
+                let Some(cat) = matou_native_core::provider_config::search_catalog(p, agent) else {
+                    continue;
+                };
+                Some(cat)
+            };
+            let items = if let Some(cat) = &cat {
+                cat["models"].as_array()
+            } else {
+                p["agentCatalogs"][agent]["models"].as_array()
+            };
+            let Some(items) = items.filter(|ms| !ms.is_empty()) else {
                 continue;
             };
             let target =
                 |m: &Value| json!({"source":p["cli"],"providerId":p["id"],"model":m["id"]});
-            sources.push((channel_name(p, &self.providers.shared), target(&items[0])));
+            let title = channel_name(p, &primary_sources);
+            let label = if is_sub {
+                format!("{title} · {}", route_badge(p, agent, l))
+            } else {
+                title
+            };
+            sources.push((label, target(&items[0])));
             if selected["source"] == p["cli"] && selected["providerId"] == p["id"] {
-                dedicated = cat["endpoint"].as_str().and_then(matou_native_core::provider_config::SearchService::at);
-                messages_search = cat["endpoint"] == matou_native_core::provider_config::DEEPSEEK_SEARCH;
+                dedicated = cat.as_ref().and_then(|c| {
+                    c["endpoint"]
+                        .as_str()
+                        .and_then(matou_native_core::provider_config::SearchService::at)
+                });
+                messages_search = cat.as_ref().is_some_and(|c| {
+                    c["endpoint"] == matou_native_core::provider_config::DEEPSEEK_SEARCH
+                });
                 source = target(&items[0]);
                 models.extend(
                     items

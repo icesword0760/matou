@@ -95,7 +95,10 @@ const PROVIDER_IDLE_RECOVERY: Duration = Duration::from_secs(15);
 
 pub(crate) struct DshLaunch {
     pub bridges: crate::dsh_bridges::Bridges,
-    pub search: Option<matou_native_core::provider_config::AgentRoute>,
+    pub search: Option<(
+        matou_native_core::provider_config::AgentRoute,
+        crate::agent_search::Router,
+    )>,
     pub switch: bool,
     pub route: Option<matou_native_core::provider_config::AgentRoute>,
     pub plan: DshLaunchPlan,
@@ -5155,8 +5158,8 @@ impl ShellOwner {
             let mut patch = bridges.apply(
                 &route, &config_dump, &mut plan.environment, &mut metadata, &mut secrets, &choices,
             )?;
-            if let Some(search) = search {
-                let router = crate::agent_search::dsh(&search, &config_dump, &mut metadata, &mut patch, &mut plan.environment)?;
+            if let Some((search, router)) = search {
+                crate::agent_search::apply_dsh(&search, &router, &mut metadata, &mut patch, &mut plan.environment);
                 secrets.push(router.token());
                 search_router = Some(router);
             }

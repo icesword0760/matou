@@ -1532,19 +1532,106 @@ fn codex_subscription_uses_the_confirmed_account_without_an_api_key() -> Result<
     let snap=db.edit_agent_allocation(CODEX,false,rev(),Some(&plan))?;
     let primary=db.agent_default(CODEX)?.unwrap();
     assert!(primary.api_key.is_empty());
-    assert_eq!(primary.capacity,272000);
+    assert_eq!(primary.capacity,512000);
     let binding=primary.binding();
     let menu=db.agent_model_menu(CODEX,&binding)?;
     assert_eq!(menu["groups"][0]["source"],"codex-subscription");
     assert_eq!(menu["groups"][0]["models"].as_array().unwrap().len(),1);
     assert_eq!(menu["groups"][0]["models"][0]["id"],"demo-sub");
+    assert_eq!(menu["groups"][0]["models"][0]["contextWindow"],512000);
     for v in [&menu,&binding,&snap["agentSettings"]] {assert_redacted(&v.to_string());assert!(!v.to_string().contains("test-index"));assert!(!v.to_string().contains("first@example.invalid"));}
     assert!(db.delete(CLAUDE,id).is_err());
-    for field in ["webSearch","compaction"] {let mut bad=plan.clone();bad[field]=t.clone();assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());}
+    for field in ["webSearch","compaction"] {
+        let mut with_sub=plan.clone();
+        with_sub[field]=t.clone();
+        db.edit_agent_allocation(CODEX,false,rev(),Some(&with_sub))?;
+    }
+    db.edit_agent_allocation(CODEX,false,rev(),Some(&plan))?;
     let mut bad=plan.clone();bad["rows"][0]["effort"]=json!("low");assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());
     assert!(db.resolve_agent("dsh",&target)?.is_managed_subscription());
     let mut changed=state(&root);changed["providers"][CLAUDE][1]["subscription"]["account"]["email"]=json!("second@example.invalid");edit_disk(&root,&changed)?;
     assert!(db.agent_launch(CODEX,Some(&binding)).is_err());
+    Ok(())
+}
+
+#[test]
+fn managed_subscription_exposes_max_context_window_compaction_and_search_across_agents() -> Result<()> {
+    let dir = temp();
+    let root = root(&dir);
+    let db = store(&root);
+    let mut account = subscription("codex");
+    account["model"] = json!("gpt-6.3-astra");
+    account["modelMapping"] = json!({"opus": "gpt-6.3-astra", "sonnet": "gpt-6.3-astra", "haiku": "gpt-6.3-astra"});
+    account["subscription"]["modelMetadata"] = json!([
+        {"id": "gpt-6.3-astra", "contextWindow": 272000, "maxContextWindow": 872000, "supportedEfforts": ["low", "medium", "high", "xhigh"]},
+        {"id": "gpt-5.6-luna", "contextWindow": 921000, "maxContextWindow": 872000, "supportedEfforts": ["high"]}
+    ]);
+    let row = db.adopt_subscription(&account)?;
+    let id = row["id"].as_str().unwrap();
+    let astra = json!({"source": "codex-subscription", "providerId": id, "model": "gpt-6.3-astra"});
+    let luna = json!({"source": "codex-subscription", "providerId": id, "model": "gpt-5.6-luna"});
+    let rev = || db.snapshot().unwrap()["revision"].as_u64().unwrap();
+
+    // Antigravity accepts exact maxContextWindow (872K), rejects above 872K, keeps 921K unshrunk.
+    let agy_plan = json!({
+        "defaultIndex": 0,
+        "rows": [
+            {"target": astra, "effort": "high", "contextWindow": 872000},
+            {"target": luna, "effort": "high"}
+        ],
+        "compaction": astra,
+        "compactionEffort": "low",
+        "webSearch": astra,
+        "webSearchEffort": "medium"
+    });
+    db.edit_agent_allocation("antigravity", false, rev(), Some(&agy_plan))?;
+    let agy_route = db.agent_default("antigravity")?.unwrap();
+    assert_eq!(agy_route.capacity, 872000);
+    assert_eq!(agy_route.context_window, Some(872000));
+    assert_eq!(agy_route.compaction.as_ref().unwrap().target.model, "gpt-6.3-astra");
+    assert_eq!(agy_route.compaction.as_ref().unwrap().effort.as_deref(), Some("low"));
+    let agy_search = db.agent_search("antigravity", None)?.unwrap();
+    assert!(agy_search.is_managed_subscription());
+    assert_eq!(agy_search.effort.as_deref(), Some("medium"));
+    assert_eq!(db.agy_summary(None)?.unwrap().capacity, 872000);
+    let agy_menu = db.agent_model_menu("antigravity", &Value::Null)?;
+    let luna_item = agy_menu["groups"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gpt-5.6-luna")
+        .unwrap();
+    assert_eq!(luna_item["contextWindow"], 921000);
+
+    let mut too_large = agy_plan.clone();
+    too_large["rows"][0]["contextWindow"] = json!(872001);
+    assert!(db.edit_agent_allocation("antigravity", false, rev(), Some(&too_large)).is_err());
+
+    // Codex and DSH accept managed subscription for primary, compaction, and web search.
+    let codex_plan = json!({
+        "defaultIndex": 0,
+        "rows": [{"target": astra, "contextWindow": 872000}],
+        "compaction": astra,
+        "compactionEffort": "low",
+        "webSearch": astra,
+        "webSearchEffort": "low"
+    });
+    db.edit_agent_allocation(CODEX, false, rev(), Some(&codex_plan))?;
+    assert_eq!(db.agent_default(CODEX)?.unwrap().compaction.unwrap().capacity, 872000);
+    assert_eq!(db.agent_search(CODEX, None)?.unwrap().effort.as_deref(), Some("low"));
+
+    let dsh_plan = json!({
+        "defaultIndex": 0,
+        "rows": [{"target": astra, "contextWindow": 872000}],
+        "compaction": astra,
+        "webSearch": astra
+    });
+    db.edit_agent_allocation("dsh", false, rev(), Some(&dsh_plan))?;
+    assert_eq!(db.agent_default("dsh")?.unwrap().capacity, 872000);
+    assert!(db.agent_search("dsh", None)?.unwrap().is_managed_subscription());
+    let mut bad_dsh_effort = dsh_plan.clone();
+    bad_dsh_effort["webSearchEffort"] = json!("low");
+    assert!(db.edit_agent_allocation("dsh", false, rev(), Some(&bad_dsh_effort)).is_err());
     Ok(())
 }
 

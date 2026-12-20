@@ -291,3 +291,220 @@ esac
     assert!(!events.contains("wrong-inference-bearer"));
     Ok(())
 }
+
+#[test]
+fn managed_subscriptions_power_web_search_compaction_and_custom_window_across_agents() -> Result<()> {
+    for (kind, source, model, expected_answer, expected_url) in [
+        (
+            SubscriptionProvider::ChatGpt,
+            "codex-subscription",
+            "gpt-6-astra",
+            "chatgpt_search_answer",
+            "https://example.invalid/chatgpt-search",
+        ),
+        (
+            SubscriptionProvider::Antigravity,
+            "antigravity-subscription",
+            "gemini-flash",
+            "agy_search_answer",
+            "https://example.invalid/agy-search",
+        ),
+    ] {
+        let fixture = Fixture::new("", LOGIN_TIMEOUT)?;
+        let service = &fixture.service;
+        let store = &service.store;
+        let root = fixture.root.path();
+        if kind == SubscriptionProvider::Antigravity {
+            store.confirm_antigravity_risk()?;
+        }
+        service.begin_settings(1)?;
+        let view = fixture.authorize(1, kind, "first")?;
+        let saved = service.commit_draft(
+            1,
+            &view.attempt_id,
+            &input(&view),
+            false,
+            &mut preferences()?,
+            1,
+        )?;
+        let access = SubscriptionAccess {
+            service: service.clone(),
+            blocked: Arc::default(),
+        };
+        let target: AgentTarget = serde_json::from_value(
+            json!({"source": source, "providerId": saved["id"], "model": model}),
+        )?;
+        let key = service.manager.current_connection().unwrap().client_key;
+
+        // 1. ManagedBridge /v1beta/models honors route.context_window override.
+        let mut sized = store.resolve_agent("antigravity", &target)?;
+        sized.context_window = Some(128_000);
+        let bridge = crate::managed_bridge::ManagedBridge::start("antigravity", &sized, access.clone())?;
+        let models_reply = exchange(&bridge.base_url, &bridge.token, "/v1beta/models", None)?;
+        assert!(models_reply.contains("\"inputTokenLimit\":128000"), "{models_reply}");
+        assert!(!models_reply.contains(&key));
+        drop(bridge);
+
+        // 2. Managed subscription web search works for Antigravity, Codex, and DSH.
+        let mut agy_plan_route = store.resolve_agent("antigravity", &target)?;
+        agy_plan_route.effort = Some("high".into());
+        let rev = store.snapshot()?["revision"].as_u64().unwrap();
+        store.edit_agent_allocation(
+            "antigravity",
+            false,
+            rev,
+            Some(&json!({"defaultIndex": 0, "rows": [{"target": target}], "webSearch": target, "webSearchEffort": "high"})),
+        )?;
+        let search_route = store.agent_search("antigravity", None)?.unwrap();
+        let cli = root.join("test-cli");
+        fs::write(&cli, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700))?;
+        let env = BTreeMap::from([("HOME".into(), root.into()), ("AGY_BIN".into(), cli.into())]);
+        let mut agy_plan = agy::prepare_with_access(
+            agy::LaunchInput {
+                cwd: root,
+                settings_path: None,
+                model: None,
+                permission: agy::PermissionMode::Default,
+                mode: agy::LaunchMode::Fresh,
+                inherited_environment: env.clone(),
+                run_environment: Default::default(),
+            },
+            Some(agy_plan_route),
+            Some(access.clone()),
+        )?;
+        crate::agent_search::antigravity_with_access(&search_route, &mut agy_plan, Some(access.clone()))?;
+        let agy_url = agy_plan.environment[OsStr::new("AGY_LLM_GATEWAY_URL")].to_str().unwrap().to_owned();
+        let agy_tok = agy_plan.environment[OsStr::new("AGY_LLM_GATEWAY_API_KEY")].to_str().unwrap().to_owned();
+        let agy_res = exchange(
+            &agy_url,
+            &agy_tok,
+            &format!("/v1beta/models/{model}:generateContent"),
+            Some(&json!({"contents": [{"role": "user", "parts": [{"text": "rust lang"}]}], "tools": [{"googleSearch": {}}]})),
+        )?;
+        assert!(
+            agy_res.starts_with("HTTP/1.1 200")
+                && agy_res.contains(expected_answer)
+                && agy_res.contains(expected_url)
+                && !agy_res.contains(&key),
+            "agy search failed for {source}: {agy_res}"
+        );
+
+        // Codex MCP search
+        let rev = store.snapshot()?["revision"].as_u64().unwrap();
+        store.edit_agent_allocation(
+            "codex",
+            false,
+            rev,
+            Some(&json!({"defaultIndex": 0, "rows": [{"target": target}], "webSearch": target, "webSearchEffort": "high"})),
+        )?;
+        let codex_search = store.agent_search("codex", None)?.unwrap();
+        let mut argv = Vec::new();
+        let mut codex_env = env.clone();
+        let mut codex_meta = json!({});
+        let codex_router = crate::agent_search::codex_with_access(
+            &codex_search,
+            &mut codex_meta,
+            &mut argv,
+            &mut codex_env,
+            Some(access.clone()),
+        )?;
+        let mcp_url = argv
+            .iter()
+            .find_map(|arg| arg.split_once(".url=\"").map(|(_, rest)| rest.trim_end_matches("/mcp\"")))
+            .unwrap()
+            .to_owned();
+        let mcp_tok = codex_router.token();
+        let mcp_res = exchange(
+            &mcp_url,
+            &mcp_tok,
+            "/mcp",
+            Some(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_web", "arguments": {"query": "rust lang"}}})),
+        )?;
+        assert!(
+            mcp_res.starts_with("HTTP/1.1 200")
+                && mcp_res.contains("\"isError\":false")
+                && mcp_res.contains(expected_answer)
+                && mcp_res.contains(expected_url)
+                && !mcp_res.contains(&key),
+            "codex search failed for {source}: {mcp_res}"
+        );
+
+        // DSH Messages search
+        let rev = store.snapshot()?["revision"].as_u64().unwrap();
+        store.edit_agent_allocation(
+            "dsh",
+            false,
+            rev,
+            Some(&json!({"defaultIndex": 0, "rows": [{"target": target}], "webSearch": target})),
+        )?;
+        let dsh_search = store.agent_search("dsh", None)?.unwrap();
+        let dsh_dump = "- id: web\n  name: '@deepseek-ai/dsh-web'\n  config:\n    searchProvider: deepseek-official\n    fetchProvider: http\n- id: web-search-deepseek\n  name: '@deepseek-ai/dsh-web-search-deepseek'\n  config:\n    apiKeyEnv: DEEPSEEK_API_KEY\n";
+        let dsh_router = crate::agent_search::start_dsh(&dsh_search, dsh_dump, &env, Some(access.clone()))?;
+        let mut dsh_patch = String::new();
+        let mut dsh_meta = json!({});
+        let mut dsh_env = env.clone();
+        crate::agent_search::apply_dsh(&dsh_search, &dsh_router, &mut dsh_meta, &mut dsh_patch, &mut dsh_env);
+        let dsh_url = dsh_patch
+            .lines()
+            .find_map(|line| line.strip_prefix("  config: "))
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap()["baseURL"].as_str().unwrap().to_owned())
+            .unwrap();
+        let dsh_res = exchange(
+            &dsh_url,
+            &dsh_router.token(),
+            "/messages",
+            Some(&json!({
+                "model": model,
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "rust lang"}]}],
+                "thinking": {"type": "disabled"},
+                "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]
+            })),
+        )?;
+        assert!(
+            dsh_res.starts_with("HTTP/1.1 200")
+                && dsh_res.contains("web_search_tool_result")
+                && dsh_res.contains(expected_answer)
+                && dsh_res.contains(expected_url)
+                && !dsh_res.contains(&key),
+            "dsh search failed for {source}: {dsh_res}"
+        );
+
+        // 3. Codex compaction with managed subscription summary sanitizes SSE and validates checkpoint.
+        let mut primary = store.resolve_agent("codex", &target)?;
+        primary.compaction = Some(Box::new(store.resolve_agent("codex", &target)?));
+        let compact_router = crate::codex_launch::compaction::Router::start_with_access(
+            &primary,
+            &env,
+            Some(&access),
+        )?
+        .unwrap();
+        let host = compact_router
+            .base_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap();
+        let mut socket = TcpStream::connect(host)?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let body = json!({"model": model, "input": "summarize", "stream": true}).to_string();
+        write!(
+            socket,
+            "POST /v1/responses HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nx-codex-turn-metadata: {{\"request_kind\":\"compaction\"}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            compact_router.token,
+            body.len()
+        )?;
+        let mut compact_res = String::new();
+        socket.read_to_string(&mut compact_res)?;
+        assert!(
+            compact_res.starts_with("HTTP/1.1 200")
+                && compact_res.contains("subscription_answer")
+                && !compact_res.contains("matou-chatgpt/")
+                && !compact_res.contains("matou-antigravity/")
+                && !compact_res.contains(&key),
+            "codex subscription compaction failed for {source}: {compact_res}"
+        );
+    }
+    Ok(())
+}

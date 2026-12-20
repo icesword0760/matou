@@ -66,18 +66,33 @@ fn search_route(
     effort: Option<&str>,
 ) -> Result<AgentRoute> {
     native_source(agent)?;
-    let mut route = resolve_catalog(state, agent, target, true)?;
+    let mut route = if matches!(
+        target.source.as_str(),
+        CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION
+    ) {
+        subscription_route(state, target)?
+    } else {
+        resolve_catalog(state, agent, target, true)?
+    };
     if let Some(level) = effort {
-        ensure!(route.endpoint != DEEPSEEK_SEARCH && SearchService::at(&route.endpoint).is_none(), "Search service has no reasoning level");
         ensure!(
-            match agent {
-                "antigravity" => antigravity_efforts(&target.model).contains(&level),
-                "codex" => CODEX_EFFORTS.contains(&level),
-                _ => false,
-            },
-            "Unsupported web search effort"
+            route.endpoint != DEEPSEEK_SEARCH && SearchService::at(&route.endpoint).is_none(),
+            "Search service has no reasoning level"
         );
-        route.effort = Some(level.to_owned());
+        if route.is_managed_subscription() {
+            ensure!(agent != "dsh", "Unsupported web search effort");
+            route.effort = Some(resolved_effort(state, agent, &route, level)?);
+        } else {
+            ensure!(
+                match agent {
+                    "antigravity" => antigravity_efforts(&target.model).contains(&level),
+                    "codex" => CODEX_EFFORTS.contains(&level),
+                    _ => false,
+                },
+                "Unsupported web search effort"
+            );
+            route.effort = Some(level.to_owned());
+        }
     }
     Ok(route)
 }
@@ -251,7 +266,7 @@ impl ProviderConfigStore {
             return Ok(None);
         }
         native_source(agent)?;
-        let state = self.read()?;
+        let state = self.routing_state()?;
         if let Some(saved) = binding {
             if saved["agentWebSearch"].is_null() {
                 ensure!(

@@ -184,7 +184,7 @@ fn three_transports_isolate_requests_citations_and_errors() {
                 json!({"stop_reason":"end_turn","content":[{"type":"server_tool_use","name":"web_search","id":"s1"},{"type":"web_search_tool_result","tool_use_id":"s1","content":[{"type":"web_search_result","title":"RESULT_MARKER","url":"https://example.invalid/item"}]}]}),
             ),
         };
-        let router = Router::start(protocol, &route, &Env::new()).unwrap();
+        let router = Router::start(protocol, &route, &Env::new(), None).unwrap();
         assert!(send(&router, path, &Value::Null, "wrong").starts_with("HTTP/1.1 403"));
         let mock = thread::spawn(move || {
             let mut missing = answer.clone();
@@ -387,6 +387,7 @@ fn agy_nonsearch_preserves_primary_and_rejects_ambiguous_history() {
         },
         &route,
         &Env::new(),
+        None,
     )
     .unwrap();
     let local = agy::endpoint_hash(&router.url);
@@ -438,7 +439,7 @@ fn live_deepseek_search_transports() {
         (Protocol::Codex,"/mcp",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_web","arguments":{"query":q}}}),"Sources:"),
         (Protocol::Dsh,"/messages",json!({"model":"deepseek-flash","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":q}]}],"thinking":{"type":"disabled"},"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1}]}),"web_search_tool_result"),
     ] {
-        let router=Router::start(protocol,&route,&Env::new()).unwrap();
+        let router=Router::start(protocol,&route,&Env::new(),None).unwrap();
         let response=send_with_timeout(&router,path,&body,&router.token,55);
         assert!(response.contains(expected) && response.contains("python.org"),"Missing verified response for {path}: {}",response.lines().next().unwrap_or_default());
         eprintln!("{path}: verified {expected} and python.org");
@@ -458,7 +459,7 @@ fn live_minimax_search_transports() {
         (Protocol::Codex,"/mcp",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_web","arguments":{"query":q}}}),"\"isError\":false"),
         (Protocol::Dsh,"/messages",msg.clone(),"web_search_tool_result"),
     ] {
-        let router=Router::start(protocol,&route,&Env::new()).unwrap();
+        let router=Router::start(protocol,&route,&Env::new(),None).unwrap();
         let response=send_with_timeout(&router,path,&body,&router.token,55);
         assert!(response.contains(expected) && response.contains("https://"),"Missing verified response for {path}");
         eprintln!("{path}: verified {expected} with sources");
@@ -473,4 +474,35 @@ fn live_minimax_search_transports() {
         let text=std::str::from_utf8(&raw).unwrap();
         assert!(text.contains("web_search_tool_result") && text.contains("https://") && text.contains("event: message_stop"));
     });
+}
+
+#[test]
+fn subscription_search_translation_verifies_citations_for_all_protocols() {
+    use super::protocols::{
+        extract_gemini_citations, extract_responses_citations, gemini_search_answer,
+        messages_search_answer, verified_gemini, verified_messages,
+    };
+    let responses = json!({
+        "status": "completed",
+        "error": null,
+        "output": [
+            {"type": "web_search_call", "status": "completed"},
+            {"type": "message", "status": "completed", "role": "assistant", "content": [{
+                "type": "output_text",
+                "text": "Rust official site",
+                "annotations": [
+                    {"type": "url_citation", "title": "Rust", "url": "https://www.rust-lang.org/"}
+                ]
+            }]}
+        ]
+    });
+    let (text, links) = extract_responses_citations(&responses).unwrap();
+    assert_eq!(text, "Rust official site");
+    assert_eq!(links, vec![("https://www.rust-lang.org/".into(), "Rust".into())]);
+    let gemini = gemini_search_answer("rust official", text.clone(), links.clone());
+    assert!(verified_gemini(&gemini));
+    let (g_text, g_links) = extract_gemini_citations(&gemini).unwrap();
+    assert_eq!((g_text, g_links), (text.clone(), links.clone()));
+    let messages = messages_search_answer("rust official", text, links);
+    assert!(verified_messages(&messages));
 }

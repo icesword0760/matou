@@ -278,6 +278,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.path.startswith("/v1beta/models/") and self.command == "POST":
             model, operation = path.path.removeprefix("/v1beta/models/").rsplit(":", 1)
             assert model in shared_models and not self.headers.get("Cookie")
+            if body.get("tools") == [{"googleSearch": {}}]:
+                audit("gemini-search", model=model, effort=body.get("generationConfig"))
+                q = body["contents"][0]["parts"][0]["text"]
+                return self.response(200, {
+                    "modelVersion": model,
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"role": "model", "parts": [{"text": "agy_search_answer"}]},
+                        "groundingMetadata": {
+                            "webSearchQueries": [q],
+                            "groundingChunks": [{"web": {"uri": "https://example.invalid/agy-search", "title": "AGY Search"}}],
+                        },
+                    }],
+                })
             assert body["tools"][0]["functionDeclarations"][0]["parameters"] == {"type": "object", "minProperties": 1}
             audit("gemini-request", model=model, effort=body["generationConfig"]["thinkingConfig"])
             result = {"modelVersion": model, "candidates": [{"content": {"parts": [{"text": "gemini-answer"}]}}]}
@@ -297,6 +311,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/responses" and self.command == "POST":
             assert not self.headers.get("Cookie") and not self.headers.get("x-api-key")
             assert body["model"] in ("matou-chatgpt/gpt-6-astra", "matou-antigravity/gemini-flash")
+            if body.get("tools") == [{"type": "web_search"}]:
+                audit("responses-search", model=body["model"], effort=body.get("reasoning"))
+                return self.response(200, {
+                    "id": "resp_search",
+                    "model": body["model"],
+                    "status": "completed",
+                    "error": None,
+                    "output": [
+                        {"type": "web_search_call", "status": "completed"},
+                        {
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "chatgpt_search_answer",
+                                "annotations": [{
+                                    "type": "url_citation",
+                                    "title": "ChatGPT Search",
+                                    "url": "https://example.invalid/chatgpt-search",
+                                }],
+                            }],
+                        },
+                    ],
+                })
             audit("codex-response", model=body["model"], continued="summary" in str(body.get("input", "")))
             if (directory / "fixture-codex-limit").exists():
                 return self.response(429, {"error": "fixture-private"})
