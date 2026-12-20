@@ -31,6 +31,8 @@ use tower_service::Service;
 
 mod request;
 mod response;
+mod upstream;
+pub(crate) use request::normalize_gemini_schema;
 #[cfg(test)]
 mod tests;
 
@@ -53,8 +55,10 @@ pub(crate) struct HotTarget {
 struct State {
     host: String,
     token: String,
+    opencode_session: String,
     protocol: Protocol,
     passthrough: bool,
+    upstream: Option<String>,
     /// The model identifier the child CLI was launched with and sends on local requests.
     launch_model: String,
     /// Live upstream target rewritten per request on same-provider hot switches.
@@ -89,15 +93,17 @@ impl ChatAdapter {
             agent,
             route,
             ProxyEnvironment::capture(env, &Default::default()),
+            None,
         )
     }
     pub(crate) fn start_with_proxy(
         agent: &str,
         route: &AgentRoute,
         proxy: ProxyEnvironment,
+        run_session: Option<&str>,
     ) -> Result<Self> {
         ensure!(
-            route.via_chat || agent == "dsh",
+            route.needs_adapter() || agent == "dsh",
             "Only a declared Chat provider can be converted"
         );
         let protocol = match agent {
@@ -126,7 +132,19 @@ impl ChatAdapter {
                         && matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))),
             "Invalid third-party Chat connection"
         );
-        let uri = format!("{}/chat/completions", url.as_str().trim_end_matches('/')).parse()?;
+        let base = url.as_str().trim_end_matches('/');
+        let path = match route.upstream_protocol.as_deref() {
+            Some("anthropic-messages") if !base.ends_with("/v1") => "v1/messages".to_owned(),
+            Some("gemini") if !base.ends_with("/v1beta") => {
+                format!("v1beta/models/{}:generateContent", route.target.model)
+            }
+            Some("anthropic-messages") => "messages".to_owned(),
+            Some("gemini") => format!("models/{}:generateContent", route.target.model),
+            Some("openai-responses") => "responses".to_owned(),
+            Some(_) => anyhow::bail!("Unsupported upstream protocol"),
+            None => "chat/completions".to_owned(),
+        };
+        let uri = format!("{base}/{path}").parse()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let host = listener.local_addr()?.to_string();
@@ -141,8 +159,12 @@ impl ChatAdapter {
         let state = Arc::new(State {
             host,
             token: token.clone(),
+            opencode_session: run_session
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             protocol,
             passthrough: agent == "dsh",
+            upstream: route.upstream_protocol.clone(),
             launch_model: route.target.model.clone(),
             hot: Arc::clone(&hot),
             uri,
@@ -285,6 +307,9 @@ impl State {
             .to_bytes();
         let mut data: Value = serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
         let stream = stream.unwrap_or(data["stream"] == true);
+        if self.upstream.is_some() {
+            return upstream::handle(self, data, hot, stream).await;
+        }
         // DSH already speaks Chat. Rewrite the verified same-provider model and reasoning fields.
         if self.passthrough {
             if (data["model"] != self.launch_model && data["model"] != hot.model)
@@ -368,13 +393,32 @@ impl State {
         }
     }
     async fn post(&self, data: Bytes) -> Option<(Response<Incoming>, http_proxy::AbortOnDrop)> {
-        let uri = &self.uri;
+        self.post_uri(data, &self.uri).await
+    }
+    async fn post_uri(
+        &self,
+        data: Bytes,
+        uri: &Uri,
+    ) -> Option<(Response<Incoming>, http_proxy::AbortOnDrop)> {
         let mut req = Request::post(uri.path_and_query()?.as_str())
             .header(header::HOST, uri.authority()?.as_str())
             .header(header::AUTHORIZATION, format!("Bearer {}", self.key))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(data))
             .ok()?;
+        http_proxy::set_opencode_session(req.headers_mut(), uri.host(), &self.opencode_session)
+            .ok()?;
+        if self.upstream.as_deref() == Some("anthropic-messages") {
+            req.headers_mut()
+                .insert("x-api-key", self.key.parse().ok()?);
+            req.headers_mut()
+                .insert("anthropic-version", "2023-06-01".parse().ok()?);
+            req.headers_mut().remove(header::AUTHORIZATION);
+        } else if self.upstream.as_deref() == Some("gemini") {
+            req.headers_mut()
+                .insert("x-goog-api-key", self.key.parse().ok()?);
+            req.headers_mut().remove(header::AUTHORIZATION);
+        }
         let (mut sender, driver) = if uri.scheme_str() == Some("http") {
             // Only literal loopback is permitted over cleartext. Never proxy it.
             http_proxy::connect_http1(http_proxy::http_connector().call(uri.clone()).await.ok()?)
@@ -385,7 +429,7 @@ impl State {
                 .await
                 .ok()?
         } else {
-            http_proxy::connect_http1(http_proxy::direct_https(uri.clone()).await.ok()?)
+            http_proxy::connect_http1(self.proxy.connect_https(uri.clone()).await.ok()?)
                 .await
                 .ok()?
         };

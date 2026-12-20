@@ -102,6 +102,7 @@ struct State {
 pub(crate) struct Router {
     // Gemini requests may need a Chat transport below the search splitter.
     chat: Option<crate::chat_adapter::ChatAdapter>,
+    managed: Option<crate::managed_bridge::ManagedBridge>,
     url: String,
     token: String,
     identity: Option<(String, String)>,
@@ -119,7 +120,7 @@ impl Drop for Router {
 impl Router {
     fn start(protocol: Protocol, route: &AgentRoute, env: &Env) -> Result<Self> {
         ensure!(
-            !route.via_chat,
+            !route.needs_adapter() && !route.is_managed_subscription(),
             "独立搜索需要原生搜索接口，不能通过聊天转换器调用"
         );
         let search = Destination::new(&route.endpoint, &route.api_key, &route.target.model)?;
@@ -156,6 +157,7 @@ impl Router {
             token,
             identity: None,
             chat: None,
+            managed: None,
             stop: Some(stop),
             worker: Some(worker),
         })
@@ -191,10 +193,28 @@ pub(crate) fn agy_chat(route: &AgentRoute, env: &mut Env) -> Result<Router> {
         token: chat.token.clone(),
         identity,
         chat: Some(chat),
+        managed: None,
         stop: None,
         worker: None,
     })
 }
+pub(crate) fn agy_subscription(
+    bridge: crate::managed_bridge::ManagedBridge,
+    hash: &str,
+    env: &mut Env,
+) -> Router {
+    bypass_loopback(env);
+    Router {
+        identity: Some((agy::endpoint_hash(&bridge.base_url), hash.to_owned())),
+        url: bridge.base_url.clone(),
+        token: bridge.token.clone(),
+        chat: None,
+        managed: Some(bridge),
+        stop: None,
+        worker: None,
+    }
+}
+
 pub(crate) fn bypass_loopback(env: &mut Env) {
     for key in ["NO_PROXY", "no_proxy"] {
         let mut value = env
@@ -271,7 +291,7 @@ pub(crate) fn antigravity(search: &AgentRoute, plan: &mut agy::LaunchPlan) -> Re
     let digest = agy::endpoint_hash(base);
     ensure!(
         match &plan.search {
-            Some(r) => r.chat.is_some() && r.upstream_hash(&digest) == Some(hash.as_str()),
+            Some(r) => (r.chat.is_some() || r.managed.is_some()) && r.upstream_hash(&digest) == Some(hash.as_str()),
             None => digest == *hash,
         },
         "Gemini destination changed"
@@ -286,7 +306,10 @@ pub(crate) fn antigravity(search: &AgentRoute, plan: &mut agy::LaunchPlan) -> Re
     );
     let mut router = Router::start(Protocol::Gemini { main }, search, env)?;
     router.identity = Some((agy::endpoint_hash(&router.url), hash.clone()));
-    router.chat = plan.search.take().and_then(|mut r| r.chat.take());
+    if let Some(mut primary) = plan.search.take() {
+        router.chat = primary.chat.take();
+        router.managed = primary.managed.take();
+    }
     bypass_loopback(env);
     env.insert("AGY_LLM_GATEWAY_URL".into(), router.url.clone().into());
     env.insert(

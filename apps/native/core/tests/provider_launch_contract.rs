@@ -1974,8 +1974,12 @@ fn projects_model_effort_and_permissions_in_order() -> Result<()> {
                 .collect::<Vec<_>>()
         );
     }
-    let launch = prepare(temp.path(), json!({"model": "custom-small[1M]"}), &[])?;
-    assert_eq!(launch.argv, ["--model", "custom-small[1M]"]);
+    // A literal model that also appears in a role mapping follows the provider
+    // level when that role is set to follow. A context suffix does not change it.
+    for literal in ["custom-small", "custom-small[1M]"] {
+        let launch = prepare(temp.path(), json!({"model": literal}), &[])?;
+        assert_eq!(launch.argv, ["--model", literal, "--effort", "medium"]);
+    }
     let launch = prepare(temp.path(), json!({"model": ""}), &[])?;
     assert_eq!(launch.argv, ["--effort", "medium"]);
     Ok(())

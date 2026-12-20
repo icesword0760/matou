@@ -119,8 +119,8 @@ pub(super) fn annotate_menu(
 }
 
 fn same_third_party_connection(a: &AgentRoute, b: &AgentRoute) -> bool {
-    !a.is_codex_subscription()
-        && !b.is_codex_subscription()
+    !a.is_managed_subscription()
+        && !b.is_managed_subscription()
         && is_third_party_source(&a.target.source)
         && a.target.source == b.target.source
         && a.target.provider_id == b.target.provider_id
@@ -129,6 +129,7 @@ fn same_third_party_connection(a: &AgentRoute, b: &AgentRoute) -> bool {
         && a.api_key == b.api_key
         && !a.api_key.is_empty()
         && a.via_chat == b.via_chat
+        && a.upstream_protocol == b.upstream_protocol
 }
 
 fn resolve_target_effort(
@@ -231,7 +232,7 @@ pub(in crate::host) fn try_switch_model(
                 && source.endpoint.as_str().trim_end_matches('/')
                     == after.endpoint.trim_end_matches('/')
                 && source.api_key == after.api_key
-                && source.via_chat == after.via_chat,
+                && source.via_chat == after.via_chat && source.upstream_protocol == after.upstream_protocol,
             "供应商连接已变更，请重新选择"
         );
         let target_window = projection
@@ -396,7 +397,7 @@ pub(in crate::host) fn try_set_effort(
     }
     let route = store.resolve_agent(agent, target)?;
     ensure!(
-        !route.is_codex_subscription()
+        !route.is_managed_subscription()
             && is_third_party_source(&target.source)
             && !target.provider_id.is_empty(),
         "官方连接不支持代理热切"

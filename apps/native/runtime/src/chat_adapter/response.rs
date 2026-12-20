@@ -85,7 +85,7 @@ impl Output {
         }
         data
     }
-    fn begin(&self) -> String {
+    pub(super) fn begin(&self) -> String {
         match self.protocol {
             Protocol::Responses => event(
                 json!({"type":"response.created","response":self.responses(json!([]),"in_progress")}),
@@ -96,7 +96,7 @@ impl Output {
             Protocol::Gemini => String::new(),
         }
     }
-    fn delta(&mut self, chunk: &Value, stream: bool) -> Result<String> {
+    pub(super) fn delta(&mut self, chunk: &Value, stream: bool) -> Result<String> {
         ensure!(chunk["error"].is_null(), "Chat error");
         if let Some(n) = chunk["usage"]["prompt_tokens"].as_u64() {
             self.input = n
@@ -211,7 +211,7 @@ impl Output {
     }
     // Tool arguments are not executable until every fragment and the finish reason
     // have arrived. A truncated or unrecognised call fails the entire response.
-    fn finish(self, stream: bool) -> Result<(Value, String)> {
+    pub(super) fn finish(self, stream: bool) -> Result<(Value, String)> {
         let truncated = match self.reason.as_deref() {
             Some("length") if self.calls.is_empty() => true,
             Some("stop") if self.calls.is_empty() => false,
@@ -362,7 +362,10 @@ impl Output {
     }
 }
 
-struct Events(mpsc::Receiver<Bytes>, tokio::task::JoinHandle<()>);
+pub(super) struct Events(
+    pub(super) mpsc::Receiver<Bytes>,
+    pub(super) tokio::task::JoinHandle<()>,
+);
 impl Drop for Events {
     fn drop(&mut self) {
         self.1.abort();

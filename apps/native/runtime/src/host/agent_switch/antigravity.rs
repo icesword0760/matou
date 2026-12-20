@@ -135,7 +135,7 @@ pub(super) fn inspect(
                     return Ok(());
                 }
             };
-            for group in result["groups"].as_array_mut().into_iter().flatten() {
+            for group in available_groups(result) {
                 for model in group["models"].as_array_mut().into_iter().flatten() {
                     if let Some(n) = model["id"].as_str().and_then(|id| windows.get(id))
                         && let Some(capacity) = model["contextWindow"].as_u64()
@@ -165,13 +165,14 @@ pub(super) fn inspect(
                         .is_some_and(|n| *n > used)
                     && let Some(group) = result["groups"].as_array().and_then(|groups| {
                         groups.iter().find(|g| {
-                            g["source"] == target.source
+                            g["unavailable"] != true
+                                && g["source"] == target.source
                                 && g["providerId"] == target.provider_id
-                                && g["endpoint"] == summary.endpoint
+                                && (summary.is_managed_subscription() || g["endpoint"] == summary.endpoint)
                         })
                     })
                 {
-                    result["compact"] = json!({"manual":true,"target":target,"name":group["name"],"endpoint":summary.endpoint,"effort":summary.effort});
+                    result["compact"] = json!({"manual":true,"target":target,"name":group["name"],"endpoint":group["endpoint"],"effort":summary.effort});
                     result["compactBlocked"] = json!(false);
                 }
             }
@@ -220,7 +221,7 @@ pub(super) fn inspect(
                             json!(antigravity_launch::official_target(active_official_raw));
                         result["model"] = json!(active_official_raw);
                     }
-                    for group in result["groups"].as_array_mut().into_iter().flatten() {
+                    for group in available_groups(result) {
                         for model in group["models"].as_array_mut().into_iter().flatten() {
                             if let Some(declared) =
                                 model["contextWindow"].as_u64().filter(|n| *n > 0)
@@ -444,7 +445,7 @@ pub(super) fn begin(
         used < effective_capacity(&windows, &from)?.min(effective_capacity(&windows, &to)?),
         "Insufficient shared window capacity"
     );
-    let original_endpoint = antigravity_launch::endpoint_hash(&from.endpoint);
+    let original_endpoint = from.endpoint_hash();
     ensure!(
         (official && effective_metadata["agentEndpointHash"].is_null())
             || effective_metadata["agentEndpointHash"] == original_endpoint,
@@ -538,7 +539,7 @@ pub(super) fn begin(
         original,
         requested: target,
         original_endpoint,
-        requested_endpoint: antigravity_launch::endpoint_hash(&to.endpoint),
+        requested_endpoint: to.endpoint_hash(),
         fresh_original: None,
         reverting: false,
         compact: None,
@@ -634,7 +635,7 @@ fn begin_compact(
     );
     let home = options.shell_home.clone();
     let requested_endpoint = summary.endpoint_hash();
-    let plan = antigravity_launch::prepare_routed(
+    let plan = antigravity_launch::prepare_with_access(
         antigravity_launch::LaunchInput {
             cwd,
             settings_path: None,
@@ -645,6 +646,7 @@ fn begin_compact(
             run_environment: Default::default(),
         },
         Some(summary),
+        owner.subscription_access(),
     )?;
     let switch = ModelSwitch {
         original_endpoint: from.endpoint_hash(),

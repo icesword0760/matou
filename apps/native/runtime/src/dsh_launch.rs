@@ -386,11 +386,16 @@ pub(crate) fn model_patch(
     dump: &str,
     route: &matou_native_core::provider_config::AgentRoute,
 ) -> Result<String> {
-    model_patch_at(dump, route, &route.endpoint)
+    // Profile probes must never put a logical account pin in a child patch.
+    let base = if needs_adapter(route) { "http://127.0.0.1:1/v1" } else { &route.endpoint };
+    model_patch_at(dump, route, base)
 }
 
 pub(crate) fn needs_adapter(route: &matou_native_core::provider_config::AgentRoute) -> bool {
-    route.thinking_switch
+    route.is_managed_subscription()
+        || route.needs_adapter()
+        || crate::http_proxy::is_opencode_endpoint(&route.endpoint)
+        || route.thinking_switch
         || route
             .effort
             .as_deref()
@@ -402,7 +407,9 @@ pub(crate) fn model_patch_at(
     route: &matou_native_core::provider_config::AgentRoute,
     base: &str,
 ) -> Result<String> {
-    model_patch_with_choices(dump, route, base, &[])
+    let summary = route.compaction.as_deref().filter(|r| needs_adapter(r))
+        .map(|_| "http://127.0.0.1:1/v1");
+    model_patch_with_choices(dump, route, base, &[], summary)
 }
 
 // DSH reads the last selection from history before it applies the run's
@@ -412,6 +419,7 @@ pub(crate) fn model_patch_with_choices(
     route: &matou_native_core::provider_config::AgentRoute,
     base: &str,
     choices: &[serde_json::Value],
+    summary_base: Option<&str>,
 ) -> Result<String> {
     for id in ["llm-pi-ai", "agent-default-model"] {
         // Cordis replaces the entire config mapping. Refuse custom entries
@@ -472,7 +480,7 @@ pub(crate) fn model_patch_with_choices(
     let mut summary_patch = String::new();
     if let Some(summary) = &route.compaction {
         let model = json!({"id":summary.target.model,"name":summary.target.model,"contextWindow":summary.capacity});
-        let same = !needs_adapter(route)
+        let same = !needs_adapter(route) && summary_base.is_none()
             && summary.target.source == route.target.source
             && summary.target.provider_id == route.target.provider_id;
         let summary_provider = if same {
@@ -486,7 +494,7 @@ pub(crate) fn model_patch_with_choices(
         } else {
             let key = format!("matou-summary-{}", &summary.endpoint_hash()[..16]);
             providers[&key] = json!({"api":"openai-completions","apiKeyEnv":"MATOU_DSH_SUMMARY_KEY",
-                "baseURL":summary.endpoint,"models":[model]});
+                "baseURL":summary_base.unwrap_or(&summary.endpoint),"models":[model]});
             key
         };
         let window = route.context_window.unwrap_or(route.capacity);
@@ -807,6 +815,91 @@ pub fn choose_profile(
     check_profile(&dump, None)?;
     observation_patch(&dump, "observer", "local", "check")?;
     save_profile(root, name)
+}
+
+#[cfg(test)]
+mod opencode_transport_tests {
+    use super::*;
+    use matou_native_core::provider_config::{AgentRoute, AgentTarget};
+
+    fn route(endpoint: &str) -> AgentRoute {
+        AgentRoute {
+            via_chat: false,
+            upstream_protocol: None,
+            thinking_switch: false,
+            target: AgentTarget {
+                source: "codex".into(),
+                provider_id: "fixture".into(),
+                model: "chat-model".into(),
+            },
+            endpoint: endpoint.into(),
+            api_key: "synthetic-provider-key".into(),
+            capacity: 128000,
+            compaction: None,
+            effort: None,
+            context_window: None,
+        }
+    }
+
+    #[test]
+    fn opencode_chat_requires_adapter_only_for_the_provider_hostname() {
+        for endpoint in [
+            "https://opencode.ai/inference/go/v1",
+            "https://gateway.opencode.ai/custom/v1",
+            "https://OPENCODE.AI/inference/go/v1",
+        ] {
+            assert!(needs_adapter(&route(endpoint)), "{endpoint}");
+        }
+        for endpoint in [
+            "https://notopencode.ai/v1",
+            "https://opencode.ai.example.com/v1",
+            "https://example.com/opencode.ai/v1",
+            "https://example.com/v1?host=opencode.ai",
+            "https://127.0.0.1/v1",
+            "invalid-opencode.ai",
+        ] {
+            assert!(!needs_adapter(&route(endpoint)), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn opencode_patch_uses_loopback_chat_and_runtime_key_reference() -> Result<()> {
+        let route = route("https://opencode.ai/inference/go/v1");
+        let dump = "- id: llm-pi-ai\n- id: agent-default-model\n";
+        let mut environment = BTreeMap::new();
+        let bridges = crate::dsh_bridges::Bridges::prepare(Some(&route), &environment, None)?;
+        let patch = bridges.apply(
+            &route,
+            dump,
+            &mut environment,
+            &mut route.binding(),
+            &mut Vec::new(),
+            &[],
+        )?;
+        let providers: serde_json::Value = serde_json::from_str(
+            patch
+                .lines()
+                .find_map(|line| line.strip_prefix("    providers: "))
+                .context("Missing run provider")?,
+        )?;
+        let provider = providers.as_object().unwrap().values().next().unwrap();
+        assert_eq!(provider["api"], "openai-completions");
+        let bridge = bridges
+            .hot()
+            .expect("OpenCode requires a passthrough adapter");
+        assert_eq!(provider["baseURL"], format!("{}/v1", bridge.base_url));
+        assert_eq!(provider["apiKeyEnv"], "MATOU_DSH_ROUTE_KEY");
+        assert_eq!(
+            environment[OsStr::new("MATOU_DSH_ROUTE_KEY")],
+            OsStr::new(&bridge.token)
+        );
+        assert!(!environment.values().any(|v| v == "synthetic-provider-key"));
+        assert!(!patch.contains(&bridge.token));
+        assert!(!patch.contains("synthetic-provider-key"));
+        assert!(!patch.contains("https://opencode.ai"));
+        assert!(model_patch(dump, &route)?.contains("http://127.0.0.1:1/v1"));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

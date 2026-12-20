@@ -16,10 +16,13 @@ pub(super) fn inputs(state: &Value) -> Value {
     ];
     for source in CLIS {
         for row in state["providers"][source].as_array().into_iter().flatten() {
+            let managed = managed_subscription_catalog(row,"antigravity");
+            let source = managed.as_ref().and_then(|r|r["cli"].as_str()).unwrap_or(source);
+            let row = managed.as_ref().unwrap_or(row);
             let effective = agents::effective_provider(row);
             let row = effective.as_ref();
             let catalog =
-                chat_fallback(row, "antigravity").unwrap_or(&row["agentCatalogs"]["antigravity"]);
+                chat_fallback(row, "antigravity").or_else(|| upstream_fallback(row,"antigravity")).unwrap_or(&row["agentCatalogs"]["antigravity"]);
             if !catalog.is_null() {
                 rows.push(json!([source, row["id"], catalog]));
             }
@@ -50,9 +53,12 @@ fn declarations_for(
     let mut limits = Windows::new();
     for source in CLIS {
         for row in state["providers"][source].as_array().into_iter().flatten() {
+            let managed = managed_subscription_catalog(row,"antigravity");
+            let source = managed.as_ref().and_then(|r|r["cli"].as_str()).unwrap_or(source);
+            let row = managed.as_ref().unwrap_or(row);
             let effective = agents::effective_provider(row);
             let row = effective.as_ref();
-            let chat = chat_fallback(row, "antigravity");
+            let chat = chat_fallback(row, "antigravity").or_else(|| upstream_fallback(row,"antigravity"));
             let cat = chat.unwrap_or(&row["agentCatalogs"]["antigravity"]);
             if cat.is_null() {
                 continue;
@@ -61,14 +67,14 @@ fn declarations_for(
                 chat.is_some() || cat["protocol"] == "gemini",
                 "Invalid agy protocol"
             );
-            for model in cat["models"].as_array().context("Missing agy catalog")? {
+            for model in cat["models"].as_array().context("Missing agy catalog")?.iter().filter(|m| is_chat_model(m)) {
                 let id = model["id"]
                     .as_str()
                     .filter(|id| agents::valid_model(id))
                     .context("Invalid agy model")?;
                 // Fresh cards have no binding yet. Keep previously published Chat
                 // rows while still declared, so another launch cannot evict them.
-                if chat.is_some()
+                if (chat.is_some() || managed.is_some())
                     && !requested.is_some_and(|t| {
                         t.source == source && t.provider_id == row["id"] && t.model == id
                     })

@@ -1542,7 +1542,7 @@ fn codex_subscription_uses_the_confirmed_account_without_an_api_key() -> Result<
     assert!(db.delete(CLAUDE,id).is_err());
     for field in ["webSearch","compaction"] {let mut bad=plan.clone();bad[field]=t.clone();assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());}
     let mut bad=plan.clone();bad["rows"][0]["effort"]=json!("low");assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());
-    assert!(db.resolve_agent("dsh",&target).is_err());
+    assert!(db.resolve_agent("dsh",&target)?.is_managed_subscription());
     let mut changed=state(&root);changed["providers"][CLAUDE][1]["subscription"]["account"]["email"]=json!("second@example.invalid");edit_disk(&root,&changed)?;
     assert!(db.agent_launch(CODEX,Some(&binding)).is_err());
     Ok(())
@@ -1638,7 +1638,7 @@ fn known_preset_models_are_shared_automatically_across_agents() -> Result<()> {
         assert!(matou_native_core::provider_config::preset_chat_endpoint(endpoint).is_none());
     }
 
-    // Unknown custom endpoints are not guessed; they still need confirmation.
+    // A confirmed Messages directory is sufficient for single-protocol fallback.
     let custom_dir = temp();
     let custom_root = root(&custom_dir);
     edit_disk(&custom_root, &json!({
@@ -1656,11 +1656,49 @@ fn known_preset_models_are_shared_automatically_across_agents() -> Result<()> {
         }
     }))?;
     let custom = store(&custom_root);
-    assert!(custom.snapshot()?["providers"]["claude-code"][1]["agentCatalogs"].is_null());
+    assert_eq!(custom.snapshot()?["providers"]["claude-code"][1]["agentCatalogs"]["claude-code"]["protocol"],"anthropic-messages");
     assert!(custom.resolve_agent("antigravity", &AgentTarget {
         source: "claude-code".into(),
         provider_id: "custom".into(),
         model: "demo".into(),
-    }).is_err());
+    })?.needs_adapter());
+    Ok(())
+}
+
+#[test]
+fn both_managed_subscriptions_protect_allocated_agy_and_dsh_accounts() -> Result<()> {
+    for provider in ["codex","antigravity"] {
+        for agent in ["antigravity","dsh"] {
+            let dir=temp(); let data_root=root(&dir); let db=store(&data_root);
+            if provider=="antigravity" { db.confirm_antigravity_risk()?; }
+            let row=db.adopt_subscription(&subscription(provider))?;
+            let id=row["id"].as_str().unwrap();
+            let source=if provider=="codex" {"codex-subscription"} else {"antigravity-subscription"};
+            let target=json!({"source":source,"providerId":id,"model":"demo-sub"});
+            let plan=json!({"defaultIndex":0,"rows":[{"target":target,"effort":"high"}]});
+            let rev=db.snapshot()?["revision"].as_u64().unwrap();
+            db.edit_agent_allocation(agent,false,rev,Some(&plan))?;
+            let route=db.agent_default(agent)?.unwrap();
+            assert!(route.is_managed_subscription());
+            assert!(route.api_key.is_empty());
+            assert_eq!(route.subscription_prefix(),Some(if provider=="codex" {"matou-chatgpt/"}else{"matou-antigravity/"}));
+            assert!(db.delete(CLAUDE,id).is_err());
+            let account = db.subscription(id)?.unwrap();
+            assert!(db.cache_subscription_models(id, &account.identity, &[]).is_err());
+            let mut replacement = subscription(provider);
+            replacement["subscription"]["modelMetadata"][0]["id"] = json!("unassigned");
+            replacement["modelMapping"] = json!({"opus":"unassigned","sonnet":"unassigned","haiku":"unassigned"});
+            assert!(db.adopt_subscription(&replacement).is_err());
+            assert!(db.agent_default(agent)?.is_some());
+            db.mark_subscription_needs_sign_in(id, &account.identity)?;
+            assert!(db.agent_default(agent).is_err());
+            assert!(db.agent_model_menu(agent,&Value::Null)?["groups"].as_array().unwrap().is_empty());
+            let rev=db.snapshot()?["revision"].as_u64().unwrap();
+            assert!(db.edit_agent_allocation(agent,false,rev,Some(&plan)).is_err());
+            let native = if agent=="antigravity" {"agy-native"} else {"dsh-native"};
+            db.edit_agent_allocation(agent,false,rev,Some(&json!({"defaultIndex":0,"rows":[{"target":{"source":native,"providerId":"","model":""}}]})))?;
+            db.delete(CLAUDE,id)?;
+        }
+    }
     Ok(())
 }

@@ -10,6 +10,7 @@ fn compatible(a: &AgentRoute, b: &AgentRoute) -> bool {
         && a.target.provider_id == b.target.provider_id
         && a.endpoint == b.endpoint
         && a.via_chat == b.via_chat
+        && a.upstream_protocol == b.upstream_protocol
         && a.context_window.unwrap_or(a.capacity) == b.context_window.unwrap_or(b.capacity)
 }
 

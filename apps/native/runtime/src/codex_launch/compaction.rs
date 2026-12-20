@@ -3,7 +3,6 @@
 use crate::{
     egress_probe::Family,
     http_proxy::{self, ProxyEnvironment},
-    subscription_launch::SubscriptionProvider,
     subscription_service::{LaunchIssue, SubscriptionService, TargetBinding},
 };
 use anyhow::{Context, Result, ensure};
@@ -74,9 +73,20 @@ pub(crate) struct SubscriptionAccess {
 }
 
 impl SubscriptionAccess {
-    pub fn allowed(&self) -> bool {
-        self.blocked.load(Ordering::Acquire) & (1 << Family::ChatgptSubscription as u8) == 0
+    pub fn allowed_for(&self, route: &AgentRoute) -> bool {
+        self.allowed_source(&route.target.source)
     }
+
+    pub fn allowed_source(&self, source: &str) -> bool {
+        let family = if source == "antigravity-subscription" { Family::Google } else { Family::ChatgptSubscription };
+        self.blocked.load(Ordering::Acquire) & (1 << family as u8) == 0
+    }
+
+    pub fn allowed_binding(&self, binding: &TargetBinding) -> bool {
+        let family = if binding.is_antigravity() { Family::Google } else { Family::ChatgptSubscription };
+        self.blocked.load(Ordering::Acquire) & (1 << family as u8) == 0
+    }
+
 }
 
 enum Receiver {
@@ -122,6 +132,7 @@ impl Destination {
 struct State {
     host: String,
     bearer: String,
+    opencode_session: String,
     primary: Destination,
     primary_hot: Option<Arc<RwLock<HotPrimary>>>,
     summary: Option<Destination>,
@@ -139,45 +150,68 @@ impl Router {
         env: &BTreeMap<OsString, OsString>,
         access: Option<&SubscriptionAccess>,
     ) -> Result<Option<Self>> {
+        Self::start_with_proxy(
+            route,
+            ProxyEnvironment::capture(env, &Default::default()),
+            access,
+        )
+    }
+
+    fn start_with_proxy(
+        route: &AgentRoute,
+        proxy: ProxyEnvironment,
+        access: Option<&SubscriptionAccess>,
+    ) -> Result<Option<Self>> {
         let mut bridges = Vec::new();
         let summary = route.compaction.as_deref();
         ensure!(
-            !summary.is_some_and(|s| s.is_codex_subscription()),
+            !summary.is_some_and(|s| s.is_managed_subscription()),
             "Invalid compaction receiver"
         );
-        if summary.is_none() && !route.is_codex_subscription() {
-            if !route.via_chat {
+        if summary.is_none() && !route.is_managed_subscription() {
+            if route.needs_adapter() {
+                let bridge = crate::chat_adapter::ChatAdapter::start_with_proxy(
+                    "codex", route, proxy, None,
+                )?;
+                return Ok(Some(Self {
+                    base_url: format!("{}/v1", bridge.base_url),
+                    token: bridge.token.clone(),
+                    _bridges: vec![bridge],
+                    primary_bridge: true,
+                    primary_hot: None,
+                    stop: None,
+                    worker: None,
+                }));
+            }
+            // Native OpenCode Responses needs a header even without a separate summary.
+            if !http_proxy::is_opencode_endpoint(&route.endpoint) {
                 return Ok(None);
             }
-            let bridge = crate::chat_adapter::ChatAdapter::start("codex", route, env)?;
-            return Ok(Some(Self {
-                base_url: format!("{}/v1", bridge.base_url),
-                token: bridge.token.clone(),
-                _bridges: vec![bridge],
-                primary_bridge: true,
-                primary_hot: None,
-                stop: None,
-                worker: None,
-            }));
-        };
+        }
         // Resolve both destinations before launching. A normal model can use
         // Responses while its compactor uses Chat, or the reverse.
+        let opencode_session = uuid::Uuid::new_v4().to_string();
         let mut destination = |target: &AgentRoute| -> Result<Destination> {
-            if target.is_codex_subscription() {
+            if target.is_managed_subscription() {
                 let access = access
-                    .filter(|a| a.allowed())
+                    .filter(|a| a.allowed_for(target))
                     .context("Codex subscription unavailable")?;
-                let binding = access.service.bind_codex(target)?;
+                let binding = access.service.bind_subscription(target)?;
                 return Ok(Destination {
                     receiver: Receiver::Subscription(access.clone(), binding),
                     model: target.target.model.clone(),
                     effort: target.effort.clone(),
                 });
             }
-            if !target.via_chat {
+            if !target.needs_adapter() {
                 return Destination::new(target);
             }
-            let bridge = crate::chat_adapter::ChatAdapter::start("codex", target, env)?;
+            let bridge = crate::chat_adapter::ChatAdapter::start_with_proxy(
+                "codex",
+                target,
+                proxy.clone(),
+                Some(&opencode_session),
+            )?;
             let mut auth = HeaderValue::from_str(&format!("Bearer {}", bridge.token))?;
             auth.set_sensitive(true);
             let uri = format!("{}/v1/responses", bridge.base_url).parse()?;
@@ -190,9 +224,9 @@ impl Router {
                 effort: None,
             })
         };
-        let primary_bridge = !route.is_codex_subscription() && route.via_chat;
+        let primary_bridge = !route.is_managed_subscription() && route.needs_adapter();
         let primary = destination(route)?;
-        let primary_hot = (!route.is_codex_subscription() && !primary_bridge).then(|| {
+        let primary_hot = (!route.is_managed_subscription() && !primary_bridge).then(|| {
             Arc::new(RwLock::new(HotPrimary {
                 model: primary.model.clone(),
                 effort: primary.effort.clone(),
@@ -207,10 +241,11 @@ impl Router {
         let state = Arc::new(State {
             host,
             bearer: format!("Bearer {token}"),
+            opencode_session,
             primary,
             primary_hot: primary_hot.clone(),
             summary,
-            proxy: ProxyEnvironment::capture(env, &Default::default()),
+            proxy,
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -344,7 +379,7 @@ impl State {
     fn allowed(&self) -> bool {
         match &self.primary.receiver {
             Receiver::Api(..) => true,
-            Receiver::Subscription(access, binding) => access.allowed() && !binding.is_revoked(),
+            Receiver::Subscription(access, binding) => access.allowed_binding(binding) && !binding.is_revoked(),
         }
     }
 
@@ -393,13 +428,14 @@ impl State {
         let (target, body) = self.payload(compact, raw).ok_or(bad)?;
         let failed = StatusCode::BAD_GATEWAY;
         let local_uri;
+        let mut secrets = Vec::new();
         let (uri, authorization) = match &target.receiver {
             Receiver::Api(uri, key) => (uri, key.clone()),
             Receiver::Subscription(access, binding) => {
                 let service = access.service.clone();
                 let active = binding.clone();
                 let connection =
-                    tokio::task::spawn_blocking(move || service.codex_connection(&active))
+                    tokio::task::spawn_blocking(move || service.subscription_connection(&active))
                         .await
                         .map_err(|_| failed)?
                         .map_err(|err| {
@@ -418,6 +454,8 @@ impl State {
                 let mut auth = HeaderValue::from_str(&format!("Bearer {}", connection.client_key))
                     .map_err(|_| failed)?;
                 auth.set_sensitive(true);
+                secrets.push(connection.client_key);
+                secrets.push(self.bearer.trim_start_matches("Bearer ").to_owned());
                 (&local_uri, auth)
             }
         };
@@ -428,6 +466,14 @@ impl State {
             .header(header::ACCEPT, "text/event-stream")
             .body(Full::new(body))
             .map_err(|_| bad)?;
+        if matches!(target.receiver, Receiver::Api(..)) {
+            http_proxy::set_opencode_session(
+                outbound.headers_mut(),
+                uri.host(),
+                &self.opencode_session,
+            )
+            .map_err(|_| failed)?;
+        }
         // No cookies, provider credentials, signed metadata or arbitrary client
         // headers cross the boundary. Keep main-turn affinity on its own host.
         if !compact {
@@ -450,7 +496,7 @@ impl State {
                     .await
                     .ok()?
             } else if uri.scheme_str() == Some("https") {
-                http_proxy::connect_http1(http_proxy::direct_https(uri.clone()).await.ok()?)
+                http_proxy::connect_http1(self.proxy.connect_https(uri.clone()).await.ok()?)
                     .await
                     .ok()?
             } else {
@@ -475,6 +521,26 @@ impl State {
             } else {
                 response.status()
             });
+        }
+        if let Receiver::Subscription(_, binding) = &target.receiver {
+            // The engine uses internal model names. Strip those from each SSE
+            // event before returning the response to the child process.
+            let turn_state = response.headers().get("x-codex-turn-state").filter(|value| {
+                value.to_str().is_ok_and(|text| {
+                    !text.contains("matou-chatgpt/") && !text.contains("matou-antigravity/")
+                        && !secrets.iter().any(|key| text.contains(key))
+                })
+            }).cloned();
+            let mut reply = crate::managed_bridge::relay_sensitive(
+                response.into_body(), driver, binding.model_prefix().to_owned(),
+                target.model.clone(), secrets,
+            ).map(|body| body.map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(err)
+            }).boxed_unsync());
+            if let Some(value) = turn_state {
+                reply.headers_mut().insert("x-codex-turn-state", value);
+            }
+            return Ok(reply);
         }
         let (parts, stream) = response.into_parts();
         if compact {
@@ -568,7 +634,10 @@ impl State {
             }
             summary
         } else {
-            if let Some(ref h) = hot
+            if subscription && let Some(level) = &self.primary.effort {
+                reasoning = to_raw_value(&serde_json::json!({"effort":level})).ok()?;
+                body.insert("reasoning".into(), &reasoning);
+            } else if let Some(ref h) = hot
                 && hot_changed
             {
                 if source.model != self.primary.model && source.model != h.model {
@@ -587,10 +656,10 @@ impl State {
         } else {
             hot.as_ref().map_or(target.model.as_str(), |h| h.model.as_str())
         };
-        let model = if matches!(target.receiver, Receiver::Subscription(..)) {
+        let model = if let Receiver::Subscription(_, binding) = &target.receiver {
             to_raw_value(&format!(
                 "{}/{}",
-                SubscriptionProvider::ChatGpt.prefix(),
+                binding.model_prefix(),
                 target_model
             ))
         } else {

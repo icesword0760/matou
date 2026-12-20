@@ -55,8 +55,39 @@ pub(in crate::provider_config) fn effective_provider(row: &Value) -> Cow<'_, Val
     let Some(base) = row["endpoint"].as_str() else {
         return original;
     };
-    let Some(endpoint) = preset_chat_endpoint(base) else {
-        return original;
+    let clean = base.trim_end_matches('/');
+    let endpoint = if let Some(preset) = preset_chat_endpoint(base) {
+        preset
+    } else if clean == "https://opencode.ai/inference/go/anthropic" {
+        "https://opencode.ai/inference/go/v1"
+    } else {
+        // Only fill a missing directory. Never replace an explicitly configured path.
+        let Some(metadata) = row["modelMetadata"].as_array() else { return original };
+        if row["agentCatalogs"].as_object().is_some_and(|c| c.values().any(|v|
+            v["models"].as_array().is_some_and(|m| !m.is_empty()))) {
+            return original;
+        }
+        let agent = if clean.ends_with("/v1beta") {
+            "antigravity"
+        } else if row["cli"] == "claude-code" {
+            "claude-code"
+        } else if clean.ends_with("/v1") {
+            "dsh"
+        } else if row["cli"] == "codex" {
+            "codex"
+        } else {
+            return original;
+        };
+        if !row["agentCatalogs"][agent].is_null() { return original; }
+        let models: Vec<_> = metadata.iter().filter(|m| is_chat_model(m)).cloned().collect();
+        if models.is_empty() { return original; }
+        let mut value = row.clone();
+        let mut catalog = json!({"protocol":protocol(agent).unwrap(),"models":models});
+        if agent == "antigravity" {
+            catalog["endpoint"] = json!(clean.trim_end_matches("/v1beta"));
+        }
+        value["agentCatalogs"][agent] = catalog;
+        return Cow::Owned(value);
     };
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -66,7 +97,7 @@ pub(in crate::provider_config) fn effective_provider(row: &Value) -> Cow<'_, Val
     ]
     .into_iter()
     .filter_map(Value::as_array)
-    .flatten()
+    .flatten().filter(|m| is_chat_model(m))
     {
         let Some(id) = item["id"]
             .as_str()

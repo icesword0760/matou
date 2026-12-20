@@ -933,3 +933,51 @@ fn subscription_round_trip(stock: bool) -> Result<()> {
     assert_eq!(count(), 4);
     Ok(())
 }
+
+#[test]
+fn antigravity_subscription_codex_bridge_checks_family_prefix_and_identity() -> Result<()> {
+    use crate::codex_launch::compaction::{SubscriptionAccess, tests::send};
+    use crate::{codex_resume, egress_probe::Family};
+    let fixture = Fixture::new("", LOGIN_TIMEOUT)?;
+    let service = &fixture.service;
+    service.store.confirm_antigravity_risk()?;
+    service.begin_settings(1)?;
+    let view = fixture.authorize(1, SubscriptionProvider::Antigravity, "first")?;
+    let saved = service.commit_draft(1, &view.attempt_id, &input(&view), false, &mut preferences()?, 1)?;
+    let target = json!({"source":"antigravity-subscription", "providerId":saved["id"], "model":"gemini-flash"});
+    service.store.edit_agent_allocation("codex", false, service.store.snapshot()?["revision"].as_u64().unwrap(),
+        Some(&json!({"rows":[{"target":target}], "defaultIndex":0})))?;
+    let route = service.store.codex_subscription_route(&serde_json::from_value(target)?)?;
+    let access = SubscriptionAccess { service: service.clone(), blocked: Arc::default() };
+    let binding = service.bind_subscription(&route)?;
+    assert_eq!(binding.model_prefix(), "matou-antigravity");
+    assert!(service.subscription_connection(&binding).is_ok());
+    let root = fixture.root.path();
+    let env = BTreeMap::from([("MATOU_CODEX_COMMAND".into(), std::env::current_exe()?.into_os_string()), ("CODEX_HOME".into(), root.into())]);
+    let (prepared, _) = codex_resume::prepare(root, root, None, true, env.clone(), 80, 24, Some(&access))?;
+    let meta = prepared.agent_binding.clone().unwrap();
+    let router = prepared.router.as_ref().unwrap();
+    let token = prepared.launch.env[std::ffi::OsStr::new("MATOU_CODEX_ROUTE_KEY")].to_str().unwrap();
+    let response = send(router, token, "", "gemini-flash");
+    assert!(response.contains("[DONE]"));
+    assert!(!response.contains("matou-antigravity/"));
+    let audit = fs::read_to_string(root.join("model-router/fixture-events.jsonl"))?;
+    assert!(audit.contains("matou-antigravity/gemini-flash"));
+    let public = format!("{:?}{:?}{meta}", prepared.launch.argv, prepared.launch.env);
+    assert!(!public.contains("matou-antigravity/"));
+    assert!(!public.contains(&service.manager.current_connection().unwrap().client_key));
+    access.blocked.store(1 << Family::Google as u8, Ordering::Release);
+    assert!(send(router, token, "", "gemini-flash").contains("403 Forbidden"));
+    assert!(!access.allowed_for(&route));
+    access.blocked.store(0, Ordering::Release);
+    let card = matou_native_core::sessions::ProviderBinding {
+        id: "card".into(), provider_session_id: Uuid::new_v4().to_string(),
+        metadata: meta, resumable: true, restore_state: "none".into()
+    };
+    let (resumed, _) = codex_resume::prepare(root, root, Some(&card), false, env, 80, 24, Some(&access))?;
+    assert!(resumed.router.is_some());
+    Ok(())
+}
+
+#[path = "managed_launch_tests.rs"]
+mod managed_launch_tests;

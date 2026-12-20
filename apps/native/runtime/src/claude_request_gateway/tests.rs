@@ -3407,7 +3407,7 @@ fn chat_only_claude_roles_do_not_forward_messages_or_original_headers() -> Resul
 
 #[test]
 fn opencode_session_header_applies_only_to_the_opencode_gateway() {
-    let ok = |url: &str| super::opencode_session_required(&url::Url::parse(url).unwrap());
+    let ok = crate::http_proxy::is_opencode_endpoint;
     assert!(ok("https://opencode.ai/inference/go/anthropic"));
     assert!(ok("https://api.opencode.ai/v1"));
     assert!(!ok("https://api.deepseek.com/anthropic"));

@@ -1625,6 +1625,43 @@ struct Routes {
     revision: u64,
 }
 
+// The offline host has no subscription service. A verified catalog and ample
+// capacity must not turn either of these accounts into a switch destination.
+fn offline_subscription_rows(store: &ProviderConfigStore) -> Result<Vec<Value>> {
+    store.confirm_antigravity_risk()?;
+    let mut rows = Vec::new();
+    for provider in ["codex", "antigravity"] {
+        let model = format!("{provider}-model");
+        let row = store.adopt_subscription(&json!({
+            "name": provider,
+            "modelMapping": {"opus":model, "sonnet":model, "haiku":model},
+            "subscription": {
+                "provider":provider,
+                "credentialRef":{"name":format!("offline-{provider}.json")},
+                "account":{"status":"ready"},
+                "modelMetadata":[{"id":model,"contextWindow":512000}]
+            }
+        }))?;
+        rows.push(json!({"target":{
+            "source":format!("{provider}-subscription"), "providerId":row["id"], "model":model
+        }}));
+    }
+    Ok(rows)
+}
+
+fn assert_subscriptions_disabled(menu: &Value, agent: &str, fresh: bool) {
+    assert_eq!(menu["agent"], agent);
+    assert_eq!(menu["freshCard"] == true, fresh);
+    assert!(menu["reason"].is_null(), "{menu}");
+    for source in ["codex-subscription", "antigravity-subscription"] {
+        let group = menu["groups"].as_array().unwrap().iter()
+            .find(|group| group["source"] == source).expect("missing subscription");
+        assert_eq!(group["unavailable"], true, "{agent}: {group}");
+        assert_eq!(group["models"][0]["fits"], false, "{agent}: {group}");
+        assert_ne!(group["models"][0]["hotSwap"], true);
+    }
+}
+
 impl Routes {
     fn new(fixture: &Fixture) -> Result<Self> {
         Self::with_ports(fixture, 19001, 19002)
@@ -2495,7 +2532,10 @@ done
                 reply["providerSettingsResult"]["error"]
             );
             if allocated {
-                let plan = json!({"rows":[{"target":choice.target,"contextWindow":128000,"effort":"high"},{"target":destination,"contextWindow":192000,"effort":"low"}],"defaultIndex":0});
+                let mut plan = json!({"rows":[{"target":choice.target,"contextWindow":128000,"effort":"high"},{"target":destination,"contextWindow":192000,"effort":"low"}],"defaultIndex":0});
+                if !same {
+                    plan["rows"].as_array_mut().unwrap().extend(offline_subscription_rows(&store)?);
+                }
                 store.edit_agent_allocation(
                     "dsh",
                     false,
@@ -2697,6 +2737,9 @@ done
                         },
                     )?;
                     let current = model_result(&host, 501, "menu")?;
+                    if allocated && !same {
+                        assert_subscriptions_disabled(&current, "dsh", false);
+                    }
                     assert_eq!(current["bindingId"], event["bindingId"]);
                     assert_eq!(current["current"], json!(expected));
                     assert_ne!(current["runId"], run);
@@ -3238,7 +3281,12 @@ fn supervisor_switch_case(
         let one = store.agent_default("codex")?.unwrap().target;
         let (group, protocol)=if second_model=="fixture-chat" {("dsh","openai-completions")}else{("codex","openai-responses")};
         let other=store.upsert(&json!({"cli":"claude-code","name":"Other","model":"fixture-main","endpoint":"http://127.0.0.1:4323","apiKey":"fixture-only","agentCatalogs":{(group):{"protocol":protocol,"models":[{"id":second_model,"contextWindow":258400}]}}}))?;
-        store.edit_agent_allocation("codex",false,store.snapshot()?["revision"].as_u64().unwrap(),Some(&json!({"defaultIndex":0,"rows":[{"target":one,"effort":"low","contextWindow":64000},{"target":{"source":"claude-code","providerId":other["id"],"model":second_model},"effort":"high","contextWindow":128000}]})))?;
+        let mut plan = json!({"defaultIndex":0,"rows":[
+            {"target":one,"effort":"low","contextWindow":64000},
+            {"target":{"source":"claude-code","providerId":other["id"],"model":second_model},"effort":"high","contextWindow":128000}
+        ]});
+        plan["rows"].as_array_mut().unwrap().extend(offline_subscription_rows(&store)?);
+        store.edit_agent_allocation("codex", false, store.snapshot()?["revision"].as_u64().unwrap(), Some(&plan))?;
     }
     if let Some(wrong) = switch {
         fs::write(
@@ -3385,7 +3433,8 @@ while read -r line; do :; done
         assert_eq!(unnamed["bindingId"], menu["bindingId"]);
         if allocated {
             let groups = unnamed["groups"].as_array().unwrap();
-            assert_eq!(groups.len(), 2);
+            assert_eq!(groups.len(), 4);
+            assert_subscriptions_disabled(&unnamed, "codex", false);
             assert!(
                 groups
                     .iter()
@@ -3866,6 +3915,7 @@ done
     assert_eq!(menu["current"], json!(routes.one), "{menu}");
     assert_eq!(menu["used"], 85, "{menu}");
     if independent {
+        assert_eq!(menu["groups"][1]["unavailable"], true);
         assert!(menu["groups"][1]["models"][0]["fits"].is_null());
         assert_eq!(menu["groups"][2]["models"][0]["fits"], true);
     }
@@ -5527,7 +5577,8 @@ fn empty_managed_switch(agent: &str) -> Result<()> {
     let saved=store.upsert(&json!({"cli":"claude-code","name":"Empty","model":"gpt-5.4","apiKey":"synthetic","endpoint":"http://127.0.0.1:4322/v1",
         "agentCatalogs":{(agent):{"protocol":protocol,"models":[{"id":"gpt-5.4","contextWindow":258400,"supportedEfforts":["low","medium","high"]},{"id":"gpt-5.3-codex","contextWindow":258400,"supportedEfforts":["low","medium","high"]}]}}}))?;
     let row = |model: &str| json!({"target":{"source":"claude-code","providerId":saved["id"],"model":model},"effort":"high","contextWindow":128000});
-    let plan = json!({"rows":[row("gpt-5.4"),row("gpt-5.3-codex")],"defaultIndex":0});
+    let mut plan = json!({"rows":[row("gpt-5.4"),row("gpt-5.3-codex")],"defaultIndex":0});
+    plan["rows"].as_array_mut().unwrap().extend(offline_subscription_rows(&store)?);
     store.edit_agent_allocation(
         agent,
         false,
@@ -5584,6 +5635,7 @@ while read -r line; do touch unexpected; done
         let menu = model_result(&host, seq, "menu")?;
         Ok((menu["freshCard"] == true).then_some(menu))
     })?;
+    assert_subscriptions_disabled(&menu, agent, true);
     let target: AgentTarget = serde_json::from_value(plan["rows"][1]["target"].clone())?;
     for n in 2..=3 {
         seq += 1;
@@ -5705,6 +5757,7 @@ fn agy_official_to_official_model_and_effort_roundtrip_with_display_labels() -> 
     let data = tempfile::tempdir()?;
     f.data = data.path().to_owned();
     let _routes = subscription_catalog(&f, 19012, "Gemini 4 Neon (High)", "deepseek-flash", 50000, true)?;
+    offline_subscription_rows(&ProviderConfigStore::new(&f.data, ProviderConfigLocale::En))?;
     let script = fs::read_to_string(&f.executable)?
         .replace("echo 1.5.31", "echo 1.5.32")
         .replace(
@@ -5755,6 +5808,7 @@ fn agy_official_to_official_model_and_effort_roundtrip_with_display_labels() -> 
     })?;
     assert_eq!(menu["current"]["source"], "agy-google-oauth");
     assert_eq!(menu["current"]["model"], "gemini-4-neon-high");
+    assert_subscriptions_disabled(&menu, "antigravity", true);
     assert_eq!(menu["currentEffort"], "high");
     assert_eq!(menu["effortOptions"], json!(["low", "high"]));
     assert_eq!(menu["officialEffortTargets"]["low"], "gemini-4-neon-low");
@@ -5850,6 +5904,7 @@ fn agy_official_to_official_model_and_effort_roundtrip_with_display_labels() -> 
     req += 1;
     send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
     let bound_menu = model_result(&host, req, "menu")?;
+    assert_subscriptions_disabled(&bound_menu, "antigravity", false);
     assert!(bound_menu["freshCard"].is_null());
     assert_eq!(bound_menu["current"]["model"], "claude-opus-5-5-high");
 

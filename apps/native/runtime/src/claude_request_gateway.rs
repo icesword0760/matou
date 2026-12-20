@@ -115,7 +115,7 @@ impl PermissionOverrides {
         if let Some(choice)=&self.direct {
             let from=self.source.source.as_ref().context("原连接不可用")?;
             let to=p.source.as_ref().context("目标连接不可用")?;
-            anyhow::ensure!(from.endpoint==to.endpoint && from.via_chat==to.via_chat && from.api_key==to.api_key
+            anyhow::ensure!(from.endpoint==to.endpoint && from.via_chat==to.via_chat && from.upstream_protocol==to.upstream_protocol && from.api_key==to.api_key
                 && to.subscription.is_none() && to.official_oauth.is_none() && p.role_assignments().is_empty()
                 && p.literal_context_window(&choice.selector).is_some()
                 && choice.model_override.as_deref().is_none_or(|m| p.literal_context_window(m).is_some()), "切换权限时原模型连接已变更");
@@ -872,7 +872,7 @@ impl State {
             return Ok(crate::agent_search::services::claude(api,&connection.api_key,&self.proxy_env,&data).await);
         }
         let mut bridge = None;
-        let destination = if connection.via_chat {
+        let destination = if connection.via_chat || connection.upstream_protocol.is_some() {
             if !is_message || connection.subscription.is_some() || connection.official_oauth.is_some() {
                 return Err(Fault::bad_gateway("This Chat provider only supports Messages requests."));
             }
@@ -881,15 +881,22 @@ impl State {
             let model=message["model"].as_str().ok_or_else(||Fault::bad_gateway(CONNECTION_ERROR))?;
             let target = matou_native_core::provider_config::AgentRoute {
                 thinking_switch: false,
-                via_chat: true,
+                via_chat: connection.via_chat,
+                upstream_protocol: connection.upstream_protocol.clone(),
                 target:matou_native_core::provider_config::AgentTarget{
                     source:"codex".into(),provider_id:"role".into(),model:model.into(),
                 },
                 endpoint:connection.endpoint.as_str().into(),api_key:connection.api_key.clone(),
                 capacity:0,compaction:None,effort:None,context_window:None,
             };
-            let adapter=crate::chat_adapter::ChatAdapter::start_with_proxy("claude-code",&target,self.proxy_env.clone())
-                .map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
+            // This adapter lives for one request. Keep the gateway's run identity.
+            let adapter = crate::chat_adapter::ChatAdapter::start_with_proxy(
+                "claude-code",
+                &target,
+                self.proxy_env.clone(),
+                Some(&self.opencode_session),
+            )
+            .map_err(|_| Fault::bad_gateway(CONNECTION_ERROR))?;
             parts.headers.clear();
             parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             let mut key=HeaderValue::from_str(&adapter.token).map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
@@ -1097,15 +1104,12 @@ impl State {
                         HeaderValue::from_static("context-1m-2025-08-07"),
                     ))),
             );
-            if opencode_session_required(&connection.endpoint) {
-                let session = HeaderValue::from_str(&self.opencode_session).map_err(|_| {
-                    Fault::bad_gateway("Claude model target session is unavailable.")
-                })?;
-                headers.insert(
-                    header::HeaderName::from_static("x-opencode-session"),
-                    session,
-                );
-            }
+            crate::http_proxy::set_opencode_session(
+                headers,
+                connection.endpoint.host_str(),
+                &self.opencode_session,
+            )
+            .map_err(|_| Fault::bad_gateway("Claude model target session is unavailable."))?;
         }
         Ok(())
     }
@@ -1872,12 +1876,6 @@ fn filter_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-fn opencode_session_required(endpoint: &url::Url) -> bool {
-    endpoint
-        .host_str()
-        .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
-}
-
 fn request_headers(
     headers: &mut HeaderMap,
     target: impl IntoIterator<Item = (header::HeaderName, HeaderValue)>,
@@ -1891,7 +1889,8 @@ fn request_headers(
     let sensitive = headers
         .keys()
         .filter(|name| {
-            matches!(name.as_str(), "host" | "expect" | "cookie") || auth.is_match(name.as_str())
+            matches!(name.as_str(), "host" | "expect" | "cookie" | "x-opencode-session")
+                || auth.is_match(name.as_str())
         })
         .cloned()
         .collect::<Vec<_>>();

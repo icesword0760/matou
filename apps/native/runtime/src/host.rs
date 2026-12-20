@@ -3928,6 +3928,7 @@ impl ProviderSettingsWorker {
                             (id, saved.map(&project_windows))
                         }
                         ProviderSettingsRequest::Save(id, input) => {
+                            let input = provider_model_discovery::enrich_input(&store, &input);
                             let _guard = CLAUDE_ALLOCATION_WRITES.lock().unwrap();
                             let saved = agent_switch::check_edit(&data_root, &store, &input)
                                 .and_then(|_| {
@@ -13461,7 +13462,7 @@ fn prepare_launch(
                                         && projection.role_assignments().is_empty()
                                         && route.endpoint_hash() == *stamp
                                         && source.endpoint.as_str().trim_end_matches('/') == route.endpoint.trim_end_matches('/')
-                                        && source.via_chat == route.via_chat && source.api_key == route.api_key,
+                                        && source.via_chat == route.via_chat && source.upstream_protocol == route.upstream_protocol && source.api_key == route.api_key,
                                         "Claude direct destination changed");
                                 } else {
                                 let role = metadata["assignedRole"].as_str().context("Unknown role")?;
@@ -13553,6 +13554,7 @@ fn prepare_launch(
                 && owner.antigravity_binding(session_id)?.is_none();
             let root = options.data_root.clone();
 
+            let access = owner.subscription_access();
             thread::Builder::new().name("antigravity-launch".into()).spawn(move || {
                 let result = (|| {
                     let cwd = Path::new(&session.cwd);
@@ -13599,10 +13601,10 @@ fn prepare_launch(
                     let verify_source = route.is_some() && matches!(mode, AntigravityMode::Resume(_))
                         && (metadata["providerSource"] == antigravity_launch::OAUTH
                             || antigravity_launch::official_binding(&metadata).is_some());
-                    let mut launch = antigravity_launch::prepare_routed(antigravity_launch::LaunchInput {
+                    let mut launch = antigravity_launch::prepare_with_access(antigravity_launch::LaunchInput {
                         cwd, settings_path: None, model, permission, mode,
                         inherited_environment: environment, run_environment: Default::default(),
-                    },route)?;
+                    },route,access)?;
                     if ProviderConfigStore::AGY_MANAGED && (launch.route.is_some() || summary.is_some()) {
                         if launch.route.is_none() {
                             launch.native_summary_profile(&shell_home)?;
@@ -13731,6 +13733,7 @@ fn prepare_launch(
                     .filter(|binding| binding.resumable)
             };
             let environment_handoff = matches!(intent, LaunchIntent::Environment);
+            let access = owner.subscription_access();
             thread::Builder::new()
                 .name("dsh-launch".into())
                 .spawn(move || {
@@ -13793,7 +13796,11 @@ fn prepare_launch(
                         let search = if route.is_some() {
                             store.agent_search("dsh", prior)?
                         } else { None };
+                        let bridges = crate::dsh_bridges::Bridges::prepare(
+                            route.as_ref(), &plan.environment, access.as_ref(),
+                        )?;
                         Ok(PreparedLaunch::Dsh(DshLaunch {
+                            bridges,
                             search,
                             switch: switch.is_some() && empty.is_none(),
                             route,
@@ -13889,7 +13896,7 @@ fn prepare_launch(
                 !fresh || !matches!(intent, LaunchIntent::ModelRestart(..)),
                 "Codex switch requires an existing thread"
             );
-            let access = owner.codex_subscription_access();
+            let access = owner.subscription_access();
             thread::Builder::new()
                 .name("codex-launch".into())
                 .spawn(move || {
@@ -16844,6 +16851,7 @@ fn standard_overlay_fixture() -> Result<()> {
     let endpoint = format!("http://127.0.0.1:{port}/v1");
     let make = |id: &str, model: &str| AgentRoute {
         thinking_switch: false,
+        upstream_protocol: None,
         via_chat: false,
         target: AgentTarget {
             source: "claude-code".into(),

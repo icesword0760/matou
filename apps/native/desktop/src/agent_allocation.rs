@@ -377,7 +377,7 @@ impl SettingsShell {
                         let label = primary_sources
                             .iter()
                             .find(|p| p["id"] == t["providerId"] && p["cli"] == t["source"])
-                            .map(|p| channel_name(p, &primary_sources))
+                            .map(|p| format!("{} · {}", channel_name(p, &primary_sources), route_badge(p, agent, l)))
                             .unwrap_or_else(|| native_source(agent, l).into());
                         sources.push((label, item.clone()));
                     }

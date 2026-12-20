@@ -18,6 +18,7 @@ mod codex_launch;
 mod codex_permissions;
 mod codex_resume;
 pub mod derived;
+mod dsh_bridges;
 pub mod dsh_catalog;
 pub mod dsh_events;
 pub mod dsh_launch;
@@ -33,6 +34,7 @@ pub mod history_worker;
 pub mod host;
 mod host_control;
 mod http_proxy;
+mod managed_bridge;
 mod model;
 #[doc(hidden)]
 pub mod model_router;

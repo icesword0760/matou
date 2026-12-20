@@ -30,8 +30,10 @@ pub struct AgentChoice {
 
 // Intentionally neither Debug nor Serialize.
 pub struct AgentRoute {
-    /// True only for an explicit shared Chat Completions catalog, never OAuth.
+    /// A shared Chat Completions endpoint supplies this agent's native protocol.
     pub via_chat: bool,
+    /// The upstream wire format when neither native nor Chat is available.
+    pub upstream_protocol: Option<String>,
     pub thinking_switch: bool,
     pub target: AgentTarget,
     pub endpoint: String,
@@ -59,6 +61,7 @@ pub(super) fn valid_model(model: &str) -> bool {
         && model
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+        && !model.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 pub(super) fn update_catalogs(
@@ -226,8 +229,8 @@ fn scoped_endpoint(base: &str, selected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Use the declared Chat API as a secondary transport, never infer it from
-/// a URL or a model name. A search-only catalog is not a main-model override.
+/// Prefer a native directory, then an explicit or derived Chat directory.
+/// Search declarations never override the main model.
 pub fn chat_fallback<'a>(row: &'a Value, agent: &str) -> Option<&'a Value> {
     let cat = &row["agentCatalogs"]["dsh"];
     let native = &row["agentCatalogs"][agent];
@@ -239,28 +242,93 @@ pub fn chat_fallback<'a>(row: &'a Value, agent: &str) -> Option<&'a Value> {
         && protocol(agent).is_ok_and(|p| native["protocol"] == p);
     (matches!(agent, "codex" | "antigravity" | "claude-code")
         && (native.is_null() || search_only)
-        && (agent != "claude-code" || row["cli"] == "codex")
+        && !claude_directory(row, agent)
         && row["builtIn"] != true
         && row["kind"] != "subscription"
         && row.get("subscription").is_none()
         && cat["protocol"] == "openai-completions"
-        && cat["models"].as_array().is_some_and(|m| !m.is_empty()))
+        && cat["models"].as_array().is_some_and(|m| m.iter().any(is_chat_model)))
     .then_some(cat)
+}
+
+
+pub fn is_chat_model(model: &Value) -> bool {
+    if model.get("type").is_some_and(|t| t != "chat") {
+        return false;
+    }
+    let id = model["id"].as_str().unwrap_or_default().to_ascii_lowercase();
+    // Older saved catalogs kept the ID but dropped the model type.
+    !id.ends_with("-decision")
+        && ![
+            "-decision-",
+            "embedding",
+            "-tts",
+            "whisper",
+            "rerank",
+            "moderation",
+            "gpt-image-",
+            "dall-e",
+            "matou-chatgpt/",
+            "matou-antigravity/",
+        ]
+        .iter()
+        .any(|pattern| id.contains(pattern))
+}
+
+// Rows owned by the original Messages editor may predate agentCatalogs.
+// A separately declared Chat/Gemini directory can also be the only upstream.
+fn claude_directory(row: &Value, agent: &str) -> bool {
+    if agent != "claude-code" || !(row["cli"] == agent || row["cli"].is_null()) {
+        return false;
+    }
+    let Some(base) = row["endpoint"].as_str() else { return false };
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/anthropic") || base == "https://api.anthropic.com/v1" {
+        return true;
+    }
+    let catalogs = &row["agentCatalogs"];
+    (row["model"].is_string() || row["modelMetadata"].is_array())
+        && !["dsh", "antigravity"].iter().any(|key| {
+            catalogs[*key]["models"].as_array().is_some_and(|items| !items.is_empty())
+        })
+}
+
+pub fn upstream_fallback<'a>(row: &'a Value, agent: &str) -> Option<&'a Value> {
+    if row["builtIn"] == true || row["kind"] == "subscription" || row.get("subscription").is_some()
+        || row["agentCatalogs"][agent]["models"].as_array().is_some_and(|m| !m.is_empty())
+        || claude_directory(row, agent) || chat_fallback(row, agent).is_some()
+    {
+        return None;
+    }
+    ["claude-code", "antigravity", "codex"].into_iter().find_map(|source| {
+        let catalog = &row["agentCatalogs"][source];
+        (catalog["protocol"] == protocol(source).ok()?
+            && catalog["models"].as_array().is_some_and(|models| models.iter().any(is_chat_model)))
+            .then_some(catalog)
+    })
 }
 
 mod automatic;
 pub use automatic::{SearchService,DEEPSEEK_SEARCH, preset_efforts, preset_chat_endpoint, preset_limit, search_catalog};
 pub(super) use automatic::effective_provider;
 
+pub const ANTIGRAVITY_SUBSCRIPTION: &str = "antigravity-subscription";
+
 pub const CODEX_SUBSCRIPTION: &str = "codex-subscription";
 
 /// Only the account's own directory can make a subscription model selectable.
 /// Never present bundled model IDs as account entitlements.
 pub fn codex_subscription_catalog(row: &Value) -> Option<Value> {
+    (row["subscription"]["provider"] == "codex").then(|| managed_subscription_catalog(row, "codex")).flatten()
+}
+
+pub fn managed_subscription_catalog(row: &Value, agent: &str) -> Option<Value> {
+    let wire = protocol(agent).ok()?;
+    let source = match row["subscription"]["provider"].as_str()? { "codex" => CODEX_SUBSCRIPTION, "antigravity" => ANTIGRAVITY_SUBSCRIPTION, _ => return None };
     let sub = &row["subscription"];
     let id = row["id"].as_str().filter(|id| !id.is_empty())?;
     if row["kind"] != "subscription"
-        || sub["provider"] != "codex"
+        || !matches!(sub["provider"].as_str(), Some("codex" | "antigravity"))
         || sub["account"]["status"] != "ready"
         || row["builtIn"] == true
     {
@@ -272,6 +340,7 @@ pub fn codex_subscription_catalog(row: &Value) -> Option<Value> {
         let Some(name) = model["id"].as_str().filter(|name| valid_model(name)) else {
             continue;
         };
+        if !is_chat_model(model) { continue; }
         if !seen.insert(name) {
             return None;
         }
@@ -292,7 +361,7 @@ pub fn codex_subscription_catalog(row: &Value) -> Option<Value> {
                 levels
                     .iter()
                     .filter_map(Value::as_str)
-                    .filter(|k| crate::dispatch_roles::CODEX_NATIVE_EFFORTS.contains(k))
+                    .filter(|k| if sub["provider"] == "codex" {crate::dispatch_roles::CODEX_NATIVE_EFFORTS.contains(k)} else {CHAT_EFFORTS.contains(k)})
                     .collect::<Vec<_>>()
             );
         }
@@ -302,25 +371,27 @@ pub fn codex_subscription_catalog(row: &Value) -> Option<Value> {
         return None;
     }
     Some(
-        json!({"cli":CODEX_SUBSCRIPTION,"name":row["name"],"id":id,"agentCatalogs":{"codex":{"protocol":"openai-responses","models":models}}}),
+        json!({"cli":source,"name":row["name"],"id":id,"agentCatalogs":{agent:{"protocol":wire,"models":models}}}),
     )
 }
 
 fn subscription_route(state: &Value, target: &AgentTarget) -> Result<AgentRoute> {
     use sha2::{Digest, Sha256};
     ensure!(
-        target.source == CODEX_SUBSCRIPTION,
-        "Not a managed Codex subscription"
+        matches!(target.source.as_str(), CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION),
+        "Not a managed subscription"
     );
     let mut accounts = state["providers"]["claude-code"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|row| row["id"] == target.provider_id);
-    let row = accounts.next().context("Missing Codex subscription")?;
-    ensure!(accounts.next().is_none(), "Ambiguous Codex subscription");
+    let row = accounts.next().context("Missing managed subscription")?;
+    ensure!(accounts.next().is_none(), "Ambiguous managed subscription");
     let identity = subscription_identity(row).context("Missing subscription identity")?;
-    let directory = codex_subscription_catalog(row).context("ChatGPT subscription unavailable")?;
+    let directory = managed_subscription_catalog(row, "codex").context("Subscription unavailable")?;
+    ensure!(directory["cli"] == target.source, "Subscription provider changed");
+    let provider = row["subscription"]["provider"].as_str().context("Missing subscription provider")?;
     let capacity = directory["agentCatalogs"]["codex"]["models"]
         .as_array()
         .and_then(|list| list.iter().find(|item| item["id"] == target.model))
@@ -335,11 +406,12 @@ fn subscription_route(state: &Value, target: &AgentTarget) -> Result<AgentRoute>
     ))?);
     Ok(AgentRoute {
         target: target.clone(),
-        endpoint: format!("matou-subscription://codex/{pin:x}"),
+        endpoint: format!("matou-subscription://{provider}/{pin:x}"),
         api_key: String::new(),
         capacity,
         thinking_switch: false,
         via_chat: false,
+        upstream_protocol: None,
         compaction: None,
         effort: None,
         context_window: None,
@@ -347,7 +419,8 @@ fn subscription_route(state: &Value, target: &AgentTarget) -> Result<AgentRoute>
 }
 
 fn resolve(state: &Value, agent: &str, target: &AgentTarget) -> Result<AgentRoute> {
-    if agent == "codex" && target.source == CODEX_SUBSCRIPTION {
+    if matches!(target.source.as_str(), CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION) {
+        protocol(agent)?;
         return subscription_route(state, target);
     }
     resolve_catalog(state, agent, target, false)
@@ -357,7 +430,8 @@ fn resolve(state: &Value, agent: &str, target: &AgentTarget) -> Result<AgentRout
 // A different protocol, a search route or a different endpoint always needs
 // its own explicitly confirmed catalog.
 fn claude_metadata<'a>(row: &'a Value, agent: &str, source: &str) -> Option<&'a Value> {
-    (agent == "claude-code" && source == agent && row["agentCatalogs"][agent].is_null())
+    (agent == "claude-code" && source == agent && row["agentCatalogs"][agent].is_null()
+        && chat_fallback(row, agent).is_none() && upstream_fallback(row, agent).is_none())
         .then_some(&row["modelMetadata"])
 }
 
@@ -392,10 +466,11 @@ fn resolve_catalog(
 
 fn resolve_row(row: &Value, agent: &str, target: &AgentTarget, search: bool) -> Result<AgentRoute> {
     let chat = chat_fallback(row, agent).filter(|_| !search);
-    let catalog = chat.unwrap_or(&row["agentCatalogs"][agent]);
+    let fallback = upstream_fallback(row,agent).filter(|_| !search);
+    let catalog = chat.or(fallback).unwrap_or(&row["agentCatalogs"][agent]);
     let metadata = claude_metadata(row, agent, &target.source).filter(|_| !search);
     ensure!(
-        search || chat.is_some() || metadata.is_some() || catalog["protocol"] == protocol(agent)?,
+        search || chat.is_some() || fallback.is_some() || metadata.is_some() || catalog["protocol"] == protocol(agent)?,
         "Provider protocol not confirmed"
     );
     let search_info = search.then(|| search_catalog(row, agent)).flatten();
@@ -409,7 +484,7 @@ fn resolve_row(row: &Value, agent: &str, target: &AgentTarget, search: bool) -> 
         8192 // query_text byte limit; not displayed as a model context window
     } else {models
         .as_array()
-        .and_then(|models| models.iter().find(|m| m["id"] == target.model))
+        .and_then(|models| models.iter().find(|m| m["id"] == target.model && is_chat_model(m)))
         .and_then(|m| m["contextWindow"].as_u64())
         .filter(|n| *n > 0)
         .context("Model or context limit not confirmed")?};
@@ -419,7 +494,7 @@ fn resolve_row(row: &Value, agent: &str, target: &AgentTarget, search: bool) -> 
         None => endpoint,
     };
     scoped_endpoint(endpoint, selected)?;
-    if search || chat.is_some() {
+    if search || chat.is_some() || fallback.is_some() {
         check_search_endpoint(selected)?;
     }
     let key = row["apiKey"]
@@ -428,6 +503,7 @@ fn resolve_row(row: &Value, agent: &str, target: &AgentTarget, search: bool) -> 
         .context("Missing provider API key")?;
     Ok(AgentRoute {
         via_chat: chat.is_some(),
+        upstream_protocol: fallback.and_then(|c|c["protocol"].as_str()).map(str::to_owned),
         thinking_switch: deepseek_model(selected,&target.model)
             || effort_options(row,agent,&target.model).is_some_and(|v|v.contains(&"enabled"))
             || row["modelMetadata"].as_array().and_then(|a|a.iter().find(|m|m["id"]==target.model))
@@ -443,7 +519,7 @@ fn resolve_row(row: &Value, agent: &str, target: &AgentTarget, search: bool) -> 
 }
 
 pub(super) fn referenced(state: &Value, source: &str, id: &str) -> bool {
-    if source == "claude-code" && referenced(state, CODEX_SUBSCRIPTION, id) {
+    if source == "claude-code" && (referenced(state, CODEX_SUBSCRIPTION, id) || referenced(state, ANTIGRAVITY_SUBSCRIPTION, id)) {
         return true;
     }
     state["agentSettings"]
@@ -465,22 +541,18 @@ pub(super) fn referenced(state: &Value, source: &str, id: &str) -> bool {
 
 impl ProviderConfigStore {
     pub fn codex_subscription_route(&self, target: &AgentTarget) -> Result<AgentRoute> {
-        let state = self.read()?;
-        let account = self
-            .subscription(&target.provider_id)?
-            .context("Missing Codex subscription")?;
-        ensure!(
-            account.account["status"] == "ready",
-            "Sign in to ChatGPT again"
-        );
-        subscription_route(&state, target)
+        self.managed_subscription_route(target)
+    }
+
+    pub fn managed_subscription_route(&self, target: &AgentTarget) -> Result<AgentRoute> {
+        subscription_route(&self.routing_state()?, target)
     }
 
     /// Resolve menu availability against a single settings revision. Never
     /// forward provider rows, subscription metadata or unvalidated URLs.
     pub fn agent_model_menu(&self, agent: &str, binding: &Value) -> Result<Value> {
         protocol(agent)?;
-        let state = self.read()?;
+        let state = self.routing_state()?;
         let default = state["agentSettings"][agent]["default"]
             .as_object()
             .map(|_| public_choice(&state["agentSettings"][agent]["default"])["target"].take())
@@ -493,17 +565,18 @@ impl ProviderConfigStore {
                     continue;
                 };
                 let name = row["name"].as_str().unwrap_or(id);
-                if agent == "codex" && source == "claude-code" && row["kind"] == "subscription" {
-                    if let Some(directory) = codex_subscription_catalog(row) {
-                        if default["source"] == CODEX_SUBSCRIPTION && default["providerId"] == id {
+                if source == "claude-code" && row["kind"] == "subscription" {
+                    if let Some(directory) = managed_subscription_catalog(row,agent) {
+                        let subscription_source = directory["cli"].as_str().unwrap();
+                        if default["source"] == subscription_source && default["providerId"] == id {
                             menu["defaultName"] = json!(name);
                         }
-                        if binding["providerSource"] == CODEX_SUBSCRIPTION
+                        if binding["providerSource"] == subscription_source
                             && binding["providerConfigId"] == id
                         {
                             menu["currentName"] = json!(name);
                         }
-                        groups.push(json!({"source":CODEX_SUBSCRIPTION,"providerId":id,"name":name,"endpoint":"","models":directory["agentCatalogs"]["codex"]["models"]}));
+                        groups.push(json!({"source":subscription_source,"providerId":id,"name":name,"endpoint":"","models":directory["agentCatalogs"][agent]["models"]}));
                     }
                     continue;
                 }
@@ -529,13 +602,15 @@ impl ProviderConfigStore {
                 }
                 let mut models = Vec::new();
                 let mut endpoint = None;
+                let mut via_chat = false;
+                let mut upstream_protocol = None;
                 let effective = effective_provider(row);
                 let row = effective.as_ref();
                 let catalog = claude_metadata(row, agent, source)
-                    .or_else(|| chat_fallback(row, agent).map(|cat| &cat["models"]))
+                    .or_else(|| chat_fallback(row, agent).or_else(|| upstream_fallback(row, agent)).map(|cat| &cat["models"]))
                     .unwrap_or(&row["agentCatalogs"][agent]["models"]);
                 let unique = state["providers"][source].as_array().unwrap().iter().filter(|p| p["id"] == id).count() == 1;
-                for model in catalog.as_array().into_iter().flatten() {
+                for model in catalog.as_array().into_iter().flatten().filter(|m| is_chat_model(m)) {
                     let Some(model_id) = model["id"].as_str() else {
                         continue;
                     };
@@ -548,11 +623,13 @@ impl ProviderConfigStore {
                         .then(|| resolve_row(row, agent, &target, false).ok()).flatten();
                     if let Some(valid) = &route {
                         endpoint = Some(valid.endpoint.clone());
+                        via_chat = valid.via_chat;
+                        upstream_protocol = valid.upstream_protocol.clone();
                     }
                     models.push(json!({"id":model_id,"contextWindow":route.map(|r|r.capacity)}));
                 }
                 if !models.is_empty() {
-                    groups.push(json!({"source":source,"providerId":id,"name":name,"endpoint":endpoint,"models":models}));
+                    groups.push(json!({"source":source,"providerId":id,"name":name,"endpoint":endpoint,"models":models,"viaChat":via_chat,"upstreamProtocol":upstream_protocol}));
                 }
             }
         }
@@ -568,7 +645,7 @@ impl ProviderConfigStore {
         target: &AgentTarget,
         active: &crate::provider_launch::ClaudeGatewayRole,
     ) -> Result<u64> {
-        let state = self.read()?;
+        let state = self.routing_state()?;
         ensure!(
             revision.is_none_or(|r| state["revision"] == r),
             "Provider settings changed"
@@ -581,7 +658,7 @@ impl ProviderConfigStore {
         let c = &active.connection;
         if c.subscription.is_some() || c.official_oauth.is_some() {
             ensure!(
-                target.source == "claude-code" && c.api_key.is_empty(),
+                matches!(target.source.as_str(), "claude-code" | CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION) && c.api_key.is_empty(),
                 "Invalid managed source"
             );
             let mut rows = state["providers"]["claude-code"]
@@ -592,6 +669,10 @@ impl ProviderConfigStore {
             let row = rows.next().context("Missing account")?;
             ensure!(rows.next().is_none(), "Ambiguous account");
             if let Some(sub) = &c.subscription {
+                if target.source != "claude-code" {
+                    let directory = managed_subscription_catalog(row,"claude-code").context("Subscription unavailable")?;
+                    ensure!(directory["cli"] == target.source,"Subscription provider changed");
+                }
                 ensure!(
                     c.official_oauth.is_none()
                         && sub.provider_id == target.provider_id
@@ -625,6 +706,7 @@ impl ProviderConfigStore {
         ensure!(
             c.api_key == route.api_key
                 && c.via_chat == route.via_chat
+                && c.upstream_protocol == route.upstream_protocol
                 && c.endpoint.as_str().trim_end_matches('/')
                     == route.endpoint.trim_end_matches('/'),
             "Claude API binding changed"
@@ -640,7 +722,7 @@ impl ProviderConfigStore {
         original: &AgentTarget,
         requested: &AgentTarget,
     ) -> Result<(AgentRoute, AgentRoute)> {
-        let state = self.read()?;
+        let state = self.routing_state()?;
         ensure!(
             state["revision"].as_u64() == Some(revision),
             "Provider settings changed"
@@ -652,18 +734,18 @@ impl ProviderConfigStore {
     }
 
     pub fn resolve_agent(&self, agent: &str, target: &AgentTarget) -> Result<AgentRoute> {
-        resolve(&self.read()?, agent, target)
+        resolve(&self.routing_state()?, agent, target)
     }
 
     pub fn preview_agent_choice(&self, agent: &str, choice: &AgentChoice) -> Result<AgentRoute> {
-        resolve_choice(&self.read()?, agent, choice)
+        resolve_choice(&self.routing_state()?, agent, choice)
     }
 
     // Keep menu capability checks on one snapshot, and reuse launch validation.
     pub fn session_efforts(&self,agent:&str,saved:&Value) -> Result<Vec<String>> {
         let state=self.read()?;
         let Some(route) = agent_route(&state,agent,Some(saved))? else {return Ok(vec![])};
-        let source=if route.is_codex_subscription() {"claude-code"} else {&route.target.source};
+        let source=if route.is_managed_subscription() {"claude-code"} else {&route.target.source};
         let row=state["providers"][source].as_array().and_then(|rows|rows.iter().find(|r|r["id"]==route.target.provider_id)).context("Missing provider")?;
         Ok(effort_options(row,agent,&route.target.model).unwrap_or_default().into_iter().map(str::to_owned).collect())
     }
@@ -672,7 +754,7 @@ impl ProviderConfigStore {
     /// third-party route whose configured effort is unset.
     pub fn default_effort_for(&self, agent: &str, target: &AgentTarget) -> Result<Option<String>> {
         let state = self.read()?;
-        let source = if target.source == CODEX_SUBSCRIPTION {
+        let source = if matches!(target.source.as_str(), CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION) {
             "claude-code"
         } else {
             target.source.as_str()
@@ -693,7 +775,7 @@ impl ProviderConfigStore {
 
     /// Some(metadata) always means an existing card, including a legacy card.
     pub fn agent_launch(&self, agent: &str, binding: Option<&Value>) -> Result<Option<AgentRoute>> {
-        agent_route(&self.read()?, agent, binding)
+        agent_route(&self.routing_state()?, agent, binding)
     }
 
     pub fn save_agent_choice(
@@ -935,7 +1017,7 @@ pub(super) fn public_catalogs(catalogs: &Value) -> Value {
         result[agent] = json!({"protocol":catalog["protocol"].as_str()});
         for field in ["models", "searchModels"] {
             if let Some(models) = catalog[field].as_array() {
-                result[agent][field]=Value::Array(models.iter().map(|m|{
+                result[agent][field]=Value::Array(models.iter().filter(|m| field == "searchModels" || is_chat_model(m)).map(|m|{
                     let mut item=json!({"id":m["id"].as_str(),"contextWindow":m["contextWindow"].as_u64()});
                     if let Some(levels)=declared_efforts(m) {item["supportedEfforts"]=json!(levels);}
                     item
@@ -957,7 +1039,14 @@ pub(super) fn validate_references(
     id: &str,
     same_endpoint: bool,
 ) -> Result<()> {
-    if source == "codex"
+    if source == "claude-code" {
+        for alias in [CODEX_SUBSCRIPTION, ANTIGRAVITY_SUBSCRIPTION] {
+            if referenced(state, alias, id) {
+                validate_references(state, alias, id, same_endpoint)?;
+            }
+        }
+    }
+    if matches!(source, "codex" | "antigravity" | "dsh")
         && state["activeProviderIds"]["claude-code"] == claude_reference(source, id)
     {
         let active = state["providers"][source]
@@ -967,6 +1056,8 @@ pub(super) fn validate_references(
         ensure!(
             same_endpoint
                 && (chat_fallback(&effective_provider(active), "claude-code").is_some()
+                    || (active["agentCatalogs"]["claude-code"].is_null()
+                        && upstream_fallback(&effective_provider(active), "claude-code").is_some())
                     || active["agentCatalogs"]["claude-code"]["models"]
                         .as_array()
                         .is_some_and(|m| !m.is_empty())),
@@ -1063,13 +1154,17 @@ fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64, via_chat: b
 }
 
 impl AgentRoute {
+    pub fn is_managed_subscription(&self) -> bool { self.subscription_prefix().is_some() }
+    pub fn subscription_prefix(&self) -> Option<&'static str> { match self.target.source.as_str() { CODEX_SUBSCRIPTION => Some("matou-chatgpt/"), ANTIGRAVITY_SUBSCRIPTION => Some("matou-antigravity/"), _ => None } }
+    pub fn needs_adapter(&self) -> bool { self.via_chat || self.upstream_protocol.is_some() }
     pub fn is_codex_subscription(&self) -> bool {
         self.target.source == CODEX_SUBSCRIPTION
     }
 
     pub fn endpoint_hash(&self) -> String {
         use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(self.endpoint.as_bytes()))
+        let identity = self.upstream_protocol.as_ref().map(|p| format!("{}\0{p}",self.endpoint));
+        format!("{:x}", Sha256::digest(identity.as_deref().unwrap_or(&self.endpoint).as_bytes()))
     }
 
     pub fn binding(&self) -> Value {
@@ -1171,7 +1266,7 @@ pub fn codex_compaction_endpoint(endpoint: &str) -> bool {
 // A saved legacy choice is readable; it is never used to populate a menu.
 fn resolved_effort(state: &Value, agent: &str, route: &AgentRoute, level: &str) -> Result<String> {
     let target=&route.target;
-    let storage = if route.is_codex_subscription() { "claude-code" } else { &target.source };
+    let storage = if route.is_managed_subscription() { "claude-code" } else { &target.source };
     let row=state["providers"][storage].as_array()
         .and_then(|rows|rows.iter().find(|r|r["id"]==target.provider_id))
         .context("Missing provider for reasoning level")?;
@@ -1191,7 +1286,7 @@ fn resolved_effort(state: &Value, agent: &str, route: &AgentRoute, level: &str) 
 
 fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<AgentRoute> {
     let mut route = resolve(state, agent, &choice.target)?;
-    validate_launch(agent, choice, route.capacity, route.via_chat)?;
+    validate_launch(agent, choice, route.capacity, route.needs_adapter() || route.is_managed_subscription())?;
     route.effort = choice.effort.as_deref()
         .map(|level|resolved_effort(state,agent,&route,level)).transpose()?;
     if let Some(target) = &choice.compaction {
@@ -1202,8 +1297,8 @@ fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<Ag
         let mut summary = resolve(state, agent, target)?;
         if agent == "codex" {
             ensure!(
-                (route.is_codex_subscription() || codex_compaction_endpoint(&route.endpoint))
-                    && !summary.is_codex_subscription()
+                (route.is_managed_subscription() || codex_compaction_endpoint(&route.endpoint))
+                    && !summary.is_managed_subscription()
                     && codex_compaction_endpoint(&summary.endpoint),
                 "Separate Codex compaction requires a managed primary and an API summary destination"
             );
@@ -1227,7 +1322,7 @@ fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<Ag
 // identifier. Project a stable, group-qualified reference in memory only.
 
 pub fn claude_reference(source: &str, id: &str) -> String {
-    if source == "claude-code" {
+    if matches!(source,"claude-code" | CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION) {
         return id.to_owned();
     }
     use sha2::{Digest, Sha256};
@@ -1246,8 +1341,15 @@ pub(crate) fn project_claude(state: &mut Value) -> Result<()> {
         .into_iter()
         .flatten()
     {
-        let catalog = &row["agentCatalogs"]["claude-code"];
-        if catalog["protocol"] != "anthropic-messages"
+        let catalog = if row["viaChat"] == true || row["upstreamProtocol"].is_string() {
+            let effective = effective_provider(row);
+            let Some(cat) = chat_fallback(&effective, "claude-code")
+                .or_else(|| upstream_fallback(&effective, "claude-code")) else { continue };
+            cat.clone()
+        } else {
+            row["agentCatalogs"]["claude-code"].clone()
+        };
+        if !matches!(catalog["protocol"].as_str(), Some("anthropic-messages" | "gemini" | "openai-responses" | "openai-completions"))
             || row["builtIn"] == true
             || row["kind"] == "subscription"
             || row.get("subscription").is_some()
@@ -1274,28 +1376,34 @@ pub(crate) fn project_claude(state: &mut Value) -> Result<()> {
 pub(super) fn project_claude_catalog(state: &mut Value) -> Result<()> {
     let mut additions = Vec::new();
     for row in state["providers"]["codex"].as_array().into_iter().flatten() {
+        let source = "codex";
         let effective = effective_provider(row);
         let row = effective.as_ref();
         let catalog =
-            chat_fallback(row, "claude-code").unwrap_or(&row["agentCatalogs"]["claude-code"]);
+            chat_fallback(row, "claude-code").or_else(|| upstream_fallback(row,"claude-code")).unwrap_or(&row["agentCatalogs"]["claude-code"]);
         let Some(models) = catalog["models"].as_array().filter(|m| !m.is_empty()) else {
             continue;
         };
         let Some(id) = row["id"].as_str() else {
             continue;
         };
+        let Some(model) = models.iter().find(|model| is_chat_model(model) && model["contextWindow"].as_u64().is_some_and(|n| n > 0)) else { continue };
         let target = AgentTarget {
-            source: "codex".into(),
+            source: source.into(),
             provider_id: id.into(),
-            model: models[0]["id"].as_str().unwrap_or_default().into(),
+            model: model["id"].as_str().unwrap_or_default().into(),
         };
         let Ok(route) = resolve(state, "claude-code", &target) else {
             continue;
         };
-        let reference = claude_reference("codex", id);
+        let reference = claude_reference(source, id);
         let mut models = public_catalogs(&row["agentCatalogs"])
-            [if route.via_chat { "dsh" } else { "claude-code" }]["models"]
-            .clone();
+            [match catalog["protocol"].as_str() {
+                Some("openai-completions") => "dsh",
+                Some("openai-responses") => "codex",
+                Some("gemini") => "antigravity",
+                _ => "claude-code",
+            }]["models"].clone();
         // The Claude projection otherwise loses model-specific declarations
         // when a shared Chat catalog only contains IDs and context windows.
         for model in models.as_array_mut().into_iter().flatten() {
@@ -1307,12 +1415,25 @@ pub(super) fn project_claude_catalog(state: &mut Value) -> Result<()> {
             }
         }
         additions.push(json!({"cli":"claude-code","id":reference,"sharedProviderId":id,"name":row["name"],
-            "endpoint":route.endpoint,"apiKey":route.api_key,"model":route.target.model,"modelMetadata":models,"viaChat":route.via_chat}));
+            "endpoint":route.endpoint,"apiKey":route.api_key,"model":route.target.model,"modelMetadata":models,"viaChat":route.via_chat,"upstreamProtocol":route.upstream_protocol}));
     }
     let Some(rows) = state["providers"]["claude-code"].as_array_mut() else {
         return Ok(());
     };
     for row in rows.iter_mut() {
+        let effective = effective_provider(row);
+        if let Some(cat) = chat_fallback(&effective, "claude-code")
+            .or_else(|| upstream_fallback(&effective, "claude-code"))
+        {
+            let catalog = cat.clone();
+            drop(effective);
+            row["viaChat"] = json!(catalog["protocol"] == "openai-completions");
+            if row["viaChat"] != true {
+                row["upstreamProtocol"] = catalog["protocol"].clone();
+            }
+            row["modelMetadata"] = models::normalize_metadata(&catalog["models"]).unwrap_or_else(|| json!([]));
+            continue;
+        }
         if row["agentCatalogs"]["claude-code"]["protocol"] != "anthropic-messages"
             || row["builtIn"] == true
             || row["kind"] == "subscription"
@@ -1529,5 +1650,86 @@ impl ProviderConfigStore {
             route.effort=Some(resolved_effort(&state,"antigravity",&route,e)?);
         }
         Ok(Some(route))
+    }
+}
+
+#[cfg(test)]
+mod unified_catalog_tests {
+    use super::*;
+    #[test]
+    fn managed_accounts_offer_verified_models_to_every_agent() {
+        for provider in ["codex","antigravity"] {
+            let row = json!({"id":"account","kind":"subscription","subscription":{"provider":provider,"account":{"status":"ready"},"modelMetadata":[{"id":"chat-model","contextWindow":128000},{"id":"embedding-large","contextWindow":1000}]}});
+            for agent in ["claude-code","antigravity","codex","dsh"] {
+                let cat = managed_subscription_catalog(&row,agent).unwrap();
+                assert_eq!(cat["agentCatalogs"][agent]["protocol"],protocol(agent).unwrap());
+                assert_eq!(cat["agentCatalogs"][agent]["models"].as_array().unwrap().len(),1);
+            }
+            let mut unavailable = row.clone();
+            unavailable["subscription"]["account"]["status"] = json!("expired");
+            assert!(managed_subscription_catalog(&unavailable,"dsh").is_none());
+            unavailable = row.clone();
+            unavailable["builtIn"] = json!(true);
+            assert!(managed_subscription_catalog(&unavailable,"codex").is_none());
+        }
+    }
+    #[test]
+    fn non_chat_types_and_names_are_excluded() {
+        for model in [json!({"id":"chat","type":"decision"}),json!({"id":"chat","type":"embedding"}),json!({"id":"gpt-image-1"}),json!({"id":"audio-tts"}),json!({"id":"whisper-1"})] { assert!(!is_chat_model(&model)); }
+        assert!(is_chat_model(&json!({"id":"chat","type":"chat"})));
+    }
+
+    #[test]
+    fn legacy_decision_models_stay_out_of_shared_chat_directories() {
+        let row = json!({
+            "cli": "claude-code",
+            "endpoint": "https://opencode.ai/inference/go/anthropic",
+            "modelMetadata": [
+                {"id":"gemini-decision-1", "contextWindow":262144},
+                {"id":"gpt-6-luna-decision", "contextWindow":1050000},
+                {"id":"gpt-6-luna", "contextWindow":1050000}
+            ]
+        });
+        let directory = effective_provider(&row);
+        assert_eq!(
+            directory["agentCatalogs"]["dsh"]["models"],
+            json!([{"id":"gpt-6-luna", "contextWindow":1050000}])
+        );
+        assert!(!is_chat_model(&json!({"id":"vendor/Model-Decision-2"})));
+        assert!(is_chat_model(&json!({"id":"chat-decisionmaking"})));
+    }
+    #[test]
+    fn single_messages_catalog_is_shared_without_search() {
+        let row = json!({"cli":"claude-code","endpoint":"https://example.com/anthropic","apiKey":"test","modelMetadata":[{"id":"chat","contextWindow":10000}]});
+        let row = effective_provider(&row);
+        for agent in ["antigravity","codex","dsh"] {
+            let target = AgentTarget{source:"claude-code".into(),provider_id:"custom".into(),model:"chat".into()};
+            let route = resolve_row(&row,agent,&target,false).unwrap();
+            assert_eq!(route.upstream_protocol.as_deref(),Some("anthropic-messages"));
+            assert!(route.needs_adapter());
+            assert!(search_catalog(&row,agent).is_none());
+        }
+    }
+    #[test]
+    fn owning_editor_and_explicit_single_transport_are_not_confused() {
+        let mut row = json!({"cli":"claude-code","endpoint":"https://api.anthropic.com/v1",
+            "modelMetadata":[{"id":"model","contextWindow":128000}]});
+        let native = effective_provider(&row);
+        assert_eq!(native["agentCatalogs"]["claude-code"]["protocol"], "anthropic-messages");
+        assert!(chat_fallback(&native, "claude-code").is_none());
+        row["endpoint"] = json!("https://example.com/custom");
+        for agent in ["antigravity", "dsh"] {
+            row["agentCatalogs"] = json!({agent:{"protocol":protocol(agent).unwrap(),"models":row["modelMetadata"]}});
+            let catalog = chat_fallback(&row, "claude-code").or_else(|| upstream_fallback(&row,"claude-code")).unwrap();
+            assert_eq!(catalog["protocol"],protocol(agent).unwrap());
+        }
+    }
+
+    #[test]
+    fn opencode_saved_metadata_derives_chat_sibling() {
+        let row = json!({"cli":"claude-code","endpoint":"https://opencode.ai/inference/go/anthropic","modelMetadata":[{"id":"chat","contextWindow":10000},{"id":"judge","type":"decision","contextWindow":10000}]});
+        let row = effective_provider(&row);
+        assert_eq!(row["agentCatalogs"]["dsh"]["endpoint"],"https://opencode.ai/inference/go/v1");
+        assert_eq!(row["agentCatalogs"]["dsh"]["models"].as_array().unwrap().len(),1);
     }
 }

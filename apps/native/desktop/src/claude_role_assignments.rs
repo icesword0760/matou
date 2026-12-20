@@ -1962,7 +1962,7 @@ pub(super) fn allocation_card(skin: &ResolvedSkin) -> Div {
 
 pub(super) fn agent_trigger(
     key: String,
-    label: String,
+    label: impl IntoElement,
     focused: bool,
     skin: &ResolvedSkin,
 ) -> Stateful<Div> {
@@ -1972,7 +1972,7 @@ pub(super) fn agent_trigger(
 
 fn allocation_trigger(
     key: String,
-    label: String,
+    label: impl IntoElement,
     border: Rgba,
     colors: &AssignmentColors,
 ) -> Stateful<Div> {
@@ -2414,7 +2414,17 @@ fn dedicated_search(provider:&Value)->bool {
         .and_then(matou_native_core::provider_config::SearchService::for_provider).is_some()
 }
 
+fn native_search(provider: &Value) -> bool {
+    !subscription(provider) && (dedicated_search(provider)
+        || (provider["viaChat"] != true && !provider["upstreamProtocol"].is_string()
+            && matou_native_core::provider_config::chat_fallback(provider, "claude-code").is_none()
+            && matou_native_core::provider_config::upstream_fallback(provider, "claude-code").is_none()))
+}
+
 fn search_models(provider: &Value, native: &[Value]) -> Vec<AssignmentOption> {
+    if !native_search(provider) {
+        return Vec::new();
+    }
     // Reuse the tier directory behavior: with no authoritative directory the
     // startup/tier models stay as suggestions and manual ids remain allowed.
     // An existing but empty directory yields no fallback suggestions.
@@ -2511,13 +2521,10 @@ fn search_problem(
         // A stored target whose provider was deleted keeps its old value.
         return Some(Problem::Provider);
     };
-    // Subscription targets are valid for search once the account is signed in;
-    // a signed-out target keeps its value and exposes the relogin entry.
-    if subscription(provider) {
-        if !subscription_ready(provider) {
-            return Some(Problem::Account);
-        }
-    } else if provider["hasApiKey"] != true {
+    if !native_search(provider) {
+        return Some(Problem::Provider);
+    }
+    if provider["hasApiKey"] != true {
         return Some(Problem::Key);
     }
     if dedicated_search(provider) && model=="web-search" {return None;}
@@ -2592,11 +2599,11 @@ fn option(value: impl Into<String>, label: impl Into<String>) -> AssignmentOptio
     }
 }
 
-fn provider_option(provider: &Value, rows: &[Value]) -> Option<AssignmentOption> {
+fn provider_option(provider: &Value, rows: &[Value], locale: InterfaceLocale) -> Option<AssignmentOption> {
     let id = provider["id"].as_str()?;
     Some(AssignmentOption {
         value: id.into(),
-        label: super::agent_settings::channel_name(provider, rows),
+        label: format!("{} · {}", super::agent_settings::channel_name(provider, rows), super::agent_settings::route_badge(provider, "claude-code", locale)),
         provider_logo: Some(ProviderLogo::new(provider)),
     })
 }
@@ -3036,7 +3043,7 @@ impl ClaudeAssignments {
                     official(provider) || provider["hasApiKey"] == true
                 }
             })
-            .filter_map(|row| provider_option(row, providers.providers()))
+            .filter_map(|row| provider_option(row, providers.providers(), locale))
             .collect();
         let all_enabled = enabled && !all_items.is_empty();
         let selected = single_provider
@@ -3294,7 +3301,7 @@ impl ClaudeAssignments {
         let mut options: Vec<_> = providers
             .providers()
             .iter()
-            .filter_map(|row| provider_option(row, providers.providers()))
+            .filter_map(|row| provider_option(row, providers.providers(), locale))
             .collect();
         if provider.is_none() && !provider_id.is_empty() {
             options.push(option(
@@ -3375,10 +3382,10 @@ impl ClaudeAssignments {
             !selected.is_empty() && !choices.iter().any(|model| model.value == model_value);
         let manual = manual_allowed && (self.manual[SEARCH_INDEX] || unavailable_model);
         let problem = assigned.and_then(|_| search_problem(provider, selected, effort, native));
-        let selectable = enabled
-            && assigned.is_some()
-            && provider
-                .is_some_and(|provider| !subscription(provider) || subscription_ready(provider));
+        let selectable = enabled && assigned.is_some() && provider.is_some_and(native_search);
+        // An old search assignment may refer to a shared subscription. Its
+        // identity stays visible for removal but cannot authorize a new search.
+        let incompatible = provider.is_some_and(|row| !native_search(row));
 
         let mut provider_items = vec![option(
             "",
@@ -3391,9 +3398,7 @@ impl ClaudeAssignments {
             ));
         }
         provider_items.extend(providers.providers().iter().filter_map(|provider| {
-            // A keyless target stays selectable so its frozen "API Key 未配置"
-            // reason is visible. A signed-out subscription keeps its stored
-            // value and can be re-authenticated from the row.
+            if !native_search(provider) { return None; }
             let id = provider["id"].as_str()?;
             Some(option(
                 id,
@@ -3489,29 +3494,32 @@ impl ClaudeAssignments {
                 problem:problem.map(|p|p.localized(locale).to_owned()),retry_catalog:false,relogin:None,
             };
         }
+        let mut search_provider = select(provider_items, provider_id.unwrap_or_default(), enabled);
+        if incompatible {
+            search_provider.label = format!("{provider_name} · {}", locale.text("不可用", "Unavailable"));
+        }
         AssignmentRow {
             tier: locale.text(VIEW_SEARCH_TIER, "Web search"),
             provider_logo: None,
             model_summary: String::new(),
-            provider: select(provider_items, provider_id.unwrap_or_default(), enabled),
+            provider: search_provider,
             account: if assigned.is_some() {
                 account_caption(provider, locale)
             } else {
                 String::new()
             },
-            model: select(model_items, model_selection, selectable),
+            model: select(model_items, if incompatible { selected } else { model_selection }, selectable),
             effort: select(efforts, effort_selection, selectable),
             manual_model: manual.then(|| selected.to_owned()),
             target,
             note: Some(locale.text(VIEW_SEARCH_NOTE, "Search requests include the current conversation content and are sent to that provider.").into()),
-            problem: problem.map(|problem| problem.localized(locale).to_owned()),
+            problem: if incompatible {
+                Some(locale.text("请选择支持网页搜索的原生接口，或清除这项分配。", "Select a native search endpoint or clear this assignment.").into())
+            } else {
+                problem.map(|problem| problem.localized(locale).to_owned())
+            },
             retry_catalog: problem == Some(Problem::Catalog),
-            relogin: provider
-                .filter(|provider| {
-                    subscription(provider) && subscription_status(provider) == "needs-sign-in"
-                })
-                .and_then(|provider| provider["id"].as_str())
-                .map(str::to_owned),
+            relogin: None,
         }
     }
 
@@ -3572,6 +3580,9 @@ impl ClaudeAssignments {
                             .map_or("", |row| row.provider_id.as_str())
                             == id
                         {
+                            return;
+                        }
+                        if !id.is_empty() && !assignment_provider(providers.providers(), id).is_some_and(native_search) {
                             return;
                         }
                         self.manual[SEARCH_INDEX] = false;
@@ -4294,7 +4305,7 @@ mod assignment_validation_tests {
     }
 
     #[test]
-    fn antigravity_allocation_projects_legacy_tiers_and_search_and_edits_concrete_ids() {
+    fn antigravity_allocation_keeps_tiers_but_rejects_legacy_subscription_search() {
         use super::{AssignmentAction, ROLES, SEARCH_INDEX, normalize_target};
         use crate::provider_settings::{
             ProviderSettings, antigravity_model_groups::antigravity_provider_fixture,
@@ -4327,13 +4338,16 @@ mod assignment_validation_tests {
             let panel = allocation.panel_localized(&providers, locale);
             assert!(!panel.can_save);
             assert!(!panel.can_restore);
-            assert!(panel.rows.iter().all(|row| row.problem.is_none()));
+            assert!(panel.rows[..SEARCH_INDEX].iter().all(|row| row.problem.is_none()));
+            let invalid = &panel.rows[SEARCH_INDEX];
+            assert!(invalid.problem.is_some());
+            assert!(!invalid.model.enabled && !invalid.effort.enabled);
+            assert!(!invalid.provider.items.iter().any(|item| item.value == "antigravity"));
             for (index, name, level) in [
                 (0, "Claude Opus 5.5", "high"),
                 (1, "Gemini 4 Neon", "xhigh"),
                 (2, "Gemini 4 Hydrogen", "xhigh"),
                 (3, "Gemini 3 Flash", "low"),
-                (SEARCH_INDEX, "Gemini 4 Hydrogen", "xhigh"),
             ] {
                 let row = &panel.rows[index];
                 assert_eq!(row.model.label, name);
@@ -4351,7 +4365,11 @@ mod assignment_validation_tests {
             assert!(!note.contains("(XHigh)"));
         }
 
-        for index in 0..=SEARCH_INDEX {
+        allocation.change(&AssignmentAction::Provider(SEARCH_INDEX, String::new()), &providers);
+        assert!(allocation.search_draft.is_none());
+        allocation.change(&AssignmentAction::Provider(SEARCH_INDEX, "antigravity".into()), &providers);
+        assert!(allocation.search_draft.is_none());
+        for index in 0..SEARCH_INDEX {
             allocation.change(
                 &AssignmentAction::Model(index, "gemini-4-hydrogen-tiered".into()),
                 &providers,
@@ -4360,7 +4378,7 @@ mod assignment_validation_tests {
             assert_eq!(row.model.label, "Gemini 4 Hydrogen (Tiered)");
             assert_eq!(
                 row.effort.selected,
-                if [1, 2, SEARCH_INDEX].contains(&index) {
+                if [1, 2].contains(&index) {
                     "xhigh"
                 } else {
                     "high"
@@ -4371,11 +4389,7 @@ mod assignment_validation_tests {
                 &AssignmentAction::Model(index, "gemini-4-carbon".into()),
                 &providers,
             );
-            let target = if index == SEARCH_INDEX {
-                allocation.search_draft.as_ref().unwrap()
-            } else {
-                &allocation.draft[ROLES[index]]
-            };
+            let target = &allocation.draft[ROLES[index]];
             assert_eq!(target.model, "gemini-4-carbon-high");
             assert_eq!(target.effort.as_deref(), Some("high"));
         }
@@ -4422,7 +4436,7 @@ mod assignment_validation_tests {
         );
         assert_eq!(
             search_problem(Some(&provider), "gemini-4-hydrogen-xhigh", "medium", &[]),
-            Some(Problem::Effort)
+            Some(Problem::Provider)
         );
     }
 
@@ -4594,17 +4608,17 @@ mod assignment_validation_tests {
                 "follow",
                 &[],
             ),
-            Some(Problem::Account)
+            Some(Problem::Provider)
         );
         let ready = json!({"id": "sub", "subscription": {
             "provider": "codex",
             "account": {"status": "ready"},
             "modelMetadata": [{"id": "a", "supportedEfforts": ["low"]}]
         }});
-        assert_eq!(search_problem(Some(&ready), "a", "low", &[]), None);
+        assert_eq!(search_problem(Some(&ready), "a", "low", &[]), Some(Problem::Provider));
         assert_eq!(
             search_problem(Some(&ready), "a", "high", &[]),
-            Some(Problem::Effort)
+            Some(Problem::Provider)
         );
         assert_eq!(
             search_problem(

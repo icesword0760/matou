@@ -1418,7 +1418,7 @@ impl ProviderSettings {
 
     fn accept_snapshot(&mut self, mut snapshot: Value) -> bool {
         let revision = snapshot["revision"].as_u64().unwrap_or(self.revision);
-        let shared = [CLI,"codex"].into_iter()
+        let shared = [CLI,"codex","antigravity","dsh"].into_iter()
             .flat_map(|group|snapshot["providers"][group].as_array().into_iter().flatten())
             .filter(|row|row["builtIn"]!=true && row["kind"]!="subscription"
                 && row.get("sharedProviderId").is_none())
@@ -1542,6 +1542,20 @@ impl Drop for ProviderSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_channels_from_all_four_groups_are_shared_without_local_accounts() {
+        let (commands, _) = RuntimeCommands::recording_for_test();
+        let mut settings = ProviderSettings::new(commands);
+        let snapshot = json!({"revision":1,"providers":{
+            "claude-code":[{"cli":"claude-code","id":"messages"},{"id":"official","builtIn":true}],
+            "codex":[{"cli":"codex","id":"responses"}],
+            "antigravity":[{"cli":"antigravity","id":"gemini"}],
+            "dsh":[{"cli":"dsh","id":"chat"}]}});
+        assert!(settings.accept_snapshot(snapshot));
+        assert_eq!(settings.shared.len(), 4);
+        assert!(settings.shared.iter().all(|row| row["builtIn"] != true));
+    }
 
     #[test]
     fn agent_settings_keep_shared_rows_separate_from_derived_assignment_rows() {

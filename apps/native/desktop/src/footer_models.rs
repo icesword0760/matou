@@ -159,6 +159,7 @@ fn is_hot_model_row(menu: &Value, group: &Value, model: &Value) -> bool {
         false
     };
     status_ok
+        && group["unavailable"] != true
         && menu["reason"].is_null()
         && model["fits"] == true
         && group["source"] == menu["current"]["source"]
@@ -191,7 +192,7 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
     {
         return Action::Current;
     }
-    if group["native"] == true || group["unverified"] == true {
+    if group["native"] == true || group["unverified"] == true || group["unavailable"] == true {
         return Action::Unavailable;
     }
     if menu["current"] == target(group, model)
@@ -248,8 +249,8 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
     {
         let pair = matches!(
             (menu["current"]["source"].as_str(), group["source"].as_str()),
-            (Some("agy-google-oauth"), Some("agy-google-oauth" | "codex" | "claude-code"))
-                | (Some("codex" | "claude-code"), Some("agy-google-oauth"))
+            (Some("agy-google-oauth"), Some("agy-google-oauth" | "codex" | "claude-code" | "codex-subscription" | "antigravity-subscription"))
+                | (Some("codex" | "claude-code" | "codex-subscription" | "antigravity-subscription"), Some("agy-google-oauth"))
         );
         if !pair
             || !model["id"].as_str().is_some_and(|v| !v.is_empty())
@@ -284,7 +285,7 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
         if !menu["currentEndpoint"].is_string()
             || (menu["agent"] == "dsh"
                 && (menu["dshManagedSwitch"] != true || model["id"] == menu["current"]["model"])
-                && (group["endpoint"] == menu["currentEndpoint"]
+                && ((group["endpoint"] == menu["currentEndpoint"] && group["endpoint"] != "")
                     || (group["source"] == menu["current"]["source"]
                         && group["providerId"] == menu["current"]["providerId"])))
             || (menu["agent"] == "claude-code" && !model["role"].is_string())
@@ -868,6 +869,8 @@ impl Workspace {
                         .is_none_or(|n| n["workStatus"] != "idle"));
             let name = if choice["target"]["source"] == "agy-google-oauth" {
                 l.text("官方订阅", "Official subscription")
+            } else if choice["target"]["source"] == "antigravity-subscription" {
+                l.text("Antigravity 订阅", "Antigravity subscription")
             } else if choice["target"]["source"] == "codex-native" {
                 l.text("OpenAI 官方", "OpenAI Official")
             } else {
@@ -971,6 +974,8 @@ impl Workspace {
                     l.text("历史接收方", "History recipient"),
                     if choice["target"]["source"] == "codex-subscription" {
                         l.text("ChatGPT 官方订阅", "ChatGPT subscription")
+                    } else if choice["target"]["source"] == "antigravity-subscription" {
+                        l.text("Antigravity 订阅", "Antigravity subscription")
                     } else if choice["target"]["source"] == "codex-native" {
                         l.text("OpenAI 官方（本机 Codex 登录）", "OpenAI Official (local Codex login)")
                     } else {
@@ -1106,9 +1111,10 @@ impl Workspace {
             } else {
                 group["name"].as_str().unwrap_or(current)
             };
-            if heading != Some(provider) {
-                list = list.child(div().mt(px(5.)).mb(px(3.)).child(note(provider.into())));
-                heading = Some(provider);
+            if heading != Some(i) {
+                let badge = crate::settings_shell::agent_settings::route_badge(group, menu["agent"].as_str().unwrap_or_default(), l);
+                list = list.child(div().mt(px(5.)).mb(px(3.)).child(note(format!("{provider} · {badge}"))));
+                heading = Some(i);
             }
             let name = m["displayName"]
                 .as_str()
@@ -1117,6 +1123,9 @@ impl Workspace {
                 .unwrap_or(l.text("本机配置", "Native"));
             let state = action(menu, group, m);
             let detail = match state {
+                Action::Unavailable if group["unavailable"] == true => {
+                    l.text("订阅不可用", "Subscription unavailable").into()
+                }
                 Action::TooSmall => l.text("窗口不足", "Too small").into(),
                 Action::Unavailable => match menu["workStatus"].as_str() {
                     Some("running") if menu["agent"]=="antigravity" && menu["bindingId"].is_null() =>
@@ -1179,6 +1188,7 @@ impl Workspace {
             } else {
                 list = list.child(
                     div()
+                        .debug_selector(|| format!("model-disabled-{i}-{j}"))
                         .px(px(9.))
                         .py(px(7.))
                         .rounded(px(6.))
@@ -1289,6 +1299,54 @@ mod tests {
 "groups":[{"source":"codex","providerId":"a","name":"A","endpoint":"http://localhost",
 "models":[{"id":"first","contextWindow":200},{"id":"next","contextWindow":500},{"id":"small","contextWindow":100}]}]})
     }
+    #[test]
+    fn managed_subscription_round_trips_use_restart_without_exposing_pins() {
+        for source in ["codex-subscription", "antigravity-subscription"] {
+            let mut m = menu();
+            m["workStatus"] = json!("idle");
+            m["current"] = json!({"source":"agy-google-oauth","providerId":"","model":"local"});
+            let group = json!({"source":source,"providerId":"account","endpoint":"","name":"Work"});
+            let model = json!({"id":"same","contextWindow":256000,"fits":true});
+            assert_eq!(action(&m,&group,&model), Action::Restart);
+            m["current"] = target(&group,&model);
+            let google = json!({"source":"agy-google-oauth","providerId":"","endpoint":"Google OAuth"});
+            assert_eq!(action(&m,&google,&model), Action::Restart);
+            m["agent"] = json!("dsh");
+            m["currentEndpoint"] = json!("");
+            m["dshManagedSwitch"] = json!(true);
+            let mut second = group.clone();
+            second["providerId"] = json!("second-account");
+            assert_eq!(action(&m,&second,&model), Action::Restart);
+            second["unavailable"] = json!(true);
+            assert_eq!(action(&m,&second,&model), Action::Unavailable);
+            let badge = crate::settings_shell::agent_settings::route_badge(
+                &group, "dsh", InterfaceLocale::English,
+            );
+            assert_eq!(badge, "Cross-agent sub");
+        }
+    }
+
+    #[test]
+    fn unavailable_subscriptions_cannot_be_confirmed_from_stale_menu_choices() {
+        for agent in ["codex", "antigravity", "dsh"] {
+            for source in ["codex-subscription", "antigravity-subscription"] {
+                let mut menu = menu();
+                menu["agent"] = json!(agent);
+                menu["workStatus"] = json!("idle");
+                menu["current"] = json!({"source":source,"providerId":"work","model":"first"});
+                let group = json!({
+                    "name":"Account", "endpoint":"", "providerId":"work", "source":source,
+                    "unavailable":true, "models":[{"id":"next","fits":true,"hotSwap":true,"contextWindow":512000}]
+                });
+                let model = &group["models"][0];
+                assert_eq!(action(&menu, &group, model), Action::Unavailable);
+                let choice = json!({"target":target(&group, model),"name":"Account","endpoint":""});
+                menu["groups"] = json!([group]);
+                assert!(confirmation(&menu, &choice, 1).is_none());
+            }
+        }
+    }
+
     #[test]
     fn official_antigravity_shows_official_group_first_and_supports_official_model_and_effort_switches() {
         let m = json!({
@@ -1986,6 +2044,28 @@ mod interaction {
     }
 
     #[test]
+    fn disabled_subscription_rows_ignore_clicks_on_fresh_and_bound_cards() {
+        for agent in ["antigravity", "codex", "dsh"] {
+            for fresh in [true, false] {
+                let mut menu = tests::menu();
+                menu["agent"] = json!(agent);
+                menu["freshCard"] = json!(fresh);
+                menu["workStatus"] = json!("idle");
+                menu["stableProvider"] = json!(true);
+                menu["dshManagedSwitch"] = json!(true);
+                menu["currentEndpoint"] = menu["groups"][0]["endpoint"].clone();
+                menu["groups"][0]["models"][1]["fits"] = json!(true);
+                menu["groups"].as_array_mut().unwrap().push(json!({
+                    "name":"Account", "endpoint":"", "providerId":"work",
+                    "source":"antigravity-subscription", "unavailable":true,
+                    "models":[{"id":"gemini-pro","fits":false,"contextWindow":512000}]
+                }));
+                exercise_review(menu, "model-disabled-1-0", "gemini-pro", false);
+            }
+        }
+    }
+
+    #[test]
     fn model_footer_disables_busy_rows_and_cancel_sends_nothing() {
         let mut menu = tests::menu();
         for status in ["running", "needs-input", "idle"] {
@@ -2200,6 +2280,20 @@ mod interaction {
             });
             let panel = cx.debug_bounds("footer-model-menu").unwrap();
             assert!(panel.bottom() <= trigger.top());
+            if option_id == "model-disabled-1-0" {
+                let row = cx.debug_bounds(option_id).expect("disabled subscription stays visible");
+                assert!(panel.contains(&row.center()));
+                assert!(cx.debug_bounds("model-1-0").is_none());
+                assert!(cx.debug_bounds("model-0-1").is_some(), "API target should remain enabled");
+                cx.simulate_click(row.center(), Modifiers::none());
+                cx.update(|window, app| {
+                    window.refresh();
+                    window.draw(app).clear();
+                });
+                assert!(cx.debug_bounds("model-confirm").is_none());
+                assert!(drain().is_empty());
+                return;
+            }
             if option_id == "test-menu-refresh" {
                 cx.update(|window, app| {
                     view.read(app).0.clone().update(app, |w, cx| {

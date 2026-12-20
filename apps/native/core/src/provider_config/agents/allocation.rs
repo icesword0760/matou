@@ -168,6 +168,11 @@ impl ProviderConfigStore {
             );
             let plan = allocation.map(parse).transpose()?;
             let choice = match &plan {
+                Some(plan) if !self.subscription_status.lock().unwrap().is_empty() => {
+                    let mut available = state.clone();
+                    self.apply_account_status(&mut available);
+                    plan.validate(&available, agent)?
+                }
                 Some(plan) => plan.validate(state, agent)?,
                 None => {
                     ensure!(draft, "Select a default model");
@@ -230,7 +235,7 @@ impl ProviderConfigStore {
 
     pub fn assigned_route(&self, agent: &str, target: &AgentTarget) -> Result<AgentRoute> {
         native_source(agent)?;
-        let state = self.read()?;
+        let state = self.routing_state()?;
         let plan = parse(&state["agentSettings"][agent]["allocation"])?;
         let row = plan
             .rows

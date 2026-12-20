@@ -152,8 +152,8 @@ pub(crate) fn prepare_for_card(
         store.agent_launch("codex", binding)?
     };
     if let Some(r) = &mut route
-        && r.via_chat
-        && !r.is_codex_subscription()
+        && r.needs_adapter()
+        && !r.is_managed_subscription()
         && r.effort.is_none()
     {
         r.effort = store.default_effort_for("codex", &r.target)?;
@@ -202,7 +202,7 @@ pub(crate) fn prepare_for_card(
     ensure!(
         route
             .as_ref()
-            .is_none_or(|r| !r.is_codex_subscription() || stable),
+            .is_none_or(|r| !r.is_managed_subscription() || stable),
         "Codex subscription requires a managed thread"
     );
     let router = match &route {
@@ -245,7 +245,7 @@ pub(crate) fn prepare_for_card(
                         )
                         .is_some_and(|levels| levels.contains(v))
                     },
-                    |r| !r.via_chat,
+                    |r| !r.needs_adapter(),
                 )
     });
     if let Some(effort) = reasoning_effort {
@@ -373,12 +373,12 @@ fn managed_provider_for_card(
         format!("model_providers.{name}.wire_api=\"responses\""),
         format!("model_providers.{name}.requires_openai_auth=false"),
     ];
-    if route.is_codex_subscription() {
+    if route.is_managed_subscription() {
         // The engine owns quota/cooldown. Never replay a failed prompt.
         overrides.push(format!("model_providers.{name}.request_max_retries=0"));
         overrides.push(format!("model_providers.{name}.stream_max_retries=0"));
     }
-    if route.via_chat {
+    if route.needs_adapter() {
         // The native hosted web_search tool is not a Chat tool. A separate
         // search assignment, when present, is installed independently.
         overrides.push("web_search=\"disabled\"".into());

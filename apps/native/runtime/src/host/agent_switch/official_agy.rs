@@ -171,6 +171,7 @@ impl OfficialCatalog {
             .unwrap_or(entry.context_window);
         Some(AgentRoute {
             thinking_switch: false,
+            upstream_protocol: None,
             via_chat: false,
             target: antigravity_launch::official_target(&entry.slug),
             endpoint: OFFICIAL.into(),
@@ -998,6 +999,7 @@ pub(crate) fn resolve_official_target(
     Ok((
         AgentRoute {
             thinking_switch: false,
+            upstream_protocol: None,
             via_chat: false,
             target: antigravity_launch::official_target(model),
             endpoint: OFFICIAL.into(),

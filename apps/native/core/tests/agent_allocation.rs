@@ -274,7 +274,7 @@ fn original_claude_connection_needs_no_second_catalog_for_four_tiers() -> Result
     let menu = db.agent_model_menu("claude-code", &Value::Null)?;
     assert_eq!(menu["groups"][0]["models"][0]["id"], "direct-main");
     assert_eq!(db.resolve_agent("claude-code", &target)?.capacity, 128000);
-    assert!(db.resolve_agent("codex", &target).is_err());
+    assert_eq!(db.resolve_agent("codex", &target)?.upstream_protocol.as_deref(),Some("anthropic-messages"));
     let no_window = AgentTarget {
         model: "unknown-capacity".into(),
         ..target

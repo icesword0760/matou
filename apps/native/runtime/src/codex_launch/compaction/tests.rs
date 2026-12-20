@@ -11,6 +11,7 @@ fn fixture(model: &str, endpoint: String) -> AgentRoute {
     AgentRoute {
         thinking_switch: false,
         via_chat: false,
+        upstream_protocol: None,
         target: AgentTarget {
             source: "codex".into(),
             provider_id: format!("test-{model}"),
@@ -67,7 +68,7 @@ pub(crate) fn exchange(
     )
 }
 
-fn exchange_body(
+pub(crate) fn exchange_body(
     listener: &TcpListener,
     status: &str,
     data: &'static str,
@@ -100,6 +101,77 @@ fn exchange_body(
 }
 
 pub(crate) const COMPACT: &str = "x-codex-turn-metadata: {\"request_kind\":\"compaction\"}\r\n";
+
+#[test]
+fn native_opencode_responses_uses_a_private_router_even_without_a_compactor() {
+    use std::ffi::OsStr;
+    let mut route = fixture("primary", "https://opencode.ai/inference/go/v1".into());
+    let mut args = Vec::new();
+    let mut env = BTreeMap::new();
+    let router = crate::codex_launch::managed_provider(&route, &mut args, &mut env)
+        .unwrap()
+        .expect("the native CLI cannot supply the session header");
+    assert!(args.iter().any(|arg| arg.contains(&router.base_url)));
+    assert!(
+        args.iter()
+            .any(|arg| arg.ends_with(".wire_api=\"responses\""))
+    );
+    assert!(!args.join(" ").contains("opencode.ai"));
+    assert_eq!(
+        env[OsStr::new("MATOU_CODEX_ROUTE_KEY")],
+        OsStr::new(&router.token)
+    );
+    assert_ne!(router.token, route.api_key);
+    assert!(router._bridges.is_empty());
+    route.endpoint = "https://notopencode.ai/v1".into();
+    assert!(
+        Router::start(&route, &Default::default())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn opencode_header_follows_the_selected_responses_receiver() {
+    let open = "https://api.opencode.ai/inference/go/v1";
+    let other = "https://notopencode.ai/v1";
+    for (primary, summary) in [(open, None), (open, Some(other)), (other, Some(open))] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut route = fixture("primary", primary.into());
+        route.compaction = summary.map(|url| Box::new(fixture("summary", url.into())));
+        let router = Router::start_with_proxy(
+            &route,
+            ProxyEnvironment::loopback(listener.local_addr().unwrap()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mut session = None;
+        for (metadata, endpoint) in [
+            ("", primary),
+            (COMPACT, summary.unwrap_or(primary)),
+            ("", primary),
+        ] {
+            let server = exchange(&listener, "200 OK");
+            let incoming = format!("{metadata}x-opencode-session: child-controlled\r\n");
+            let reply = send(&router, &router.token, &incoming, "primary");
+            assert!(reply.contains("[DONE]"), "{reply}");
+            let (headers, _) = server.join().unwrap();
+            assert!(!headers.contains("child-controlled"));
+            let mut ids = headers
+                .lines()
+                .filter_map(|line| line.strip_prefix("x-opencode-session: "));
+            if endpoint == open {
+                assert!(headers.starts_with("post /inference/go/v1/responses "));
+                let id =
+                    uuid::Uuid::parse_str(ids.next().expect("missing session header")).unwrap();
+                assert_eq!(id.get_version_num(), 4);
+                assert_eq!(id, *session.get_or_insert(id));
+            }
+            assert!(ids.next().is_none());
+        }
+    }
+}
 
 #[test]
 fn only_native_compaction_uses_secondary_and_no_redirect_or_fallback() {

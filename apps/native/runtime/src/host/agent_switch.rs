@@ -36,10 +36,42 @@ fn assigned(
     Ok(Some(store.assigned_route(agent, target)?))
 }
 
+fn managed_source(source: &str) -> bool {
+    matches!(source, "codex-subscription" | "antigravity-subscription")
+}
+
+fn source_available(owner: &ShellOwner, source: &Value) -> bool {
+    let source = source.as_str().unwrap_or_default();
+    !managed_source(source)
+        || owner.subscription_access().is_some_and(|access| access.allowed_source(source))
+}
+
+// Keep unavailable accounts visible, but exclude them from every capacity and
+// switch calculation. A larger allocated window cannot grant account access.
+fn apply_source_availability(owner: &ShellOwner, menu: &mut Value) {
+    for group in menu["groups"].as_array_mut().into_iter().flatten() {
+        if !source_available(owner, &group["source"]) {
+            group["unavailable"] = json!(true);
+            for model in group["models"].as_array_mut().into_iter().flatten() {
+                model["fits"] = json!(false);
+            }
+        }
+    }
+}
+
+fn available_groups(menu: &mut Value) -> impl Iterator<Item = &mut Value> {
+    menu["groups"].as_array_mut().into_iter().flatten()
+        .filter(|group| group["unavailable"] != true)
+}
+
 fn card_route(
     owner: &ShellOwner, store: &ProviderConfigStore, id: &str, agent: &str,
     from: &AgentRoute, mut to: AgentRoute,
 ) -> Result<AgentRoute> {
+    if to.is_managed_subscription() {
+        ensure!(owner.subscription_access().is_some_and(|access| access.allowed_for(&to)),
+            "Subscription unavailable");
+    }
     if from.target.source != antigravity_launch::OAUTH {
         owner.remember_effort(id, agent, &from.target, from.effort.as_deref())?;
     }
@@ -52,8 +84,8 @@ fn card_route(
     }
     if to.target.source != antigravity_launch::OAUTH
         && to.effort.is_none()
-        && ((agent == "antigravity" && to.via_chat)
-            || (agent == "codex" && to.via_chat && !to.is_codex_subscription())
+        && ((agent == "antigravity" && (to.needs_adapter() || to.is_managed_subscription()))
+            || (agent == "codex" && to.needs_adapter())
             || (agent == "dsh" && crate::dsh_launch::needs_adapter(&to)))
     {
         to.effort = store.default_effort_for(agent, &to.target)?;
@@ -79,6 +111,7 @@ fn filter_allocated(menu: &mut Value, a: &Value) {
     groups.retain_mut(|group| {
         let source = group["source"].clone();
         let provider = group["providerId"].clone();
+        let unavailable = group["unavailable"] == true;
         let Some(models) = group["models"].as_array_mut() else {
             return false;
         };
@@ -108,13 +141,13 @@ fn filter_allocated(menu: &mut Value, a: &Value) {
                 };
                 if window > cap {
                     m["contextWindow"] = Value::Null;
-                    if agent == "codex" {
+                    if agent == "codex" && !unavailable {
                         m["fits"] = Value::Null;
                     }
                     return true;
                 }
                 m["contextWindow"] = json!(window);
-                if m["fits"].is_boolean()
+                if !unavailable && m["fits"].is_boolean()
                     && let Some(used) = used
                 {
                     m["fits"] = json!(match agent.as_str() {
@@ -214,7 +247,7 @@ fn claude_groups(menu: &mut Value, roles: &ClaudeRoleAssignments, snapshot: &Val
 }
 
 // Only swap the primary. Permission, compaction and search belong to this card.
-pub(super) fn apply_main(metadata: &mut Value, settings: &Value) {
+pub(crate) fn apply_main(metadata: &mut Value, settings: &Value) {
     for field in [
         "providerSource",
         "providerConfigId",
@@ -333,13 +366,13 @@ impl ModelSwitch {
                 original.endpoint_hash() == route.endpoint_hash(),
                 "Codex source changed"
             );
-            if next.is_codex_subscription() {
+            if next.is_managed_subscription() {
                 ensure!(
                     stable
                         && owner
-                            .codex_subscription_access()
-                            .is_some_and(|a| a.allowed())
-                        && store.codex_subscription_route(&target)?.endpoint_hash()
+                            .subscription_access()
+                            .is_some_and(|a| a.allowed_source(&target.source))
+                        && store.managed_subscription_route(&target)?.endpoint_hash()
                             == next.endpoint_hash(),
                     "Codex subscription unavailable"
                 );
@@ -575,7 +608,7 @@ impl ModelSwitch {
     }
 }
 
-pub(super) fn route_for_launch(
+pub(crate) fn route_for_launch(
     store: &ProviderConfigStore,
     metadata: &Value,
     mode: &AntigravityMode,
@@ -610,7 +643,7 @@ pub(super) fn route_for_launch(
             }
             let mut route = store.agent_launch("antigravity", Some(&current))?;
             if let Some(r) = &mut route
-                && r.via_chat
+                && (r.needs_adapter() || r.is_managed_subscription())
                 && r.effort.is_none()
             {
                 r.effort = store.default_effort_for("antigravity", &r.target)?;
@@ -629,11 +662,11 @@ pub(super) fn route_for_launch(
             },
         )?;
         ensure!(
-            antigravity_launch::endpoint_hash(&route.endpoint) == hash
+            route.endpoint_hash() == hash
                 && route.via_chat == (settings["agentViaChat"] == true),
             "Destination changed"
         );
-        if route.via_chat && route.effort.is_none() {
+        if (route.needs_adapter() || route.is_managed_subscription()) && route.effort.is_none() {
             route.effort = store.default_effort_for("antigravity", &route.target)?;
         }
         return Ok(Some(route));
@@ -652,7 +685,7 @@ pub(super) fn route_for_launch(
     if bound_target(metadata)?.is_some() {
         let mut route = store.agent_launch("antigravity", Some(metadata))?;
         if let Some(r) = &mut route
-            && r.via_chat
+            && (r.needs_adapter() || r.is_managed_subscription())
             && r.effort.is_none()
         {
             r.effort = store.default_effort_for("antigravity", &r.target)?;
@@ -666,7 +699,7 @@ pub(super) fn route_for_launch(
     if fresh_default {
         let mut route = store.agent_default("antigravity")?;
         if let Some(r) = &mut route
-            && r.via_chat
+            && (r.needs_adapter() || r.is_managed_subscription())
             && r.effort.is_none()
         {
             r.effort = store.default_effort_for("antigravity", &r.target)?;
@@ -706,8 +739,11 @@ pub(super) fn ensure_unbound(root: &Path, source: &str, provider_id: &str) -> Re
                 AND json_extract(metadata_json,'$.agentCompaction.providerId')=?2)
             OR (json_extract(metadata_json,'$.agentWebSearch.source')=?1
                 AND json_extract(metadata_json,'$.agentWebSearch.providerId')=?2)
-            OR (?1='claude-code' AND json_extract(metadata_json,'$.providerSource')='codex-subscription'
-                AND json_extract(metadata_json,'$.providerConfigId')=?2)
+            OR (?1='claude-code' AND (
+                (json_extract(metadata_json,'$.providerSource') IN ('codex-subscription','antigravity-subscription')
+                    AND json_extract(metadata_json,'$.providerConfigId')=?2)
+                OR (json_extract(metadata_json,'$.agentCompaction.source') IN ('codex-subscription','antigravity-subscription')
+                    AND json_extract(metadata_json,'$.agentCompaction.providerId')=?2)))
             OR (provider='claude-code' AND json_extract(metadata_json,'$.providerConfigId')=?3)
             ELSE 0 END)",
         [source, provider_id, &claude_id],
@@ -721,7 +757,7 @@ impl ModelSwitch {
     pub fn references(&self, source: &str, id: &str) -> bool {
         [&self.requested, &self.original]
             .into_iter()
-            .any(|t| t.source == source && t.provider_id == id)
+            .any(|t| (t.source == source || (source == "claude-code" && managed_source(&t.source))) && t.provider_id == id)
     }
 }
 
@@ -789,8 +825,12 @@ pub(super) fn inspect(
         result["allocated"] = json!(true);
         filter_allocated(&mut result, &a);
     }
-    effort::describe(owner, store, id, &mut result)?;
-    hot::annotate_menu(owner, store, id, &run, &agent, &mut result);
+    if source_available(owner, &result["current"]["source"]) {
+        effort::describe(owner, store, id, &mut result)?;
+        hot::annotate_menu(owner, store, id, &run, &agent, &mut result);
+    } else {
+        result["effortOptions"] = json!([]);
+    }
     Ok(result)
 }
 fn inspect_catalog(
@@ -819,6 +859,9 @@ fn inspect_catalog(
         bound_target(metadata)?
     };
     let mut result = store.agent_model_menu(agent, metadata)?;
+    // All agents start from this catalog, including fresh and official cards.
+    // Claude's role projection keeps the group flag and builds its own rows.
+    apply_source_availability(owner, &mut result);
     result["agent"] = json!(agent);
     result["boundSearch"] = json!(metadata["agentWebSearch"].is_object());
     result["runId"] = json!(run);
@@ -839,9 +882,9 @@ fn inspect_catalog(
                 .into_iter()
                 .flatten()
             {
-                if row["kind"] == "subscription" || row["id"] == "anthropic-official" {
+                if row["id"] == "anthropic-official" {
                     groups.push(json!({"source":"claude-code","providerId":row["id"],"name":row["name"],
-                        "endpoint":if row["kind"] == "subscription" { "" } else { "https://api.anthropic.com" },"models":[]}));
+                        "endpoint":"https://api.anthropic.com","models":[]}));
                 }
             }
         }
@@ -884,9 +927,9 @@ fn inspect_catalog(
             let mut native = Vec::new();
             result["used"] = json!(used);
             if used==0 {result["freshCard"]=json!(true);}
-            result["currentEndpoint"] = json!(original.connection.endpoint.as_str());
+            result["currentEndpoint"] = if original.connection.subscription.is_some() { json!("") } else { json!(original.connection.endpoint.as_str()) };
             let active_gateway = owner.effort_gateway(id, &run, &binding.provider_session_id, role);
-            for group in result["groups"].as_array_mut().into_iter().flatten() {
+            for group in available_groups(&mut result) {
                 let (Some(src), Some(provider)) =
                     (group["source"].as_str(), group["providerId"].as_str())
                 else {
@@ -979,19 +1022,14 @@ fn inspect_catalog(
         let stable =
             metadata["agentCodexStable"] == true && store.agent_allocation("codex")?.is_some();
         result["stableProvider"] = json!(stable);
-        result["currentEndpoint"] = if route.is_codex_subscription() {
+        result["currentEndpoint"] = if route.is_managed_subscription() {
             json!("")
         } else {
             json!(route.endpoint)
         };
         result["used"] = json!(used);
-        for group in result["groups"].as_array_mut().into_iter().flatten() {
-            if group["source"] == "codex-subscription"
-                && (!stable
-                    || !owner
-                        .codex_subscription_access()
-                        .is_some_and(|a| a.allowed()))
-            {
+        for group in available_groups(&mut result) {
+            if managed_source(group["source"].as_str().unwrap_or_default()) && !stable {
                 continue;
             }
             if !stable
@@ -1028,9 +1066,9 @@ fn inspect_catalog(
         {
             result["dshManagedSwitch"] = json!(store.agent_allocation(agent)?.is_some());
             result["used"] = json!(used);
-            result["currentEndpoint"] = json!(route.endpoint);
+            result["currentEndpoint"] = if route.is_managed_subscription() { json!("") } else { json!(route.endpoint) };
             if silent {
-                for group in result["groups"].as_array_mut().into_iter().flatten() {
+                for group in available_groups(&mut result) {
                     for model in group["models"].as_array_mut().into_iter().flatten() {
                         model["fits"] = json!(model["contextWindow"].as_u64().is_some_and(|cap| {
                             let window = route.context_window.unwrap_or(cap);
@@ -1410,7 +1448,7 @@ fn claude_preflight(
         owner.claude_switch_snapshot(id, run, sid, binding.metadata["permissionMode"].as_str()?)?;
     let active = p.role_target(p.request_role(&format!("matou-role/{role}"))?)?;
     let target =
-        if active.connection.subscription.is_some() || active.connection.official_oauth.is_some() {
+        if active.connection.official_oauth.is_some() {
             AgentTarget {
                 source: "claude-code".into(),
                 provider_id: provider_id.clone(),
@@ -1442,6 +1480,53 @@ fn claude_preflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_subscription_family_stays_unavailable_after_window_allocation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let BootstrapResult::Writable { connection, ownership, .. } =
+            startup::open(root.path(), "menu-test")?
+        else {
+            bail!("test database is not writable");
+        };
+        let mut owner = ShellOwner::new(connection, ownership, id)?;
+        let store = Arc::new(ProviderConfigStore::new(root.path(), ProviderConfigLocale::En));
+        owner.subscriptions = Some(Arc::new(SubscriptionService::new(
+            root.path().into(), store, BTreeMap::new(),
+        )?));
+        let access = owner.subscription_access().unwrap();
+        let sources = ["codex-subscription", "antigravity-subscription", "claude-code"];
+        let mut plan = json!({"rows":[], "defaultIndex":2});
+        let mut groups = Vec::new();
+        for source in sources {
+            groups.push(json!({"source":source, "providerId":source,
+                "models":[{"id":"model","contextWindow":512000,"fits":true}]}));
+            plan["rows"].as_array_mut().unwrap().push(json!({
+                "target":{"source":source,"providerId":source,"model":"model"},
+                "contextWindow":256000
+            }));
+        }
+        for (family, blocked) in [
+            (Family::ChatgptSubscription, "codex-subscription"),
+            (Family::Google, "antigravity-subscription"),
+        ] {
+            access.blocked.store(1 << family as u8, std::sync::atomic::Ordering::Release);
+            for agent in ["codex", "antigravity", "dsh"] {
+                let mut menu = json!({"agent":agent,"groups":groups,"used":100});
+                apply_source_availability(&owner, &mut menu);
+                assert!(available_groups(&mut menu).all(|group| group["source"] != blocked));
+                filter_allocated(&mut menu, &plan);
+                assert_eq!(menu["groups"].as_array().unwrap().len(), 3);
+                for group in menu["groups"].as_array().unwrap() {
+                    let denied = group["source"] == blocked;
+                    assert_eq!(group["unavailable"] == true, denied, "{agent}: {group}");
+                    assert_eq!(group["models"][0]["fits"], !denied, "{agent}: {group}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn verified_official_requires_same_account_and_profile() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1584,6 +1669,7 @@ mod tests {
     fn codex_same_name_requires_stable_provider_and_native_stays_separate() {
         let route = AgentRoute {
             thinking_switch: false,
+            upstream_protocol: None,
             via_chat: false,
             target: AgentTarget {
                 source: "codex".into(),
@@ -1739,6 +1825,7 @@ fn official_route(target: AgentTarget, metadata: &Value) -> Result<AgentRoute> {
     );
     Ok(AgentRoute {
         thinking_switch: false,
+        upstream_protocol: None,
         via_chat: false,
         target: agy::official_target(model),
         endpoint: agy::OFFICIAL.into(),

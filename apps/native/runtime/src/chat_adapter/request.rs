@@ -87,7 +87,7 @@ fn normalize_gemini_type(raw: &str) -> Option<&'static str> {
 /// Convert a Gemini OpenAPI/Protobuf `Schema` object (e.g. `type: "OBJECT"`,
 /// `type: "INTEGER"`, `nullable: true`) into standard lowercase JSON Schema
 /// accepted by strict OpenAI Chat Completions providers.
-fn normalize_gemini_schema(schema: &Value) -> Value {
+pub(crate) fn normalize_gemini_schema(schema: &Value) -> Value {
     let Some(obj) = schema.as_object() else {
         return schema.clone();
     };

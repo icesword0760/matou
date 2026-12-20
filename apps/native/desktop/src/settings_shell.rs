@@ -49,7 +49,7 @@ use self::skin_settings::{
     SkinSettings, action_shadow, action_surface, primary_surface, settings_header_decal,
 };
 #[path = "agent_settings.rs"]
-mod agent_settings;
+pub(crate) mod agent_settings;
 
 use crate::provider_settings::{
     DELETE_FAILED, ProviderDraft, ProviderSettings, ProviderUpdate, suffix_context_window,
@@ -5553,6 +5553,9 @@ impl SettingsShell {
             Some((m["id"].as_str()?.to_owned(),supported))
         }).collect();
         editor.draft.fetched_metadata = Some(Value::Array(rows));
+        if result["agentCatalogs"].is_object() {
+            editor.draft.catalog_patch = Some(result["agentCatalogs"].clone());
+        }
         editor.fetch_error = None;
         let preselection = (editor.draft.id.is_none()
             && editor.model.read(cx).text.trim().is_empty())
@@ -5584,6 +5587,7 @@ impl SettingsShell {
             editor.model_chooser = false;
             editor.model_preselection = None;
             editor.draft.fetched_metadata = None;
+            editor.draft.catalog_patch = None;
             editor.draft.model_metadata = json!([]);
             editor.connection_changed = true;
         }
@@ -8782,8 +8786,16 @@ impl SettingsShell {
             .child(if claude && cli != "codex" {
                 self.render_provider_window_badge(provider)
             } else {
-                context_window_badge_view(self.agent_capacity(provider), &self.skin)
+                mark_provider(
+                    context_window_badge_view(self.agent_capacity(provider), &self.skin),
+                    format!("provider-route-{id}"), self.agent_capacity(provider), true)
             });
+        if claude && cli == "claude-code" && !native {
+            let badge = agent_settings::route_badge(provider, agent_settings::TABS[self.agents.tab].0, self.locale);
+            identity = identity.child(mark_provider(
+                context_window_badge_view(badge.to_owned(), &self.skin),
+                format!("provider-route-{id}"), badge, true));
+        }
         if !used.is_empty() {
             let label = if used.len() == ROLES.len() {
                 self.locale
@@ -8924,7 +8936,8 @@ impl SettingsShell {
                         .text_size(px(11.))
                         .line_height(px(15.4))
                         .text_color(rgba(EditorColors::new(&self.skin).error_text))
-                        .whitespace_nowrap()
+                        .max_w(px(260.))
+                        .whitespace_normal()
                         .child(label),
                     format!("provider-risk-note-{id}"),
                     label,
@@ -9027,6 +9040,7 @@ impl SettingsShell {
             let row = provider.clone();
             let opener = controls[1].clone();
             let sign_in = button("sign-in", self.locale.text("重新登录", "Sign in again"))
+                .debug_selector(|| format!("channel-sign-in-{cli}-{id}"))
                 .text_color(rgba(palette.workspace.accent));
             actions = actions.child(if busy {
                 sign_in

@@ -32,7 +32,7 @@ pub(super) fn describe(
     result["current"] = json!(current);
     result["used"] = json!(0);
     result["model"] = json!(current.model);
-    result["currentEndpoint"] = if route.is_codex_subscription() {
+    result["currentEndpoint"] = if route.is_managed_subscription() {
         json!("")
     } else {
         json!(route.endpoint)
@@ -55,16 +55,10 @@ pub(super) fn describe(
         result["currentEffort"] = json!(route.effort);
     }
     let allocated = result["dshManagedSwitch"] == true;
-    for group in result["groups"].as_array_mut().into_iter().flatten() {
+    for group in available_groups(result) {
         let same = group["source"] == current.source && group["providerId"] == current.provider_id;
         let enabled = match agent {
-            "codex" => {
-                (same || meta["agentCodexStable"] == true)
-                    && (group["source"] != "codex-subscription"
-                        || owner
-                            .codex_subscription_access()
-                            .is_some_and(|a| a.allowed()))
-            }
+            "codex" => same || meta["agentCodexStable"] == true,
             "dsh" => !same || allocated,
             _ => true,
         };
@@ -355,13 +349,13 @@ pub(super) fn begin(
                             && (stable || from.endpoint == to.endpoint),
                         "Unsupported Codex pair"
                     );
-                    if to.is_codex_subscription() {
+                    if to.is_managed_subscription() {
                         ensure!(
                             stable
                                 && owner
-                                    .codex_subscription_access()
-                                    .is_some_and(|a| a.allowed())
-                                && store.codex_subscription_route(&target)?.endpoint_hash()
+                                    .subscription_access()
+                                    .is_some_and(|a| a.allowed_source(&target.source))
+                                && store.managed_subscription_route(&target)?.endpoint_hash()
                                     == to.endpoint_hash(),
                             "Subscription unavailable"
                         );

@@ -315,14 +315,23 @@ pub(crate) fn endpoint_hash(endpoint: &str) -> String {
     format!("{:x}", Sha256::digest(endpoint.as_bytes()))
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_routed(
+    input: LaunchInput<'_>,
+    route: Option<matou_native_core::provider_config::AgentRoute>,
+) -> Result<LaunchPlan> {
+    prepare_with_access(input, route, None)
+}
+
+pub(crate) fn prepare_with_access(
     mut input: LaunchInput<'_>,
     route: Option<matou_native_core::provider_config::AgentRoute>,
+    access: Option<crate::codex_launch::compaction::SubscriptionAccess>,
 ) -> Result<LaunchPlan> {
     let Some(route) = route else {
         return prepare(input);
     };
-    let hash = endpoint_hash(&route.endpoint);
+    let hash = route.endpoint_hash();
     let preferences = route.binding();
     if route.target.source == OAUTH {
         ensure!(
@@ -345,13 +354,22 @@ pub(crate) fn prepare_routed(
         plan.route = Some((route.target, hash, None));
         return Ok(plan);
     }
-    // Only a provider's own explicit key is used. Never take a key from
-    // the shell, a previous run, or the subscription account store.
+    // The logical account pin stays in Matou. The CLI can only reach this run's bridge.
+    let managed = if route.is_managed_subscription() {
+        Some(crate::managed_bridge::ManagedBridge::start(
+            "antigravity", &route, access.context("Subscription unavailable")?,
+        )?)
+    } else {
+        None
+    };
+    let (url, key) = managed.as_ref()
+        .map(|bridge| (&bridge.base_url, &bridge.token))
+        .unwrap_or((&route.endpoint, &route.api_key));
     input.inherited_environment.retain(|k, _| !override_key(k));
     input.run_environment.extend([
         ("MATOU_AGY_CARD_GATEWAY".into(), "1".into()),
-        ("AGY_LLM_GATEWAY_URL".into(), route.endpoint.clone().into()),
-        ("AGY_LLM_GATEWAY_API_KEY".into(), route.api_key.clone().into()),
+        ("AGY_LLM_GATEWAY_URL".into(), url.clone().into()),
+        ("AGY_LLM_GATEWAY_API_KEY".into(), key.clone().into()),
         (
             "AGY_LLM_GATEWAY_MODELS".into(),
             route.target.model.clone().into(),
@@ -362,11 +380,13 @@ pub(crate) fn prepare_routed(
         model: Some(&route.target.model),
         ..input
     })?;
-    if !route.via_chat && let Some(level) = &route.effort {
+    if managed.is_none() && !route.needs_adapter() && let Some(level) = &route.effort {
         plan.argv.extend([OsString::from("--effort"), level.into()]);
     }
     plan.preferences = preferences;
-    if route.via_chat {
+    if let Some(bridge) = managed {
+        plan.search = Some(crate::agent_search::agy_subscription(bridge, &hash, &mut plan.environment));
+    } else if route.needs_adapter() {
         plan.search = Some(crate::agent_search::agy_chat(&route,&mut plan.environment)?);
     }
     plan.route = Some((route.target, hash, route.effort));

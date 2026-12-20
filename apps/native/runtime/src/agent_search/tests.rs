@@ -75,6 +75,7 @@ fn fixture(model: &str) -> (AgentRoute, TcpListener) {
     (
         AgentRoute {
             thinking_switch: false,
+            upstream_protocol: None,
             via_chat: false,
             target: serde_json::from_value(
                 json!({"source":"codex","providerId":"demo","model":model}),

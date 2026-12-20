@@ -291,6 +291,10 @@ impl TargetBinding {
         )
     }
 
+    pub(crate) fn model_prefix(&self) -> &'static str {
+        if self.is_antigravity() { "matou-antigravity" } else { "matou-chatgpt" }
+    }
+
     pub(crate) fn is_antigravity(&self) -> bool {
         self.target.provider == "antigravity"
     }
@@ -688,20 +692,20 @@ impl SubscriptionService {
 
     /// The logical endpoint identifies a saved account, never a network address.
     /// Re-read on both sides of preparation: a re-login may reuse the provider id.
-    pub(crate) fn bind_codex(&self, route: &AgentRoute) -> Result<Arc<TargetBinding>> {
-        self.prepare_codex_binding(route)
+    pub(crate) fn bind_subscription(&self, route: &AgentRoute) -> Result<Arc<TargetBinding>> {
+        self.prepare_subscription_binding(route)
             .map_err(|e| self.safe_launch_error(e))
     }
 
-    fn prepare_codex_binding(&self, route: &AgentRoute) -> Result<Arc<TargetBinding>> {
+    fn prepare_subscription_binding(&self, route: &AgentRoute) -> Result<Arc<TargetBinding>> {
         let check = || -> Result<()> {
             ensure!(
-                route.is_codex_subscription()
+                route.is_managed_subscription()
                     && route.api_key.is_empty()
-                    && !route.via_chat
+                    && !route.needs_adapter()
                     && self
                         .store
-                        .codex_subscription_route(&route.target)?
+                        .managed_subscription_route(&route.target)?
                         .endpoint_hash()
                         == route.endpoint_hash(),
                 LaunchIssue::AccountUnavailable
@@ -711,20 +715,20 @@ impl SubscriptionService {
         check()?;
         let binding = self.prepare_model_target(&PreparedSubscriptionTarget {
             provider_id: route.target.provider_id.clone(),
-            provider: "codex",
+            provider: if route.target.source == "antigravity-subscription" { "antigravity" } else { "codex" },
             model: Some(route.target.model.clone()),
         })?;
         check()?;
-        self.codex_connection(&binding)?;
+        self.subscription_connection(&binding)?;
         Ok(binding)
     }
 
     /// A lease keeps the engine alive, not the account authorized. Check the
     /// current engine view even if its generation hasn't changed since launch.
-    pub(crate) fn codex_connection(&self, binding: &TargetBinding) -> Result<RouterConnection> {
+    pub(crate) fn subscription_connection(&self, binding: &TargetBinding) -> Result<RouterConnection> {
         let _serial = self.serial.lock().unwrap();
         ensure!(
-            binding.target.provider == "codex",
+            matches!(binding.target.provider, "codex" | "antigravity"),
             LaunchIssue::AccountUnavailable
         );
         let connection = self.connection(binding, None)?;
@@ -733,7 +737,7 @@ impl SubscriptionService {
             .subscription(&binding.target.provider_id)?
             .context(LaunchIssue::AccountUnavailable)?;
         let files = ManagementClient::new(&connection).credentials()?;
-        let file = credential_entry(&files, SubscriptionProvider::ChatGpt, &binding.identity)
+        let file = credential_entry(&files, provider(&row)?, &binding.identity)
             .context(LaunchIssue::AccountUnavailable)?;
         let fallback = if quota_timestamp(&file["next_retry_after"])
             .is_some_and(|until| until > SystemTime::now())
@@ -755,7 +759,7 @@ impl SubscriptionService {
                     .is_none_or(|expected| file["email"] == expected)
                 && files
                     .iter()
-                    .filter(|entry| entry["provider"] == "codex" && entry["disabled"] != true)
+                    .filter(|entry| entry["provider"] == binding.target.provider && entry["disabled"] != true)
                     .count()
                     == 1,
             LaunchIssue::AccountUnavailable

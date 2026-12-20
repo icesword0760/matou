@@ -228,6 +228,8 @@ pub const CLAUDE_PERMISSION_MODES: [&str; 6] = [
 struct Provider {
     #[serde(default)]
     via_chat: bool,
+    #[serde(default)]
+    upstream_protocol: Option<String>,
     id: String,
     endpoint: String,
     model: String,
@@ -882,6 +884,7 @@ pub struct PreparedSubscriptionTarget {
 #[derive(Clone)]
 pub struct ClaudeGatewayConnection {
     pub via_chat: bool,
+    pub upstream_protocol: Option<String>,
     pub endpoint: url::Url,
     pub api_key: String,
     pub official_oauth: Option<OfficialClaudeOAuth>,
@@ -1002,6 +1005,7 @@ impl ClaudeGatewayRole {
             self.max_output_tokens,
             c.endpoint.as_str(),
             c.via_chat,
+            &c.upstream_protocol,
             &c.api_key,
             c.official_oauth.as_ref().map(|o| &o.identity),
             &self.subscription_identity,
@@ -1304,7 +1308,7 @@ impl ClaudeGatewayProjection {
     fn direct_gateway_required(&self) -> bool {
         self.stream_keep_alive || self.source_has_effort_controls
             || self.source.as_ref().is_some_and(|source| {
-                source.via_chat || source.subscription.is_some()
+                source.via_chat || source.upstream_protocol.is_some() || source.subscription.is_some()
                     || (source.endpoint.host_str() == Some("api.deepseek.com")
                         && source.endpoint.path().trim_end_matches('/') == "/anthropic")
             })
@@ -3350,7 +3354,12 @@ fn exact_search_provider<'a>(config:&'a Value, assignment:&ClaudeRoleAssignment,
         let provider:Provider=serde_json::from_value(entry.clone()).map_err(|_|anyhow::anyhow!("供应商已不存在"))?;
         return Ok((provider,None));
     }
-    exact_api_provider(config,assignment,native_catalog)
+    let (provider, metadata) = exact_api_provider(config, assignment, native_catalog)?;
+    ensure!(
+        !provider.is_subscription() && !provider.via_chat && provider.upstream_protocol.is_none(),
+        "Web search requires a native endpoint"
+    );
+    Ok((provider, metadata))
 }
 
 fn exact_api_provider<'a>(
@@ -3548,6 +3557,7 @@ impl<'a> OfficialCapture<'a> {
             .get_or_init(|| self.environment.capture(name).ok());
         Some(ClaudeGatewayConnection {
             via_chat: false,
+            upstream_protocol: None,
             endpoint: url::Url::parse(OFFICIAL_ENDPOINT).expect("official HTTPS endpoint"),
             api_key: String::new(),
             official_oauth: Some(account.as_ref()?.clone()),
@@ -3561,6 +3571,7 @@ fn gateway_connection(provider: &Provider) -> Option<ClaudeGatewayConnection> {
         let provider_kind = subscription_provider(provider.subscription.as_ref()?)?;
         return Some(ClaudeGatewayConnection {
             via_chat: false,
+            upstream_protocol: None,
             endpoint: url::Url::parse("http://127.0.0.1").expect("loopback endpoint"),
             api_key: String::new(),
             official_oauth: None,
@@ -3585,6 +3596,7 @@ fn gateway_connection(provider: &Provider) -> Option<ClaudeGatewayConnection> {
     }
     Some(ClaudeGatewayConnection {
         via_chat: provider.via_chat,
+        upstream_protocol: provider.upstream_protocol.clone(),
         endpoint,
         api_key: api_key.into(),
         official_oauth: None,
@@ -3793,7 +3805,7 @@ fn claude_options(
         without_context_suffix(model),
         metadata.unwrap_or(&Value::Null),
         agent,
-        provider.via_chat,
+        provider.via_chat || provider.upstream_protocol.is_some(),
     )
 }
 

@@ -251,10 +251,13 @@ pub fn effort_options(provider: &Value, agent: &str, model: &str) -> Option<Vec<
         other => other,
     };
     let row = agents::effective_provider(provider);
-    let fallback = chat_fallback(&row, agent);
+    let fallback = chat_fallback(&row, agent).or_else(|| upstream_fallback(&row,agent));
     let catalog = fallback.unwrap_or(&row["agentCatalogs"][agent]);
-    let chat =
-        agent == "dsh" || fallback.is_some() || agent == "claude-code" && row["viaChat"] == true;
+    let chat = agent == "dsh"
+        || fallback.is_some()
+        || row["kind"] == "subscription"
+        || row["cli"] == ANTIGRAVITY_SUBSCRIPTION
+        || (agent == "claude-code" && (row["viaChat"] == true || row["upstreamProtocol"].is_string()));
     let endpoint = catalog["endpoint"]
         .as_str()
         .or_else(|| row["endpoint"].as_str())
@@ -279,11 +282,11 @@ pub fn effort_options(provider: &Value, agent: &str, model: &str) -> Option<Vec<
     .unwrap_or(&Value::Null);
     let client = if row["subscription"]["provider"] == "codex" || row["cli"] == "codex-subscription"
     {
-        if agent == "codex" {
-            "codex-subscription"
-        } else {
-            "codex"
+        if agent == "claude-code" {
+            // The Claude role editor still uses the narrower subscription mapping.
+            return options(endpoint, id, metadata, "codex", false);
         }
+        "codex-subscription"
     } else {
         agent
     };

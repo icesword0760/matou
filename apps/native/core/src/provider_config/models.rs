@@ -12,6 +12,10 @@ const TOKEN_FIELDS: [&str; 3] = ["contextWindow", "maxContextWindow", "maxOutput
 pub(super) fn normalize_metadata(value: &Value) -> Option<Value> {
     let mut by_id = HashMap::<&str, Map<String, Value>>::new();
     for raw in value.as_array()? {
+        // Filter before reducing metadata to the public whitelist, which drops type.
+        if !super::is_chat_model(raw) {
+            continue;
+        }
         let Some(id) = model_text(&raw["id"]) else {
             continue;
         };

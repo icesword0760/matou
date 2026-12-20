@@ -94,6 +94,7 @@ const CLAUDE_SUBMISSION_GUARD: Duration = Duration::from_secs(1);
 const PROVIDER_IDLE_RECOVERY: Duration = Duration::from_secs(15);
 
 pub(crate) struct DshLaunch {
+    pub bridges: crate::dsh_bridges::Bridges,
     pub search: Option<matou_native_core::provider_config::AgentRoute>,
     pub switch: bool,
     pub route: Option<matou_native_core::provider_config::AgentRoute>,
@@ -298,7 +299,7 @@ struct RunningShell {
     gateway: Option<Gateway>,
     codex_router: Option<crate::codex_launch::compaction::Router>,
     search_router: Option<crate::agent_search::Router>,
-    dsh_adapter: Option<crate::chat_adapter::ChatAdapter>,
+    dsh_adapter: Option<crate::dsh_bridges::Bridges>,
 }
 
 impl RunningShell {
@@ -1663,7 +1664,7 @@ impl ShellOwner {
         }
 
         let environment = self.launch_environment();
-        let access = self.codex_subscription_access();
+        let access = self.subscription_access();
         let commit = std::cell::RefCell::new((&mut self.connection, &mut self.pending));
         let save = |stage, lease: &ForkLease, binding: Option<&WorktreeBinding>| -> Result<()> {
             let stage = match stage {
@@ -4886,7 +4887,7 @@ impl ShellOwner {
         Ok(shell.run_id.clone())
     }
 
-    pub(crate) fn codex_subscription_access(
+    pub(crate) fn subscription_access(
         &self,
     ) -> Option<crate::codex_launch::compaction::SubscriptionAccess> {
         Some(crate::codex_launch::compaction::SubscriptionAccess {
@@ -5118,6 +5119,7 @@ impl ShellOwner {
         activity: LaunchActivity,
     ) -> Result<String> {
         let DshLaunch {
+            bridges,
             search,
             switch,
             route,
@@ -5140,43 +5142,25 @@ impl ShellOwner {
         let mut secrets = Vec::new();
         let mut route_patch = None;
         let mut search_router = None;
-        let mut dsh_adapter=None;
         if let Some(route) = route {
             metadata
                 .as_object_mut()
                 .unwrap()
                 .extend(route.binding().as_object().unwrap().clone());
-            let mut patch=if dsh_launch::needs_adapter(&route) {
-                let bridge=crate::chat_adapter::ChatAdapter::start("dsh",&route,&plan.environment)?;
-                let patch=dsh_launch::model_patch_at(&config_dump,&route,&format!("{}/v1",bridge.base_url))?;
-                crate::agent_search::bypass_loopback(&mut plan.environment);
-                metadata["dshEffortAdapter"]=json!(true);
-                secrets.push(bridge.token.clone());
-                dsh_adapter=Some(bridge);
-                patch
+            let choices = if dsh_launch::needs_adapter(&route) {
+                Vec::new()
             } else {
-                let choices = native_selection::dsh_choices(data_root,&route)?;
-                dsh_launch::model_patch_with_choices(&config_dump,&route,&route.endpoint,&choices)?
+                native_selection::dsh_choices(data_root, &route)?
             };
+            let mut patch = bridges.apply(
+                &route, &config_dump, &mut plan.environment, &mut metadata, &mut secrets, &choices,
+            )?;
             if let Some(search) = search {
                 let router = crate::agent_search::dsh(&search, &config_dump, &mut metadata, &mut patch, &mut plan.environment)?;
                 secrets.push(router.token());
                 search_router = Some(router);
             }
             route_patch = Some(patch);
-            plan.environment
-                .insert("MATOU_DSH_ROUTE_KEY".into(), dsh_adapter.as_ref().map_or(&route.api_key,|b|&b.token).clone().into());
-            if let Some(summary) = route.compaction
-                && (dsh_adapter.is_some() || summary.target.source != route.target.source
-                    || summary.target.provider_id != route.target.provider_id)
-            {
-                plan.environment.insert(
-                    "MATOU_DSH_SUMMARY_KEY".into(),
-                    summary.api_key.clone().into(),
-                );
-                secrets.push(summary.api_key);
-            }
-            secrets.push(route.api_key);
         }
         self.launch_run(
             SessionOptions {
@@ -5214,7 +5198,7 @@ impl ShellOwner {
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
         shell.search_router = search_router;
-        shell.dsh_adapter=dsh_adapter;
+        shell.dsh_adapter = bridges.active().then_some(bridges);
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -5629,7 +5613,7 @@ impl ShellOwner {
                 .codex_router
                 .as_ref()
                 .is_some_and(crate::codex_launch::compaction::Router::has_hot_primary),
-            "dsh" => shell.dsh_adapter.is_some(),
+            "dsh" => shell.dsh_adapter.as_ref().and_then(crate::dsh_bridges::Bridges::hot).is_some(),
             "claude-code" => shell
                 .gateway
                 .as_ref()
@@ -5681,7 +5665,7 @@ impl ShellOwner {
                 )
             }),
             "dsh" => {
-                if let Some(adapter) = shell.dsh_adapter.as_ref() {
+                if let Some(adapter) = shell.dsh_adapter.as_ref().and_then(crate::dsh_bridges::Bridges::hot) {
                     adapter.update_target(crate::chat_adapter::HotTarget {
                         model: route.target.model.clone(),
                         capacity: route.capacity,
@@ -6331,20 +6315,17 @@ impl ShellOwner {
             .chain(&options.launch.env)
             .filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value.to_str()?.to_owned())))
             .collect();
-        let egress_families = if profile == LaunchProfile::Codex
-            && provider
-                .as_ref()
-                .is_some_and(|p| p.0["providerSource"] == "codex-subscription")
-        {
-            vec![Family::ChatgptSubscription]
-        } else {
-            launch_egress_families(
+        let source = provider.as_ref().and_then(|p| p.0["providerSource"].as_str());
+        let egress_families = match source {
+            Some("codex-subscription") => vec![Family::ChatgptSubscription],
+            Some("antigravity-subscription") => vec![Family::Google],
+            _ => launch_egress_families(
                 profile,
                 &launch_environment,
                 provider
                     .as_ref()
                     .and_then(|p| p.3.as_ref().map(|(projection, _)| projection)),
-            )
+            ),
         };
         for &family in &egress_families {
             self.egress

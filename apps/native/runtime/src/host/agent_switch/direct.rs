@@ -33,6 +33,7 @@ pub(super) fn describe(
     if source.endpoint.as_str().trim_end_matches('/') != route.endpoint.trim_end_matches('/')
         || source.api_key != route.api_key
         || source.via_chat != route.via_chat
+        || source.upstream_protocol != route.upstream_protocol
         || snapshot["revision"] != menu["revision"]
     {
         return None;
@@ -185,7 +186,7 @@ pub(in crate::host) fn change(
         source.api_key == after.api_key
             && source.endpoint.as_str().trim_end_matches('/')
                 == after.endpoint.trim_end_matches('/')
-            && source.via_chat == after.via_chat,
+            && source.via_chat == after.via_chat && source.upstream_protocol == after.upstream_protocol,
         "供应商连接已变更"
     );
     let state = owner.claude_permission_state(session, &binding)?;

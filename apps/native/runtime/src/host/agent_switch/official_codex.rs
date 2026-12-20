@@ -510,13 +510,8 @@ pub(super) fn inspect_native(
     if let Some(groups) = result["groups"].as_array_mut() {
         // Fresh native cards can also switch cleanly to any configured third-party
         // Codex provider (no thread header has been written yet).
-        for group in groups.iter_mut() {
-            let allow_third_party = is_fresh
-                && interactive
-                && (group["source"] != "codex-subscription"
-                    || owner
-                        .codex_subscription_access()
-                        .is_some_and(|a| a.allowed()));
+        for group in groups.iter_mut().filter(|g| g["unavailable"] != true) {
+            let allow_third_party = is_fresh && interactive;
             for m in group["models"].as_array_mut().into_iter().flatten() {
                 if allow_third_party && let Some(cap) = m["contextWindow"].as_u64() {
                     m["fits"] = json!(cap > 0);
@@ -628,19 +623,19 @@ pub(super) fn begin_model_switch(
         );
         let allocated = assigned(store, "codex", &target)?;
         let (_, to) = store.switch_routes("codex", revision, &target, &target)?;
-        if to.is_codex_subscription() {
+        if to.is_managed_subscription() {
             ensure!(
                 allocated.is_some()
                     && owner
-                        .codex_subscription_access()
-                        .is_some_and(|a| a.allowed())
-                    && store.codex_subscription_route(&target)?.endpoint_hash()
+                        .subscription_access()
+                        .is_some_and(|a| a.allowed_source(&target.source))
+                    && store.managed_subscription_route(&target)?.endpoint_hash()
                         == to.endpoint_hash(),
                 "Subscription unavailable"
             );
         }
         let mut next = allocated.unwrap_or(to);
-        if next.via_chat && !next.is_codex_subscription() && next.effort.is_none() {
+        if next.needs_adapter() && next.effort.is_none() {
             next.effort = store.default_effort_for("codex", &next.target)?;
         }
         if let Some(level) = owner.card_effort(session_id, "codex", &next.target)?.flatten()
