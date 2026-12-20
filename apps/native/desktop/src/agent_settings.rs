@@ -229,12 +229,17 @@ fn catalog_models<'a>(row: &'a Value, agent: &str, protocol: &str) -> Option<&'a
 }
 
 // Account entitlements are projected independently for each receiving agent.
+// Own-brand managed subscriptions stay out of their home agent tab so the user
+// never sees duplicate native + managed entries for the same service.
 fn main_sources<'a>(
     agent: &str,
     providers: &'a super::ProviderSettings,
 ) -> std::borrow::Cow<'a, [Value]> {
     let mut rows = std::borrow::Cow::Borrowed(providers.shared.as_slice());
     for account in providers.providers() {
+        if account["subscription"]["provider"].as_str() == Some(agent) {
+            continue;
+        }
         if let Some(mut row) = managed_subscription_catalog(account, agent) {
             let home = if account["subscription"]["provider"] == "codex" { "ChatGPT" } else { "Antigravity" };
             let name = row["name"].as_str().unwrap_or(home);
@@ -1127,7 +1132,16 @@ impl SettingsShell {
         };
         let mut rows = vec![json!({"builtIn":true,"id":agent,"name":name})];
         rows.extend(self.providers.shared.iter().cloned());
-        rows.extend(self.providers.providers().iter().filter(|row| row["kind"] == "subscription").cloned());
+        rows.extend(
+            self.providers
+                .providers()
+                .iter()
+                .filter(|row| {
+                    row["kind"] == "subscription"
+                        && row["subscription"]["provider"].as_str() != Some(agent)
+                })
+                .cloned(),
+        );
         rows
     }
 
@@ -2155,7 +2169,7 @@ impl SettingsShell {
             && provider.is_some_and(|p| matches!(p["cli"].as_str(), Some(CODEX_SUBSCRIPTION | "antigravity-subscription")) || eligible_endpoint(p));
         let summary = &plan["compaction"];
         allocation = allocation
-            .child(self.search_row_for_agent(agent, &plan, !native, &levels, window, cx));
+            .child(self.search_row_for_agent(agent, &plan, !native || codex, &levels, window, cx));
         body = body.child(allocation);
         let dsh = agent == "dsh" && capacity;
         let checked = self.providers.dsh_checked.as_ref() == Some(current);
@@ -3858,7 +3872,12 @@ mod tests {
                     cx,
                 );
                 assert!(s.providers.shared.is_empty());
+                // Own-brand ChatGPT managed subscription does not duplicate native Codex.
                 s.add_model("codex", "openai-responses", None);
+                assert!(s.agents.model_dialog.is_none());
+                // On Antigravity it is offered as a cross-agent subscription.
+                s.agents.tab = 1;
+                s.add_model("antigravity", "gemini", None);
                 assert!(s.agents.model_dialog.is_some());
             });
             w.refresh();
@@ -3873,7 +3892,7 @@ mod tests {
         });
         drain();
         for key in [
-            "agent-select-2-12",
+            "agent-select-1-12",
             "agent-choice-12-1",
             "new-default",
             "model-confirm",
@@ -3884,7 +3903,7 @@ mod tests {
                 w.refresh();
                 w.draw(app).clear();
             });
-            if key == "agent-select-2-12" {
+            if key == "agent-select-1-12" {
                 assert!(cx.debug_bounds("agent-choice-12-2").is_none());
             }
         }
@@ -3898,7 +3917,7 @@ mod tests {
             },
         ] = sent.as_slice()
         else {
-            panic!("Expected a Codex draft")
+            panic!("Expected an Antigravity draft")
         };
         assert_eq!(plan["defaultIndex"], 1);
         assert_eq!(
@@ -3911,13 +3930,13 @@ mod tests {
         };
         cx.update(|w,app|{
             view.update(app,|s,cx|{
-                let mut snapshot = json!({"revision":5,"agentSettings":{"codex":{"allocationDraft":plan}},"providers":{"claude-code":[account],"codex":[]}});
+                let mut snapshot = json!({"revision":5,"agentSettings":{"antigravity":{"allocationDraft":plan}},"providers":{"claude-code":[account],"codex":[]}});
                 snapshot["providers"]["claude-code"][0]["subscription"]["account"]["status"]=json!("needs-sign-in");
                 s.receive(ProviderSettingsReply{request_id:*request_id,result:ProviderSettingsResult::Snapshot(snapshot)},w,cx);
             });w.refresh();w.draw(app).clear();
         });
         assert!(cx.debug_bounds("unavailable-codex-row-1").is_some());
-        assert!(cx.debug_bounds("agent-select-2-16").is_some());
+        assert!(cx.debug_bounds("agent-select-1-16").is_some());
     }
 
     #[test]
@@ -4918,12 +4937,19 @@ mod unified_route_tests {
                 window.draw(app).clear();
             }));
             for id in ["ChatGPT fixture", "Antigravity fixture"] {
+                let home = if id == "ChatGPT fixture" { "codex" } else { "antigravity" };
+                if home == agent {
+                    assert!(
+                        !probe.bounds.contains_key(&format!("provider-row-{id}")),
+                        "own-brand managed subscription should not duplicate native {agent}"
+                    );
+                    continue;
+                }
                 let row = &probe.bounds[&format!("provider-row-{id}")];
                 let actions = &probe.bounds[&format!("provider-actions-{id}")];
                 assert!(actions.left() >= row.left() && actions.right() <= row.right(), "{agent} {id}");
                 let badge = &probe.labels[&format!("provider-route-{id}")];
-                let home = if id == "ChatGPT fixture" { "codex" } else { "antigravity" };
-                assert!(badge.contains(if home == agent { "受管订阅" } else { "跨端订阅" }), "{agent} {badge}");
+                assert!(badge.contains("跨端订阅"), "{agent} {badge}");
                 let edit = if home == "codex" {
                     "channel-edit-claude-code-ChatGPT fixture"
                 } else {
@@ -5025,9 +5051,8 @@ mod unified_route_tests {
                 "codex": {
                     "allocation": {
                         "defaultIndex": 0,
-                        "rows": [{"target": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}}],
-                        "webSearch": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"},
-                        "compaction": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}
+                        "rows": [{"target": {"source": "codex-native", "providerId": "", "model": ""}}],
+                        "webSearch": {"source": "claude-code", "providerId": "ds", "model": "deepseek-flash"}
                     }
                 },
                 "dsh": {
@@ -5065,6 +5090,13 @@ mod unified_route_tests {
             // Trigger rendering of search & compaction pickers with saved subscription targets.
             assert!(cx.debug_bounds("agent-search").is_some(), "tab {tab}");
             assert!(cx.debug_bounds("agent-summary").is_some(), "tab {tab}");
+            cx.update(|_, app| {
+                let shell = view.read(app);
+                let agent = TABS[tab].0;
+                let sources = super::main_sources(agent, &shell.providers);
+                let has_chatgpt = sources.iter().any(|r| r["cli"] == "codex-subscription");
+                assert_eq!(has_chatgpt, agent != "codex", "tab {tab} ({agent})");
+            });
         }
     }
 }

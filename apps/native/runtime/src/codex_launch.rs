@@ -269,26 +269,6 @@ pub(crate) fn prepare_for_card(
         }
     }
     let mut agent_binding = route.as_ref().map(|r| r.binding());
-    let search = if let Some(metadata) = &mut agent_binding {
-        if stable {
-            metadata["agentCodexStable"] = json!(true);
-        }
-        store
-            .agent_search("codex", binding)?
-            .as_ref()
-            .map(|s| {
-                crate::agent_search::codex_with_access(
-                    s,
-                    metadata,
-                    &mut argv,
-                    &mut environment,
-                    access.cloned(),
-                )
-            })
-            .transpose()?
-    } else {
-        None
-    };
     if agent_binding.is_none()
         && let Some(b) = binding.filter(|b| b["providerSource"] == NATIVE)
     {
@@ -302,6 +282,36 @@ pub(crate) fn prepare_for_card(
             "agentContextWindow": b["agentContextWindow"],
         }));
     }
+    let search = if let Some(s) = store.agent_search("codex", binding)? {
+        let metadata = agent_binding.get_or_insert_with(|| {
+            json!({
+                "providerSource": NATIVE,
+                "providerConfigId": "",
+                "model": model,
+                "agentEffort": reasoning_effort,
+                "reasoningEffort": reasoning_effort,
+                "agentEndpointHash": crate::host::agent_switch::official_codex::OFFICIAL_HASH,
+            })
+        });
+        if route.is_some() && stable {
+            metadata["agentCodexStable"] = json!(true);
+        }
+        Some(crate::agent_search::codex_with_access(
+            &s,
+            metadata,
+            &mut argv,
+            &mut environment,
+            access.cloned(),
+        )?)
+    } else {
+        if let Some(metadata) = &mut agent_binding
+            && route.is_some()
+            && stable
+        {
+            metadata["agentCodexStable"] = json!(true);
+        }
+        None
+    };
     Ok(CodexLaunch {
         router,
         search,
@@ -820,6 +830,75 @@ status_line = ["approval-mode", "model-with-reasoning", "current-dir",
             expected.extend(tail.into_iter().flatten());
             assert_eq!(argv, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_codex_supports_independent_mcp_web_search_without_proxying_main_traffic() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = matou_native_core::provider_config::ProviderConfigStore::new(
+            root.path(),
+            matou_native_core::provider_config::ProviderConfigLocale::En,
+        );
+        let ds = store.upsert(&json!({
+            "cli": "claude-code",
+            "name": "DeepSeek",
+            "endpoint": "https://api.deepseek.com/anthropic",
+            "apiKey": "fixture-search-key",
+            "model": "deepseek-flash",
+            "modelMetadata": [{"id": "deepseek-flash", "contextWindow": 1048576}]
+        }))?;
+        let rev = store.snapshot()?["revision"].as_u64().unwrap();
+        let plan = json!({
+            "defaultIndex": 0,
+            "rows": [{"target": {"source": "codex-native", "providerId": "", "model": ""}}],
+            "webSearch": {"source": "claude-code", "providerId": ds["id"], "model": "deepseek-flash"}
+        });
+        store.edit_agent_allocation("codex", false, rev, Some(&plan))?;
+        let env = BTreeMap::from([
+            (
+                "MATOU_CODEX_COMMAND".into(),
+                std::env::current_exe()?.into_os_string(),
+            ),
+            ("CODEX_HOME".into(), root.path().into()),
+        ]);
+        let fresh = prepare_for_card(
+            root.path(),
+            root.path(),
+            None,
+            env.clone(),
+            80,
+            24,
+            None,
+            None,
+        )?;
+        assert!(fresh.router.is_none());
+        assert!(fresh.search.is_some());
+        assert!(fresh.launch.argv.iter().any(|a| a == "web_search=\"disabled\""));
+        assert!(fresh.launch.argv.iter().any(|a| a.starts_with("mcp_servers.matou_web_")));
+        assert!(!fresh.launch.argv.iter().any(|a| a.starts_with("model_provider=")));
+        let binding = fresh.agent_binding.as_ref().unwrap();
+        assert_eq!(binding["providerSource"], "codex-native");
+        assert_eq!(binding["agentWebSearch"]["model"], "deepseek-flash");
+
+        // Cold resume preserves native official mode (including ultra effort) and MCP search.
+        let mut resume_meta = binding.clone();
+        resume_meta["model"] = json!("gpt-6.3-astra");
+        resume_meta["agentEffort"] = json!("ultra");
+        let resumed = prepare_for_card(
+            root.path(),
+            root.path(),
+            None,
+            env,
+            80,
+            24,
+            Some(&resume_meta),
+            None,
+        )?;
+        assert!(resumed.router.is_none());
+        assert!(resumed.search.is_some());
+        assert_eq!(resumed.reasoning_effort.as_deref(), Some("ultra"));
+        assert!(resumed.launch.argv.iter().any(|a| a == "web_search=\"disabled\""));
         Ok(())
     }
 }

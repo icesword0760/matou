@@ -259,7 +259,7 @@ impl SettingsShell {
         let rows = plan["rows"].as_array().unwrap();
         let target = &rows[default_row(&plan)]["target"];
         if target == &native_target(agent)
-            && (plan["webSearch"].is_object()
+            && (agent != "codex" && plan["webSearch"].is_object()
                 || agent != "antigravity" && plan["compaction"].is_object())
         {
             self.agents.error = Some(self.locale.text(

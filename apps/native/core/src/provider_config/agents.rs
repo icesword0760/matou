@@ -569,17 +569,22 @@ impl ProviderConfigStore {
                 };
                 let name = row["name"].as_str().unwrap_or(id);
                 if source == "claude-code" && row["kind"] == "subscription" {
-                    if let Some(directory) = managed_subscription_catalog(row,agent) {
+                    if let Some(directory) = managed_subscription_catalog(row, agent) {
                         let subscription_source = directory["cli"].as_str().unwrap();
-                        if default["source"] == subscription_source && default["providerId"] == id {
+                        let own_brand = row["subscription"]["provider"].as_str() == Some(agent);
+                        let is_default =
+                            default["source"] == subscription_source && default["providerId"] == id;
+                        let is_current = binding["providerSource"] == subscription_source
+                            && binding["providerConfigId"] == id;
+                        if is_default {
                             menu["defaultName"] = json!(name);
                         }
-                        if binding["providerSource"] == subscription_source
-                            && binding["providerConfigId"] == id
-                        {
+                        if is_current {
                             menu["currentName"] = json!(name);
                         }
-                        groups.push(json!({"source":subscription_source,"providerId":id,"name":name,"endpoint":"","models":directory["agentCatalogs"][agent]["models"]}));
+                        if !own_brand || is_default || is_current {
+                            groups.push(json!({"source":subscription_source,"providerId":id,"name":name,"endpoint":"","models":directory["agentCatalogs"][agent]["models"]}));
+                        }
                     }
                     continue;
                 }

@@ -136,11 +136,23 @@ impl Allocation {
         let mut choice = default.choice();
         choice.compaction = self.compaction.clone();
         choice.compaction_effort = self.compaction_effort.clone();
-        if default.target.source == native {
+        if let Some(target) = &self.web_search {
             ensure!(
-                self.web_search.is_none() && self.web_search_effort.is_none(),
+                default.target.source != native || agent == "codex",
                 "Native defaults cannot route web search"
             );
+            search_route(state, agent, target, self.web_search_effort.as_deref())?;
+        } else {
+            ensure!(
+                self.web_search_effort.is_none(),
+                if default.target.source == native && agent != "codex" {
+                    "Native defaults cannot route web search"
+                } else {
+                    "Choose a web search model first"
+                }
+            );
+        }
+        if default.target.source == native {
             if agent != "antigravity" {
                 ensure!(
                     self.compaction.is_none() && self.compaction_effort.is_none(),
@@ -149,14 +161,6 @@ impl Allocation {
                 return Ok(None);
             }
             validate_native(state, &choice)?;
-        }
-        if let Some(target) = &self.web_search {
-            search_route(state, agent, target, self.web_search_effort.as_deref())?;
-        } else {
-            ensure!(
-                self.web_search_effort.is_none(),
-                "Choose a web search model first"
-            );
         }
         Ok(Some(choice))
     }

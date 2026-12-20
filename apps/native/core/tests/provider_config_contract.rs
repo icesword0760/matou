@@ -1632,6 +1632,37 @@ fn managed_subscription_exposes_max_context_window_compaction_and_search_across_
     let mut bad_dsh_effort = dsh_plan.clone();
     bad_dsh_effort["webSearchEffort"] = json!("low");
     assert!(db.edit_agent_allocation("dsh", false, rev(), Some(&bad_dsh_effort)).is_err());
+
+    // Native Codex allows independent web search (MCP, no main proxy) while still blocking compaction,
+    // and omits own-brand codex-subscription from the footer menu when not bound.
+    let deepseek = db.upsert(&json!({
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": KEY,
+        "model": "deepseek-flash",
+        "modelMetadata": [{"id": "deepseek-flash", "contextWindow": 1048576}]
+    }))?;
+    let ds_id = deepseek["id"].as_str().unwrap();
+    let ds_target = json!({"source": "claude-code", "providerId": ds_id, "model": "deepseek-flash"});
+    let native_codex_search = json!({
+        "defaultIndex": 0,
+        "rows": [{"target": {"source": "codex-native", "providerId": "", "model": ""}}],
+        "webSearch": ds_target
+    });
+    db.edit_agent_allocation(CODEX, false, rev(), Some(&native_codex_search))?;
+    assert!(db.agent_default(CODEX)?.is_none());
+    let codex_native_search = db.agent_search(CODEX, None)?.unwrap();
+    assert_eq!(codex_native_search.target.model, "deepseek-flash");
+    let codex_menu = db.agent_model_menu(CODEX, &Value::Null)?;
+    assert!(!codex_menu["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["source"] == "codex-subscription"));
+    let mut bad_native_compact = native_codex_search.clone();
+    bad_native_compact["compaction"] = ds_target;
+    assert!(db.edit_agent_allocation(CODEX, false, rev(), Some(&bad_native_compact)).is_err());
     Ok(())
 }
 
