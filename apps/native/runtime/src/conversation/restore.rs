@@ -175,6 +175,24 @@ impl Launch {
                 &mut env, "ANTHROPIC_BASE_URL".into(), format!("subscription/{}", route.provider_id).into(),
             );
         }
+        if let ConversationLaunchPlan::Antigravity { preferences, .. } = plan
+            && let Some(hash) = preferences["agentEndpointHash"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        {
+            let source = preferences["providerSource"].as_str().unwrap_or_default();
+            let id = preferences["providerConfigId"].as_str().unwrap_or_default();
+            matou_native_core::pty::set_var(
+                &mut env,
+                "AGY_LLM_GATEWAY_URL".into(),
+                format!("managed/{source}/{id}/{hash}").into(),
+            );
+            matou_native_core::pty::set_var(
+                &mut env,
+                "AGY_LLM_GATEWAY_API_KEY".into(),
+                "managed".into(),
+            );
+        }
         let mut capture = Self::from_environment(plan.provider(), cwd, &env);
         if plan.provider() == ProviderId::Antigravity && plan.args() == [std::ffi::OsString::from("acp")] {
             capture.ag_client = super::antigravity::handoff::Client::capture(plan.executable());
@@ -215,11 +233,22 @@ impl Launch {
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                     .map(|v| v["modelProvider"].to_string())
                     .unwrap_or_default();
+                let gateway_url = get("AGY_LLM_GATEWAY_URL");
+                let gateway_models = get("AGY_LLM_GATEWAY_MODELS");
+                let window_model = get("MATOU_AGY_WINDOW_MODEL");
+                let gateway_extra = if gateway_url.is_empty()
+                    && gateway_models.is_empty()
+                    && window_model.is_empty()
+                {
+                    String::new()
+                } else {
+                    format!("\ngateway:{gateway_url}:{gateway_models}:{window_model}")
+                };
                 (
                     get("GOOGLE_GEMINI_BASE_URL"),
                     get("GEMINI_API_KEY"),
                     format!(
-                        "\n{home}\n{}\n{provider}{}",
+                        "\n{home}\n{}\n{provider}{}{gateway_extra}",
                         root.display(),
                         super::antigravity::handoff::native_profile(env).unwrap_or_default()
                     ),

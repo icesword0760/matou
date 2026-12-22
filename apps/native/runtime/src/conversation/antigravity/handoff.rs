@@ -162,6 +162,8 @@ pub(crate) fn native_profile(env: &Environment) -> Option<String> {
         "GOOGLE_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_GENAI_USE_VERTEXAI",
+        "AGY_LLM_GATEWAY_URL",
+        "AGY_LLM_GATEWAY_API_KEY",
     ]
     .iter()
     .any(|k| get(k).is_some_and(|v| !v.is_empty()))

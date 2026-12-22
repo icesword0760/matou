@@ -21,15 +21,21 @@ use crate::{
     protocol::PermissionFact,
 };
 
+fn default_dsh_provider() -> String {
+    "deepseek-official".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Settings {
     pub session_id: String,
+    #[serde(default = "default_dsh_provider")]
+    pub provider: String,
     credential_source: String,
     created: u64,
     cwd: std::path::PathBuf,
     pub model: String,
-    pub effort: String,
+    pub effort: Option<String>,
     permission: String,
     plan: bool,
 }
@@ -50,8 +56,23 @@ impl Settings {
         else {
             anyhow::bail!("Unverified DSH permissions")
         };
+        let provider = facts
+            .route
+            .clone()
+            .unwrap_or_else(default_dsh_provider);
+        let managed = crate::conversation::restore::is_managed_dsh_provider(&provider);
+        ensure!(
+            provider == "deepseek-official" || managed,
+            "Unverified DSH provider"
+        );
+        let effort = if managed {
+            facts.effort.clone()
+        } else {
+            Some(facts.effort.clone().context("Missing DSH effort")?)
+        };
         Ok(Self {
             session_id: facts.id.clone(),
+            provider,
             credential_source: facts
                 .token_source
                 .clone()
@@ -59,7 +80,7 @@ impl Settings {
             created: facts.dsh_created.context("Missing DSH creation time")?,
             cwd: facts.cwd.clone().context("Missing DSH project")?,
             model: facts.model.clone().context("Missing DSH model")?,
-            effort: facts.effort.clone().context("Missing DSH effort")?,
+            effort,
             permission: if workspace_write {
                 "workspace-write"
             } else {
@@ -72,12 +93,23 @@ impl Settings {
 
     fn readback(self, before: &Baseline) -> Option<Baseline> {
         let original = Self::from_snapshot(before).ok()?;
+        let managed = crate::conversation::restore::is_managed_dsh_provider(&self.provider);
+        let valid_model_and_effort = if managed {
+            !self.model.trim().is_empty()
+                && self.effort.as_deref().is_none_or(|e| !e.trim().is_empty())
+        } else {
+            self.provider == "deepseek-official"
+                && matou_native_core::dispatch_roles::model_options("dsh")
+                    .iter()
+                    .any(|(id, _)| *id == self.model)
+                && matches!(self.effort.as_deref(), Some("off" | "low" | "high" | "max"))
+        };
         if self.session_id != original.session_id
+            || self.provider != original.provider
             || self.credential_source != original.credential_source
             || self.created != original.created
             || self.cwd != original.cwd
-            || !matou_native_core::dispatch_roles::model_options("dsh").iter().any(|(id, _)| *id == self.model)
-            || !matches!(self.effort.as_str(), "off" | "low" | "high" | "max")
+            || !valid_model_and_effort
         {
             return None;
         }
@@ -92,7 +124,7 @@ impl Settings {
             plan: self.plan,
         });
         actual.facts.model = Some(self.model);
-        actual.facts.effort = Some(self.effort);
+        actual.facts.effort = self.effort;
         actual.matches_handoff(&actual).then_some(actual)
     }
 }
@@ -147,6 +179,11 @@ pub(crate) fn check_launch(plan: &DshLaunchPlan, expected: &Baseline) -> Result<
                 Some("file") => profile_revision(env).is_some(),
                 Some("env") => matou_native_core::pty::get_var(env, "DEEPSEEK_API_KEY")
                     .is_some_and(|v| !v.is_empty()),
+                Some("managed") => expected
+                    .facts
+                    .route
+                    .as_deref()
+                    .is_some_and(crate::conversation::restore::is_managed_dsh_provider),
                 _ => false,
             },
         "DSH account, project or history location changed"
@@ -294,6 +331,7 @@ pub(crate) fn probe(
     plan: &DshLaunchPlan,
     before: &Baseline,
     terminal_dump: Option<&str>,
+    route_patch: Option<&str>,
 ) -> Result<Baseline> {
     let candidate = check_launch(plan, before)
         .context(ProbeError("DSH 账号、项目目录或历史位置已变化"))?;
@@ -313,7 +351,15 @@ pub(crate) fn probe(
         .collect::<String>();
     if let Some(dump) = terminal_dump {
         overlay.push_str(&crate::dsh_launch::terminal_compatibility(dump));
-        overlay.push_str(&crate::dsh_launch::managed_defaults(dump, &settings)?);
+        if settings.provider == "deepseek-official" {
+            overlay.push_str(&crate::dsh_launch::managed_defaults(dump, &settings)?);
+        }
+    }
+    if let Some(route_overlay) = route_patch {
+        overlay.push_str(route_overlay);
+        if !overlay.ends_with('\n') {
+            overlay.push('\n');
+        }
     }
     fs::write(&patch, overlay)?;
     let mut command = Command::new(&plan.executable);

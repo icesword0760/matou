@@ -461,7 +461,6 @@ impl CodexAdapter {
         if reply["account"]["type"] == "chatgpt" && reply["requiresOpenaiAuth"] == true {
             // Admission runs before Ready, so there is no public model-menu
             // grant to rotate. Pin two native reads to this account revision.
-            if self.path_deadline.is_some() { return Err(unknown_account()); }
             let route = Route::subscription(&reply).ok_or_else(unknown_account)?;
             let check = self
                 .rpc(

@@ -161,6 +161,10 @@ impl ManagedCodex {
         })
     }
 
+    pub(crate) fn launch(&self) -> &CodexLaunch {
+        &self.launch
+    }
+
     pub(crate) fn resume_plan(&self, id: &str) -> crate::conversation::launch::ConversationLaunchPlan {
         crate::conversation::launch::ConversationLaunchPlan::Codex {
             launch: self.launch.clone(), resume_id: Some(id.into()), reservation: None,
@@ -171,12 +175,21 @@ impl ManagedCodex {
         if !self.released(facts) { return None; }
         let guard = self.state.try_lock().ok()?;
         let endpoint = guard.prepared.as_ref()?;
+        let mut env = self.launch.env.clone();
+        if let Some(identity_path) =
+            crate::host_control::codex_identity_path_from_args(&self.launch.args)
+        {
+            env.insert(
+                "MATOU_MANAGED_CODEX_IDENTITY_FILE".into(),
+                identity_path.into_os_string(),
+            );
+        }
         Some(matou_native_core::pty::ShellLaunch {
             profile: matou_native_core::pty::LaunchProfile::Codex,
             executable: self.launch.executable.clone(),
             argv: vec!["resume".into(), "--remote".into(), endpoint.address().into(), facts.id.clone()],
             cwd: self.spec.cwd.clone(), data_root: self.root.clone(),
-            inherited_env: Default::default(), env: self.launch.env.clone(), cols: 0, rows: 0,
+            inherited_env: Default::default(), env, cols: 0, rows: 0,
         })
     }
 

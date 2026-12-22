@@ -1199,6 +1199,97 @@ fn repair_fresh_path_after_unverified_restore_survives_undo() -> Result<()> {
 }
 
 #[test]
+fn undo_redo_and_restore_preserve_newly_confirmed_image_anchors() -> Result<()> {
+    use crate::conversation::composer::materials::{Context, Grant, Limits, Target};
+    use crate::protocol::{MaterialEdit, MaterialPick};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let id = &*fixture_id("undo-after-image");
+    let mut owner = fixture(root, id, Codex)?;
+    let card = owner.conversation_cards.get_mut(id).unwrap();
+    // 1. User types "第一段" before attaching any image.
+    card.edit_draft(
+        "第一段".into(),
+        Some(&[DraftEdit::Replace {
+            start: 0,
+            end: 0,
+            insert: "第一段".len(),
+            group: 1,
+            grouped: false,
+        }]),
+    )?;
+    // 2. User attaches and confirms a PNG screenshot (text stays "第一段").
+    let mut png_bytes = Vec::new();
+    {
+        use ::image::ImageEncoder;
+        let img = ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([40, 120, 200, 255]));
+        ::image::codecs::png::PngEncoder::new(&mut png_bytes).write_image(
+            img.as_raw(),
+            4,
+            4,
+            ::image::ExtendedColorType::Rgba8,
+        )?;
+    }
+    let img_path = root.join("clip.png");
+    std::fs::write(&img_path, png_bytes)?;
+    card.materials.authorize_fixture(
+        Context {
+            target: Target {
+                user: "u".into(),
+                workspace: "w".into(),
+                card: id.into(),
+                session: "s".into(),
+                provider: Codex,
+                account: "a".into(),
+                route: "r".into(),
+                label: "Codex".into(),
+            },
+            limits: Limits {
+                mime: vec!["image/png".into()],
+                count: 4,
+                bytes: 65536,
+                literal: true,
+            },
+            files: vec![Grant {
+                selected: None,
+                root: root.into(),
+                path: img_path.clone(),
+                reference: false,
+                attach: true,
+            }],
+        },
+        vec![],
+    );
+    let preview = card.materials.edit(
+        MaterialEdit::Preview(vec![MaterialPick::Original(img_path)]),
+        1,
+        &mut card.draft,
+        id,
+        "s",
+    );
+    let ticket = preview.rows[0].id.clone();
+    card.materials
+        .edit(MaterialEdit::Confirm(ticket), 1, &mut card.draft, id, "s");
+    assert!(card.materials.occupied() && card.materials.ready());
+
+    // 3. Cmd+Z Undo back to "" must preserve the confirmed image at anchor 0!
+    card.edit_draft(String::new(), Some(&[DraftEdit::Undo { group: 1 }]))?;
+    assert!(card.materials.occupied() && card.materials.ready());
+    assert_eq!(card.materials.anchors, vec![0]);
+
+    // 4. Cmd+Shift+Z Redo back to "第一段" must restore text and keep image ready!
+    card.edit_draft("第一段".into(), Some(&[DraftEdit::Redo { group: 1 }]))?;
+    assert!(card.materials.occupied() && card.materials.ready());
+
+    // 5. Conflict recovery "保留我的输入" (DraftEdit::Restore) must succeed even with attachments!
+    card.edit_draft("恢复后的中文输入".into(), Some(&[DraftEdit::Restore]))?;
+    assert!(card.materials.occupied() && card.materials.ready());
+    assert!(card.draft.text.is_char_boundary(card.materials.anchors[0]));
+    Ok(())
+}
+
+#[test]
 #[ignore = "Generate cross_batch_typing_frames and cross_restore_frames first"]
 fn replay_cross_batch_and_restore_frames() -> Result<()> {
     let path = PathBuf::from(std::env::var_os("MATOU_TEST_EDIT_FRAMES").unwrap());
@@ -2777,7 +2868,8 @@ fn isolated_native_acp_cold_settings() -> Result<()> {
             agent: agent_client_protocol::AcpAgentConfig::new(cli.clone()).args(["acp".to_owned()]),
             executable: cli.clone(), args: vec!["acp".into()], environment: Default::default(),
             limitations: vec![], resume_id: resume_id.clone(),
-            preferences: Value::Null, initial_model: None, initial_effort: None, transports: None,
+            preferences: Value::Null, initial_model: None, initial_effort: None,
+            hot_sync: None, transports: None,
         });
         owner.apply_conversation_action(root.path(), &id, ConversationAction::Inspect)?;
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -2864,6 +2956,7 @@ fn acp_permission_owner_roundtrip_and_interrupted_restore() -> Result<()> {
                 preferences: Value::Null,
                 initial_model: None,
                 initial_effort: None,
+                hot_sync: None,
                 transports: None,
             };
         owner.restore_test_plan = Some(plan(case, None));

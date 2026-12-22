@@ -32,6 +32,7 @@ type Reply = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
 pub(crate) struct ManagedBridge {
     pub(crate) base_url: String,
     pub(crate) token: String,
+    live: Arc<std::sync::RwLock<(String, Option<String>)>>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -47,9 +48,8 @@ struct State {
     host: String,
     token: String,
     gemini: bool,
-    model: String,
+    live: Arc<std::sync::RwLock<(String, Option<String>)>>,
     capacity: u64,
-    effort: Option<String>,
     prefix: String,
     access: SubscriptionAccess,
     binding: Arc<TargetBinding>,
@@ -74,13 +74,16 @@ impl ManagedBridge {
         let host = listener.local_addr()?.to_string();
         let base_url = format!("http://{host}");
         let token = uuid::Uuid::new_v4().simple().to_string();
+        let live = Arc::new(std::sync::RwLock::new((
+            route.target.model.clone(),
+            route.effort.clone(),
+        )));
         let state = Arc::new(State {
             host,
             token: token.clone(),
             gemini: agent == "antigravity",
-            model: route.target.model.clone(),
+            live: Arc::clone(&live),
             capacity: route.context_window.unwrap_or(route.capacity),
-            effort: route.effort.clone(),
             prefix: route
                 .subscription_prefix()
                 .unwrap()
@@ -107,9 +110,21 @@ impl ManagedBridge {
         Ok(Self {
             base_url,
             token,
+            live,
             stop: Some(stop),
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn sync_live(&self, model: Option<&str>, effort: Option<&str>) {
+        if let Ok(mut guard) = self.live.write() {
+            if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+                guard.0 = m.to_owned();
+            }
+            if let Some(e) = effort.filter(|e| !e.trim().is_empty()) {
+                guard.1 = Some(e.to_owned());
+            }
+        }
     }
 }
 
@@ -181,10 +196,15 @@ impl State {
         if parts.method != "POST" && !listing {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
+        let (live_model, live_effort) = self
+            .live
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let (out_path, stream) = if listing {
             ("/v1beta/models".into(), false)
         } else {
-            request_path(self.gemini, path, &self.model, &self.prefix)
+            request_path(self.gemini, path, &live_model, &self.prefix)
                 .ok_or(StatusCode::NOT_FOUND)?
         };
         let mut data = json!({});
@@ -198,9 +218,9 @@ impl State {
             prepare(
                 &mut data,
                 self.gemini,
-                &self.model,
+                &live_model,
                 &self.prefix,
-                self.effort.as_deref(),
+                live_effort.as_deref(),
             )
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         }
@@ -265,7 +285,7 @@ impl State {
                 res.into_body(),
                 driver,
                 self.prefix.clone(),
-                self.model.clone(),
+                live_model,
                 vec![self.token.clone(), connection.client_key.clone()],
             ));
         }
@@ -277,7 +297,7 @@ impl State {
         let mut data: Value =
             serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
         if listing {
-            let expected = format!("models/{}/{}", self.prefix, self.model);
+            let expected = format!("models/{}/{}", self.prefix, live_model);
             let Some(mut model) = data["models"]
                 .as_array()
                 .and_then(|items| items.iter().find(|item| item["name"] == expected))
@@ -291,7 +311,7 @@ impl State {
         sanitize(
             &mut data,
             &self.prefix,
-            &self.model,
+            &live_model,
             &[self.token.clone(), connection.client_key],
         );
         Ok(reply(StatusCode::OK, data))

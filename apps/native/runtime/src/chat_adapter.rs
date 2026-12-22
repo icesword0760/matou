@@ -84,6 +84,17 @@ impl Drop for ChatAdapter {
     }
 }
 impl ChatAdapter {
+    pub(crate) fn sync_live(&self, model: Option<&str>, effort: Option<&str>) {
+        if let Ok(mut guard) = self.hot.write() {
+            if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+                guard.model = m.to_owned();
+            }
+            if let Some(e) = effort.filter(|e| !e.trim().is_empty()) {
+                guard.effort = Some(e.to_owned());
+            }
+        }
+    }
+
     pub(crate) fn start(
         agent: &str,
         route: &AgentRoute,

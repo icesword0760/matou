@@ -360,4 +360,47 @@ fn managed_plan_rejects_overrides_and_incomplete_permissions() {
             &args.into_iter().map(OsString::from).collect::<Vec<_>>()
         ));
     }
+
+    // Full managed provider + Foreman + search + --yolo bundle must pass prepared_args.
+    let full_managed_yolo = [
+        "-c",
+        r#"shell_environment_policy.set.MATOU_CONTROL_IDENTITY_FILE="/tmp/matou/identity-1""#,
+        "-c",
+        "check_for_update_on_startup=false",
+        "-c",
+        r#"model_provider="matou_managed""#,
+        "-c",
+        r#"model_providers.matou_managed.name="matou_managed""#,
+        "-c",
+        r#"model_providers.matou_managed.base_url="http://127.0.0.1:8317/v1""#,
+        "-c",
+        r#"model_providers.matou_managed.env_key="MATOU_CODEX_ROUTE_KEY""#,
+        "-c",
+        r#"model_providers.matou_managed.wire_api="responses""#,
+        "-c",
+        "model_providers.matou_managed.requires_openai_auth=false",
+        "-c",
+        r#"model_providers.matou_managed.capabilities.remote_compaction="unsupported""#,
+        "-c",
+        "model_providers.matou_managed.supports_websockets=false",
+        "-c",
+        r#"tui.terminal_title=["thread-id","model"]"#,
+        "-c",
+        r#"model_reasoning_effort="high""#,
+        "--model",
+        "gpt-5.4",
+        crate::shell_input::CODEX_BYPASS,
+        "-c",
+        r#"shell_environment_policy.set.MATOU_AGENT_STATUS_DIR="/tmp/matou/agent-status/c1""#,
+        "-c",
+        r#"shell_environment_policy.set.MATOU_FOREMAN_ROLES_FILE="/tmp/matou/dispatch-roles.json""#,
+        "-c",
+        r#"developer_instructions="Matou foreman instructions""#,
+    ];
+    assert!(prepared_args(
+        &full_managed_yolo
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    ));
 }

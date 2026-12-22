@@ -1787,6 +1787,73 @@ fn high_resolution_6k_retina_screenshot_decodes_and_compresses_within_budget() {
         assert!(compressed);
         assert!(bytes.len() <= crate::protocol::DesktopImage::SINGLE_IMAGE_TARGET_BYTES);
     }
+
+    // R2 P1-03: Low-complexity < 768 KiB 6016x3384 white PNG (> 16.77 MP) must ALSO
+    // downscale and pass final attachment + raster::validate checks end-to-end!
+    let blank_6k =
+        ::image::RgbaImage::from_pixel(6016, 3384, ::image::Rgba([255, 255, 255, 255]));
+    let mut small_6k_png = Vec::new();
+    ::image::codecs::png::PngEncoder::new(&mut small_6k_png)
+        .write_image(
+            blank_6k.as_raw(),
+            6016,
+            3384,
+            ::image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    assert!(
+        small_6k_png.len() < 768 * 1024,
+        "blank 6K PNG should be < 768 KiB (got {} bytes)",
+        small_6k_png.len()
+    );
+    let (small_bytes, small_thumb, small_compressed) =
+        crate::conversation::composer::materials::ImageBytes::with_thumbnail_and_compression(
+            small_6k_png.clone(),
+        )
+        .expect("small 6K PNG must downscale for raster limit");
+    assert!(small_compressed, "6K PNG > 16.77 MP must compress/downscale even when < 768 KiB");
+    assert!(small_thumb.width() <= 240 && small_thumb.height() <= 240);
+
+    let desktop_img = crate::protocol::DesktopImage::clipboard(small_6k_png)
+        .expect("DesktopImage::clipboard succeeds on < 768 KiB 6K PNG");
+    let ws_dir = tempfile::tempdir().unwrap();
+    let ws_root = ws_dir.path().canonicalize().unwrap();
+    let ctx = Context {
+        target: Target {
+            user: "u".into(),
+            workspace: "w".into(),
+            card: "c".into(),
+            session: "s".into(),
+            provider: ProviderId::Codex,
+            account: "a".into(),
+            route: "r".into(),
+            label: "Codex".into(),
+        },
+        limits: Limits {
+            mime: vec!["image/png".into(), "image/jpeg".into()],
+            count: 4,
+            bytes: crate::protocol::DesktopImage::MAX_BYTES,
+            literal: true,
+        },
+        files: vec![],
+    };
+    let selection = desktop_img
+        .selection(&ws_root)
+        .expect("DesktopImage selection");
+    let candidate =
+        crate::conversation::composer::materials::preview(&ctx, &selection, &[])
+            .expect("6K image must pass final attachment + raster::validate in preview");
+    let mut tray = Tray::default();
+    tray.draft
+        .add(candidate)
+        .expect("add 6K image to materials draft");
+    let summaries = tray
+        .draft
+        .review(&ctx, &[])
+        .expect("final review + raster validation must pass");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].kind, "image/jpeg");
+    assert!(small_bytes.len() <= crate::protocol::DesktopImage::SINGLE_IMAGE_TARGET_BYTES);
 }
 
 #[test]
@@ -1813,7 +1880,7 @@ fn subdirectory_session_offers_isolated_worktree_branch() -> anyhow::Result<()> 
         source: "Subdir Branch".into(),
         source_card: "card-sub".into(),
         original: "orig-session".into(),
-        cwd: sub,
+        cwd: sub.clone(),
         checkpoint: None,
         partial: false,
         attachments: false,
@@ -1824,7 +1891,51 @@ fn subdirectory_session_offers_isolated_worktree_branch() -> anyhow::Result<()> 
             time: None,
         }],
     };
-    let offered = checkout::offer(&cut, "t1");
-    assert!(offered.is_some(), "isolated worktree offer must work from subdirectories");
+    let offered = checkout::offer(&cut, "t1").expect("isolated worktree offer must work from subdirectories");
+    assert!(!offered.fallback_to_root, "committed subdir exists in HEAD");
+
+    let uncommitted_sub = dir.path().join("packages").join("new-uncommitted");
+    std::fs::create_dir_all(&uncommitted_sub)?;
+    let uncommitted_cut = Cut {
+        cwd: uncommitted_sub,
+        ..cut
+    };
+    let uncommitted_offer =
+        checkout::offer(&uncommitted_cut, "t2").expect("uncommitted subdir still offers branch");
+    assert!(
+        uncommitted_offer.fallback_to_root,
+        "uncommitted subdir must warn that new worktree opens at root"
+    );
+
+    // R2 P2-05: Subdirectory isolated worktree session must pass exclusive_directory
+    // and return the worktree root for checkpoint file rollback.
+    let data_dir = tempfile::tempdir()?;
+    let owner =
+        crate::owner::interrupted_switch_recovery_tests::open_owner_with_card(data_dir.path(), "sub-wt")?;
+    let wt_root = dir.path().canonicalize()?;
+    let sub_canon = sub.canonicalize()?;
+    let ctx_id: String = owner.connection.query_row(
+        "SELECT execution_context_id FROM sessions WHERE id='sub-wt'",
+        [],
+        |r| r.get(0),
+    )?;
+    owner.connection.execute(
+        "UPDATE execution_contexts SET kind='git-worktree', cwd=?1 WHERE id=?2",
+        rusqlite::params![wt_root.to_str().unwrap(), ctx_id],
+    )?;
+    owner.connection.execute(
+        "UPDATE sessions SET cwd=?1 WHERE id='sub-wt'",
+        [sub_canon.to_str().unwrap()],
+    )?;
+    owner.connection.execute(
+        "INSERT INTO worktrees (id, execution_context_id, repository_root, worktree_path, branch_name, base_revision, state, created_at, updated_at)
+         VALUES ('wt-1', ?1, ?2, ?2, 'feat/sub', 'HEAD', 'ready', 1, 1)",
+        rusqlite::params![ctx_id, wt_root.to_str().unwrap()],
+    )?;
+    let lease = owner
+        .exclusive_directory("sub-wt", &sub_canon)
+        .expect("exclusive subdirectory isolated worktree must allow file rollback");
+    assert_eq!(lease.id, "wt-1");
+    assert_eq!(lease.directory, wt_root);
     Ok(())
 }

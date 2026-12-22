@@ -34,10 +34,11 @@ function checkIdle(events, expected) {
   // The terminal selects a preset before mounting the session. Refuse before
   // exposing a writer if replay would start it with different settings.
   if (expected.permission) {
+    const expectedProvider = expected.provider || 'deepseek-official'
     const last = type => events.findLast(e => e.type === type)?.data
     const latest = last('model/selection')
-    check(latest?.provider === 'deepseek-official' && latest.model === expected.model
-      && (latest.reasoningEffort === undefined || latest.reasoningEffort === expected.effort)
+    check(latest?.provider === expectedProvider && latest.model === expected.model
+      && (latest.reasoningEffort === undefined || expected.effort == null || latest.reasoningEffort === expected.effort)
       && last('permission/preset')?.preset === expected.permission
       && last('sandbox/mode')?.mode === expected.permission
       && last('approval/policy')?.policy === 'ask'

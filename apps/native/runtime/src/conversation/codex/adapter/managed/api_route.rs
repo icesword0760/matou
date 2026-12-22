@@ -86,6 +86,17 @@ impl ManagedCodex {
                     ()
                 }
                 "supports_websockets" | "supports_standalone_web_search" if value.is_boolean() => (),
+                "capabilities"
+                    if value.as_object().is_some_and(|caps| {
+                        caps.iter().all(|(k, v)| {
+                            v.is_null()
+                                || (k == "remote_compaction"
+                                    && matches!(v.as_str(), Some("unsupported" | "supported")))
+                        })
+                    }) =>
+                {
+                    ()
+                }
                 _ if value.is_null() && field != "requires_openai_auth" => (),
                 _ => return None,
             }

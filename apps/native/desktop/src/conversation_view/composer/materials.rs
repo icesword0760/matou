@@ -551,13 +551,13 @@ impl ConversationView {
             let paths = rows.iter().any(|r| matches!(r.detail, Detail::Path { .. }));
             let originals = rows.iter().any(|r| matches!(r.detail, Detail::Original { .. }));
             let destination = if !v.blocked && paths && originals {
-                let scope = self.strip_locale.text("发送路径和原图", "Paths and original images");
+                let scope = self.strip_locale.text("发送路径和图片", "Paths and images");
                 format!("{} · {scope}", v.destination)
             } else if !v.blocked && rows.iter().all(|r| matches!(r.detail, Detail::Path { .. })) {
                 let scope = self.strip_locale.text("当前卡片，仅发送路径", "Current card, paths only");
                 format!("{} · {scope}", v.destination)
             } else if !v.blocked && originals {
-                let scope = self.strip_locale.text("当前卡片，发送时上传原图", "Current card, original images uploaded on send");
+                let scope = self.strip_locale.text("当前卡片，发送时上传图片", "Current card, images uploaded on send");
                 format!("{} · {scope}", v.destination)
             } else {
                 v.destination

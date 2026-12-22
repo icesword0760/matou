@@ -48,6 +48,7 @@ pub struct ConversationLaunchInput {
     pub run_id: Option<String>,
     pub foreman_roles_markdown: Option<String>,
     pub control_identity_file: Option<PathBuf>,
+    pub initial_permission: Option<String>,
 }
 
 /// Opaque holder for the managed Claude account-router lease.
@@ -77,6 +78,7 @@ impl ConversationLaunchInput {
             run_id: None,
             foreman_roles_markdown: None,
             control_identity_file: None,
+            initial_permission: None,
         }
     }
 }
@@ -107,6 +109,7 @@ pub enum ConversationLaunchPlan {
         preferences: serde_json::Value,
         initial_model: Option<String>,
         initial_effort: Option<String>,
+        hot_sync: Option<Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>>,
         transports: Option<Arc<dyn Send + Sync>>,
     },
     Dsh {
@@ -209,7 +212,11 @@ impl ConversationLaunchPlan {
                     metadata.extend(values.clone());
                 }
             }
-            Self::Codex { .. } => {}
+            Self::Codex { launch, .. } => {
+                if let Some(values) = launch.settings.as_object() {
+                    metadata.extend(values.clone());
+                }
+            }
         }
         serde_json::Value::Object(metadata)
     }
@@ -332,11 +339,16 @@ fn prepare_claude(
     input: ConversationLaunchInput,
     resume_id: Option<String>,
 ) -> Result<ConversationLaunchPlan, AdapterError> {
-    let binding_metadata = input
+    let mut binding_metadata = input
         .binding
         .as_ref()
         .map(|binding| binding.metadata.clone())
         .unwrap_or(serde_json::Value::Null);
+    if binding_metadata.is_null()
+        && let Some(permission) = input.initial_permission.as_deref()
+    {
+        binding_metadata = serde_json::json!({ "permissionMode": permission });
+    }
     let preferences = host::load_role_preferences(&input.data_root);
     let catalog = host::native_role_catalog();
     let target = if let Some(id) = resume_id.as_deref() {
@@ -375,28 +387,60 @@ fn prepare_claude(
     };
     let settings = claude_settings(&prepared.launch);
     // Keep the same per-run transport and account binding as terminal Claude.
-    // A subscription launch on its own contains no usable upstream endpoint.
-    let subscriptions = if let Some(routes) = prepared.subscriptions.filter(|s| !s.targets.is_empty()) {
+    // Start the request gateway whenever a gateway projection exists, covering
+    // both managed subscriptions and non-subscription shared/translated routes.
+    let routes = prepared
+        .subscriptions
+        .take()
+        .filter(|s| !s.targets.is_empty());
+    if routes.is_some() && prepared.launch.gateway.is_none() {
+        return Err(error("provider_unavailable", "订阅会话缺少服务配置", false));
+    }
+    let subscriptions = if let Some(projection) = prepared.launch.gateway.take() {
         let plan = &mut prepared.launch;
-        let projection = Arc::new(plan.gateway.take().ok_or_else(||
-            error("provider_unavailable", "订阅会话缺少服务配置", false))?);
+        let projection = Arc::new(projection);
         let locale = matou_native_core::sessions::current_interface_locale(
             matou_native_core::sessions::read_locale_preference(&input.data_root),
         );
         let listener = Gateway::start_with_context(
             projection.clone(),
-            plan.gateway_refresh.take().map(|refresh| (refresh, input.data_root.clone())),
-            None, Some(routes), input.blocked_gateway_families, locale,
+            plan.gateway_refresh
+                .take()
+                .map(|refresh| (refresh, input.data_root.clone())),
+            None,
+            routes,
+            input.blocked_gateway_families,
+            locale,
             ProxyEnvironment::capture(&plan.launch.inherited_env, &plan.launch.env),
-        ).map_err(|source| classify_provider_error("Claude", source))?;
+        )
+        .map_err(|source| classify_provider_error("Claude", source))?;
+        for role in projection.role_assignments().keys() {
+            if let Some(receiver) = projection
+                .request_role(&format!("matou-role/{role}"))
+                .and_then(|index| projection.role_target(index))
+            {
+                let level = receiver.effort.clone().filter(|v| v != "follow");
+                if level
+                    .as_deref()
+                    .is_none_or(|v| crate::claude_request_gateway::supports_effort(receiver, v))
+                {
+                    let _ = listener.set_session_effort(role, level);
+                }
+            }
+        }
         projection.project_environment(&mut plan.launch, listener.base_url());
         // Only process-local environment carries the private endpoint.
         if let Some(mut settings) = plan.subscription_settings.take() {
-            if let Some(obj) = settings.as_object_mut() { obj.remove("env"); }
-            plan.launch.argv.extend(["--settings".into(), settings.to_string()]);
+            if let Some(obj) = settings.as_object_mut() {
+                obj.remove("env");
+            }
+            plan.launch
+                .argv
+                .extend(["--settings".into(), settings.to_string()]);
         }
         Some(ClaudeSubscriptionLease {
-            gateway: Arc::new(listener), provider_id: plan.provider_config_id.clone(),
+            gateway: Arc::new(listener),
+            provider_id: plan.provider_config_id.clone(),
         })
     } else {
         None
@@ -454,10 +498,11 @@ fn prepare_codex(
         service,
         blocked: input.blocked_gateway_families,
     });
-    let launch = codex_resume::prepare(
+    let launch = codex_resume::prepare_with_permission(
         &input.data_root,
         &input.cwd,
         input.binding.as_ref(),
+        input.initial_permission.as_deref(),
         !resumable,
         input.environment,
         80,
@@ -467,6 +512,7 @@ fn prepare_codex(
     .map_err(|error| classify_provider_error("Codex", error))?
     .0;
     let mut argv = launch.launch.argv;
+    let mut env = launch.launch.env;
     if let Some(identity_file) = input.control_identity_file.as_deref()
         && let Some(override_arg) = crate::codex_launch::shell_environment_path_arg(
             crate::host_control::CONTROL_IDENTITY_FILE_ENV,
@@ -474,10 +520,12 @@ fn prepare_codex(
         )
     {
         argv.splice(..0, ["-c".into(), override_arg]);
+        // Ensure child tools always read the rotatable identity file rather
+        // than an initial frozen token when running under fullAccess/--yolo.
+        env.remove(std::ffi::OsStr::new("MATOU_CONTROL_TOKEN"));
+        env.remove(std::ffi::OsStr::new("MATOU_CONTROL_ENDPOINT"));
     }
-    let is_foreman_worker = launch
-        .launch
-        .env
+    let is_foreman_worker = env
         .get(std::ffi::OsStr::new("MATOU_FOREMAN_DEPTH"))
         .is_some_and(|depth| !depth.is_empty());
     if let Some(roles_markdown) = input
@@ -485,9 +533,7 @@ fn prepare_codex(
         .as_deref()
         .filter(|_| !is_foreman_worker)
     {
-        let status_dir = launch
-            .launch
-            .env
+        let status_dir = env
             .get(std::ffi::OsStr::new("MATOU_AGENT_STATUS_DIR"))
             .map(PathBuf::from);
         let roles_file = input
@@ -509,6 +555,21 @@ fn prepare_codex(
             format!("developer_instructions={}", serde_json::json!(instructions)),
         ]);
     }
+    let mut settings = serde_json::json!({
+        "providerConfigId": launch.provider_config_id,
+        "permissionMode": launch.permission_mode,
+    });
+    if !launch.model.is_empty() {
+        settings["model"] = launch.model.clone().into();
+    }
+    if let Some(effort) = launch.reasoning_effort.as_deref() {
+        settings["reasoningEffort"] = effort.into();
+    }
+    if let Some(agent_binding) = launch.agent_binding.and_then(|v| v.as_object().cloned())
+        && let Some(obj) = settings.as_object_mut()
+    {
+        obj.extend(agent_binding);
+    }
     let transports: Option<Arc<dyn Send + Sync>> =
         (launch.router.is_some() || launch.search.is_some())
             .then(|| Arc::new((launch.router, launch.search)) as Arc<dyn Send + Sync>);
@@ -516,8 +577,9 @@ fn prepare_codex(
         launch: CodexLaunch {
             executable: launch.launch.executable,
             args: argv.into_iter().map(OsString::from).collect(),
-            env: launch.launch.env,
+            env,
             inherit_env: true,
+            settings,
             transports,
         },
         resume_id,
@@ -579,6 +641,7 @@ fn prepare_antigravity(
         .unwrap_or(serde_json::Value::Null);
     let permission = metadata["permissionMode"]
         .as_str()
+        .or(input.initial_permission.as_deref())
         .map(PermissionMode::from_saved)
         .unwrap_or_default();
     let mode = match &resume_id {
@@ -679,9 +742,17 @@ fn prepare_antigravity(
                 value.to_string_lossy().into_owned(),
             )
         }));
+    let search_arc = plan.search.map(Arc::new);
+    let hot_sync: Option<Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>> =
+        search_arc.as_ref().map(|router| {
+            let router = Arc::clone(router);
+            Arc::new(move |model: Option<&str>, effort: Option<&str>| {
+                router.sync_live(model, effort);
+            }) as Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>
+        });
     let transports: Option<Arc<dyn Send + Sync>> =
-        (plan.search.is_some() || system_message_assets.is_some())
-            .then(|| Arc::new((plan.search, system_message_assets)) as Arc<dyn Send + Sync>);
+        (search_arc.is_some() || system_message_assets.is_some())
+            .then(|| Arc::new((search_arc, system_message_assets)) as Arc<dyn Send + Sync>);
     Ok(ConversationLaunchPlan::Antigravity {
         agent,
         executable: plan.executable,
@@ -692,6 +763,7 @@ fn prepare_antigravity(
         preferences: plan.preferences,
         initial_model,
         initial_effort,
+        hot_sync,
         transports,
     })
 }
@@ -764,7 +836,13 @@ fn prepare_dsh(
     let prior = input
         .binding
         .as_ref()
-        .filter(|b| b.resumable && resume_id.as_deref() == Some(b.provider_session_id.as_str()))
+        .filter(|b| {
+            (b.resumable && resume_id.as_deref() == Some(b.provider_session_id.as_str()))
+                || (!b.resumable
+                    && resume_id.is_none()
+                    && (b.metadata.get("providerSource").is_some()
+                        || b.metadata.get("agentEndpointHash").is_some()))
+        })
         .map(|b| &b.metadata);
     let store = ProviderConfigStore::new(&input.data_root, ProviderConfigLocale::En);
     let mut route = store
@@ -830,6 +908,12 @@ fn prepare_dsh(
         )
         .map_err(|error| classify_provider_error("DSH", error))?;
         route_metadata = route.binding();
+        let choices = if crate::dsh_launch::needs_adapter(&route) {
+            Vec::new()
+        } else {
+            crate::owner::native_selection::dsh_choices(&input.data_root, &route)
+                .map_err(|error| classify_provider_error("DSH", error))?
+        };
         let mut secrets = Vec::new();
         let mut patch = bridges
             .apply(
@@ -838,7 +922,7 @@ fn prepare_dsh(
                 &mut env,
                 &mut route_metadata,
                 &mut secrets,
-                &[],
+                &choices,
             )
             .map_err(|error| classify_provider_error("DSH", error))?;
         if let Some((ref search_route, ref router)) = search {
@@ -970,6 +1054,7 @@ pub fn adapter(
             environment,
             initial_model,
             initial_effort,
+            hot_sync,
             transports,
             ..
         } => {
@@ -979,6 +1064,7 @@ pub fn adapter(
             Box::new(
                 AntigravityAdapter::new(AcpAgent::new(agent), spec)
                     .with_catalog(root)
+                    .with_hot_sync(hot_sync)
                     .with_transports(transports)
                     .with_initial_selection(initial_model, initial_effort),
             )
@@ -1191,5 +1277,125 @@ mod round2_launch_tests {
         assert!(joined.iter().any(|a| a.contains("MATOU_FOREMAN_ROLES_FILE")));
         assert!(joined.iter().any(|a| a.contains("MATOU_AGENT_STATUS_DIR")));
         assert!(joined.iter().any(|a| a.starts_with("developer_instructions=") && a.contains("Role: auditor -> codex")));
+    }
+
+    #[test]
+    fn codex_yolo_retains_managed_provider_binding_and_dsh_exposes_multi_model_choices() {
+        use matou_native_core::provider_config::{
+            AgentChoice, AgentTarget, ProviderConfigLocale, ProviderConfigStore,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::En);
+        let saved = store
+            .upsert(&serde_json::json!({
+                "cli": "codex",
+                "name": "Unified Responses",
+                "model": "gpt-5.4",
+                "endpoint": "https://api.example.invalid/v1",
+                "apiKey": "sk-managed-codex",
+                "agentCatalogs": {
+                    "codex": {
+                        "protocol": "openai-responses",
+                        "models": [
+                            {"id": "gpt-5.4", "contextWindow": 272000}
+                        ]
+                    },
+                    "dsh": {
+                        "protocol": "openai-completions",
+                        "models": [
+                            {"id": "deepseek-chat", "contextWindow": 128000},
+                            {"id": "deepseek-reasoner", "contextWindow": 128000}
+                        ]
+                    }
+                }
+            }))
+            .unwrap();
+        let provider_id = saved["id"].as_str().unwrap().to_owned();
+        store
+            .save_agent_choice(
+                "codex",
+                false,
+                Some(&AgentChoice {
+                    target: AgentTarget {
+                        source: "codex".into(),
+                        provider_id: provider_id.clone(),
+                        model: "gpt-5.4".into(),
+                    },
+                    effort: Some("high".into()),
+                    context_window: None,
+                    compact_at: None,
+                    compaction_effort: None,
+                    compaction: None,
+                }),
+            )
+            .unwrap();
+        let revision = store.snapshot().unwrap()["revision"].as_u64().unwrap();
+        store
+            .edit_agent_allocation(
+                "dsh",
+                false,
+                revision,
+                Some(&serde_json::json!({
+                    "defaultIndex": 0,
+                    "rows": [
+                        {
+                            "target": {
+                                "source": "codex",
+                                "providerId": provider_id,
+                                "model": "deepseek-chat"
+                            }
+                        },
+                        {
+                            "target": {
+                                "source": "codex",
+                                "providerId": provider_id,
+                                "model": "deepseek-reasoner"
+                            }
+                        }
+                    ]
+                })),
+            )
+            .unwrap();
+
+        let identity_file = root.path().join("codex-yolo-id.json");
+        std::fs::write(&identity_file, "{}").unwrap();
+        let mut codex_in =
+            ConversationLaunchInput::new(root.path(), root.path(), ProviderId::Codex);
+        codex_in.initial_permission = Some("bypassPermissions".into());
+        codex_in.control_identity_file = Some(identity_file);
+        codex_in.foreman_roles_markdown = Some("### Role: tester -> codex".into());
+        codex_in.environment = [(
+            "MATOU_CODEX_COMMAND".into(),
+            std::env::current_exe().unwrap().into_os_string(),
+        )]
+        .into();
+
+        let codex_plan = prepare(codex_in).expect("codex --yolo launch plan");
+        let codex_meta = codex_plan.binding_metadata(root.path());
+        assert_eq!(codex_meta["providerSource"], "codex");
+        assert_eq!(codex_meta["providerConfigId"], provider_id);
+        assert_eq!(codex_meta["model"], "gpt-5.4");
+        assert!(
+            codex_meta["agentEndpointHash"]
+                .as_str()
+                .is_some_and(|h| !h.is_empty()),
+            "R2 P1-08: Codex binding_metadata must persist agentEndpointHash"
+        );
+        assert!(
+            codex_plan
+                .args()
+                .contains(&OsString::from(crate::shell_input::CODEX_BYPASS)),
+            "R2 P1-02: codex --yolo must retain bypass flag alongside managed route"
+        );
+
+        let dsh_route = store.agent_launch("dsh", None).unwrap().unwrap();
+        let dsh_choices =
+            crate::owner::native_selection::dsh_choices(root.path(), &dsh_route).unwrap();
+        assert_eq!(
+            dsh_choices.len(),
+            2,
+            "R2 P1-07: DSH choices must expose all compatible models on the active provider"
+        );
     }
 }

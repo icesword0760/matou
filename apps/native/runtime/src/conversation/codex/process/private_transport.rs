@@ -65,8 +65,110 @@ fn command(launch: &CodexLaunch, cwd: &Path) -> Command {
     command
 }
 
-// Match the ordering and complete permission bundles emitted by codex_launch::prepare.
-// Do not accept arbitrary -c keys, extra subcommands or partial bundles.
+// Match the ordering and complete permission bundles emitted by codex_launch::prepare
+// and ConversationLaunchPlan::prepare_codex. Do not accept arbitrary -c keys, extra
+// subcommands or partial bundles.
+fn valid_managed_config_override(value: &str) -> bool {
+    if value == "check_for_update_on_startup=false"
+        || value == r#"web_search="disabled""#
+        || value == crate::codex_launch::MODEL_TITLE
+        || value == r#"notice.model_migrations={"gpt-5.5"="gpt-6-sol"}"#
+    {
+        return true;
+    }
+    if let Some(line) = value.strip_prefix("tui.status_line=") {
+        return serde_json::from_str::<Vec<String>>(line)
+            .is_ok_and(|items| serde_json::json!(items).to_string() == line);
+    }
+    if let Some(effort) = value.strip_prefix("model_reasoning_effort=") {
+        return serde_json::from_str::<String>(effort).is_ok_and(|level| {
+            level != "follow"
+                && (matou_native_core::provider_launch::EFFORTS.contains(&level.as_str())
+                    || crate::host::agent_switch::official_codex::is_supported_effort(&level))
+        });
+    }
+    if let Some(window) = value.strip_prefix("model_context_window=") {
+        return window.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    if let Some(instructions) = value.strip_prefix("developer_instructions=") {
+        return serde_json::from_str::<String>(instructions).is_ok();
+    }
+    if let Some(rest) = value.strip_prefix("shell_environment_policy.set.MATOU_") {
+        let Some((name, encoded)) = rest.split_once('=') else {
+            return false;
+        };
+        return !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && serde_json::from_str::<String>(encoded).is_ok();
+    }
+    if let Some(provider) = value.strip_prefix("model_provider=") {
+        return serde_json::from_str::<String>(provider).is_ok_and(|name| {
+            name == crate::codex_launch::STABLE_PROVIDER
+                || name.strip_prefix("matou_").is_some_and(|hex| {
+                    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        });
+    }
+    if let Some(rest) = value.strip_prefix("model_providers.matou_") {
+        let Some((suffix, rhs)) = rest.split_once('=') else {
+            return false;
+        };
+        let Some((id, field)) = suffix.split_once('.') else {
+            return false;
+        };
+        let valid_id = id == "managed"
+            || (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !valid_id {
+            return false;
+        }
+        return match field {
+            "name" | "base_url" | "env_key" | "wire_api" | "capabilities.remote_compaction" => {
+                serde_json::from_str::<String>(rhs).is_ok()
+            }
+            "requires_openai_auth" | "supports_websockets" => matches!(rhs, "false" | "true"),
+            "request_max_retries" | "stream_max_retries" => rhs.parse::<u64>().is_ok(),
+            _ => false,
+        };
+    }
+    if let Some(rest) = value.strip_prefix("mcp_servers.matou_web_") {
+        let Some((suffix, rhs)) = rest.split_once('=') else {
+            return false;
+        };
+        let Some((id, field)) = suffix.split_once('.') else {
+            return false;
+        };
+        if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        return match field {
+            "url" | "bearer_token_env_var" => serde_json::from_str::<String>(rhs).is_ok(),
+            "required" => matches!(rhs, "true" | "false"),
+            _ => false,
+        };
+    }
+    false
+}
+
+fn strip_trailing_managed_configs<'a>(mut rest: &'a [&'a str]) -> &'a [&'a str] {
+    while let [head @ .., "-c", value] = rest {
+        if matches!(
+            *value,
+            "sandbox_mode=\"read-only\""
+                | "default_permissions=\":read-only\""
+                | "sandbox_mode=\"workspace-write\""
+                | "default_permissions=\":workspace\""
+                | "approvals_reviewer=\"user\""
+        ) || !valid_managed_config_override(value)
+        {
+            break;
+        }
+        rest = head;
+    }
+    rest
+}
+
 fn prepared_args(args: &[OsString]) -> bool {
     if args.is_empty() {
         return true;
@@ -74,30 +176,17 @@ fn prepared_args(args: &[OsString]) -> bool {
     let Some(text) = args.iter().map(|a| a.to_str()).collect::<Option<Vec<_>>>() else {
         return false;
     };
-    let Some(mut rest) = text.strip_prefix(&["-c", "check_for_update_on_startup=false"]) else {
-        return false;
-    };
-    if let ["-c", value, tail @ ..] = rest
-        && let Some(line) = value.strip_prefix("tui.status_line=")
-    {
-        let Ok(items) = serde_json::from_str::<Vec<String>>(line) else {
-            return false;
-        };
-        if serde_json::json!(items).to_string() != line {
+    let mut rest = text.as_slice();
+    let mut saw_update_disable = false;
+    while let ["-c", value, tail @ ..] = rest {
+        if !valid_managed_config_override(value) {
             return false;
         }
+        saw_update_disable |= *value == "check_for_update_on_startup=false";
         rest = tail;
     }
-    if let ["-c", value, tail @ ..] = rest
-        && let Some(effort) = value.strip_prefix("model_reasoning_effort=")
-    {
-        if !matou_native_core::provider_launch::EFFORTS
-            .iter()
-            .any(|v| *v != "follow" && format!("\"{v}\"") == effort)
-        {
-            return false;
-        }
-        rest = tail;
+    if !saw_update_disable {
+        return false;
     }
     if let ["--model", model, tail @ ..] = rest {
         if model.is_empty()
@@ -109,6 +198,13 @@ fn prepared_args(args: &[OsString]) -> bool {
         }
         rest = tail;
     }
+    while let ["-c", value, tail @ ..] = rest {
+        if !valid_managed_config_override(value) {
+            break;
+        }
+        rest = tail;
+    }
+    let rest = strip_trailing_managed_configs(rest);
     matches!(
         rest,
         [

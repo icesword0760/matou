@@ -347,8 +347,10 @@ impl ConversationInput {
                         return;
                     }
                     if draft.text.len() < current.text.len()
-                        && (self.pending_edit.is_some() || dirty || current.text != local_text)
-                        && !local_composing
+                        && (self.pending_edit.is_some()
+                            || dirty
+                            || local_composing
+                            || current.text != local_text)
                     {
                         let base_before = current.text.clone();
                         let base_after = draft.text.clone();

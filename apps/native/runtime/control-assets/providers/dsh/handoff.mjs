@@ -21,26 +21,28 @@ export async function apply(ctx, config) {
   const progress = stage => {
     if (probe) writeFileSync(new URL('./probe-stage', import.meta.url), stage, { mode: 0o600 })
   }
+  const expectedProvider = expected.provider || 'deepseek-official'
   progress('route')
-  check(await route(ctx) === expected.credentialSource && expected.cwd === resolve(process.cwd()))
+  check(await route(ctx, expectedProvider) === expected.credentialSource && expected.cwd === resolve(process.cwd()))
   progress('permission')
   const preset = ctx.get('permissionPresets').resolve(expected.permission)
   check(['workspace-write', 'read-only'].includes(expected.permission)
     && preset?.sandbox === expected.permission && preset.approval === 'ask')
   const llm = ctx.get('llm')
   progress('model')
-  const selected = await llm.resolveCallConfig({
-    model: expected.model, provider: 'deepseek-official', reasoningEffort: expected.effort,
-  })
-  check(selected.provider === 'deepseek-official' && selected.model === expected.model
-    && selected.reasoningEffort === expected.effort)
+  const callRequest = { model: expected.model, provider: expectedProvider }
+  if (expected.effort != null) callRequest.reasoningEffort = expected.effort
+  const selected = await llm.resolveCallConfig(callRequest)
+  check(selected.provider === expectedProvider && selected.model === expected.model
+    && (expected.effort == null || selected.reasoningEffort === expected.effort))
   store.expect(expected)
   if (probe) {
     progress('history')
     const persisted = await store.inspect()
     progress('effort')
     const resolved = await llm.resolveCallConfig(persisted)
-    check(resolved.model === expected.model && resolved.reasoningEffort === expected.effort)
+    check(resolved.model === expected.model
+      && (expected.effort == null || resolved.reasoningEffort === expected.effort))
     if (config.terminal) {
       progress('terminal')
       // A configuration dump can succeed even when the installed TUI cannot
@@ -101,16 +103,26 @@ export async function apply(ctx, config) {
         const key = current()
         if (nonce === last && key === selection) return proof
         await ctx.get('sessionPersistence').flush()
-        const { selected, exact, directory, official, credentialSource } = await readSelection(ctx, agent)
+        const { selected, exact, directory, official, credentialSource } = await readSelection(ctx, agent, expectedProvider)
         const mode = permission(ctx, agent)
-        check(official && credentialSource === expected.credentialSource && mode && exact.reasoning?.efforts.some(e => e.id === selected.reasoningEffort)
+        const effortOk = expected.effort == null
+          ? (selected.reasoningEffort == null || typeof selected.reasoningEffort === 'string')
+          : exact.reasoning?.efforts?.some(e => e.id === selected.reasoningEffort)
+        check(official && credentialSource === expected.credentialSource && mode && effortOk
           && resolve(directory) === expected.cwd && before === agent.session.seq
           && quiescent(ctx, agent) && nonce === request() && current() === key)
-        const state = { sessionId: header.id, created: header.createdAt, cwd: directory, credentialSource,
-          model: selected.model, effort: selected.reasoningEffort, permission: mode,
+        const state = { sessionId: header.id, provider: selected.provider, created: header.createdAt,
+          cwd: directory, credentialSource, model: selected.model,
+          effort: selected.reasoningEffort ?? null, permission: mode,
           plan: ctx.get('planMode').get(agent).active }
         // Never publish a launch expectation in place of the actual reading.
-        if (!proof) check(nonce === runId && Object.keys(state).every(k => state[k] === expected[k]))
+        if (!proof) {
+          check(nonce === runId && Object.keys(state).every(k => {
+            if (k === 'provider') return state.provider === expectedProvider
+            if (k === 'effort' && expected.effort == null) return true
+            return state[k] === expected[k]
+          }))
+        }
         proof = { nonce, state }
         last = nonce
         selection = key

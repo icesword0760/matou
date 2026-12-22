@@ -563,8 +563,9 @@ impl RenameInput {
         true
     }
 
-    /// Rebase local unacknowledged typing across a server-side token deletion
-    /// (e.g. `@file` stripped on confirm) without dropping user keystrokes.
+    /// Rebase local unacknowledged typing (including active IME preedit) across
+    /// a server-side token deletion (e.g. `@file` stripped on confirm) without
+    /// dropping user keystrokes or interrupting composition.
     pub(super) fn rebase_server_deletion(
         &mut self,
         base_before: &str,
@@ -572,7 +573,7 @@ impl RenameInput {
         in_flight: &[(DraftEdit, String)],
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.composing() || base_after.len() >= base_before.len() {
+        if base_after.len() >= base_before.len() {
             return false;
         }
         let Some(journal) = &self.journal else {
@@ -645,23 +646,74 @@ impl RenameInput {
             }
             bytes += body.len();
         }
-        if bytes > 256 * 1024
-            || rebased.len() > DraftEdit::LIMIT * 2
-            || self.text.get(cur_del.clone()) != base_before.get(del_start..del_end)
-        {
+        if bytes > 256 * 1024 || rebased.len() > DraftEdit::LIMIT * 2 {
             return false;
         }
-        let shift_pos = |pos: usize| {
-            if pos >= cur_del.end {
-                pos - cur_del.len()
-            } else if pos > cur_del.start {
-                cur_del.start
+        let shift_range = |pos: usize, del: &Range<usize>| {
+            if pos >= del.end {
+                pos - del.len()
+            } else if pos > del.start {
+                del.start
             } else {
                 pos
             }
         };
+        if self.composing() {
+            let (Some(marked), Some(before), Some(comp)) = (
+                self.marked.clone(),
+                self.before_composition.as_ref(),
+                journal.composition.clone(),
+            ) else {
+                return false;
+            };
+            if before.text.get(cur_del.clone()) != base_before.get(del_start..del_end)
+                || self.text.get(..marked.start) != before.text.get(..comp.start)
+                || self.text.get(marked.end..) != before.text.get(comp.end..)
+                || !(cur_del.end <= comp.start || cur_del.start >= comp.end)
+            {
+                return false;
+            }
+            let text_del = if cur_del.end <= comp.start {
+                cur_del.clone()
+            } else {
+                let delta_before = cur_del.start - comp.end;
+                let start = marked.end + delta_before;
+                start..start + cur_del.len()
+            };
+            if self.text.get(text_del.clone()) != base_before.get(del_start..del_end) {
+                return false;
+            }
+            self.text.replace_range(text_del.clone(), "");
+            self.selection = shift_range(self.selection.start, &text_del)
+                ..shift_range(self.selection.end, &text_del);
+            if cur_del.end <= comp.start {
+                self.marked = Some(marked.start - cur_del.len()..marked.end - cur_del.len());
+            }
+            if let Some(before) = self.before_composition.as_mut() {
+                before.text.replace_range(cur_del.clone(), "");
+                before.selection = shift_range(before.selection.start, &cur_del)
+                    ..shift_range(before.selection.end, &cur_del);
+            }
+            let journal = self.journal.as_mut().unwrap();
+            if cur_del.end <= comp.start {
+                journal.composition = Some(comp.start - cur_del.len()..comp.end - cur_del.len());
+            }
+            journal.track_token(cur_del, 0);
+            journal.pending = rebased.into();
+            journal.bytes = bytes;
+            journal.redo_depth = 0;
+            self.typing = false;
+            self.undo.clear();
+            self.redo.clear();
+            cx.notify();
+            return true;
+        }
+        if self.text.get(cur_del.clone()) != base_before.get(del_start..del_end) {
+            return false;
+        }
         self.text.replace_range(cur_del.clone(), "");
-        self.selection = shift_pos(self.selection.start)..shift_pos(self.selection.end);
+        self.selection =
+            shift_range(self.selection.start, &cur_del)..shift_range(self.selection.end, &cur_del);
         self.typing = false;
         self.undo.clear();
         self.redo.clear();
@@ -2448,6 +2500,73 @@ mod tests {
                     server_body.replace_range(start..end, body);
                 }
                 assert_eq!(server_body, "先帮我看看  这里报错");
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rebase_server_deletion_preserves_active_chinese_ime_composition_before_and_after_token() {
+        let mut app = TestAppContext::single();
+        // Case A: Active Chinese IME preedit AFTER @main
+        let after_handle = app.add_window(|_, cx| {
+            let mut editor =
+                RenameInput::instructions("帮我看看 @main".into(), cx.focus_handle(), cx);
+            editor.journal = Some(Default::default());
+            editor
+        });
+        after_handle
+            .update(&mut app, |input, window, cx| {
+                let end = input.text.len();
+                input.move_to(end, false, cx);
+                input.replace_and_mark_text_in_range(None, "zhege", None, window, cx);
+                assert!(input.composing());
+                let ok = input.rebase_server_deletion("帮我看看 @main", "帮我看看 ", &[], cx);
+                assert!(ok, "active IME preedit after @token must rebase without conflict");
+                assert!(input.composing());
+                assert_eq!(input.text, "帮我看看 zhege");
+                // Commit the Chinese preedit and verify rebased DraftEdit converges on server text.
+                input.replace_text_in_range(None, "这个文件", window, cx);
+                assert!(!input.composing());
+                assert_eq!(input.text, "帮我看看 这个文件");
+                let mut server_body = "帮我看看 ".to_owned();
+                for (op, body) in &input.journal.as_ref().unwrap().pending {
+                    let DraftEdit::Replace { start, end, insert, .. } = *op else {
+                        panic!("expected Replace op");
+                    };
+                    assert_eq!(insert, body.len());
+                    server_body.replace_range(start..end, body);
+                }
+                assert_eq!(server_body, "帮我看看 这个文件");
+            })
+            .unwrap();
+
+        // Case B: Active Chinese IME preedit BEFORE @main
+        let before_handle = app.add_window(|_, cx| {
+            let mut editor =
+                RenameInput::instructions("帮我看看 @main".into(), cx.focus_handle(), cx);
+            editor.journal = Some(Default::default());
+            editor
+        });
+        before_handle
+            .update(&mut app, |input, window, cx| {
+                input.move_to(0, false, cx);
+                input.replace_and_mark_text_in_range(None, "qing", None, window, cx);
+                assert!(input.composing());
+                let ok = input.rebase_server_deletion("帮我看看 @main", "帮我看看 ", &[], cx);
+                assert!(ok, "active IME preedit before @token must rebase without conflict");
+                assert!(input.composing());
+                assert_eq!(input.text, "qing帮我看看 ");
+                input.replace_text_in_range(None, "请", window, cx);
+                assert_eq!(input.text, "请帮我看看 ");
+                let mut server_body = "帮我看看 ".to_owned();
+                for (op, body) in &input.journal.as_ref().unwrap().pending {
+                    let DraftEdit::Replace { start, end, insert, .. } = *op else {
+                        panic!("expected Replace op");
+                    };
+                    assert_eq!(insert, body.len());
+                    server_body.replace_range(start..end, body);
+                }
+                assert_eq!(server_body, "请帮我看看 ");
             })
             .unwrap();
     }

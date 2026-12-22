@@ -115,20 +115,59 @@ pub(crate) fn prepare(
     rows: u16,
     access: Option<&codex_launch::compaction::SubscriptionAccess>,
 ) -> Result<(CodexLaunch, Option<Resume>)> {
+    prepare_with_permission(
+        data_root,
+        cwd,
+        binding,
+        None,
+        fresh,
+        environment,
+        cols,
+        rows,
+        access,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_with_permission(
+    data_root: &Path,
+    cwd: &Path,
+    binding: Option<&ProviderBinding>,
+    initial_permission: Option<&str>,
+    fresh: bool,
+    environment: BTreeMap<OsString, OsString>,
+    cols: u16,
+    rows: u16,
+    access: Option<&codex_launch::compaction::SubscriptionAccess>,
+) -> Result<(CodexLaunch, Option<Resume>)> {
     let resume = if fresh {
         None
     } else {
         Some(Resume::from_binding(binding.context(MISSING)?)?)
     };
-    let plan = prepare_with_binding(
-        data_root,
-        cwd,
-        binding.map(|binding| &binding.metadata),
-        environment,
-        cols,
-        rows,
-        access,
-    )?;
+    let plan = if binding.is_none() && let Some(mode) = initial_permission {
+        let perm = json!(mode);
+        codex_launch::prepare_for_card(
+            data_root,
+            cwd,
+            Some(&perm),
+            environment,
+            cols,
+            rows,
+            None,
+            access,
+        )?
+    } else {
+        prepare_with_binding(
+            data_root,
+            cwd,
+            binding.map(|binding| &binding.metadata),
+            environment,
+            cols,
+            rows,
+            access,
+        )?
+    };
     Ok((plan, resume))
 }
 

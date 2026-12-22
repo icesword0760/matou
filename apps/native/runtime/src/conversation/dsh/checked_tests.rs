@@ -283,7 +283,7 @@ fn native_sdk_resumes_the_owned_root_without_prompt_or_model_override() {
         mode: crate::dsh_launch::DshLaunchMode::Resume { expected_session_id: id.clone() },
     };
     // A probe must be able to open a reader while the source is still live.
-    assert_eq!(super::handoff::probe(&cwd, &target, &source, None).unwrap(), source);
+    assert_eq!(super::handoff::probe(&cwd, &target, &source, None, None).unwrap(), source);
     assert_eq!(adapter.preflight_detach().as_ref(), Some(&baseline));
     adapter.shutdown().unwrap();
     assert!(crate::dsh_catalog::session_has_transcript(&store, &cwd, &id).unwrap());

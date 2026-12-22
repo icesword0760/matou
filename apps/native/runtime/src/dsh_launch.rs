@@ -384,10 +384,12 @@ pub(crate) fn observation_profile(
     if let Some(settings) = managed {
         patch.extend([
             format!("    sessionId: {}", json!(&settings.session_id)),
-            "    provider: deepseek-official".into(),
+            format!("    provider: {}", json!(&settings.provider)),
             format!("    model: {}", json!(&settings.model)),
-            format!("    effort: {}", json!(&settings.effort)),
         ]);
+        if let Some(effort) = &settings.effort {
+            patch.push(format!("    effort: {}", json!(effort)));
+        }
     }
     patch.extend([
         "    backend: dsh".into(),
@@ -397,7 +399,9 @@ pub(crate) fn observation_profile(
         String::new(),
     ]);
     patch.push(terminal_compatibility(dump));
-    if let Some(settings) = managed {
+    if let Some(settings) = managed
+        && settings.provider == "deepseek-official"
+    {
         patch.push(managed_defaults(dump, settings)?);
     }
     Ok(patch.join("\n"))
@@ -430,7 +434,9 @@ pub(crate) fn managed_defaults(dump: &str, settings: &handoff::Settings) -> Resu
         out.push('\n');
     }
     ensure!(keys.contains("apiKeyEnv"), "No verified DSH environment route");
-    out.push_str(&format!("    reasoningEffort: {}\n", json!(settings.effort)));
+    if let Some(effort) = &settings.effort {
+        out.push_str(&format!("    reasoningEffort: {}\n", json!(effort)));
+    }
     Ok(out)
 }
 

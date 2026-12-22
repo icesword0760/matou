@@ -82,6 +82,8 @@ struct Offer {
 
 struct Replace {
     plan: Option<ConversationLaunchPlan>,
+    pending_run_id: Option<String>,
+    control_guard: Option<crate::host_control::RunControlGuard>,
     root: PathBuf,
     record: ConversationModeRecord,
     deadline: Instant,
@@ -227,14 +229,37 @@ fn archive(root: &Path, card: &str, window: &Window, title: &str) -> Result<Arch
 impl ShellOwner {
     pub(super) fn exclusive_directory(&self, id: &str, cwd: &Path) -> Result<Lease> {
         let shared = "当前目录可能由其他卡片使用。仅可回退对话。";
-        let directory = cwd.canonicalize()?;
-        let key = self.connection.query_row(
-            "SELECT w.id FROM sessions s JOIN execution_contexts c ON c.id = s.execution_context_id
-               JOIN worktrees w ON w.execution_context_id=c.id
-              WHERE s.id=?1 AND s.archived_at IS NULL AND w.state IN ('ready','dirty','retained')
-                AND c.kind='git-worktree' AND s.cwd=?2 AND w.worktree_path=?2 AND c.cwd=?2",
-            rusqlite::params![id,directory.to_str().context(shared)?],|r|r.get::<_,String>(0))
-            .optional()?.context(shared)?;
+        let session_dir = cwd.canonicalize()?;
+        let (key, stored_cwd, worktree_raw, context_raw): (String, String, String, String) = self
+            .connection
+            .query_row(
+                "SELECT w.id, s.cwd, w.worktree_path, c.cwd
+                   FROM sessions s
+                   JOIN execution_contexts c ON c.id = s.execution_context_id
+                   JOIN worktrees w ON w.execution_context_id = c.id
+                  WHERE s.id = ?1 AND s.archived_at IS NULL
+                    AND w.state IN ('ready', 'dirty', 'retained')
+                    AND c.kind = 'git-worktree'",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .context(shared)?;
+        let stored_dir = PathBuf::from(stored_cwd)
+            .canonicalize()
+            .map_err(|_| anyhow::anyhow!(shared))?;
+        let worktree_dir = PathBuf::from(worktree_raw)
+            .canonicalize()
+            .map_err(|_| anyhow::anyhow!(shared))?;
+        let context_dir = PathBuf::from(context_raw)
+            .canonicalize()
+            .map_err(|_| anyhow::anyhow!(shared))?;
+        ensure!(
+            stored_dir == session_dir
+                && context_dir == worktree_dir
+                && session_dir.starts_with(&worktree_dir),
+            shared
+        );
         let mut other = self.connection.prepare(
             "SELECT cwd FROM sessions WHERE id<>? AND (archived_at IS NULL OR status='running')",
         )?;
@@ -243,7 +268,7 @@ impl ShellOwner {
             // Shared, nested and aliased folders all have overlapping writes.
             let path = path.canonicalize().unwrap_or(path);
             ensure!(
-                !path.starts_with(&directory) && !directory.starts_with(&path),
+                !path.starts_with(&worktree_dir) && !worktree_dir.starts_with(&path),
                 shared
             );
         }
@@ -251,7 +276,10 @@ impl ShellOwner {
             !self.asides.contains_key(id),
             "请先结束临时旁聊，再选择恢复文件。"
         );
-        Ok(Lease { id: key, directory })
+        Ok(Lease {
+            id: key,
+            directory: worktree_dir,
+        })
     }
 
     pub(super) fn continuity_window(&self, card: &ConversationCard, busy: bool) -> Window {
@@ -595,14 +623,42 @@ impl ShellOwner {
 impl ShellOwner {
     /// Build a new provider session in the original directory. A new logical
     /// thread must not inherit a stale resume token or a pending approval.
-    fn prepare_continuation(&self, root: &Path, id: &str) -> Result<ConversationLaunchPlan> {
+    fn prepare_continuation(
+        &self,
+        root: &Path,
+        id: &str,
+        allocated_run_id: Option<String>,
+    ) -> Result<(
+        ConversationLaunchPlan,
+        Option<String>,
+        Option<crate::host_control::RunControlGuard>,
+    )> {
         let card = self.conversation_cards.get(id).context("原会话已关闭")?;
+        let include_control = allocated_run_id.is_some();
+        let (pending_run_id, control_guard, launch_env, control_identity_file, foreman_roles) =
+            if let Some(allocated_run_id) = allocated_run_id {
+                let (env, guard, identity_file, roles) = self.conversation_control_setup(
+                    root,
+                    id,
+                    &allocated_run_id,
+                    card.spec.provider,
+                );
+                (Some(allocated_run_id), guard, env, identity_file, roles)
+            } else {
+                (None, None, self.launch_environment(), None, None)
+            };
         let mut input = ConversationLaunchInput::new(root, &card.spec.cwd, card.spec.provider);
-        input.environment = self.launch_environment();
+        input.environment = launch_env;
         input.subscriptions = self.subscriptions.clone();
         input.blocked_gateway_families = self.blocked_gateway_families.clone();
         input.antigravity_home = self.antigravity_home.clone();
         input.dsh_session_root = self.dsh_session_root.clone();
+        if include_control {
+            input.card_id = Some(id.to_owned());
+            input.run_id = pending_run_id.clone();
+            input.foreman_roles_markdown = foreman_roles;
+            input.control_identity_file = control_identity_file;
+        }
         let previous = card
             .gate
             .current
@@ -612,33 +668,60 @@ impl ShellOwner {
             previous.cwd == card.spec.cwd && Some(&previous.facts.id) == card.identity.as_ref(),
             "原会话已变化，请刷新重试。"
         );
-        if let Some(permission) = previous.facts.permission {
-            let mode = match permission {
-                crate::protocol::PermissionFact::Claude(mode) => Some(mode.as_cli_str()),
-                crate::protocol::PermissionFact::Antigravity(mode) => Some(mode.as_id()),
-                _ => None,
-            };
-            if let Some(mode) = mode {
-                let mut metadata = json!({"permissionMode":mode});
-                for key in [
-                    "model",
-                    "effort",
-                    "modelSelection",
-                    "assignedRole",
-                    "providerConfigId",
-                ] {
-                    if let Some(value) = card.launch_metadata.get(key) {
-                        metadata[key] = value.clone();
-                    }
-                }
-                input.binding = Some(ProviderBinding {
-                    id: format!("pending:{id}"),
-                    provider_session_id: format!("pending-{id}"),
-                    metadata,
-                    resumable: false,
-                    restore_state: "none".into(),
-                });
+        let mut metadata = card.launch_metadata.clone();
+        if !metadata.is_object() {
+            metadata = json!({});
+        }
+        if let Some(obj) = metadata.as_object_mut() {
+            for transient in [
+                "restore_baseline",
+                "dshPermissionPending",
+                "codexPermissionPending",
+                "acpPermissionPending",
+                "claudePermissionPending",
+                "catalogRollback",
+            ] {
+                obj.remove(transient);
             }
+            if let Some(permission) = previous.facts.permission {
+                let mode = match permission {
+                    crate::protocol::PermissionFact::Claude(mode) => Some(mode.as_cli_str()),
+                    crate::protocol::PermissionFact::Antigravity(mode) => Some(mode.as_id()),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    obj.insert("permissionMode".into(), mode.into());
+                }
+            }
+            if let Some(model) = previous.facts.model.as_deref() {
+                obj.insert("model".into(), model.into());
+            }
+            if let Some(effort) = previous.facts.effort.as_deref() {
+                if card.spec.provider == ProviderId::Claude {
+                    obj.insert("effort".into(), effort.into());
+                } else if obj.get("providerSource").is_some()
+                    || obj.get("agentEffort").is_some()
+                {
+                    obj.insert("agentEffort".into(), effort.into());
+                }
+                if card.spec.provider == ProviderId::Codex
+                    && obj.get("reasoningEffort").is_some()
+                {
+                    obj.insert("reasoningEffort".into(), effort.into());
+                }
+            }
+        }
+        let has_binding_context = metadata.as_object().is_some_and(|obj| {
+            obj.keys().any(|k| k != "cwd" && k != "provider")
+        });
+        if has_binding_context {
+            input.binding = Some(ProviderBinding {
+                id: format!("pending:{id}"),
+                provider_session_id: format!("pending-{id}"),
+                metadata,
+                resumable: false,
+                restore_state: "none".into(),
+            });
         }
         let mut plan = conversation::launch::prepare(input)?;
         match &mut plan {
@@ -659,7 +742,7 @@ impl ShellOwner {
             calculated.fingerprint == previous.fingerprint,
             "当前账号或项目配置已变化，请重新核实后再继续。"
         );
-        Ok(plan)
+        Ok((plan, pending_run_id, control_guard))
     }
 
     fn reconnect(&mut self, root: &Path, id: &str, cut: &Cut) -> Result<Vec<ConversationUpdate>> {
@@ -690,6 +773,8 @@ impl ShellOwner {
         let card = self.conversation_cards.get_mut(id).unwrap();
         card.continuation.replacing = Some(Replace {
             plan: None,
+            pending_run_id: None,
+            control_guard: None,
             root: root.into(),
             record,
             deadline: Instant::now() + Duration::from_secs(15),
@@ -705,6 +790,7 @@ impl ShellOwner {
         generation: &str,
         version: u64,
     ) -> Result<Vec<ConversationUpdate>> {
+        let allocated_run_id = (!self.conversation_fixtures).then(|| (self.next_id)());
         let card = self.conversation_cards.get(id).context("会话已关闭。")?;
         ensure!(!self.asides.contains_key(id), "请先结束旁聊。");
         self.validate_continuation(id, card.composer.scope, false)?;
@@ -729,7 +815,8 @@ impl ShellOwner {
                 && card.spec.provider == staged.cut.provider,
             "原会话已经变化，请取消并重新选择。"
         );
-        let plan = self.prepare_continuation(root, id)?;
+        let (plan, pending_run_id, control_guard) =
+            self.prepare_continuation(root, id, allocated_run_id)?;
         let mut saved = ConversationModeRecord::load(root, id)?;
         ensure!(
             saved.switch_error().is_none()
@@ -771,6 +858,8 @@ impl ShellOwner {
         let card = self.conversation_cards.get_mut(id).unwrap();
         card.continuation.replacing = Some(Replace {
             plan: Some(plan),
+            pending_run_id,
+            control_guard,
             root: root.into(),
             record,
             deadline: Instant::now() + Duration::from_secs(15),
@@ -813,6 +902,8 @@ impl ShellOwner {
             };
             let mut next =
                 ConversationCard::real(stored, &replace.record, plan, None, Some(&replace.root))?;
+            next.pending_run_id = replace.pending_run_id;
+            next._control_guard = replace.control_guard;
             next.outbox = outbox::Outbox::load(&replace.root, id);
             next.continuation.root = Some(replace.root);
             next.continuation.first_send = true;
@@ -1001,7 +1092,7 @@ impl Aside {
 impl ShellOwner {
     fn begin_aside(&mut self, root: &Path, id: &str, cut: Cut) -> Result<Vec<ConversationUpdate>> {
         ensure!(!self.asides.contains_key(id), "这张卡片已有旁聊。");
-        let plan = self.prepare_continuation(root, id)?;
+        let (plan, _, _) = self.prepare_continuation(root, id, None)?;
         let mut stored = self.session(id)?.context("会话已移除。")?;
         stored.id = format!("aside-{}", Uuid::new_v4());
         let mut record = ConversationModeRecord::default();

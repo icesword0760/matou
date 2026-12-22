@@ -167,7 +167,10 @@ impl ConversationCard {
             return Ok(());
         }
         if self.materials.occupied()
-            && edits.is_none_or(|ops| ops.iter().any(|op| matches!(op, DraftEdit::Restore)))
+            && edits.is_none_or(|ops| {
+                !matches!(ops, [DraftEdit::Restore])
+                    && ops.iter().any(|op| matches!(op, DraftEdit::Restore))
+            })
         {
             return Err(ConversationFault::BUSY);
         }
@@ -176,6 +179,9 @@ impl ConversationCard {
             Some([DraftEdit::Restore]) => {
                 self.history = History::restored(&text);
                 self.append_offsets.clear();
+                for pos in &mut self.materials.anchors {
+                    *pos = text.floor_char_boundary((*pos).min(text.len()));
+                }
                 self.materials.clear_stale_pending(next);
             }
             None => {
@@ -219,15 +225,15 @@ impl ConversationCard {
                     let anchors = self.materials.anchored();
                     let restored: Vec<_> = anchors
                         .iter()
-                        .map(|(id, _)| {
+                        .map(|(id, pos)| {
                             target
                                 .anchors
                                 .iter()
                                 .find(|(k, _)| k == id)
-                                .map(|(_, pos)| *pos)
-                                .ok_or(INVALID)
+                                .map(|(_, saved)| text.floor_char_boundary((*saved).min(text.len())))
+                                .unwrap_or_else(|| text.floor_char_boundary((*pos).min(text.len())))
                         })
-                        .collect::<Result<_, _>>()?;
+                        .collect();
                     self.materials.anchors = restored;
                     let target = from.pop_back().unwrap();
                     to.push_back(Arc::new(Snapshot {
@@ -240,11 +246,11 @@ impl ConversationCard {
                     self.append_offsets.clone_from(&target.offsets);
                     h.uncertain.clone_from(&target.uncertain);
                 } else {
-                    if !self.materials.anchors.is_empty()
-                        || *older == 0
-                        || (undo && h.last_group.is_some_and(|id| id != *group))
-                    {
+                    if *older == 0 || (undo && h.last_group.is_some_and(|id| id != *group)) {
                         return Err(INVALID);
+                    }
+                    for pos in &mut self.materials.anchors {
+                        *pos = text.floor_char_boundary((*pos).min(text.len()));
                     }
                     *older -= 1;
                     *opposite += 1 + to.len();

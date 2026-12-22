@@ -235,6 +235,15 @@ impl Router {
         chat.update_target(next);
         true
     }
+
+    pub(crate) fn sync_live(&self, model: Option<&str>, effort: Option<&str>) {
+        if let Some(chat) = &self.chat {
+            chat.sync_live(model, effort);
+        }
+        if let Some(managed) = &self.managed {
+            managed.sync_live(model, effort);
+        }
+    }
 }
 pub(crate) fn agy_chat(route: &AgentRoute, env: &mut Env) -> Result<Router> {
     let chat = crate::chat_adapter::ChatAdapter::start("antigravity", route, env)?;

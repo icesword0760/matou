@@ -2303,6 +2303,24 @@ impl ShellOwner {
             let reserved = transfer.card.reserved_thread(&transfer.facts.id);
             let mut card = ConversationCard::real_with_listener(stored, record,
                 transfer.card.resume_plan(&transfer.facts.id), Some(&binding), None, Some(transfer.card.clone()))?;
+            if !self.conversation_fixtures {
+                let allocated_run_id = (self.next_id)();
+                let guard = self.run_control.as_ref().and_then(|control| {
+                    match control.rebind_managed_codex(
+                        transfer.card.launch(),
+                        id,
+                        &allocated_run_id,
+                    ) {
+                        Ok(guard) => Some(guard),
+                        Err(error) => {
+                            eprintln!("[host-control] rebind managed Codex failed: {error:#}");
+                            None
+                        }
+                    }
+                });
+                card.pending_run_id = Some(allocated_run_id);
+                card._control_guard = guard;
+            }
             if reserved {
                 card.quit_draft.resumed_empty = true;
                 card.submitted = false;

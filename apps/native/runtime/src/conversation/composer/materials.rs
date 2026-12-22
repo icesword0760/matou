@@ -81,6 +81,8 @@ impl ImageBytes {
         data: Vec<u8>,
     ) -> Option<(Self, ::image::RgbaImage, bool)> {
         const RAW_PASSTHROUGH_BYTES: usize = 768 * 1024;
+        const MAX_RASTER_EDGE: u32 = 8192;
+        const MAX_RASTER_PIXELS: u64 = 16_777_216;
         let decoded = decode_image(&data, crate::protocol::DesktopImage::MAX_SOURCE_BYTES)?;
         let mut preview_pixels = decoded.clone();
         let (w, h) = (preview_pixels.width(), preview_pixels.height());
@@ -92,7 +94,11 @@ impl ImageBytes {
         } else {
             preview_pixels.into_rgba8()
         };
-        if data.len() <= RAW_PASSTHROUGH_BYTES {
+        if data.len() <= RAW_PASSTHROUGH_BYTES
+            && decoded.width() <= MAX_RASTER_EDGE
+            && decoded.height() <= MAX_RASTER_EDGE
+            && u64::from(decoded.width()) * u64::from(decoded.height()) <= MAX_RASTER_PIXELS
+        {
             return Some((
                 Self {
                     data: data.into(),

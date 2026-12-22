@@ -65,6 +65,20 @@ use windows::{Endpoint, accept_connections};
 
 pub(crate) const CONTROL_IDENTITY_FILE_ENV: &str = "MATOU_CONTROL_IDENTITY_FILE";
 
+pub(crate) fn codex_identity_path_from_args(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    let prefix = format!("shell_environment_policy.set.{CONTROL_IDENTITY_FILE_ENV}=");
+    for pair in args.windows(2) {
+        if pair[0] == "-c"
+            && let Some(raw) = pair[1].to_str().and_then(|s| s.strip_prefix(&prefix))
+            && let Ok(decoded) = serde_json::from_str::<String>(raw)
+            && !decoded.is_empty()
+        {
+            return Some(PathBuf::from(decoded));
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +168,10 @@ impl RunControl {
             "MATOU_CONTROL_RUNTIME".into(),
             std::env::current_exe()?.into_os_string(),
         );
+        let managed_codex_identity = launch
+            .env
+            .remove(OsStr::new("MATOU_MANAGED_CODEX_IDENTITY_FILE"))
+            .map(PathBuf::from);
         #[cfg(unix)]
         let token = if launch.profile == matou_native_core::pty::LaunchProfile::Codex {
             self.tokens.issue_with(
@@ -162,7 +180,13 @@ impl RunControl {
                 MANAGED_SCOPES,
                 i64::MAX,
                 |token, capability| {
-                    capability._identity_file = Some(self.prepare_codex_identity(launch, token)?);
+                    if let Some(existing) = managed_codex_identity.as_deref() {
+                        capability._identity_file =
+                            Some(self.overwrite_codex_identity_file(existing, token)?);
+                    } else {
+                        capability._identity_file =
+                            Some(self.prepare_codex_identity(launch, token)?);
+                    }
                     Ok(())
                 },
             )?
@@ -171,9 +195,26 @@ impl RunControl {
                 .issue(run_id, session_id, MANAGED_SCOPES, i64::MAX)?
         };
         #[cfg(not(unix))]
-        let token = self
-            .tokens
-            .issue(run_id, session_id, MANAGED_SCOPES, i64::MAX)?;
+        let token = {
+            let _ = managed_codex_identity;
+            if launch.profile == matou_native_core::pty::LaunchProfile::Codex
+                && launch.argv.first().is_some_and(|a| a == "resume")
+                && launch.argv.get(1).is_some_and(|a| a == "--remote")
+                && let Some(pinned) = launch
+                    .env
+                    .get(OsStr::new(CONTROL_ENV[1]))
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            {
+                self.tokens
+                    .issue_pinned(&pinned, run_id, session_id, MANAGED_SCOPES, i64::MAX)?;
+                pinned
+            } else {
+                self.tokens
+                    .issue(run_id, session_id, MANAGED_SCOPES, i64::MAX)?
+            }
+        };
         launch.env.insert(
             CONTROL_ENV[0].into(),
             self.endpoint.clone().into_os_string(),
@@ -282,6 +323,85 @@ impl RunControl {
         // Inject before any Codex resume or fork subcommand already in the launch.
         launch.argv.splice(..0, ["-c".into(), override_arg]);
         Ok(temp)
+    }
+
+    #[cfg(unix)]
+    fn overwrite_codex_identity_file(
+        &self,
+        target_path: &Path,
+        token: &str,
+    ) -> Result<tempfile::TempPath> {
+        let endpoint = std::path::absolute(&self.endpoint)?;
+        let parent = endpoint.parent().context("control directory is missing")?;
+        ensure!(
+            target_path.parent() == Some(parent),
+            "Codex control identity path lies outside control directory"
+        );
+        let mut file = tempfile::Builder::new()
+            .prefix("identity-")
+            .tempfile_in(parent)
+            .context("create replacement Codex control identity file")?;
+        file.as_file()
+            .set_permissions(Permissions::from_mode(0o600))
+            .context("set Codex control identity permissions")?;
+        serde_json::to_writer(
+            &mut file,
+            &ControlIdentityFile {
+                endpoint,
+                token: token.into(),
+            },
+        )
+        .context("write replacement Codex control identity file")?;
+        file.persist(target_path)
+            .context("persist replacement Codex control identity file")?;
+        tempfile::TempPath::try_from_path(target_path)
+            .map_err(|err| anyhow::anyhow!("adopt Codex control identity path: {err}"))
+    }
+
+    pub(crate) fn rebind_managed_codex(
+        &self,
+        launch: &crate::conversation::codex::CodexLaunch,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<RunControlGuard> {
+        #[cfg(unix)]
+        {
+            if let Some(existing) = codex_identity_path_from_args(&launch.args) {
+                self.tokens.issue_with(
+                    run_id,
+                    session_id,
+                    MANAGED_SCOPES,
+                    i64::MAX,
+                    |token, capability| {
+                        capability._identity_file =
+                            Some(self.overwrite_codex_identity_file(&existing, token)?);
+                        Ok(())
+                    },
+                )?;
+            } else {
+                self.tokens
+                    .issue(run_id, session_id, MANAGED_SCOPES, i64::MAX)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(pinned) = launch
+                .env
+                .get(OsStr::new(CONTROL_ENV[1]))
+                .and_then(|v| v.to_str())
+                .filter(|v| !v.is_empty())
+            {
+                self.tokens
+                    .issue_pinned(pinned, run_id, session_id, MANAGED_SCOPES, i64::MAX)?;
+            } else {
+                self.tokens
+                    .issue(run_id, session_id, MANAGED_SCOPES, i64::MAX)?;
+            }
+        }
+        Ok(RunControlGuard {
+            tokens: Arc::clone(&self.tokens),
+            run_id: run_id.to_owned(),
+        })
     }
 
     pub(crate) fn revoke(&self, run_id: &str) {
@@ -393,6 +513,30 @@ impl Tokens {
         prepare(&token, &mut capability)?;
         self.records.lock().unwrap().push(capability);
         Ok(token)
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    fn issue_pinned(
+        &self,
+        token: &str,
+        run_id: &str,
+        session_id: &str,
+        scopes: &'static [&'static str],
+        expires_at: i64,
+    ) -> Result<()> {
+        let capability = Capability {
+            memory: None,
+            digest: Sha256::digest(token.as_bytes()).into(),
+            run_id: run_id.into(),
+            session_id: session_id.into(),
+            scopes,
+            expires_at,
+            runtime_generation: self.generation.clone(),
+            #[cfg(unix)]
+            _identity_file: None,
+        };
+        self.records.lock().unwrap().push(capability);
+        Ok(())
     }
 
     fn has_caller(&self, caller: &Caller, now: i64) -> bool {

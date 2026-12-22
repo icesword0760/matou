@@ -13,14 +13,20 @@ pub(crate) fn offer(cut: &Cut, ticket: &str) -> Option<Isolated> {
     let repo = git2::Repository::discover(&cut.cwd).ok()?;
     let workdir = repo.workdir()?.canonicalize().ok()?;
     let canonical_cwd = cut.cwd.canonicalize().ok()?;
-    if !canonical_cwd.starts_with(&workdir) {
-        return None;
-    }
-    let head = repo.head().ok()?.peel_to_commit().ok()?.id().to_string();
+    let relative = canonical_cwd.strip_prefix(&workdir).ok()?;
+    let commit = repo.head().ok()?.peel_to_commit().ok()?;
+    let fallback_to_root = !relative.as_os_str().is_empty()
+        && commit
+            .tree()
+            .ok()
+            .and_then(|tree| tree.get_path(relative).ok())
+            .is_none_or(|entry| entry.kind() != Some(git2::ObjectType::Tree));
+    let head = commit.id().to_string();
     Some(Isolated {
         head,
         branch: git_repo::create_git_branch_name(&cut.source, ticket),
         ticket: Uuid::new_v4().to_string(),
+        fallback_to_root,
     })
 }
 

@@ -194,6 +194,7 @@ pub struct AntigravityAdapter {
     cancel: Option<CancelPhase>,
     buffered: Vec<EventEnvelope>,
     initial_selection: Option<(Option<String>, Option<String>)>,
+    hot_sync: Option<Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>>,
     _transports: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -237,6 +238,7 @@ impl AntigravityAdapter {
             cancel: None,
             buffered: Vec::new(),
             initial_selection: None,
+            hot_sync: None,
             _transports: None,
         }
     }
@@ -248,6 +250,14 @@ impl AntigravityAdapter {
 
     pub(crate) fn with_transports(mut self, transports: Option<Arc<dyn Send + Sync>>) -> Self {
         self._transports = transports;
+        self
+    }
+
+    pub(crate) fn with_hot_sync(
+        mut self,
+        hot_sync: Option<Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>>,
+    ) -> Self {
+        self.hot_sync = hot_sync;
         self
     }
 
@@ -606,6 +616,9 @@ impl AntigravityAdapter {
                         if model_change && let (Some(facts), Some(menu)) = (&mut self.facts, &models) {
                             facts.model = Some(menu.model.current.clone());
                             facts.effort = menu.effort.as_ref().map(|e| e.current.clone());
+                            if let Some(sync) = &self.hot_sync {
+                                sync(facts.model.as_deref(), facts.effort.as_deref());
+                            }
                         }
                         session.settings = models.filter(|_| keep_model);
                     }

@@ -100,6 +100,8 @@ pub struct Isolated {
     pub ticket: String,
     pub branch: String,
     pub head: String,
+    #[serde(default)]
+    pub fallback_to_root: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1142,18 +1142,24 @@ pub fn write_conversation_selection(db: &Connection, choice: ConversationSelecti
         SelectionProvider::Dsh { created } => {
             ensure!(meta["dshPermissionPending"].is_null() && facts["provider"] == "Dsh"
                 && facts["dsh_created"] == created && created > 0, "DSH selection baseline changed");
-            meta["model"] = json!(choice.model);
         }
         SelectionProvider::Codex => {
             ensure!(meta["codexPermissionPending"].is_null(), "Codex permissions unconfirmed");
             ensure!(CodexProfile::verified(facts).is_some() || codex_approval_pair(facts).is_ok(),
                 "Unverified Codex selection");
+            if meta.get("reasoningEffort").is_some() {
+                meta["reasoningEffort"] = json!(choice.effort);
+            }
         }
         SelectionProvider::Antigravity => {
             ensure!(meta["acpPermissionPending"].is_null() && facts["provider"] == "Antigravity"
                 && facts["source"] == "Reply" && facts["permission"]["Antigravity"].is_string(),
                 "Antigravity selection baseline changed");
         }
+    }
+    meta["model"] = json!(choice.model);
+    if meta.get("providerSource").is_some() || meta.get("agentEffort").is_some() {
+        meta["agentEffort"] = json!(choice.effort);
     }
     meta["restore_baseline"]["facts"]["model"] = json!(choice.model);
     meta["restore_baseline"]["facts"]["effort"] = json!(choice.effort);

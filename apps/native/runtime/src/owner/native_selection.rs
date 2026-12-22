@@ -14,7 +14,7 @@ fn compatible(a: &AgentRoute, b: &AgentRoute) -> bool {
         && a.context_window.unwrap_or(a.capacity) == b.context_window.unwrap_or(b.capacity)
 }
 
-pub(super) fn dsh_choices(root: &Path, active: &AgentRoute) -> Result<Vec<Value>> {
+pub(crate) fn dsh_choices(root: &Path, active: &AgentRoute) -> Result<Vec<Value>> {
     let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
     let Some(plan) = store.agent_allocation("dsh")? else {
         return Ok(vec![]);

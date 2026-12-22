@@ -727,8 +727,18 @@ impl ConversationView {
             let branch = preview.purpose == Purpose::Branch;
             let isolated = preview.worktree.as_ref().filter(|_| branch && s.isolate);
             let ticket = isolated.map_or(&preview.ticket, |w| &w.ticket).clone();
-            let detail = if isolated.is_some() {
-                l.text("同级新卡只带到这条回答为止的对话文字。文件从下方提交开始，不含未提交改动。","A peer card inherits text through this reply. Files start at the commit below, without uncommitted edits.")
+            let detail = if let Some(iso) = isolated {
+                if iso.fallback_to_root {
+                    l.text(
+                        "同级新卡只带到这条回答为止的对话文字。文件从下方提交开始（不含未提交改动）；当前子目录尚未提交，新卡将从工作树根目录打开。",
+                        "A peer card inherits text through this reply. Files start at the commit below (without uncommitted edits); the current subdirectory is uncommitted, so the new card opens at the worktree root.",
+                    )
+                } else {
+                    l.text(
+                        "同级新卡只带到这条回答为止的对话文字。文件从下方提交开始，不含未提交改动。",
+                        "A peer card inherits text through this reply. Files start at the commit below, without uncommitted edits.",
+                    )
+                }
             } else {
                 detail
             };
@@ -737,9 +747,10 @@ impl ConversationView {
             } else {
                 title.to_owned()
             };
-            let history_handoff =
-                matches!(preview.purpose, Purpose::Edit | Purpose::Branch | Purpose::Aside);
             let native_context = preview.native && isolated.is_none();
+            let history_handoff =
+                matches!(preview.purpose, Purpose::Edit | Purpose::Branch | Purpose::Aside)
+                    && (native_context || preview.count > 0);
             let caption = if !history_handoff {
                 ""
             } else if native_context {

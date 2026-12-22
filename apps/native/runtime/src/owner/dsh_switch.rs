@@ -3,13 +3,19 @@ use conversation::dsh::handoff;
 
 // A preflight observes the saved session while its current owner is still
 // alive. The TUI and JSON-RPC server are both disabled in that process.
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     root: PathBuf,
     mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     store: Option<PathBuf>,
     before: &restore::Baseline,
+    prior_binding: Option<Value>,
+    subscriptions: Option<Arc<crate::subscription_service::SubscriptionService>>,
+    blocked_gateway_families: Arc<std::sync::atomic::AtomicU8>,
     terminal: bool,
 ) -> Result<(restore::Baseline, Option<DshLaunch>)> {
+    use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+
     if let Some(dir) = &store {
         set_var(
             &mut env,
@@ -27,7 +33,111 @@ fn prepare(
     let dump = terminal
         .then(|| crate::host::dump_dsh_config(&plan, &root))
         .transpose()?;
-    let candidate = handoff::probe(&root, &plan, before, dump.as_deref())?;
+    let clone_plan = |p: &dsh_launch::DshLaunchPlan| dsh_launch::DshLaunchPlan {
+        executable: p.executable.clone(),
+        argv: p.argv.clone(),
+        cwd: p.cwd.clone(),
+        environment: p.environment.clone(),
+        mode: dsh_launch::DshLaunchMode::Resume {
+            expected_session_id: before.facts.id.clone(),
+        },
+    };
+    let managed = before.facts.token_source.as_deref() == Some("managed");
+    let (probe_plan, probe_patch, resolved_route, resolved_bridges, resolved_search) =
+        if managed {
+            let cfg_store = ProviderConfigStore::new(&root, ProviderConfigLocale::En);
+            let mut route = cfg_store
+                .agent_launch("dsh", prior_binding.as_ref())?
+                .context("Managed DSH provider unavailable")?;
+            if let Some(model) = before.facts.model.as_deref() {
+                route.target.model = model.to_owned();
+            }
+            if before.facts.effort.is_some() {
+                route.effort = before.facts.effort.clone();
+            } else if dsh_launch::needs_adapter(&route) && route.effort.is_none() {
+                route.effort = cfg_store.default_effort_for("dsh", &route.target)?;
+            }
+            let expected_provider = format!("matou-{}", &route.endpoint_hash()[..16]);
+            ensure!(
+                before.facts.route.as_deref() == Some(expected_provider.as_str()),
+                "Managed DSH provider changed"
+            );
+            let access = subscriptions.as_ref().map(|service| {
+                crate::codex_launch::compaction::SubscriptionAccess {
+                    service: Arc::clone(service),
+                    blocked: Arc::clone(&blocked_gateway_families),
+                }
+            });
+            let active_dump = match dump.as_deref() {
+                Some(d) => d.to_owned(),
+                None => crate::host::dump_dsh_sdk_config(&plan, &root)?,
+            };
+            if route.compaction.is_some() {
+                if terminal {
+                    crate::host::verify_dsh_summary(&plan, &root, &active_dump, &route)?;
+                } else {
+                    crate::host::verify_dsh_sdk_summary(&plan, &root, &active_dump, &route)?;
+                }
+            }
+            let search = cfg_store
+                .agent_search("dsh", prior_binding.as_ref())?
+                .map(|s| {
+                    let router = crate::agent_search::start_dsh(
+                        &s,
+                        &active_dump,
+                        &plan.environment,
+                        access.clone(),
+                    )?;
+                    Ok::<_, anyhow::Error>((s, router))
+                })
+                .transpose()?;
+            let bridges = crate::dsh_bridges::Bridges::prepare(
+                Some(&route),
+                &plan.environment,
+                access.as_ref(),
+            )?;
+            let choices = if dsh_launch::needs_adapter(&route) {
+                Vec::new()
+            } else {
+                native_selection::dsh_choices(&root, &route)?
+            };
+            let mut probe_plan = clone_plan(&plan);
+            let mut probe_meta = route.binding();
+            let mut probe_secrets = Vec::new();
+            let mut patch = bridges.apply(
+                &route,
+                &active_dump,
+                &mut probe_plan.environment,
+                &mut probe_meta,
+                &mut probe_secrets,
+                &choices,
+            )?;
+            if let Some((ref search_route, ref router)) = search {
+                crate::agent_search::apply_dsh(
+                    search_route,
+                    router,
+                    &mut probe_meta,
+                    &mut patch,
+                    &mut probe_plan.environment,
+                );
+            }
+            (probe_plan, Some(patch), Some(route), bridges, search)
+        } else {
+            (
+                clone_plan(&plan),
+                None,
+                None,
+                crate::dsh_bridges::Bridges::default(),
+                None,
+            )
+        };
+    let candidate = handoff::probe(
+        &root,
+        &probe_plan,
+        before,
+        dump.as_deref(),
+        probe_patch.as_deref(),
+    )?;
     let launch = if terminal {
         let config_dump = dump.context("DSH profile unavailable")?;
         let settings = handoff::Settings::from_snapshot(&candidate)?;
@@ -35,9 +145,9 @@ fn prepare(
         // writer is released. No hook is registered for this dry run.
         dsh_launch::observation_profile(&config_dump, "./dsh/bridge.mjs", "", "", Some(&settings))?;
         Some(DshLaunch {
-            bridges: crate::dsh_bridges::Bridges::default(),
-            route: None,
-            search: None,
+            bridges: resolved_bridges,
+            route: resolved_route,
+            search: resolved_search,
             switch: false,
             plan,
             config_dump,
@@ -252,12 +362,27 @@ impl ShellOwner {
         let env = self.launch_environment();
         let store = self.resolved_dsh_session_root();
         let snapshot = source.settings.clone();
+        let prior_binding = self
+            .dsh_binding(id)?
+            .map(|b| b.metadata)
+            .or_else(|| self.conversation_cards.get(id).map(|c| c.launch_metadata.clone()));
+        let subscriptions = self.subscriptions.clone();
+        let blocked_gateway_families = Arc::clone(&self.blocked_gateway_families);
         let terminal = switch.target == ConversationMode::Terminal;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("dsh-profile-check".into())
             .spawn(move || {
-                let _ = tx.send(prepare(root, env, store, &snapshot, terminal));
+                let _ = tx.send(prepare(
+                    root,
+                    env,
+                    store,
+                    &snapshot,
+                    prior_binding,
+                    subscriptions,
+                    blocked_gateway_families,
+                    terminal,
+                ));
             })?;
         switch.phase = SwitchPhase::PrepareDsh(source, rx);
         switch.deadline = Instant::now() + Duration::from_secs(15);

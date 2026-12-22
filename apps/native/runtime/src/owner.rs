@@ -359,7 +359,7 @@ impl RunningShell {
 }
 
 mod codex_model;
-mod native_selection;
+pub(crate) mod native_selection;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CodexNativeStatus {
@@ -1865,7 +1865,7 @@ impl ConversationCard {
                 (Box::new(client) as Box<dyn conversation::Adapter>, Some(card))
             }
             (conversation::launch::ConversationLaunchPlan::Codex { launch, reservation, .. }, Some(root))
-                if (resume.is_none() && binding.is_none() && record.identity.is_none())
+                if (resume.is_none() && binding.is_none_or(|b| !b.resumable) && record.identity.is_none())
                     || resume.as_deref().is_some_and(|id| binding.is_some_and(|b| b.resumable && b.provider_session_id == id)) => {
                 let (mut client, handle) = conversation::codex::CodexAdapter::managed(
                     launch, spec.clone(), root.to_owned(),
@@ -2265,6 +2265,9 @@ impl ConversationCard {
                         if !matches!(state, EngineState::Ready { .. }) {
                             self.materials.revoke();
                         }
+                        if matches!(state, EngineState::Stopped | EngineState::RecoveryFailed) {
+                            self._control_guard = None;
+                        }
                         self.state = state;
                         updates.push(ConversationUpdate::State(state));
                         updates.extend(self.permission_notice());
@@ -2285,6 +2288,7 @@ impl ConversationCard {
                     }
                     if self.is_worker_start_failure(&error) {
                         self.materials.revoke();
+                        self._control_guard = None;
                         self.worker_failed = true;
                         self.state = EngineState::RecoveryFailed;
                         updates.retain(|update| {
@@ -3900,21 +3904,13 @@ impl ShellOwner {
                     }
                 }
                 // A failed terminal handoff can leave a DSH transcript that is still resumable.
-                if !needs_restore
+                let initial_permission = (!needs_restore
                     && binding.is_none()
                     && record.identity.is_none()
-                    && let Some(permission) = record.initial_permission.as_deref()
                     && (self.pending_conversation_starts.contains(card_id)
-                        || record_override.is_some())
-                {
-                    binding = Some(ProviderBinding {
-                        id: format!("pending:{card_id}"),
-                        provider_session_id: format!("pending-{card_id}"),
-                        metadata: json!({"permissionMode": permission}),
-                        resumable: false,
-                        restore_state: "none".into(),
-                    });
-                }
+                        || record_override.is_some()))
+                .then(|| record.initial_permission.clone())
+                .flatten();
                 let binding_identity = binding
                     .as_ref()
                     .filter(|binding| {
@@ -3979,6 +3975,7 @@ impl ShellOwner {
                         run_id: pending_run_id.clone(),
                         foreman_roles_markdown: foreman_roles,
                         control_identity_file,
+                        initial_permission,
                     })?,
                 };
                 if let Some(settings) = sibling_settings {
@@ -5121,6 +5118,22 @@ impl ShellOwner {
                         code: "CONVERSATION_BINDING_FAILED".into(),
                         message: format!("无法保存会话身份：{error:#}"),
                     }),
+                }
+            }
+            if card.worker_failed
+                || matches!(
+                    card.state,
+                    EngineState::Stopped | EngineState::RecoveryFailed
+                )
+            {
+                card._control_guard = None;
+                if let Some(control) = &self.run_control {
+                    if let Some(run_id) = card.conversation_run_id.as_deref() {
+                        control.revoke(run_id);
+                    }
+                    if let Some(run_id) = card.pending_run_id.as_deref() {
+                        control.revoke(run_id);
+                    }
                 }
             }
             card.advance_queue(&mut updates);

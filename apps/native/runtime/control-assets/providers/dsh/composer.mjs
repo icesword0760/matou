@@ -363,7 +363,7 @@ export function apply(ctx, config = {}) {
         check(quiescent(ctx, agent))
         await ctx.sessionPersistence.flush()
         const state = await snapshot(sessionId)
-        check(quiescent(ctx, agent) && state.official && ['env', 'file'].includes(state.credentialSource) && state.permission)
+        check(quiescent(ctx, agent) && state.official && ['env', 'file', 'managed'].includes(state.credentialSource) && state.permission)
         return state
       }
       if (method === 'matou/operate') return await operation(p)
