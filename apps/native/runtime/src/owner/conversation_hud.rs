@@ -9,6 +9,7 @@ pub(super) struct ConversationHud {
     pub(super) guard: SessionHandoffState,
     git: Option<(PathBuf, Instant, bool)>,
     config: Option<(PathBuf, Instant, Value)>,
+    external_agents: Option<(PathBuf, ExternalAgents)>,
     pub(super) projects: Option<PathBuf>,
     ag_config: Vec<PathBuf>,
     pub(super) codex: Option<codex_events::Run>,
@@ -72,6 +73,9 @@ impl ConversationHud {
             let home = crate::codex_launch::config_root(get).map(|root| cwd.join(root));
             codex_events::Run::from_home(home)
         });
+        let external_agents = get("MATOU_AGENT_STATUS_DIR")
+            .map(PathBuf::from)
+            .map(|dir| (dir, ExternalAgents::default()));
         let mut projection = AgentHudProjection::new(&spec.card_id, provider, now() as f64);
         projection.seed_settings(cwd.to_str(), None, None, None, false);
         Self {
@@ -85,6 +89,7 @@ impl ConversationHud {
             gateway,
             secrets,
             config: None,
+            external_agents,
             git: None,
             context: None,
             tools: Default::default(),
@@ -229,6 +234,9 @@ impl ConversationCard {
                 source.rollout = None;
             }
             agents = codex.hud_agents(time);
+        }
+        if let Some((dir, reader)) = &mut source.external_agents {
+            source.projection.set_external_agents(reader.read(dir, time));
         }
         let mut snapshot = source.projection.snapshot_with_agents(time, agents);
         snapshot.model = model.or(snapshot.model);

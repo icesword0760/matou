@@ -356,6 +356,17 @@ pub(super) fn directory_matches(launch: &Path, reported: &Path) -> bool {
                 .is_some_and(|(left, right)| left == right))
 }
 
+pub(crate) fn is_managed_dsh_provider(route: &str) -> bool {
+    route.strip_prefix("matou-").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn valid_dsh_restore_route(route: Option<&str>, token_source: Option<&str>) -> bool {
+    (route == Some("deepseek-official") && matches!(token_source, Some("env" | "file")))
+        || (route.is_some_and(is_managed_dsh_provider) && token_source == Some("managed"))
+}
+
 impl Baseline {
     // A switch has no consent flow for changed settings. Require exact,
     // native readback, not a launch default or even a stricter replacement.
@@ -366,7 +377,8 @@ impl Baseline {
             && facts.source == Source::Reply
             && facts.cwd.is_some()
             && facts.route.is_some()
-            && facts.effort.is_some()
+            && (facts.effort.is_some()
+                || facts.route.as_deref().is_some_and(is_managed_dsh_provider))
             && !source.fingerprint.is_empty()
             && source.fingerprint != "absent"
             && self == source
@@ -401,8 +413,9 @@ impl Baseline {
         }
         if matches!(b.provider, ProviderId::Codex | ProviderId::Claude) && b.route.is_none()
             || b.provider == ProviderId::Claude && b.token_source.is_none()
-            || b.provider == ProviderId::Dsh && (b.route.as_deref() != Some("deepseek-official")
-                || !matches!(b.token_source.as_deref(), Some("env" | "file")) || self.fingerprint == "absent")
+            || b.provider == ProviderId::Dsh
+                && (!valid_dsh_restore_route(b.route.as_deref(), b.token_source.as_deref())
+                    || self.fingerprint == "absent")
             || previous.is_some_and(|old| {
                 old.fingerprint != self.fingerprint
                     || old.facts.route != b.route
@@ -414,11 +427,17 @@ impl Baseline {
         // Even without a prior baseline the target must report a comparable mode.
         permission(previous.map_or(b, |old| &old.facts), b)?;
         if b.model.is_none()
-            || matches!(b.provider, ProviderId::Antigravity | ProviderId::Dsh) && b.effort.is_none()
+            || (b.provider == ProviderId::Antigravity && b.effort.is_none())
+            || (b.provider == ProviderId::Dsh
+                && b.effort.is_none()
+                && !b.route.as_deref().is_some_and(is_managed_dsh_provider))
             || previous.is_some_and(|old| {
                 old.facts.model.is_none()
                     || old.facts.source != b.source
-                    || matches!(b.provider, ProviderId::Antigravity | ProviderId::Dsh) && old.facts.effort.is_none()
+                    || (b.provider == ProviderId::Antigravity && old.facts.effort.is_none())
+                    || (b.provider == ProviderId::Dsh
+                        && old.facts.effort.is_none()
+                        && !old.facts.route.as_deref().is_some_and(is_managed_dsh_provider))
             })
         {
             return Err(Reason::ModelUnreadable);

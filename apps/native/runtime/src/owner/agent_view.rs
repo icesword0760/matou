@@ -6,6 +6,7 @@ use crate::host::RecoveryState;
 pub(super) struct Change {
     target: ConversationMode,
     participants: Vec<(String, String)>,
+    skipped: BTreeSet<String>,
     rollback: Option<String>,
     refusal: Option<String>,
     preparing: bool,
@@ -16,6 +17,7 @@ impl Change {
     fn new(
         target: ConversationMode,
         participants: Vec<(String, String)>,
+        skipped: BTreeSet<String>,
         rollback: Option<String>,
     ) -> Self {
         Self {
@@ -23,10 +25,19 @@ impl Change {
             preparing: participants.len() > 1,
             opening: None,
             participants,
+            skipped,
             rollback,
             refusal: None,
         }
     }
+}
+
+fn encoded_card_stem(card_id: &str) -> String {
+    card_id
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl ShellOwner {
@@ -40,7 +51,13 @@ impl ShellOwner {
 
     pub(crate) fn card_conversation_mode(&self, root: &Path, id: &str) -> ConversationMode {
         ConversationModeRecord::load(root, id)
-            .map(|record| record.conversation_mode)
+            .map(|record| {
+                if record.reserving_terminal && !self.starting_agent_terminals.contains_key(id) {
+                    ConversationMode::Terminal
+                } else {
+                    record.conversation_mode
+                }
+            })
             .unwrap_or_else(|_| ConversationMode::agent_launch_mode(root))
     }
 
@@ -144,6 +161,13 @@ impl ShellOwner {
             return Ok(());
         }
         let mut record = ConversationModeRecord::load(root, id)?;
+        if record.reserving_terminal && !self.starting_agent_terminals.contains_key(id) {
+            record.conversation_mode = ConversationMode::Terminal;
+            record.manual_override = record.reserving_manual_override;
+            record.reserving_terminal = false;
+            record.reserving_manual_override = false;
+            record.save(root, id)?;
+        }
         let desired = if record.manual_override {
             record.conversation_mode
         } else {
@@ -211,7 +235,8 @@ impl ShellOwner {
         root: &Path,
         target: ConversationMode,
         scheduled: &HashMap<String, RecoveryState>,
-    ) -> Result<Vec<(String, String)>> {
+        host_busy: &HashSet<String>,
+    ) -> Result<(Vec<(String, String)>, BTreeSet<String>)> {
         ensure!(!self.control_is_read_only()?, "当前为只读模式，无法切换。");
         ensure!(
             self.mode_switches.is_empty()
@@ -228,8 +253,10 @@ impl ShellOwner {
             .chain(self.conversation_cards.keys())
             .chain(self.pending_conversation_starts.iter())
             .chain(scheduled.keys())
+            .chain(host_busy.iter())
             .collect();
         let mut participants = Vec::new();
+        let mut skipped = BTreeSet::new();
         for id in ids {
             let Some(session) = self.session(id)? else {
                 continue;
@@ -240,8 +267,18 @@ impl ShellOwner {
             {
                 continue;
             }
-            // The busy card may be in a background workspace or share its
-            // provider name with several tabs. Name the place to return to.
+            let record = ConversationModeRecord::load(root, id)?;
+            let effective_mode =
+                if record.reserving_terminal && !self.starting_agent_terminals.contains_key(id) {
+                    ConversationMode::Terminal
+                } else {
+                    record.conversation_mode
+                };
+            // Cards already in the target mode never need to switch and must
+            // never block idle cards even if they are actively running tasks.
+            if effective_mode == target {
+                continue;
+            }
             let (status, workspace, scene): (String, Option<String>, Option<String>) =
                 self.connection.query_row(
                     "SELECT s.work_status, w.name, sc.name FROM sessions s
@@ -271,64 +308,50 @@ impl ShellOwner {
                 })
                 .collect::<Vec<_>>()
                 .join(" › ");
-            ensure!(
-                !matches!(
-                    scheduled.get(id),
-                    Some(RecoveryState::Failed(_) | RecoveryState::StartFailed(_))
-                ),
-                "「{name}」未能恢复。请先重试或关闭这张卡片，再重新切换。"
-            );
             let card = self.conversation_cards.get(id);
             let state = card.map(|c| c.state);
-            ensure!(
-                status != "needs-input"
-                    && !matches!(state, Some(EngineState::Ready { waiting: true, .. })),
-                "「{name}」正在等你审批或回答。请先处理，再重新切换。"
-            );
-            ensure!(
-                status != "running"
-                    && !matches!(
-                        state,
-                        Some(EngineState::Ready {
-                            root_running: true,
-                            ..
-                        })
-                    )
-                    && !matches!(state, Some(EngineState::Ready {background_tasks, ..}) if background_tasks > 0),
-                "「{name}」还有任务在运行。请先完成或停止任务，再重新切换。"
-            );
-            ensure!(
-                self.pending_session_permission(id)?.is_none()
-                    && !self.pending_conversation_starts.contains(id)
-                    && card.is_none_or(|c| matches!(
-                        c.state,
-                        EngineState::Ready { idle: true, .. }
-                    ) && !c.gate.locked()
-                        && !c.composer.permission_locked()
-                        && c.pending.is_none()
-                        && !c.materials.occupied()
-                        && !c.composer.busy(&c.draft)
-                        && !c.composing),
-                "「{name}」正在连接、处理附件或确认设置。请处理完再重新切换。"
-            );
-            let record = ConversationModeRecord::load(root, id)?;
-            ensure!(card.is_none_or(|c| !c.continuation.blocks_switch() && !c.outbox.active()) && !record.continuations.blocks_switch()
-                && !self.asides.contains_key(id),
-                "「{name}」有未发送的历史编辑、分支或临时旁聊。请先处理，再重新切换。");
-            ensure!(
-                !record.switching && record.switch_failure.is_none(),
-                "「{name}」上次切换未完成，请先恢复这张卡片。"
-            );
-            if record.conversation_mode != target {
-                ensure!(
-                    record.conversation_mode == ConversationMode::Conversation
-                        || self.has_shell_worker(id),
-                    "「{name}」还在启动，请就绪后重新切换。"
-                );
-                participants.push((id.clone(), name));
+            let is_busy_or_blocked = host_busy.contains(id)
+                || matches!(
+                    scheduled.get(id),
+                    Some(RecoveryState::Failed(_) | RecoveryState::StartFailed(_))
+                )
+                || status == "needs-input"
+                || matches!(state, Some(EngineState::Ready { waiting: true, .. }))
+                || status == "running"
+                || matches!(
+                    state,
+                    Some(EngineState::Ready {
+                        root_running: true,
+                        ..
+                    })
+                )
+                || matches!(state, Some(EngineState::Ready { background_tasks, .. }) if background_tasks > 0)
+                || self.pending_session_permission(id)?.is_some()
+                || self.pending_conversation_starts.contains(id)
+                || card.is_some_and(|c| {
+                    !matches!(c.state, EngineState::Ready { idle: true, .. })
+                        || c.gate.locked()
+                        || c.composer.permission_locked()
+                        || c.pending.is_some()
+                        || c.materials.occupied()
+                        || c.composer.busy(&c.draft)
+                        || c.composing
+                        || c.continuation.blocks_switch()
+                        || c.outbox.active()
+                })
+                || record.continuations.blocks_switch()
+                || self.asides.contains_key(id)
+                || record.switching
+                || record.switch_failure.is_some()
+                || (effective_mode == ConversationMode::Terminal && !self.has_shell_worker(id));
+            if is_busy_or_blocked {
+                // Keep busy/waiting cards undisturbed in their current mode.
+                skipped.insert(id.clone());
+                continue;
             }
+            participants.push((id.clone(), name));
         }
-        Ok(participants)
+        Ok((participants, skipped))
     }
 
     pub(crate) fn begin_agent_view_change(
@@ -337,13 +360,36 @@ impl ShellOwner {
         target: ConversationMode,
         scheduled: &HashMap<String, RecoveryState>,
     ) -> Result<()> {
+        self.begin_agent_view_change_with_busy(root, target, scheduled, &HashSet::new())
+    }
+
+    pub(crate) fn begin_agent_view_change_with_busy(
+        &mut self,
+        root: &Path,
+        target: ConversationMode,
+        scheduled: &HashMap<String, RecoveryState>,
+        host_busy: &HashSet<String>,
+    ) -> Result<()> {
+        self.begin_agent_view_change_inner(root, target, scheduled, host_busy, BTreeSet::new())
+    }
+
+    fn begin_agent_view_change_inner(
+        &mut self,
+        root: &Path,
+        target: ConversationMode,
+        scheduled: &HashMap<String, RecoveryState>,
+        host_busy: &HashSet<String>,
+        prior_skipped: BTreeSet<String>,
+    ) -> Result<()> {
         ensure!(!self.saving_ag_folder(), "正在确认目录，请稍后再切换。");
         self.ag_folder = None;
-        let participants = self.agent_view_participants(root, target, scheduled)?;
-        let mut change = Change::new(target, participants.clone(), None);
+        let (participants, mut skipped) =
+            self.agent_view_participants(root, target, scheduled, host_busy)?;
+        skipped.extend(prior_skipped);
+        let mut change = Change::new(target, participants.clone(), skipped, None);
         // A background canvas has no Inspect until the user visits it. For
         // an explicit change, open only cards already scheduled for restore,
-        // in the current view. Nobody may commit before they too are checked.
+        // in the current view. If one turns out busy on handshake, skip it.
         if target == ConversationMode::Terminal
             && participants
                 .iter()
@@ -359,35 +405,52 @@ impl ShellOwner {
             return Ok(());
         }
         self.agent_view_change = Some(change);
-        // No worker can advance past its read-only probes in this loop.
-        // A refusal from one member cancels all the other probes.
-        for (id, name) in &participants {
+        // Switch every idle card that passes its preflight probe. If an
+        // individual card cannot switch right now, skip it undisturbed rather
+        // than blocking all other idle cards.
+        let mut active_participants = Vec::with_capacity(participants.len());
+        for (id, name) in participants {
             let attempt =
-                self.switch_action(root, id, ConversationAction::SetMode { mode: target });
-            if attempt.is_err() || !self.mode_switches.contains_key(id) {
-                for (member, _) in &participants {
-                    self.switch_approvals.remove(member);
-                    self.mode_switches.remove(member);
+                self.switch_action(root, &id, ConversationAction::SetMode { mode: target });
+            if attempt.is_err() || !self.mode_switches.contains_key(&id) {
+                self.switch_approvals.remove(&id);
+                self.mode_switches.remove(&id);
+                if let Some(change) = self.agent_view_change.as_mut() {
+                    change.refusal = None;
+                    change.skipped.insert(id);
                 }
-                if let Some(reason) = self
-                    .agent_view_change
-                    .take()
-                    .and_then(|change| change.refusal)
-                {
-                    anyhow::bail!(reason);
-                }
-                let reason = attempt
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "无法核实当前会话的模型和权限，已保留原界面。".into());
-                anyhow::bail!("「{name}」{reason}");
+            } else {
+                active_participants.push((id, name));
             }
+        }
+        if let Some(change) = self.agent_view_change.as_mut() {
+            change.preparing = active_participants.len() > 1;
+            change.participants = active_participants;
         }
         Ok(())
     }
 
-    // A result is sent only after all cards reach their target or the original
-    // mode has been restored. No persisted retry, delayed stop or force action.
+    fn commit_global_agent_view_preference(
+        &self,
+        root: &Path,
+        target: ConversationMode,
+        skipped: &BTreeSet<String>,
+    ) -> Result<()> {
+        target.save_agent_launch_mode(root)?;
+        let mut keep_encoded = BTreeSet::new();
+        for id in skipped {
+            let mut record = ConversationModeRecord::load(root, id)?;
+            if record.conversation_mode != target && !record.switching {
+                record.manual_override = true;
+                record.save(root, id)?;
+                keep_encoded.insert(encoded_card_stem(id));
+            }
+        }
+        ConversationModeRecord::clear_manual_overrides_except(root, &keep_encoded)
+    }
+
+    // A result is sent only after all participating idle cards reach their
+    // target or the original mode has been restored.
     pub(crate) fn finish_agent_view_change(
         &mut self,
         root: &Path,
@@ -396,7 +459,8 @@ impl ShellOwner {
         if let Some(since) = change.opening {
             let target = change.target;
             let mut waiting = false;
-            for (id, name) in &change.participants {
+            let mut newly_skipped = Vec::new();
+            for (id, _) in &change.participants {
                 let ready = self
                     .conversation_cards
                     .get(id)
@@ -405,25 +469,68 @@ impl ShellOwner {
                 match ready {
                     Ok(true) => (),
                     Ok(false) => waiting = true,
-                    Err(reason) => {
-                        let error = format!("「{name}」{reason}。请先处理，再重新切换。");
-                        self.agent_view_change = None;
-                        return Some((target, Some(error)));
-                    }
+                    Err(_) => newly_skipped.push(id.clone()),
                 }
             }
-            if waiting {
+            if !newly_skipped.is_empty()
+                && let Some(change) = self.agent_view_change.as_mut()
+            {
+                change
+                    .participants
+                    .retain(|(id, _)| !newly_skipped.contains(id));
+                change.skipped.extend(newly_skipped);
+            }
+            if waiting && self.agent_view_change.as_ref().is_some_and(|c| {
+                c.participants.iter().any(|(id, _)| {
+                    self.conversation_cards
+                        .get(id)
+                        .and_then(|card| card.ready_for_terminal(since).ok())
+                        != Some(true)
+                })
+            }) {
                 return None;
             }
-            // Recheck all active writers after the startup handshake. A new
-            // task must refuse the request now, never resume it after a turn.
-            self.agent_view_change = None;
+            let prior_skipped = self
+                .agent_view_change
+                .take()
+                .map(|c| c.skipped)
+                .unwrap_or_default();
             return self
-                .begin_agent_view_change(root, target, &HashMap::new())
+                .begin_agent_view_change_inner(
+                    root,
+                    target,
+                    &HashMap::new(),
+                    &HashSet::new(),
+                    prior_skipped,
+                )
                 .err()
                 .map(|error| (target, Some(error.to_string())));
         }
         if change.preparing {
+            if change
+                .participants
+                .iter()
+                .any(|(id, _)| !self.mode_switches.contains_key(id))
+            {
+                if let Some(change) = self.agent_view_change.as_mut() {
+                    let dropped: Vec<String> = change
+                        .participants
+                        .iter()
+                        .filter(|(id, _)| !self.mode_switches.contains_key(id))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if change.rollback.is_none() && !dropped.is_empty() {
+                        for id in &dropped {
+                            self.switch_approvals.remove(id);
+                        }
+                        change.participants.retain(|(id, _)| !dropped.contains(id));
+                        change.skipped.extend(dropped);
+                        change.refusal = None;
+                        change.preparing = change.participants.len() > 1;
+                    }
+                }
+            }
+            let change = self.agent_view_change.as_ref()?;
             if let Some((_, name)) = change
                 .participants
                 .iter()
@@ -483,10 +590,11 @@ impl ShellOwner {
             change.refusal.unwrap_or_else(|| {
                 format!("「{name}」未能完成切换。请检查卡片中的任务、输入或连接后重试。")
             })
-        } else if target.save_agent_launch_mode(root).is_err() {
-            "未能保存 Agent 界面设置，请重试。".into()
+        } else if let Err(err) =
+            self.commit_global_agent_view_preference(root, target, &change.skipped)
+        {
+            format!("未能保存 Agent 界面设置：{err}")
         } else {
-            ConversationModeRecord::clear_manual_overrides(root);
             return Some((target, None));
         };
         if switched.is_empty() {
@@ -497,7 +605,8 @@ impl ShellOwner {
         } else {
             ConversationMode::Terminal
         };
-        self.agent_view_change = Some(Change::new(original, switched.clone(), Some(error)));
+        self.agent_view_change =
+            Some(Change::new(original, switched.clone(), BTreeSet::new(), Some(error)));
         for (id, _) in switched {
             let _ = self.switch_action(root, &id, ConversationAction::SetMode { mode: original });
         }
@@ -554,12 +663,16 @@ impl ShellOwner {
         permission: &str,
         fresh: bool,
     ) -> Result<()> {
-        let original = ConversationModeRecord::load(root, id)?;
+        let mut original = ConversationModeRecord::load(root, id)?;
+        original.reserving_terminal = false;
+        original.reserving_manual_override = false;
         if fresh {
             self.open_promoted_agent_in_conversation(root, id, permission)?;
         } else {
             let mut record = original.clone();
             record.conversation_mode = ConversationMode::Conversation;
+            record.reserving_terminal = true;
+            record.reserving_manual_override = original.manual_override;
             record.save(root, id)?;
             self.conversation_modes.insert(id.to_owned());
         }
@@ -590,14 +703,24 @@ impl ShellOwner {
             return Ok(false);
         }
         if pending.connecting {
+            let mut record = ConversationModeRecord::load(root, id)?;
             ensure!(
                 self.has_shell_worker(id)
                     && !self.conversation_cards.contains_key(id)
-                    && ConversationModeRecord::load(root, id)?.conversation_mode
-                        == ConversationMode::Terminal,
+                    && record.conversation_mode == ConversationMode::Terminal,
                 "无法连接原生终端。"
             );
+            let original_manual = pending.original.manual_override;
             self.starting_agent_terminals.remove(id);
+            if record.manual_override != original_manual
+                || record.reserving_terminal
+                || record.reserving_manual_override
+            {
+                record.manual_override = original_manual;
+                record.reserving_terminal = false;
+                record.reserving_manual_override = false;
+                record.save(root, id)?;
+            }
             self.publish_switch(id, ConversationUpdate::Mode(ConversationMode::Terminal));
             return Ok(true);
         }
@@ -799,8 +922,7 @@ mod tests {
     use ConversationMode::{Conversation, Terminal};
 
     #[test]
-    fn global_change_refuses_background_tasks_without_queuing_and_waits_for_every_card()
-    -> Result<()> {
+    fn global_change_skips_busy_cards_and_switches_idle_cards() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let mut owner = open_owner_with_card(root, "first-agent")?;
@@ -821,7 +943,6 @@ mod tests {
                 ..Default::default()
             };
             record.save(root, id)?;
-            // Use an idle adapter. The standard demo includes a pending question.
             let mut fixture = owner.session(id)?.unwrap();
             fixture.kind = "shell".into();
             let card = ConversationCard::local_fixture(
@@ -848,98 +969,68 @@ mod tests {
             std::thread::sleep(Duration::from_millis(3));
             ensure!(Instant::now() < limit, "initial state did not settle");
         }
-        for state in ["running", "needs-input"] {
-            owner.connection.execute(
-                "UPDATE sessions SET work_status=? WHERE id='other-agent'",
-                [state],
-            )?;
-            assert!(
-                owner
-                    .begin_agent_view_change(root, Terminal, &HashMap::new())
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Other")
-            );
-            assert!(owner.agent_view_change.is_none() && owner.mode_switches.is_empty());
-        }
-        owner
-            .connection
-            .execute("UPDATE sessions SET work_status='idle'", [])?;
-        assert!(owner.finish_agent_view_change(root).is_none());
-        assert_eq!(ConversationMode::agent_launch_mode(root), Conversation);
-        // A canvas without a first Inspect is still part of this change.
-        // Discovering a question during its handshake must not release the
-        // visible writer or leave a change queued for when it becomes idle.
-        let idle = owner.conversation_cards.remove("other-agent").unwrap();
-        owner.conversation_modes.remove("other-agent");
-        let mut scheduled = HashMap::from([(
-            "other-agent".into(),
-            RecoveryState::Failed("offline".into()),
-        )]);
-        let error = owner
-            .begin_agent_view_change(root, Terminal, &scheduled)
-            .unwrap_err();
-        assert!(error.to_string().contains("Other") && error.to_string().contains("未能恢复"));
-        assert!(!owner.agent_view_busy() && owner.mode_switches.is_empty());
-
-        scheduled.insert("other-agent".into(), RecoveryState::Restoring);
-        owner.begin_agent_view_change(root, Terminal, &scheduled)?;
-        assert!(owner.agent_view_busy() && owner.mode_switches.is_empty());
-        // Supply the same local adapter as above, without requiring an
-        // external provider fixture or a process-wide environment change.
-        if let Some(worker) = owner.conversation_cards.insert("other-agent".into(), idle) {
-            worker.worker.shutdown()?;
-        }
-        let opening = owner.conversation_cards.get_mut("other-agent").unwrap();
-        let ready = opening.state;
-        opening.state = EngineState::Ready {
-            idle: false,
-            root_running: false,
-            waiting: true,
-            background_tasks: 0,
-        };
-        let (_, Some(refusal)) = owner.finish_agent_view_change(root).unwrap() else {
-            anyhow::bail!("a hidden question was ignored");
-        };
-        assert!(refusal.contains("Other") && refusal.contains("待处理"));
-        owner
-            .conversation_cards
-            .get_mut("other-agent")
-            .unwrap()
-            .state = ready;
-        assert!(owner.finish_agent_view_change(root).is_none());
-        assert!(owner.agent_view_change.is_none() && owner.mode_switches.is_empty());
-        assert_eq!(ConversationMode::agent_launch_mode(root), Conversation);
-
+        // Mark other-agent as running; first-agent is idle.
+        owner.connection.execute(
+            "UPDATE sessions SET work_status='running' WHERE id='other-agent'",
+            [],
+        )?;
         owner.begin_agent_view_change(root, Terminal, &HashMap::new())?;
-        // Hold back the second probe for multiple event-loop turns.
-        let mut first = owner.mode_switches.remove("first-agent").unwrap();
-        let mut no_launch = |_: &mut ShellOwner, _: &str, _: Option<&str>| -> Result<()> {
-            anyhow::bail!("the other card has not consented to release")
-        };
-        while !matches!(first.phase, SwitchPhase::Prepared(..)) {
-            assert!(!owner.advance_switch(root, "first-agent", &mut first, &mut no_launch)?);
-            std::thread::sleep(Duration::from_millis(2));
-            ensure!(Instant::now() < limit);
-        }
-        first.deadline = Instant::now();
-        assert!(!owner.advance_switch(root, "first-agent", &mut first, &mut no_launch)?);
-        assert!(!first.record.switching);
-        owner.mode_switches.insert("first-agent".into(), first);
-        assert!(owner.finish_agent_view_change(root).is_none());
-        owner.mode_switches.remove("other-agent");
-        assert!(
-            owner
-                .finish_agent_view_change(root)
-                .unwrap()
-                .1
-                .unwrap()
-                .contains("Other")
-        );
+        assert!(owner.mode_switches.contains_key("first-agent"));
+        assert!(!owner.mode_switches.contains_key("other-agent"));
+
+        // Cancel in-flight test switch and verify an all-busy / 0-idle-participant
+        // toggle still updates the global launch default and marks busy cards with
+        // manual_override so they remain undisturbed in Conversation mode.
+        owner.agent_view_change = None;
+        owner.mode_switches.clear();
+        owner.switch_approvals.clear();
+        owner.connection.execute(
+            "UPDATE sessions SET work_status='needs-input' WHERE id='first-agent'",
+            [],
+        )?;
+        owner.begin_agent_view_change(root, Terminal, &HashMap::new())?;
         assert!(owner.mode_switches.is_empty());
-        assert_eq!(ConversationMode::agent_launch_mode(root), Conversation);
-        assert_eq!(owner.conversation_cards.len(), 2);
+        let (committed_mode, err) = owner.finish_agent_view_change(root).unwrap();
+        assert_eq!(committed_mode, Terminal);
+        assert_eq!(err, None);
+        assert_eq!(ConversationMode::agent_launch_mode(root), Terminal);
+        for id in ["first-agent", "other-agent"] {
+            let rec = ConversationModeRecord::load(root, id)?;
+            assert_eq!(rec.conversation_mode, Conversation);
+            assert!(rec.manual_override);
+        }
         owner.shutdown_conversations(false)
+    }
+
+    #[test]
+    fn crashed_terminal_reservation_restores_terminal_and_manual_override_on_align() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut owner = open_owner_with_card(root, "card-crash")?;
+        owner.conversation_fixtures = false;
+        owner.composer_v1 = true;
+        owner.restore_verification_v1 = true;
+        Conversation.save_agent_launch_mode(root)?;
+        owner.connection.execute(
+            "UPDATE sessions SET kind='claude-code',title='CrashCard' WHERE id='card-crash'",
+            [],
+        )?;
+        let record = ConversationModeRecord {
+            conversation_mode: Conversation,
+            manual_override: true,
+            reserving_terminal: true,
+            reserving_manual_override: true,
+            ..Default::default()
+        };
+        record.save(root, "card-crash")?;
+
+        assert_eq!(owner.card_conversation_mode(root, "card-crash"), Terminal);
+        owner.align_agent_launch(root, "card-crash")?;
+        let recovered = ConversationModeRecord::load(root, "card-crash")?;
+        assert_eq!(recovered.conversation_mode, Terminal);
+        assert!(recovered.manual_override);
+        assert!(!recovered.reserving_terminal);
+        Ok(())
     }
 
     #[test]
@@ -967,7 +1058,7 @@ mod tests {
         assert_eq!(after_align.conversation_mode, Terminal);
         assert!(after_align.manual_override);
 
-        ConversationModeRecord::clear_manual_overrides(root);
+        ConversationModeRecord::clear_manual_overrides(root)?;
         owner.align_agent_launch(root, "card-override")?;
         let after_global = ConversationModeRecord::load(root, "card-override")?;
         assert_eq!(after_global.conversation_mode, Conversation);

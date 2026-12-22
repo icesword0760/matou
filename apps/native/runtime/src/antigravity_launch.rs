@@ -552,24 +552,27 @@ pub fn prepare(input: LaunchInput<'_>) -> Result<LaunchPlan> {
     })
 }
 
-/// Prepare the same cleaned provider environment as the terminal launch, but
-/// select the ACP executable entry point. ACP restores sessions through its
-/// protocol, so terminal-only `--conversation` arguments are deliberately not
-/// copied into this plan.
-pub fn prepare_acp(mut input: LaunchInput<'_>) -> Result<LaunchPlan> {
-    // ACP currently does not expose the terminal's model or permission flags
-    // as equivalent CLI options. Keep the request visible to the caller while
-    // avoiding a silently altered permission policy or an unsupported flag.
+/// Prepare the same cleaned provider environment and unified route/bridge setup
+/// as the terminal launch, selecting the ACP executable entry point.
+pub(crate) fn prepare_acp_with_access(
+    mut input: LaunchInput<'_>,
+    route: Option<matou_native_core::provider_config::AgentRoute>,
+    access: Option<crate::codex_launch::compaction::SubscriptionAccess>,
+    control_environment: BTreeMap<OsString, OsString>,
+) -> Result<LaunchPlan> {
     let model_was_requested = input.model.is_some_and(|model| !model.trim().is_empty());
     let permission_was_requested = input.permission != PermissionMode::Default;
     input.model = None;
     input.permission = PermissionMode::Default;
     input.mode = LaunchMode::Fresh;
-    let mut plan = prepare(input)?;
+    let mut plan = prepare_with_access(input, route, access)?;
+    for (key, value) in control_environment {
+        set_env(&mut plan.environment, key, value);
+    }
     plan.argv.clear();
     plan.argv.push(OsString::from("acp"));
     plan.mode = LaunchMode::Fresh;
-    if model_was_requested {
+    if model_was_requested && plan.route.is_none() {
         plan.limitations
             .push("model binding cannot be expressed by the ACP CLI".into());
     }
@@ -578,6 +581,14 @@ pub fn prepare_acp(mut input: LaunchInput<'_>) -> Result<LaunchPlan> {
             .push("binding permission mode is kept as ACP approval flow".into());
     }
     Ok(plan)
+}
+
+/// Prepare the same cleaned provider environment as the terminal launch, but
+/// select the ACP executable entry point. ACP restores sessions through its
+/// protocol, so terminal-only `--conversation` arguments are deliberately not
+/// copied into this plan.
+pub fn prepare_acp(input: LaunchInput<'_>) -> Result<LaunchPlan> {
+    prepare_acp_with_access(input, None, None, BTreeMap::new())
 }
 
 fn settings_argument(

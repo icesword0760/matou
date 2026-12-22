@@ -1,11 +1,24 @@
 import { resolve } from 'node:path'
 
-const provider = 'deepseek-official'
+const defaultProvider = 'deepseek-official'
+const isManagedProvider = name => typeof name === 'string' && /^matou-[0-9a-f]{16}$/.test(name)
+
 // The adapter can use a managed credential or a custom endpoint. Never read
 // a credential value. Only attest the route the parent process can verify.
-export async function route(ctx) {
+export async function route(ctx, expectedProvider = defaultProvider) {
+  if (isManagedProvider(expectedProvider)) {
+    const llm = ctx.get('llm')
+    const owners = llm?.listConfigurableProviders?.().filter(p => p.provider === expectedProvider) ?? []
+    if (owners.length > 1) return false
+    const env = ctx.get('launchEnvironment')
+    const envHasKey = typeof process.env.MATOU_DSH_ROUTE_KEY === 'string' && process.env.MATOU_DSH_ROUTE_KEY.length > 0
+    const launchHasKey = env?.get?.('MATOU_DSH_ROUTE_KEY')?.value?.length > 0
+    const credInfo = await ctx.get('credentials')?.describe?.('MATOU_DSH_ROUTE_KEY')
+    return (envHasKey || launchHasKey || credInfo?.configured === true) ? 'managed' : null
+  }
+  if (expectedProvider !== defaultProvider) return false
   const llm = ctx.get('llm')
-  const owners = llm.listConfigurableProviders().filter(p => p.provider === provider)
+  const owners = llm.listConfigurableProviders().filter(p => p.provider === expectedProvider)
   if (owners.length !== 1 || owners[0].settingsNs !== 'llm-deepseek') return false
   const config = ctx.get('settings')?.describe({ redactSecrets: true })
     .find(entry => entry.ns === owners[0].settingsNs)?.value
@@ -41,17 +54,17 @@ export function quiescent(ctx, agent) {
     && Array.isArray(jobs) && jobs.every(job => job.status !== 'running' && job.status !== 'stopping')
 }
 
-export async function readSelection(ctx, agent) {
+export async function readSelection(ctx, agent, expectedProvider = defaultProvider) {
   const current = agent.model.current()
-  if (current?.provider !== provider) throw new Error('Unexpected model provider')
+  if (current?.provider !== expectedProvider) throw new Error('Unexpected model provider')
   const llm = ctx.get('llm')
   const [selected, exact, catalog, directory, official] = await Promise.all([
-    llm.resolveCallConfig(current), llm.resolveModelInfo(provider, current.model),
-    llm.listModels(provider), ctx.workingDirectory.ensure(agent), route(ctx),
+    llm.resolveCallConfig(current), llm.resolveModelInfo(expectedProvider, current.model),
+    llm.listModels(expectedProvider), ctx.workingDirectory.ensure(agent), route(ctx, expectedProvider),
   ])
   if (resolve(directory) !== resolve(agent.session.header.cwd)
-      || exact.provider !== provider || exact.id !== current.model
-      || selected.provider !== provider || selected.model !== current.model
+      || exact.provider !== expectedProvider || exact.id !== current.model
+      || selected.provider !== expectedProvider || selected.model !== current.model
       || JSON.stringify(agent.model.current()) !== JSON.stringify(current)) {
     throw new Error('Session settings changed')
   }

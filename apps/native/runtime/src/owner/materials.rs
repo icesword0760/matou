@@ -468,6 +468,7 @@ struct Pending {
     draft: MaterialDraft,
     anchors: Vec<usize>,
     generation: String,
+    created_version: u64,
     version: u64,
 }
 
@@ -518,6 +519,56 @@ impl Tray {
                     *anchor = start + insert + anchor.saturating_sub(end);
                 }
             }
+        }
+    }
+
+    pub(super) fn apply_draft_edits(
+        &mut self,
+        ops: &[crate::protocol::DraftEdit],
+        next_version: u64,
+    ) {
+        let Some(mut p) = self.pending.take() else {
+            return;
+        };
+        let mut anchored: Vec<(Uuid, usize)> =
+            p.anchors.iter().copied().map(|pos| (Uuid::nil(), pos)).collect();
+        for op in ops {
+            let crate::protocol::DraftEdit::Replace {
+                start, end, insert, ..
+            } = *op
+            else {
+                return;
+            };
+            Self::edited(&mut anchored, std::slice::from_ref(op));
+            if let Some(ref mut range) = p.token {
+                if end <= range.start {
+                    let removed = end - start;
+                    range.start = range.start - removed + insert;
+                    range.end = range.end - removed + insert;
+                } else if start < range.end {
+                    // User modified or deleted the referenced @token itself.
+                    return;
+                }
+            }
+        }
+        p.anchors = anchored.into_iter().map(|(_, pos)| pos).collect();
+        p.version = next_version;
+        self.pending = Some(p);
+    }
+
+    pub(super) fn clear_stale_pending(&mut self, current_version: u64) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.version != current_version)
+        {
+            self.pending = None;
+        }
+    }
+
+    pub(super) fn clear_pending_id(&mut self, id: &str) {
+        if self.pending.as_ref().is_some_and(|p| p.id == id) {
+            self.pending = None;
         }
     }
     pub(super) fn ready(&self) -> bool {
@@ -598,7 +649,8 @@ impl Tray {
             MaterialEdit::Confirm(id) => self.pending.as_ref().is_some_and(|p| {
                 p.id == *id
                     && p.generation == r.generation
-                    && (p.version == r.version || (p.token.is_none() && r.version >= p.version))
+                    && r.version >= p.created_version
+                    && r.version <= p.version
             }),
             // Decode legacy requests, but never turn a conversation selection into a send.
             MaterialEdit::ReferenceFiles { .. } | MaterialEdit::Page { .. } | MaterialEdit::Toggle { .. } => false,
@@ -796,6 +848,7 @@ impl Tray {
                     token: None,
                     anchors,
                     generation: body.generation.clone(),
+                    created_version: body.version,
                     version: body.version,
                 });
             }
@@ -810,16 +863,13 @@ impl Tray {
                     token: None,
                     anchors: self.anchors.clone(),
                     generation: body.generation.clone(),
+                    created_version: body.version,
                     version: body.version,
                 });
             }
             MaterialEdit::Confirm(id) => {
                 let p = self.pending.take().ok_or(Error::Changed)?;
-                if p.id != id
-                    || p.generation != body.generation
-                    || !(p.version == body.version
-                        || (p.token.is_none() && body.version >= p.version))
-                {
+                if p.id != id || p.generation != body.generation || p.version != body.version {
                     return Err(Error::Changed);
                 }
                 p.draft.review(ctx, sources)?;
@@ -827,10 +877,11 @@ impl Tray {
                     return Err(Error::Changed);
                 }
                 let mut p = p;
-                if p.token.is_none() {
-                    for a in &mut p.anchors {
-                        *a = (*a).min(body.text.len());
-                    }
+                if p.anchors
+                    .iter()
+                    .any(|&a| a > body.text.len() || !body.text.is_char_boundary(a))
+                {
+                    return Err(Error::Changed);
                 }
                 if let Some(range) = p.token {
                     if body.text.get(range.clone()).is_none() {

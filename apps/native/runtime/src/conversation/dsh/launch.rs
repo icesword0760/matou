@@ -5,7 +5,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
     thread,
     time::Duration,
 };
@@ -39,10 +42,28 @@ fn composer_patch(launch: &DshLaunch, resume: bool) -> io::Result<Vec<u8>> {
         }
     }
     entries.push(json!({"id":"sdk-jsonrpc-server","disabled":true}));
-    entries.push(json!({"insert":[{
-        "id":"matou-composer", "name":"./composer.mjs", "inject":inject
-    }]}));
-    Ok(serde_json::to_vec(&entries)?)
+    let mut composer_entry = json!({
+        "id": "matou-composer",
+        "name": "./composer.mjs",
+        "inject": inject,
+    });
+    if let Some(run_id) = launch.run_id.as_deref().filter(|id| !id.is_empty()) {
+        composer_entry["config"] = json!({"runId": run_id});
+    }
+    entries.push(json!({"insert":[composer_entry]}));
+    let mut yaml = String::new();
+    for entry in entries {
+        yaml.push_str("- ");
+        yaml.push_str(&serde_json::to_string(&entry)?);
+        yaml.push('\n');
+    }
+    if let Some(route_patch) = launch.route_patch.as_deref().filter(|s| !s.trim().is_empty()) {
+        yaml.push_str(route_patch);
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+    }
+    Ok(yaml.into_bytes())
 }
 
 #[derive(Clone)]
@@ -57,6 +78,12 @@ pub struct DshLaunch {
     // Only a negotiated composer may install the additional control channel.
     pub(crate) composer_v1: bool,
     pub(crate) expected_created: Option<u64>,
+    pub(crate) route_patch: Option<String>,
+    pub(crate) route_metadata: serde_json::Value,
+    pub(crate) run_id: Option<String>,
+    pub(crate) system_message: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) transports: Option<Arc<dyn Send + Sync>>,
 }
 
 impl DshLaunch {
@@ -103,6 +130,11 @@ impl Default for DshLaunch {
                 .unwrap_or_else(|_| matou_native_core::dispatch_roles::model_options("dsh")[0].0.into()),
             composer_v1: false,
             expected_created: None,
+            route_patch: None,
+            route_metadata: serde_json::Value::Null,
+            run_id: None,
+            system_message: None,
+            transports: None,
         }
     }
 }
@@ -134,18 +166,33 @@ impl DshProcess {
                     include_str!("../../../control-assets/providers/dsh/composer.mjs"))?;
                 std::fs::write(dir.path().join("writer.mjs"),
                     include_str!("../../../control-assets/providers/dsh/writer.mjs"))?;
+                std::fs::write(dir.path().join("instructions.mjs"),
+                    include_str!("../../../control-assets/providers/dsh/instructions.mjs"))?;
                 std::fs::write(dir.path().join("skills.mjs"),
                     include_str!("../../../control-assets/providers/dsh/skills.mjs"))?;
                 std::fs::write(dir.path().join("goals.mjs"),
                     include_str!("../../../control-assets/providers/dsh/goals.mjs"))?;
                 std::fs::write(dir.path().join("archive.mjs"),
                     include_str!("../../../control-assets/providers/dsh/archive.mjs"))?;
+                if let Some(system_message) = launch.system_message.as_deref() {
+                    std::fs::write(dir.path().join("dsh-system-message.md"), system_message)?;
+                }
                 if resume {
                     std::fs::write(dir.path().join("resume.mjs"),
                         include_str!("../../../control-assets/providers/dsh/resume.mjs"))?;
                 }
                 let patch = dir.path().join("composer.patch.yml");
                 std::fs::write(&patch, composer_patch(launch, resume)?)?;
+                Ok((dir, patch))
+            };
+            let (dir, patch) = prepare().map_err(|e| failure("composer_unavailable", e, true))?;
+            command.arg("--patch").arg(patch);
+            Some(dir)
+        } else if let Some(route_patch) = launch.route_patch.as_deref().filter(|s| !s.trim().is_empty()) {
+            let prepare = || -> io::Result<_> {
+                let dir = tempfile::Builder::new().prefix("matou-sdk-route-").tempdir()?;
+                let patch = dir.path().join("route.patch.yml");
+                std::fs::write(&patch, route_patch)?;
                 Ok((dir, patch))
             };
             let (dir, patch) = prepare().map_err(|e| failure("composer_unavailable", e, true))?;

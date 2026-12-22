@@ -2777,6 +2777,7 @@ fn isolated_native_acp_cold_settings() -> Result<()> {
             agent: agent_client_protocol::AcpAgentConfig::new(cli.clone()).args(["acp".to_owned()]),
             executable: cli.clone(), args: vec!["acp".into()], environment: Default::default(),
             limitations: vec![], resume_id: resume_id.clone(),
+            preferences: Value::Null, initial_model: None, initial_effort: None, transports: None,
         });
         owner.apply_conversation_action(root.path(), &id, ConversationAction::Inspect)?;
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -2860,6 +2861,10 @@ fn acp_permission_owner_roundtrip_and_interrupted_restore() -> Result<()> {
                 environment: Default::default(),
                 limitations: vec![],
                 resume_id,
+                preferences: Value::Null,
+                initial_model: None,
+                initial_effort: None,
+                transports: None,
             };
         owner.restore_test_plan = Some(plan(case, None));
         owner.apply_conversation_action(root.path(), &id, ConversationAction::Inspect)?;

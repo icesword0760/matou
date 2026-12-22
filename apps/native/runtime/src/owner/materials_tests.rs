@@ -1572,3 +1572,259 @@ fn git_worktree_and_subdirectory_sessions_allow_workspace_path_references() -> a
     assert_eq!(resolved.cwd, sub);
     Ok(())
 }
+
+#[test]
+fn concurrent_typing_and_chinese_edits_preserve_pending_anchors_and_reference_tokens() -> anyhow::Result<()> {
+    use crate::protocol::{DraftEdit, MaterialRequest, Search};
+
+    // 1. P1-05: Replace single-byte "a" with multi-byte "中文" while preview is pending.
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let file_path = root.join("note.txt");
+    std::fs::write(&file_path, "hello world")?;
+    let ctx = Context {
+        target: Target {
+            user: "u".into(),
+            workspace: "w".into(),
+            card: "c".into(),
+            session: "s".into(),
+            provider: ProviderId::Claude,
+            account: "a".into(),
+            route: "r".into(),
+            label: "Claude".into(),
+        },
+        limits: Limits {
+            count: 4,
+            bytes: 65536,
+            literal: true,
+            ..Default::default()
+        },
+        files: vec![Grant {
+            selected: None,
+            root,
+            path: file_path.clone(),
+            reference: true,
+            attach: false,
+        }],
+    };
+    let mut tray = Tray::default();
+    tray.authorize_fixture(ctx.clone(), vec![]);
+    let mut body = crate::protocol::ConversationDraft {
+        view: Default::default(),
+        text: "a".into(),
+        generation: "g1".into(),
+        version: 1,
+    };
+    let preview = tray.edit(
+        MaterialEdit::Preview(vec![MaterialPick::Path(file_path.clone())]),
+        1,
+        &mut body,
+        "c",
+        "s",
+    );
+    assert!(preview.preview && !preview.blocked);
+    let ticket = preview.rows[0].id.clone();
+
+    // User replaces "a" (0..1) with "中文" (6 bytes) while confirm at version=1 is on the pipe.
+    let op = DraftEdit::Replace {
+        start: 0,
+        end: 1,
+        insert: "中文".len(),
+        group: 1,
+        grouped: false,
+    };
+    body.text = "中文".into();
+    body.version = 2;
+    tray.apply_draft_edits(std::slice::from_ref(&op), 2);
+
+    let confirm_from_v1 = MaterialRequest {
+        request_id: 2,
+        scope: 1,
+        generation: "g1".into(),
+        version: 1,
+        edit: MaterialEdit::Confirm(ticket.clone()),
+    };
+    assert!(tray.accepts(&confirm_from_v1, 1));
+    let confirmed = tray.edit(MaterialEdit::Confirm(ticket), 1, &mut body, "c", "s");
+    assert!(!confirmed.preview && !confirmed.blocked && tray.ready());
+    assert_eq!(tray.anchors, vec!["中文".len()]);
+    let meta = EventMeta {
+        provider: ProviderId::Claude,
+        card_id: "c".into(),
+        session_id: "s".into(),
+        generation: 1,
+        sequence: 0,
+    };
+    let write = tray.write(&meta, body.text.clone());
+    let blocks = write.blocks("unused").expect("UTF-8 char boundary preserved");
+    assert!(blocks.to_string().contains("中文"));
+
+    // 2. P1-03: @file selection followed immediately by prefix + suffix typing.
+    let mut tray2 = Tray::default();
+    tray2.authorize_fixture(ctx, vec![]);
+    let mut body2 = crate::protocol::ConversationDraft {
+        view: Default::default(),
+        text: "帮我看看 @note".into(),
+        generation: "g2".into(),
+        version: 5,
+    };
+    let at_start = "帮我看看 ".len();
+    let at_end = body2.text.len();
+    let search = Search {
+        scope: 1,
+        revision: 1,
+        seq: 1,
+        generation: "g2".into(),
+        version: 5,
+        range: at_start..at_end,
+        word: "note".into(),
+        other: false,
+        directory: None,
+    };
+    let sel_view = tray2.select(
+        &search,
+        MaterialPick::Path(file_path.clone()),
+        &mut body2,
+        "c",
+        "s",
+    );
+    assert!(sel_view.preview && !sel_view.blocked);
+    let sel_ticket = sel_view.rows[0].id.clone();
+
+    // User immediately types " 这里为什么报错" at the end and inserts "先" at offset 0.
+    let suffix = " 这里为什么报错";
+    let op_suffix = DraftEdit::Replace {
+        start: body2.text.len(),
+        end: body2.text.len(),
+        insert: suffix.len(),
+        group: 1,
+        grouped: false,
+    };
+    body2.text.push_str(suffix);
+    body2.version = 6;
+    tray2.apply_draft_edits(std::slice::from_ref(&op_suffix), 6);
+
+    let prefix = "先";
+    let op_prefix = DraftEdit::Replace {
+        start: 0,
+        end: 0,
+        insert: prefix.len(),
+        group: 2,
+        grouped: false,
+    };
+    body2.text.insert_str(0, prefix);
+    body2.version = 7;
+    tray2.apply_draft_edits(std::slice::from_ref(&op_prefix), 7);
+
+    let confirmed2 = tray2.edit(MaterialEdit::Confirm(sel_ticket), 1, &mut body2, "c", "s");
+    assert!(!confirmed2.preview && !confirmed2.blocked && tray2.ready());
+    assert_eq!(body2.text, "先帮我看看  这里为什么报错");
+    assert_eq!(tray2.anchors, vec!["先帮我看看 ".len()]);
+
+    // 3. Deleting the @token itself drops pending cleanly so Inspect never loops.
+    let mut body3 = crate::protocol::ConversationDraft {
+        view: Default::default(),
+        text: "@note".into(),
+        generation: "g3".into(),
+        version: 1,
+    };
+    let search3 = Search {
+        scope: 1,
+        revision: 1,
+        seq: 2,
+        generation: "g3".into(),
+        version: 1,
+        range: 0..5,
+        word: "note".into(),
+        other: false,
+        directory: None,
+    };
+    let sel3 = tray2.select(&search3, MaterialPick::Path(file_path), &mut body3, "c", "s");
+    assert!(sel3.preview);
+    let del_op = DraftEdit::Replace {
+        start: 0,
+        end: 5,
+        insert: 0,
+        group: 1,
+        grouped: false,
+    };
+    body3.text.clear();
+    body3.version = 2;
+    tray2.apply_draft_edits(std::slice::from_ref(&del_op), 2);
+    let inspected = tray2.edit(MaterialEdit::Inspect, 1, &mut body3, "c", "s");
+    assert!(!inspected.preview);
+    Ok(())
+}
+
+#[test]
+fn high_resolution_6k_retina_screenshot_decodes_and_compresses_within_budget() {
+    // 6016 x 3384 = 20,358,144 pixels (> old 16.77 MP limit).
+    let mut img = ::image::RgbaImage::new(6016, 3384);
+    for y in (0..3384).step_by(8) {
+        for x in (0..6016).step_by(8) {
+            let v = ((x * 31 + y * 17) % 255) as u8;
+            img.put_pixel(x, y, ::image::Rgba([v, 255 - v, (v / 2) + 40, 255]));
+        }
+    }
+    // Encode with uncompressed PNG filter so raw bytes exceed 768 KiB quickly.
+    let mut raw_png = Vec::new();
+    let encoder = ::image::codecs::png::PngEncoder::new_with_quality(
+        &mut raw_png,
+        ::image::codecs::png::CompressionType::Fast,
+        ::image::codecs::png::FilterType::NoFilter,
+    );
+    use ::image::ImageEncoder;
+    encoder
+        .write_image(img.as_raw(), 6016, 3384, ::image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let (bytes, thumb, compressed) =
+        crate::conversation::composer::materials::ImageBytes::with_thumbnail_and_compression(
+            raw_png.clone(),
+        )
+        .expect("6K Pro Display XDR screenshot should decode and downscale cleanly");
+    assert!(thumb.width() <= 240 && thumb.height() <= 240);
+    if raw_png.len() > 768 * 1024 {
+        assert!(compressed);
+        assert!(bytes.len() <= crate::protocol::DesktopImage::SINGLE_IMAGE_TARGET_BYTES);
+    }
+}
+
+#[test]
+fn subdirectory_session_offers_isolated_worktree_branch() -> anyhow::Result<()> {
+    use crate::conversation::continuation::{Cut, Line, Purpose};
+    use crate::owner::continuations::checkout;
+
+    let dir = tempfile::tempdir()?;
+    let repo = git2::Repository::init(dir.path())?;
+    let sub = dir.path().join("apps").join("desktop");
+    std::fs::create_dir_all(&sub)?;
+    std::fs::write(sub.join("main.rs"), "fn main() {}\n")?;
+    let mut index = repo.index()?;
+    index.add_path(std::path::Path::new("apps/desktop/main.rs"))?;
+    index.write()?;
+    let tree_id = index.write_tree()?;
+    let tree = repo.find_tree(tree_id)?;
+    let sig = git2::Signature::now("Test", "test@example.com")?;
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+
+    let cut = Cut {
+        purpose: Purpose::Branch,
+        provider: ProviderId::Codex,
+        source: "Subdir Branch".into(),
+        source_card: "card-sub".into(),
+        original: "orig-session".into(),
+        cwd: sub,
+        checkpoint: None,
+        partial: false,
+        attachments: false,
+        edit: String::new(),
+        rows: vec![Line {
+            user: true,
+            text: "branch from subdir".into(),
+            time: None,
+        }],
+    };
+    let offered = checkout::offer(&cut, "t1");
+    assert!(offered.is_some(), "isolated worktree offer must work from subdirectories");
+    Ok(())
+}

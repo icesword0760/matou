@@ -1276,14 +1276,21 @@ impl Adapter for ClaudeAdapter {
         let model = self.menu.as_ref().map(|m| m.model.current.clone())
             .or_else(|| flash_granted.then(|| crate::host::provider_model_discovery::FLASH.to_owned()))?;
         let lower = model.to_ascii_lowercase();
-        let native_or_managed_vision = (self._subscriptions.is_some()
-            || lower.starts_with("claude-")
-            || matches!(lower.as_str(), "sonnet" | "opus" | "haiku" | "default")
-            || lower.contains("sonnet")
-            || lower.contains("opus")
-            || lower.contains("haiku"))
-            && !lower.contains("deepseek-reasoner")
-            && !lower.contains("deepseek-v4-pro");
+        let known_text_only = lower.contains("deepseek-chat")
+            || lower.contains("deepseek-reasoner")
+            || lower.contains("deepseek-v3")
+            || lower.contains("deepseek-r1")
+            || lower.contains("deepseek-v4-pro")
+            || lower.contains("o1-mini")
+            || lower.contains("o3-mini")
+            || lower.starts_with("qwq");
+        let native_or_managed_vision = !known_text_only
+            && (self._subscriptions.is_some()
+                || lower.starts_with("claude-")
+                || matches!(lower.as_str(), "sonnet" | "opus" | "haiku" | "default")
+                || lower.contains("sonnet")
+                || lower.contains("opus")
+                || lower.contains("haiku"));
         let images = flash_granted || native_or_managed_vision;
         Some(crate::conversation::WorkspaceInput {
             session: self.session_id.clone(), label: model, images,

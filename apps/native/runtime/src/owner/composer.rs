@@ -1272,18 +1272,27 @@ impl ConversationCard {
         if let ComposerAction::Material(req) = request {
             let c = &self.composer;
             let removing = matches!(req.edit, crate::protocol::MaterialEdit::Remove(_));
+            let confirming = matches!(req.edit, crate::protocol::MaterialEdit::Confirm(_));
             let rejected = || vec![Composer(ComposerUpdate::MaterialRejected {
                 scope: req.scope, request_id: req.request_id,
             })];
+            let version_matches = if confirming {
+                req.version <= self.draft.version
+            } else {
+                self.draft.version == req.version
+            };
             if !c.subscribed
                 || req.request_id == 0
                 || !self.materials.accepts(&req, c.revision)
                 || c.pending.is_some()
                 || c.scope != req.scope
                 || self.draft.generation != req.generation
-                || self.draft.version != req.version
+                || !version_matches
                 || (!removing && (!self.materials_available() || self.validate_delivery().is_err()))
             {
+                if let crate::protocol::MaterialEdit::Confirm(ref id) = req.edit {
+                    self.materials.clear_pending_id(id);
+                }
                 return rejected();
             }
             let edit = match req.edit {
@@ -1295,6 +1304,7 @@ impl ConversationCard {
             };
             self.composer.bound = None;
             let previous_version = self.draft.version;
+            let previous_text = self.draft.text.clone();
             let mut view = self.materials.edit(
                 edit,
                 req.scope,
@@ -1303,11 +1313,13 @@ impl ConversationCard {
                 self.identity.as_deref().unwrap_or_default(),
             );
             view.request_id = req.request_id;
-            // A new authoritative draft replaces the desktop editor. Its undo
-            // group numbers start over, while existing provenance stays intact.
+            // A new authoritative draft replaces the desktop editor when text
+            // changed. Pure attachment version bumps preserve edit history.
             if previous_version != self.draft.version {
                 self.quit_draft.changed(self.draft.text.is_empty() && !self.materials.occupied());
-                self.history.reset_generation();
+                if previous_text != self.draft.text {
+                    self.history.reset_generation();
+                }
                 return vec![
                     ConversationUpdate::Draft(self.draft.clone()),
                     Composer(ComposerUpdate::Materials(view)),

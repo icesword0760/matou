@@ -830,6 +830,7 @@ pub struct NativeForkWorktree {
     pub execution_context_id: String,
     pub repository_root: String,
     pub cwd: String,
+    pub session_cwd: Option<String>,
     pub branch: String,
     pub base_revision: String,
 }
@@ -863,7 +864,7 @@ pub fn native_codex_fork(connection: &Connection, session_id: &str) -> Result<Op
             worktree: match row.get::<_, Option<String>>(7)? {
                 Some(id) => Some(NativeForkWorktree {
                     id, execution_context_id: row.get(8)?, repository_root: row.get(9)?,
-                    cwd: row.get(10)?, branch: row.get(11)?, base_revision: row.get(12)?,
+                    cwd: row.get(10)?, session_cwd: None, branch: row.get(11)?, base_revision: row.get(12)?,
                 }),
                 None => None,
             },
@@ -1049,8 +1050,9 @@ fn bind_managed_checkout(
                    AND managed_worktree_id IS NULL",
                 params![worktree.id, now, session_id, local_context],
             )? == 1, "Codex Fork environment no longer belongs to its lease");
+    let target_session_cwd = worktree.session_cwd.as_deref().unwrap_or(&worktree.cwd);
     tx.execute("UPDATE sessions SET execution_context_id = ?, cwd = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-                params![worktree.execution_context_id, worktree.cwd, now, session_id])?;
+                params![worktree.execution_context_id, target_session_cwd, now, session_id])?;
     Ok(())
 }
 

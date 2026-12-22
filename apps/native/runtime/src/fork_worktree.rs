@@ -203,9 +203,10 @@ impl ForkWorktreePlan {
             execution_context_id: format!("context-{id}"),
         };
         let plan = Self::plan(identity, source_cwd, target, &[], true)?;
+        let canonical_source = source_cwd.canonicalize()?;
         ensure!(
             plan.binding.base_revision == head
-                && plan.repository.root() == source_cwd.canonicalize()?,
+                && canonical_source.starts_with(&plan.repository.root()),
             "仓库或提交已更新，请重新确认分支。"
         );
         Ok(plan)

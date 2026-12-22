@@ -737,19 +737,29 @@ impl ConversationView {
             } else {
                 title.to_owned()
             };
+            let history_handoff =
+                matches!(preview.purpose, Purpose::Edit | Purpose::Branch | Purpose::Aside);
             let native_context = preview.native && isolated.is_none();
-            let caption = if native_context {
+            let caption = if !history_handoff {
+                ""
+            } else if native_context {
                 l.text("原生上下文接续", "Native context")
             } else if preview.partial {
                 l.text(
-                    "文字交接 · 节选对话，不含此前读文件与工具缓存",
-                    "Text handoff · Excerpt only, without prior file/tool cache",
+                    "文字交接 · 新起上下文（节选对话），不含此前读文件与工具缓存",
+                    "Text handoff · Fresh context (excerpt only), without prior file/tool cache",
                 )
             } else {
                 l.text(
                     "文字交接 · 新起上下文，不含此前读文件与工具缓存",
                     "Text handoff · Fresh context, without prior file/tool cache",
                 )
+            };
+            let subtitle = match (!caption.is_empty(), !preview.last.is_empty()) {
+                (true, true) => Some(format!("{caption} · {}", preview.last)),
+                (true, false) => Some(caption.to_owned()),
+                (false, true) => Some(preview.last.clone()),
+                (false, false) => None,
             };
             let files = s.restore_files && !preview.files.is_empty();
             let ok = if files {
@@ -771,42 +781,43 @@ impl ConversationView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(7.))
-                                .py(px(1.))
-                                .rounded(px(6.))
-                                .bg(rgba(st.selector_bg))
-                                .text_size(px(11.))
-                                .line_height(px(16.))
-                                .text_color(rgba(if native_context {
-                                    st.secondary
-                                } else {
-                                    st.warning
-                                }))
-                                .child(if native_context {
-                                    l.text("原生接续", "Native")
-                                } else {
-                                    l.text("文字交接", "Text handoff")
-                                }),
-                        ),
+                        .when(history_handoff, |header| {
+                            header.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(7.))
+                                    .py(px(1.))
+                                    .rounded(px(6.))
+                                    .bg(rgba(st.selector_bg))
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(rgba(if native_context {
+                                        st.secondary
+                                    } else {
+                                        st.warning
+                                    }))
+                                    .child(if native_context {
+                                        l.text("原生接续", "Native")
+                                    } else {
+                                        l.text("文字交接", "Text handoff")
+                                    }),
+                            )
+                        }),
                 )
                 .child(detail)
-                .when(!native_context || !preview.last.is_empty(), |p| {
-                    p.child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(rgba(st.tertiary))
-                            .truncate()
-                            .child(if preview.last.is_empty() {
-                                caption.to_owned()
-                            } else {
-                                format!("{caption} · {}", preview.last)
-                            }),
-                    )
-                })
+                .when(
+                    (history_handoff && !native_context) || !preview.last.is_empty(),
+                    |p| {
+                        let Some(line) = subtitle else { return p };
+                        p.child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(rgba(st.tertiary))
+                                .child(line),
+                        )
+                    },
+                )
                 .when(preview.attachments, |p| {
                     p.child(l.text("原消息含附件，请重新选择。", "Reattach the original files."))
                 });

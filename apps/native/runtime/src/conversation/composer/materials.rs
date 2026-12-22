@@ -40,17 +40,17 @@ pub(crate) fn decode_image(bytes: &[u8], max_bytes: usize) -> Option<::image::Dy
         return None;
     }
     let mut limits = ::image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     use ::image::ImageDecoder;
     let decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     if w == 0
         || h == 0
-        || u64::from(w) * u64::from(h) > 16_777_216
-        || decoder.total_bytes() > 128 * 1024 * 1024
+        || u64::from(w) * u64::from(h) > 40_000_000
+        || decoder.total_bytes() > 256 * 1024 * 1024
     {
         return None;
     }

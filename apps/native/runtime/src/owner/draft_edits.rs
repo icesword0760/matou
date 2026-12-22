@@ -176,6 +176,7 @@ impl ConversationCard {
             Some([DraftEdit::Restore]) => {
                 self.history = History::restored(&text);
                 self.append_offsets.clear();
+                self.materials.clear_stale_pending(next);
             }
             None => {
                 // A legacy full snapshot cannot distinguish identical lines.
@@ -191,6 +192,7 @@ impl ConversationCard {
                     History::default()
                 };
                 self.append_offsets.clear();
+                self.materials.clear_stale_pending(next);
             }
             Some([op @ (DraftEdit::Undo { group } | DraftEdit::Redo { group })]) => {
                 let h = &mut self.history;
@@ -260,6 +262,7 @@ impl ConversationCard {
                 } else {
                     Some(*group)
                 };
+                self.materials.clear_stale_pending(next);
             }
             Some(ops) => {
                 if ops.is_empty() || ops.len() > DraftEdit::LIMIT {
@@ -328,6 +331,7 @@ impl ConversationCard {
                     }
                 }
                 self.materials.anchors = anchors.into_iter().map(|(_, pos)| pos).collect();
+                self.materials.apply_draft_edits(ops, next);
                 self.history = history;
                 self.append_offsets = offsets;
             }

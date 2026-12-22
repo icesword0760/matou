@@ -1035,6 +1035,10 @@ struct ConversationModeRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     manual_override: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reserving_terminal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reserving_manual_override: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     switching: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     switch_failure: Option<SwitchError>,
@@ -1115,33 +1119,52 @@ impl ConversationModeRecord {
         }
     }
 
-    pub(crate) fn clear_manual_overrides(root: &Path) {
-        let Ok(entries) = std::fs::read_dir(root.join("conversation-modes")) else {
-            return;
+    pub(crate) fn clear_manual_overrides(root: &Path) -> Result<()> {
+        Self::clear_manual_overrides_except(root, &BTreeSet::new())
+    }
+
+    pub(crate) fn clear_manual_overrides_except(
+        root: &Path,
+        keep_encoded_names: &BTreeSet<String>,
+    ) -> Result<()> {
+        let dir = root.join("conversation-modes");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(file) = std::fs::File::open(&path) else {
+            if path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| keep_encoded_names.contains(stem))
+            {
                 continue;
+            }
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
             };
-            let Ok(mut record) = serde_json::from_reader::<_, Self>(file) else {
-                continue;
-            };
+            let mut record: Self = serde_json::from_reader(file)?;
             if !record.manual_override || record.switching || record.switch_error().is_some() {
                 continue;
             }
             record.manual_override = false;
-            if let Some(directory) = path.parent()
-                && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(directory)
-                && serde_json::to_writer(&mut tmp, &record).is_ok()
-                && tmp.as_file().sync_all().is_ok()
-            {
-                let _ = tmp.persist(&path);
-            }
+            let directory = path
+                .parent()
+                .context("Conversation mode directory is missing")?;
+            let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer(&mut tmp, &record)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&path)?;
         }
+        Ok(())
     }
 }
 
@@ -1438,6 +1461,8 @@ struct ConversationCard {
     identity: Option<String>,
     resume_expected: Option<String>,
     launch_metadata: Value,
+    pending_run_id: Option<String>,
+    _control_guard: Option<crate::host_control::RunControlGuard>,
     conversation_run_id: Option<String>,
     binding_recorded: bool,
     gate: RestoreGate,
@@ -1767,6 +1792,8 @@ impl ConversationCard {
             pending: None,
             deliveries: VecDeque::new(),
             hud: None,
+            pending_run_id: None,
+            _control_guard: None,
             history_path: Some(history_path),
             demo_sender,
             demo_calls,
@@ -1883,6 +1910,8 @@ impl ConversationCard {
             launch_metadata,
             hud,
             gate: RestoreGate { managed_codex, launch, ..Default::default() },
+            pending_run_id: None,
+            _control_guard: None,
             conversation_run_id: None,
             binding_recorded: false,
             submitted: resume.is_some(),
@@ -3920,6 +3949,19 @@ impl ShellOwner {
                 let injected = self.restore_test_plan.take();
                 #[cfg(not(test))]
                 let injected = None;
+                let (pending_run_id, control_guard, launch_env, control_identity_file, foreman_roles) =
+                    if !self.conversation_fixtures {
+                        let allocated_run_id = (self.next_id)();
+                        let (env, guard, identity_file, roles) = self.conversation_control_setup(
+                            root,
+                            card_id,
+                            &allocated_run_id,
+                            provider,
+                        );
+                        (Some(allocated_run_id), guard, env, identity_file, roles)
+                    } else {
+                        (None, None, self.launch_environment(), None, None)
+                    };
                 let mut plan = match injected {
                     Some(plan) => plan,
                     None => conversation::launch::prepare(conversation::launch::ConversationLaunchInput {
@@ -3928,11 +3970,15 @@ impl ShellOwner {
                         provider,
                         identity: if reserve_claude { None } else { record.identity.clone() },
                         binding: binding.as_ref().map(copy_binding),
-                        environment: self.launch_environment(),
+                        environment: launch_env,
                         subscriptions: self.subscriptions.clone(),
                         blocked_gateway_families: Arc::clone(&self.blocked_gateway_families),
                         antigravity_home: self.antigravity_home.clone(),
                         dsh_session_root: self.dsh_session_root.clone(),
+                        card_id: Some(card_id.to_owned()),
+                        run_id: pending_run_id.clone(),
+                        foreman_roles_markdown: foreman_roles,
+                        control_identity_file,
                     })?,
                 };
                 if let Some(settings) = sibling_settings {
@@ -4024,6 +4070,8 @@ impl ShellOwner {
                     record.draft=Some(ConversationDraft{text:brief,..Default::default()});
                 }
                 let mut card = ConversationCard::real(stored, &record, plan, binding.as_ref(), managed_root)?;
+                card.pending_run_id = pending_run_id;
+                card._control_guard = control_guard;
                 card.continuation.set_root(root);
                 card.outbox=outbox::Outbox::load(root,card_id);
                 if empty_acp {
@@ -4719,7 +4767,10 @@ impl ShellOwner {
                 && card.identity.as_deref() == Some(ready.meta.session_id.as_str()),
             "Conversation Ready identity does not belong to its card"
         );
-        let run_id = (self.next_id)();
+        let run_id = card
+            .pending_run_id
+            .take()
+            .unwrap_or_else(|| (self.next_id)());
         let time = now();
         let start = sessions::start_run(
             &mut self.connection,
@@ -4860,9 +4911,98 @@ impl ShellOwner {
         ])
     }
 
+    fn conversation_control_setup(
+        &self,
+        root: &Path,
+        card_id: &str,
+        run_id: &str,
+        provider: ProviderId,
+    ) -> (
+        std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        Option<crate::host_control::RunControlGuard>,
+        Option<PathBuf>,
+        Option<String>,
+    ) {
+        let mut env = self.launch_environment();
+        crate::host_control::clear_control_map(&mut env);
+        set_var(
+            &mut env,
+            "MATOU_DATA_ROOT".into(),
+            root.as_os_str().to_owned(),
+        );
+        set_var(&mut env, "MATOU_SESSION_ID".into(), card_id.into());
+        let roles_path = root.join(matou_native_core::dispatch_roles::ROLES_FILENAME);
+        set_var(
+            &mut env,
+            "MATOU_FOREMAN_ROLES_FILE".into(),
+            roles_path.into_os_string(),
+        );
+        if matches!(
+            Path::new(card_id).components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        ) {
+            let directory = root.join("agent-status").join(card_id);
+            if std::fs::create_dir_all(&directory).is_ok()
+                && directory.parent().is_some_and(|parent| {
+                    std::fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.is_dir())
+                })
+                && std::fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir())
+            {
+                set_var(
+                    &mut env,
+                    "MATOU_AGENT_STATUS_DIR".into(),
+                    directory.into_os_string(),
+                );
+            }
+        }
+        let mut guard = None;
+        let mut identity_file = None;
+        if let Some(control) = &self.run_control {
+            match control.inject_conversation(
+                &mut env,
+                card_id,
+                run_id,
+                provider == ProviderId::Codex,
+            ) {
+                Ok((issued_guard, codex_identity)) => {
+                    guard = Some(issued_guard);
+                    identity_file = codex_identity;
+                    if let Some(bin) = &self.control_bin {
+                        let path = get_var(&env, "PATH");
+                        let entries = path.into_iter().flat_map(std::env::split_paths);
+                        match std::env::join_paths(std::iter::once(bin.clone()).chain(entries)) {
+                            Ok(joined) => set_var(&mut env, "PATH".into(), joined),
+                            Err(error) => {
+                                eprintln!("[host-control] could not prepend mt to PATH: {error}")
+                            }
+                        }
+                    }
+                }
+                Err(error) => eprintln!("[host-control] {error:#}"),
+            }
+        }
+        let foreman_available = self.control_bin.is_some() && guard.is_some();
+        let roles_markdown = foreman_available.then(|| {
+            let config = DispatchRolesStore::for_data_root(root)
+                .snapshot()
+                .map(|snapshot| snapshot.config)
+                .unwrap_or_default();
+            format_roles_markdown(&config)
+        });
+        (env, guard, identity_file, roles_markdown)
+    }
+
     fn finish_conversation_run(&mut self, card_id: &str, card: &ConversationCard) -> Result<()> {
         if card.spec.provider == ProviderId::Codex {
             self.conversation_replay.remove(card_id);
+        }
+        if let Some(control) = &self.run_control {
+            if let Some(run_id) = card.conversation_run_id.as_deref() {
+                control.revoke(run_id);
+            }
+            if let Some(run_id) = card.pending_run_id.as_deref() {
+                control.revoke(run_id);
+            }
         }
         let Some(run_id) = card.conversation_run_id.as_deref() else {
             return Ok(());
@@ -6068,10 +6208,29 @@ impl ShellOwner {
             "dsh" => LaunchProfile::Dsh,
             _ => anyhow::bail!("No handoff for a Shell session"),
         };
-        let directory = checkout
+        let mut directory = checkout
             .as_ref()
             .map(|job| core_worktree(&job.binding))
             .transpose()?;
+        let mut isolated_session_cwd = None;
+        if let (Some(job), Some(dir)) = (&checkout, &mut directory) {
+            let candidate = if job.relative_cwd.as_os_str().is_empty() {
+                job.binding.cwd.clone()
+            } else {
+                let sub = job.binding.cwd.join(&job.relative_cwd);
+                if sub.is_dir() {
+                    sub
+                } else {
+                    job.binding.cwd.clone()
+                }
+            };
+            if candidate != job.binding.cwd
+                && let Some(utf8) = candidate.to_str()
+            {
+                dir.session_cwd = Some(utf8.to_owned());
+            }
+            isolated_session_cwd = Some(candidate);
+        }
         let initial_options = if let (Some(job), Some(directory)) = (&checkout, &directory) {
             ensure!(
                 resume.is_none()
@@ -6082,7 +6241,7 @@ impl ShellOwner {
             );
             job.binding.verify()?;
             for path in [Path::new(&session.cwd), job.binding.cwd.as_path()] {
-                let repo = git2::Repository::open(path)?;
+                let repo = git2::Repository::discover(path)?;
                 ensure!(
                     repo.head()?.peel_to_commit()?.id().to_string() == job.binding.base_revision,
                     "创建期间 Git 提交已变化，请重新确认。"
@@ -6154,7 +6313,9 @@ impl ShellOwner {
                 // Provider history and permissions belong to the original
                 // directory. Only the quoted conversation can cross to a new one.
                 cut.checkpoint = None;
-                cut.cwd = job.binding.cwd.clone();
+                cut.cwd = isolated_session_cwd
+                    .clone()
+                    .unwrap_or_else(|| job.binding.cwd.clone());
             }
             let root = self.conversation_cards[source].continuation.branch_root()?;
             let mut record = ConversationModeRecord {
@@ -15687,6 +15848,7 @@ fn core_worktree(binding: &WorktreeBinding) -> Result<canvas::NativeForkWorktree
             .to_str()
             .context("Worktree path is not UTF-8")?
             .to_owned(),
+        session_cwd: None,
         branch: binding.branch.clone(),
         base_revision: binding.base_revision.clone(),
     })

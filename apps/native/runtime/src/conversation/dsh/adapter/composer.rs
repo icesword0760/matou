@@ -209,6 +209,11 @@ impl DshAdapter {
         }
         state.official &= match state.credential_source.as_deref() {
             Some("file") => super::super::handoff::profile_revision(&self.launch.env).is_some(),
+            Some("managed") => {
+                crate::conversation::restore::is_managed_dsh_provider(&self.launch.provider)
+                    && matou_native_core::pty::get_var(&self.launch.env, "MATOU_DSH_ROUTE_KEY")
+                        .is_some_and(|v| !v.is_empty())
+            }
             Some("env") | None => {
                 matou_native_core::pty::get_var(&self.launch.env, "DEEPSEEK_API_KEY")
                     .is_some_and(|v| !v.is_empty())

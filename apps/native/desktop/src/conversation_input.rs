@@ -255,8 +255,16 @@ impl ConversationInput {
             }
             self.abort_history_edit(cx);
         }
-        let local = self.draft.read(cx);
-        let dirty = local.journal.as_ref().is_some_and(|j| j.overflow || !j.pending.is_empty());
+        let (local_text, local_composing) = {
+            let local = self.draft.read(cx);
+            (local.text.clone(), local.composing())
+        };
+        let dirty = self
+            .draft
+            .read(cx)
+            .journal
+            .as_ref()
+            .is_some_and(|j| j.overflow || !j.pending.is_empty());
         if let Some(current) = &self.authority {
             let changed_generation = current.generation != draft.generation;
             if let Some((accepted, request_id)) = edited {
@@ -319,15 +327,57 @@ impl ConversationInput {
                     sent.intervening_snapshot = true;
                     return;
                 }
+                // Attachment confirmation or removal bumps draft.version without
+                // changing base text (or strips only the confirmed @token). Keep
+                // active typing / IME composition intact instead of flagging conflict.
+                if !after_disconnect
+                    && !changed_generation
+                    && !self.conflict
+                    && draft.version > current.version
+                {
+                    if draft.text == current.text {
+                        if let Some(sent) = self.pending_edit.take() {
+                            self.draft.update(cx, |editor, _| {
+                                editor.journal.as_mut().unwrap().retry(sent.batch);
+                            });
+                            self.reported_composing = None;
+                        }
+                        self.awaiting_snapshot = false;
+                        self.authority = Some(draft);
+                        return;
+                    }
+                    if draft.text.len() < current.text.len()
+                        && (self.pending_edit.is_some() || dirty || current.text != local_text)
+                        && !local_composing
+                    {
+                        let base_before = current.text.clone();
+                        let base_after = draft.text.clone();
+                        let in_flight = self
+                            .pending_edit
+                            .as_ref()
+                            .map(|sent| sent.batch.clone())
+                            .unwrap_or_default();
+                        let rebased = self.draft.update(cx, |editor, cx| {
+                            editor.rebase_server_deletion(&base_before, &base_after, &in_flight, cx)
+                        });
+                        if rebased {
+                            self.pending_edit = None;
+                            self.reported_composing = None;
+                            self.awaiting_snapshot = false;
+                            self.authority = Some(draft);
+                            return;
+                        }
+                    }
+                }
                 if changed_generation {
                     self.reported_composing = Some(false);
                     self.echoes_id = false;
                 }
                 // Acknowledged edits can still be unsent. A replacement owner
                 // has no authority to erase them or revive a cleared editor.
-                if (after_disconnect && draft.text != local.text)
+                if (after_disconnect && draft.text != local_text)
                     || self.conflict || self.pending_edit.is_some() || dirty
-                    || local.composing() || current.text != local.text
+                    || local_composing || current.text != local_text
                 {
                     self.pending_edit = None;
                     self.conflict = true;
@@ -344,9 +394,9 @@ impl ConversationInput {
             }
         } else if edited.is_some() {
             return;
-        } else if dirty || local.composing() {
+        } else if dirty || local_composing {
             self.conflict = !draft.text.is_empty();
-        } else if draft.text != local.text {
+        } else if draft.text != local_text {
             self.draft = Self::editor(draft.text.clone(), self.focus.clone(), skin, None, cx);
         }
         self.awaiting_snapshot = false;

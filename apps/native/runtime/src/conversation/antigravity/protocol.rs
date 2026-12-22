@@ -11,6 +11,7 @@ use agent_client_protocol::{
         schema::{
             AgentCapabilities, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
             NewSessionResponse, ResumeSessionRequest, ResumeSessionResponse, SessionId,
+            SetSessionConfigOptionRequest,
         },
     },
 };
@@ -56,6 +57,7 @@ pub(super) async fn open_session(
     capabilities: &AgentCapabilities,
     cwd: PathBuf,
     session_id: Option<String>,
+    initial_selection: Option<(Option<String>, Option<String>)>,
     timeout: Duration,
     mark_opened: impl FnOnce(&OpenedSession) + Send + 'static,
 ) -> Result<OpenedSession, AdapterError> {
@@ -105,7 +107,7 @@ pub(super) async fn open_session(
         })
         .map_err(|error| failure(error_code, error, true))?;
 
-    tokio::time::timeout(timeout, receive)
+    let mut opened = tokio::time::timeout(timeout, receive)
         .await
         .map_err(|_| {
             failure(
@@ -118,7 +120,60 @@ pub(super) async fn open_session(
                 true,
             )
         })?
-        .map_err(|_| failure(error_code, "ACP session response was lost", true))?
+        .map_err(|_| failure(error_code, "ACP session response was lost", true))??;
+    if opened.kind == OpenKind::New
+        && let Some((want_model, want_effort)) = initial_selection
+    {
+        if let Some(target_model) = want_model.as_deref()
+            && opened
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.model.current != target_model && s.model.values.iter().any(|v| v == target_model))
+        {
+            apply_initial_option(connection, &mut opened, "model", target_model, timeout).await;
+        }
+        if let Some(target_effort) = want_effort.as_deref()
+            && opened.settings.as_ref().and_then(|s| s.effort.as_ref()).is_some_and(|e| {
+                e.current != target_effort && e.values.iter().any(|v| v == target_effort)
+            })
+        {
+            apply_initial_option(connection, &mut opened, "thought_level", target_effort, timeout).await;
+        }
+    }
+    Ok(opened)
+}
+
+async fn apply_initial_option(
+    connection: &ConnectionTo<Agent>,
+    opened: &mut OpenedSession,
+    option_id: &str,
+    value: &str,
+    timeout: Duration,
+) {
+    let Ok(request) =
+        SetSessionConfigOptionRequest::new(opened.id.clone(), option_id.to_owned(), value)
+            .to_untyped_message()
+    else {
+        return;
+    };
+    let (tx, rx) = oneshot::channel();
+    if connection
+        .prepare_request(request)
+        .on_receiving_result(async move |result| {
+            let _ = tx.send(result.ok());
+            Ok(())
+        })
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(Ok(Some(reply))) = tokio::time::timeout(timeout, rx).await
+        && let Some(parsed) = super::config::Settings::parse(&reply)
+    {
+        opened.facts.model = Some(parsed.model.current.clone());
+        opened.facts.effort = parsed.effort.as_ref().map(|e| e.current.clone());
+        opened.settings = Some(parsed);
+    }
 }
 
 fn check_session_response(

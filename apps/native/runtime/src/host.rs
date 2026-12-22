@@ -9198,31 +9198,33 @@ fn run_writable_domain(
                     continue;
                 }
                 Command::SetAgentView { mode } => {
-                    let result = if !environment_changes.is_empty()
-                        || !catalog_loads.is_empty()
-                        || !permission_changes.is_empty()
-                        || !shell_promotions.is_empty()
-                        || !shell_submissions.is_empty()
-                        || !provider_starting.is_empty()
-                    {
-                        Err(anyhow::anyhow!(
-                            "有卡片正在启动或变更设置，请完成后重新切换。"
-                        ))
-                    } else {
-                        // Include scheduled canvases even before their first Inspect.
-                        // A failed startup must not disappear from the change.
-                        let scheduled = pending_launch
-                            .iter()
-                            .filter(|_| launch_validated)
-                            .chain(launch_retries.iter().filter_map(|(id, retry)| {
-                                retry.validated.then_some(id)
-                            }))
-                            .chain(recovering.keys())
-                            .map(|id| (id.clone(), RecoveryState::Restoring))
-                            .chain(failed_launches.iter().map(|(id, state)| (id.clone(), state.clone())))
-                            .collect();
-                        owner.begin_agent_view_change(&data_root, mode, &scheduled)
-                    };
+                    let mut host_busy: HashSet<String> = environment_changes
+                        .keys()
+                        .chain(permission_changes.keys())
+                        .chain(shell_promotions.keys())
+                        .chain(shell_submissions.keys())
+                        .chain(provider_starting.keys())
+                        .cloned()
+                        .collect();
+                    for (id, load) in &catalog_loads {
+                        host_busy.insert(id.clone());
+                        if let Some(source) = &load.takeover_from {
+                            host_busy.insert(source.clone());
+                        }
+                    }
+                    // Include scheduled canvases even before their first Inspect.
+                    let scheduled = pending_launch
+                        .iter()
+                        .filter(|_| launch_validated)
+                        .chain(launch_retries.iter().filter_map(|(id, retry)| {
+                            retry.validated.then_some(id)
+                        }))
+                        .chain(recovering.keys())
+                        .map(|id| (id.clone(), RecoveryState::Restoring))
+                        .chain(failed_launches.iter().map(|(id, state)| (id.clone(), state.clone())))
+                        .collect();
+                    let result =
+                        owner.begin_agent_view_change_with_busy(&data_root, mode, &scheduled, &host_busy);
                     if let Err(error) = result {
                         send.send_blocking(Event::AgentViewResult {
                             mode,
@@ -11289,6 +11291,7 @@ impl ShellPromotion {
                 owner.promote_shell_to_agent(session_id, self.launch.profile)?;
                 self.promoted = true;
                 if self.standalone
+                    && self.launch.mode != "dsh-tui"
                     && ConversationMode::agent_launch_mode(&options.data_root)
                         == ConversationMode::Conversation
                 {
@@ -14564,11 +14567,30 @@ fn check_dsh_choice(
     Ok(())
 }
 
-fn verify_dsh_summary(
+pub(crate) fn verify_dsh_summary(
     plan: &crate::dsh_launch::DshLaunchPlan,
     root: &Path,
     dump: &str,
     route: &matou_native_core::provider_config::AgentRoute,
+) -> Result<()> {
+    verify_dsh_summary_with_profile(plan, root, dump, route, false)
+}
+
+pub(crate) fn verify_dsh_sdk_summary(
+    plan: &crate::dsh_launch::DshLaunchPlan,
+    root: &Path,
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+) -> Result<()> {
+    verify_dsh_summary_with_profile(plan, root, dump, route, true)
+}
+
+fn verify_dsh_summary_with_profile(
+    plan: &crate::dsh_launch::DshLaunchPlan,
+    root: &Path,
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+    sdk_profile: bool,
 ) -> Result<()> {
     use std::io::Write;
     let patch = crate::dsh_launch::model_patch(dump, route)?;
@@ -14587,10 +14609,10 @@ fn verify_dsh_summary(
     if let Some((models, _)) = patch.split_once("- id: preset-standard\n") {
         let block = &patch[models.len()..];
         file.write_all(models.as_bytes())?;
-        let before = dump_dsh_with_patch(plan, root, Some(file.path()))?;
+        let before = dump_dsh_with_options(plan, root, Some(file.path()), sdk_profile)?;
         matou_native_core::provider_config::verify_dsh_models(models, &before)?;
         file.write_all(block.as_bytes())?;
-        let after = dump_dsh_with_patch(plan, root, Some(file.path()))?;
+        let after = dump_dsh_with_options(plan, root, Some(file.path()), sdk_profile)?;
         matou_native_core::provider_config::verify_standard_summary(
             &before,
             &after,
@@ -14602,7 +14624,7 @@ fn verify_dsh_summary(
         return Ok(());
     }
     file.write_all(patch.as_bytes())?;
-    let effective = dump_dsh_with_patch(plan, root, Some(file.path()))?;
+    let effective = dump_dsh_with_options(plan, root, Some(file.path()), sdk_profile)?;
     matou_native_core::provider_config::verify_dsh_summary_patch(&patch, &effective)
 }
 
@@ -14610,10 +14632,23 @@ pub(crate) fn dump_dsh_config(plan: &crate::dsh_launch::DshLaunchPlan, data_root
     dump_dsh_with_patch(plan, data_root, None)
 }
 
+pub(crate) fn dump_dsh_sdk_config(plan: &crate::dsh_launch::DshLaunchPlan, data_root: &Path) -> Result<String> {
+    dump_dsh_with_options(plan, data_root, None, true)
+}
+
 fn dump_dsh_with_patch(
+    plan: &crate::dsh_launch::DshLaunchPlan,
+    data_root: &Path,
+    patch: Option<&Path>,
+) -> Result<String> {
+    dump_dsh_with_options(plan, data_root, patch, false)
+}
+
+fn dump_dsh_with_options(
     plan: &crate::dsh_launch::DshLaunchPlan,
     _data_root: &Path,
     patch: Option<&Path>,
+    sdk_profile: bool,
 ) -> Result<String> {
     use std::io::Read;
     const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -14625,7 +14660,11 @@ fn dump_dsh_with_patch(
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let [_, dump] = crate::dsh_launch::DUMP_CONFIG_ARGS;
-    command.arg(plan.argv.first().context("Missing DSH profile")?);
+    if sdk_profile {
+        command.args(["--profile", "sdk"]);
+    } else {
+        command.arg(plan.argv.first().context("Missing DSH profile")?);
+    }
     if let Some(path) = patch {
         command.arg("--patch").arg(path);
     }

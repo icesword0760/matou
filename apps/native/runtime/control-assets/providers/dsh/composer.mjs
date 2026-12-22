@@ -5,10 +5,12 @@ import { realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { readFileSync } from 'node:fs'
 import { attachSkills } from './skills.mjs'
 import { attachGoals } from './goals.mjs'
 import { archiveOffset, stageArchive } from './archive.mjs'
 import { route, permission, quiescent, readSelection } from './writer.mjs'
+import { attachMtInstructions, attachMtShellEnvironment, hasManagedMtEnvironment } from './instructions.mjs'
 
 const fromDsh = createRequire(realpathSync(process.argv[1]))
 const load = name => import(pathToFileURL(fromDsh.resolve('@deepseek-ai/' + name)).href)
@@ -18,7 +20,8 @@ const { createUserMessage } = await load('dsh-llm')
 const { isSkillName, isUserInvocable, renderSkillContent } = await load('dsh-skill')
 const categories = await load('dsh-command-feedback').then(m => m.FEEDBACK_CATEGORIES).catch(() => null)
 const archiveSdk = await load('dsh-session-log-export').catch(() => null)
-const provider = 'deepseek-official'
+const defaultProvider = 'deepseek-official'
+const isSupportedProvider = name => name === defaultProvider || (typeof name === 'string' && /^matou-[0-9a-f]{16}$/.test(name))
 const definitions = {
   compact: '@deepseek-ai/dsh-command-compact',
   plan: '@deepseek-ai/dsh-plan-mode',
@@ -53,7 +56,7 @@ function check(ok) {
 // The SDK's default resume setup selects the initialize model even when
 // the session already has a different native selection. Give this server
 // its own view of the public agent factory. The persisted projection wins.
-function serverContext(ctx) {
+function serverContext(ctx, getProvider) {
   if (!ctx.get('matouResume')) return ctx
   const factory = new Proxy(ctx.agents, {
     get(agents, key) {
@@ -62,7 +65,7 @@ function serverContext(ctx) {
         ...options,
         setup: (_, restored) => {
           check(ctx.get('matouResume').verified()
-            && restored.model.current()?.provider === provider)
+            && restored.model.current()?.provider === getProvider())
         },
       })
     },
@@ -72,12 +75,26 @@ function serverContext(ctx) {
   })
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
+  let provider = defaultProvider
   const wire = new JsonRpcLineTransport(process.stdin, process.stdout)
-  const server = new HarnessSdkJsonRpcServer(serverContext(ctx), wire, { maxTokensAsSuccess: true })
+  const server = new HarnessSdkJsonRpcServer(serverContext(ctx, () => provider), wire, { maxTokensAsSuccess: true })
   ctx.provide('sdkSessionActivation', { ready: true })
   const lifetime = new AbortController()
-  let cwd, agent, issued, invokeSkill, mutateGoal, locked = false
+  let cwd, agent, issued, invokeSkill, mutateGoal, mtDispose, mtEnvironmentReady = false, locked = false
+  const runId = typeof config?.runId === 'string' ? config.runId : ''
+  const mtInstructions = (() => {
+    if (!hasManagedMtEnvironment(process.env, runId)) return undefined
+    try { return readFileSync(new URL('./dsh-system-message.md', import.meta.url), 'utf8') } catch { return undefined }
+  })()
+  if (mtInstructions) {
+    ctx.inject(['shellEnv'], shellCtx => {
+      const dispose = attachMtShellEnvironment(shellCtx, process.env, runId, candidate =>
+        !lifetime.signal.aborted && !!agent && candidate === agent)
+      mtEnvironmentReady = typeof dispose === 'function'
+      shellCtx.effect(() => () => { mtEnvironmentReady = false; dispose?.() })
+    })
+  }
   const seen = new Set()
   // Cordis binds a fresh context proxy on each lookup. Listen to actual
   // service replacement instead of comparing those proxies by identity.
@@ -99,7 +116,7 @@ export function apply(ctx) {
   }
   async function snapshot(sessionId, verify = idle) {
     verify(sessionId)
-    const { selected, exact, catalog, directory, official, credentialSource } = await readSelection(ctx, agent)
+    const { selected, exact, catalog, directory, official, credentialSource } = await readSelection(ctx, agent, provider)
     verify(sessionId)
     check(resolve(directory) === cwd)
     const models = catalog.filter(m => m.provider === provider).map(m => m.id)
@@ -272,6 +289,8 @@ export function apply(ctx) {
       if (agent && ctx.agents.get(agent.session.header.id) === agent) {
         ctx.get('goals')?.disarm(agent)
       }
+      mtDispose?.()
+      mtDispose = undefined
       lifetime.abort()
       const result = await server.handleRequest(method, p)
       setImmediate(async () => {
@@ -285,8 +304,9 @@ export function apply(ctx) {
     locked = true
     try {
       if (method === 'initialize') {
-        check(!cwd && p.provider === provider && p.approvalRequests === true
+        check(!cwd && isSupportedProvider(p.provider) && p.approvalRequests === true
           && p.capabilities?.userQuestions === true)
+        provider = p.provider
         await ctx.loader.await()
         const result = await server.handleRequest(method, p)
         cwd = resolve(p.cwd)
@@ -297,7 +317,7 @@ export function apply(ctx) {
         check(cwd && !agent && /^matou-[0-9a-f]{32}$/.test(sessionId))
         const resume = ctx.get('matouResume')
         if (p.created !== undefined) {
-          check(resume && await route(ctx))
+          check(resume && await route(ctx, provider))
           resume.expect({ sessionId, cwd, created: p.created })
           await server.handleRequest('session/resume', { sessionId })
           check(resume.verified())
@@ -308,6 +328,9 @@ export function apply(ctx) {
         }
         agent = ctx.agents.get(sessionId)
         idle(sessionId)
+        if (mtInstructions && !mtDispose) {
+          mtDispose = attachMtInstructions(agent, mtInstructions, () => !lifetime.signal.aborted && mtEnvironmentReady)
+        }
         const previousGoal = resume?.savedGoal()
         if (previousGoal) {
           // The durable phase is not continuation authority. The official
@@ -340,7 +363,7 @@ export function apply(ctx) {
         check(quiescent(ctx, agent))
         await ctx.sessionPersistence.flush()
         const state = await snapshot(sessionId)
-        check(quiescent(ctx, agent) && state.official && state.permission)
+        check(quiescent(ctx, agent) && state.official && ['env', 'file'].includes(state.credentialSource) && state.permission)
         return state
       }
       if (method === 'matou/operate') return await operation(p)

@@ -88,7 +88,9 @@ const CONTROL_ENV: [&str; 12] = [
     CONTROL_IDENTITY_FILE_ENV,
 ];
 
-pub(crate) fn clear_control_environment(launch: &mut ShellLaunch) {
+pub(crate) fn clear_control_map(
+    env: &mut std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) {
     let control_key = |key: &OsStr| {
         CONTROL_ENV.iter().any(|name| {
             if cfg!(windows) {
@@ -99,8 +101,27 @@ pub(crate) fn clear_control_environment(launch: &mut ShellLaunch) {
             }
         })
     };
-    launch.inherited_env.retain(|key, _| !control_key(key));
-    launch.env.retain(|key, _| !control_key(key));
+    env.retain(|key, _| !control_key(key));
+}
+
+pub(crate) fn clear_control_environment(launch: &mut ShellLaunch) {
+    clear_control_map(&mut launch.inherited_env);
+    clear_control_map(&mut launch.env);
+}
+
+pub(crate) struct RunControlGuard {
+    tokens: Arc<Tokens>,
+    run_id: String,
+}
+
+impl Drop for RunControlGuard {
+    fn drop(&mut self) {
+        self.tokens
+            .records
+            .lock()
+            .unwrap()
+            .retain(|record| record.run_id != self.run_id);
+    }
 }
 
 pub(crate) struct RunControl {
@@ -168,12 +189,66 @@ impl RunControl {
         Ok(())
     }
 
-    #[cfg(unix)]
-    fn prepare_codex_identity(
+    pub(crate) fn inject_conversation(
         &self,
-        launch: &mut ShellLaunch,
-        token: &str,
-    ) -> Result<tempfile::TempPath> {
+        env: &mut std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        session_id: &str,
+        run_id: &str,
+        codex_identity: bool,
+    ) -> Result<(RunControlGuard, Option<PathBuf>)> {
+        #[cfg(windows)]
+        env.insert(
+            "MATOU_CONTROL_RUNTIME".into(),
+            std::env::current_exe()?.into_os_string(),
+        );
+        let mut identity_path = None;
+        #[cfg(unix)]
+        let token = if codex_identity {
+            self.tokens.issue_with(
+                run_id,
+                session_id,
+                MANAGED_SCOPES,
+                i64::MAX,
+                |token, capability| {
+                    let temp = self.write_codex_identity_file(token)?;
+                    identity_path = Some(temp.to_path_buf());
+                    capability._identity_file = Some(temp);
+                    Ok(())
+                },
+            )?
+        } else {
+            self.tokens
+                .issue(run_id, session_id, MANAGED_SCOPES, i64::MAX)?
+        };
+        #[cfg(not(unix))]
+        let token = {
+            let _ = codex_identity;
+            self.tokens
+                .issue(run_id, session_id, MANAGED_SCOPES, i64::MAX)?
+        };
+        env.insert(
+            CONTROL_ENV[0].into(),
+            self.endpoint.clone().into_os_string(),
+        );
+        for (key, value) in [
+            (CONTROL_ENV[1], token.as_str()),
+            (CONTROL_ENV[2], "1"),
+            (CONTROL_ENV[3], session_id),
+            (CONTROL_ENV[4], run_id),
+        ] {
+            env.insert(key.into(), value.into());
+        }
+        Ok((
+            RunControlGuard {
+                tokens: Arc::clone(&self.tokens),
+                run_id: run_id.to_owned(),
+            },
+            identity_path,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn write_codex_identity_file(&self, token: &str) -> Result<tempfile::TempPath> {
         let endpoint = std::path::absolute(&self.endpoint)?;
         let parent = endpoint.parent().context("control directory is missing")?;
         let mut file = tempfile::Builder::new()
@@ -191,12 +266,22 @@ impl RunControl {
             },
         )
         .context("write Codex control identity file")?;
+        Ok(file.into_temp_path())
+    }
+
+    #[cfg(unix)]
+    fn prepare_codex_identity(
+        &self,
+        launch: &mut ShellLaunch,
+        token: &str,
+    ) -> Result<tempfile::TempPath> {
+        let temp = self.write_codex_identity_file(token)?;
         let override_arg =
-            crate::codex_launch::shell_environment_path_arg(CONTROL_IDENTITY_FILE_ENV, file.path())
+            crate::codex_launch::shell_environment_path_arg(CONTROL_IDENTITY_FILE_ENV, &temp)
                 .context("encode Codex control identity path")?;
         // Inject before any Codex resume or fork subcommand already in the launch.
         launch.argv.splice(..0, ["-c".into(), override_arg]);
-        Ok(file.into_temp_path())
+        Ok(temp)
     }
 
     pub(crate) fn revoke(&self, run_id: &str) {

@@ -563,6 +563,117 @@ impl RenameInput {
         true
     }
 
+    /// Rebase local unacknowledged typing across a server-side token deletion
+    /// (e.g. `@file` stripped on confirm) without dropping user keystrokes.
+    pub(super) fn rebase_server_deletion(
+        &mut self,
+        base_before: &str,
+        base_after: &str,
+        in_flight: &[(DraftEdit, String)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composing() || base_after.len() >= base_before.len() {
+            return false;
+        }
+        let Some(journal) = &self.journal else {
+            return false;
+        };
+        if journal.overflow {
+            return false;
+        }
+        let del_len = base_before.len() - base_after.len();
+        let mut del_start = 0;
+        for ((idx, a), (_, b)) in base_before.char_indices().zip(base_after.char_indices()) {
+            if a != b {
+                del_start = idx;
+                break;
+            }
+            del_start = idx + a.len_utf8();
+        }
+        let del_end = del_start + del_len;
+        if !base_before.is_char_boundary(del_start)
+            || !base_before.is_char_boundary(del_end)
+            || base_before.get(del_end..) != base_after.get(del_start..)
+        {
+            return false;
+        }
+        let mut cur_del = del_start..del_end;
+        let mut rebased = Vec::with_capacity(in_flight.len() + journal.pending.len());
+        let mut bytes = 0usize;
+        for (op, body) in in_flight.iter().chain(journal.pending.iter()) {
+            let DraftEdit::Replace {
+                start,
+                end,
+                insert,
+                group,
+                grouped,
+            } = *op
+            else {
+                return false;
+            };
+            if insert != body.len() {
+                return false;
+            }
+            if end <= cur_del.start {
+                let removed = end - start;
+                cur_del.start = cur_del.start - removed + insert;
+                cur_del.end = cur_del.end - removed + insert;
+                rebased.push((
+                    DraftEdit::Replace {
+                        start,
+                        end,
+                        insert,
+                        group,
+                        grouped,
+                    },
+                    body.clone(),
+                ));
+            } else if start >= cur_del.end {
+                let shift = cur_del.len();
+                rebased.push((
+                    DraftEdit::Replace {
+                        start: start - shift,
+                        end: end - shift,
+                        insert,
+                        group,
+                        grouped,
+                    },
+                    body.clone(),
+                ));
+            } else {
+                return false;
+            }
+            bytes += body.len();
+        }
+        if bytes > 256 * 1024
+            || rebased.len() > DraftEdit::LIMIT * 2
+            || self.text.get(cur_del.clone()) != base_before.get(del_start..del_end)
+        {
+            return false;
+        }
+        let shift_pos = |pos: usize| {
+            if pos >= cur_del.end {
+                pos - cur_del.len()
+            } else if pos > cur_del.start {
+                cur_del.start
+            } else {
+                pos
+            }
+        };
+        self.text.replace_range(cur_del.clone(), "");
+        self.selection = shift_pos(self.selection.start)..shift_pos(self.selection.end);
+        self.typing = false;
+        self.undo.clear();
+        self.redo.clear();
+        let journal = self.journal.as_mut().unwrap();
+        journal.track_token(cur_del, 0);
+        journal.pending = rebased.into();
+        journal.bytes = bytes;
+        journal.redo_depth = 0;
+        cx.notify();
+        true
+    }
+
     pub(super) fn composer_typing(&self) -> bool {
         self.typing
     }
@@ -2291,5 +2402,53 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[::core::prelude::v1::test]
+    fn rebase_server_deletion_preserves_concurrent_prefix_and_suffix_typing() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| {
+            let mut editor = RenameInput::instructions("帮我看看 @main".into(), cx.focus_handle(), cx);
+            editor.journal = Some(Default::default());
+            editor
+        });
+        handle
+            .update(&mut app, |input, window, cx| {
+                // User types suffix after @main (simulating in-flight batch)
+                let end = input.text.len();
+                input.move_to(end, false, cx);
+                input.replace_text_in_range(None, " 这里报错", window, cx);
+                let in_flight = input.journal.as_mut().unwrap().take(1);
+                assert_eq!(in_flight.len(), 1);
+
+                // User also inserts prefix at start (still in journal.pending)
+                input.move_to(0, false, cx);
+                input.replace_text_in_range(None, "先", window, cx);
+                let tail_pos = input.text.len();
+                input.move_to(tail_pos, false, cx);
+
+                // Server confirms @main removal: "帮我看看 @main" -> "帮我看看 "
+                let ok = input.rebase_server_deletion(
+                    "帮我看看 @main",
+                    "帮我看看 ",
+                    &in_flight,
+                    cx,
+                );
+                assert!(ok);
+                assert_eq!(input.text, "先帮我看看  这里报错");
+                assert_eq!(input.selection, input.text.len()..input.text.len());
+
+                // Replay the rebased journal onto "帮我看看 " and confirm exact convergence!
+                let mut server_body = "帮我看看 ".to_owned();
+                for (op, body) in &input.journal.as_ref().unwrap().pending {
+                    let DraftEdit::Replace { start, end, insert, .. } = *op else {
+                        panic!("expected Replace op");
+                    };
+                    assert_eq!(insert, body.len());
+                    server_body.replace_range(start..end, body);
+                }
+                assert_eq!(server_body, "先帮我看看  这里报错");
+            })
+            .unwrap();
     }
 }

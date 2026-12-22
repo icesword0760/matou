@@ -193,6 +193,8 @@ pub struct AntigravityAdapter {
     replay: Option<SyncSender<ResumeHistory>>,
     cancel: Option<CancelPhase>,
     buffered: Vec<EventEnvelope>,
+    initial_selection: Option<(Option<String>, Option<String>)>,
+    _transports: Option<Arc<dyn Send + Sync>>,
 }
 
 impl AntigravityAdapter {
@@ -234,11 +236,29 @@ impl AntigravityAdapter {
             replay: None,
             cancel: None,
             buffered: Vec::new(),
+            initial_selection: None,
+            _transports: None,
         }
     }
 
     pub(crate) fn with_catalog(mut self, root: Option<PathBuf>) -> Self {
         self.catalog_root = root;
+        self
+    }
+
+    pub(crate) fn with_transports(mut self, transports: Option<Arc<dyn Send + Sync>>) -> Self {
+        self._transports = transports;
+        self
+    }
+
+    pub(crate) fn with_initial_selection(
+        mut self,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Self {
+        if model.is_some() || effort.is_some() {
+            self.initial_selection = Some((model, effort));
+        }
         self
     }
 
@@ -402,6 +422,7 @@ impl AntigravityAdapter {
             .queue(BridgeCommand::Open {
                 cwd: self.spec.cwd.clone(),
                 id,
+                initial_selection: self.initial_selection.clone(),
                 reply,
             })
             .and_then(|()| {
@@ -734,6 +755,7 @@ enum BridgeCommand {
     Open {
         cwd: PathBuf,
         id: Option<String>,
+        initial_selection: Option<(Option<String>, Option<String>)>,
         reply: SyncSender<Result<OpenedSession, AdapterError>>,
     },
     Configure {
@@ -972,7 +994,12 @@ async fn run_connection(
                 };
                 while let Ok(command) = commands.recv().await {
                     match command {
-                        BridgeCommand::Open { cwd, id, reply } => {
+                        BridgeCommand::Open {
+                            cwd,
+                            id,
+                            initial_selection,
+                            reply,
+                        } => {
                             let output = events.clone();
                             let opening = valid.clone();
                             let identity = opened.clone();
@@ -981,6 +1008,7 @@ async fn run_connection(
                                 &capabilities,
                                 cwd,
                                 id,
+                                initial_selection,
                                 timeout,
                                 move |session| {
                                     let _ =

@@ -4,14 +4,16 @@
 use super::*;
 use crate::{conversation::continuation::Isolated, host::Command};
 
-pub(super) fn offer(cut: &Cut, ticket: &str) -> Option<Isolated> {
+pub(crate) fn offer(cut: &Cut, ticket: &str) -> Option<Isolated> {
     if cut.purpose != Purpose::Branch || cut.rows.is_empty() {
         return None;
     }
     // No Git processes or network calls for a message action. The worker
     // rechecks this exact commit and repository before creating anything.
-    let repo = git2::Repository::open(&cut.cwd).ok()?;
-    if repo.workdir()?.canonicalize().ok()? != cut.cwd.canonicalize().ok()? {
+    let repo = git2::Repository::discover(&cut.cwd).ok()?;
+    let workdir = repo.workdir()?.canonicalize().ok()?;
+    let canonical_cwd = cut.cwd.canonicalize().ok()?;
+    if !canonical_cwd.starts_with(&workdir) {
         return None;
     }
     let head = repo.head().ok()?.peel_to_commit().ok()?.id().to_string();
@@ -24,6 +26,7 @@ pub(super) fn offer(cut: &Cut, ticket: &str) -> Option<Isolated> {
 
 pub(crate) struct Prepared {
     pub(crate) binding: WorktreeBinding,
+    pub(crate) relative_cwd: PathBuf,
     pub(crate) original: String,
     finish: mpsc::Sender<()>,
 }
@@ -144,6 +147,14 @@ fn prepare(
                 fence: 1,
             };
             let setup = || -> Result<()> {
+                let relative_cwd = git2::Repository::discover(&source)
+                    .ok()
+                    .and_then(|repo| {
+                        let workdir = repo.workdir()?.canonicalize().ok()?;
+                        let cur = source.canonicalize().ok()?;
+                        cur.strip_prefix(&workdir).ok().map(Path::to_path_buf)
+                    })
+                    .unwrap_or_default();
                 let plan = crate::fork_worktree::ForkWorktreePlan::for_card(
                     identity,
                     &source,
@@ -159,6 +170,7 @@ fn prepare(
                         let (finish, wait) = mpsc::channel();
                         send.send(Ok(Prepared {
                             original,
+                            relative_cwd: relative_cwd.clone(),
                             binding: binding.clone(),
                             finish,
                         }))

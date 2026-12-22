@@ -44,6 +44,10 @@ pub struct ConversationLaunchInput {
     pub(crate) blocked_gateway_families: Arc<std::sync::atomic::AtomicU8>,
     pub antigravity_home: Option<PathBuf>,
     pub dsh_session_root: Option<PathBuf>,
+    pub card_id: Option<String>,
+    pub run_id: Option<String>,
+    pub foreman_roles_markdown: Option<String>,
+    pub control_identity_file: Option<PathBuf>,
 }
 
 /// Opaque holder for the managed Claude account-router lease.
@@ -69,6 +73,10 @@ impl ConversationLaunchInput {
             blocked_gateway_families: Arc::default(),
             antigravity_home: None,
             dsh_session_root: None,
+            card_id: None,
+            run_id: None,
+            foreman_roles_markdown: None,
+            control_identity_file: None,
         }
     }
 }
@@ -96,6 +104,10 @@ pub enum ConversationLaunchPlan {
         environment: BTreeMap<OsString, OsString>,
         limitations: Vec<String>,
         resume_id: Option<String>,
+        preferences: serde_json::Value,
+        initial_model: Option<String>,
+        initial_effort: Option<String>,
+        transports: Option<Arc<dyn Send + Sync>>,
     },
     Dsh {
         launch: DshLaunch,
@@ -163,14 +175,34 @@ impl ConversationLaunchPlan {
         metadata.insert("cwd".into(), cwd.to_string_lossy().into_owned().into());
         match self {
             Self::Dsh { launch, .. } => {
+                if let Some(values) = launch.route_metadata.as_object() {
+                    metadata.extend(values.clone());
+                }
                 metadata.insert("provider".into(), launch.provider.clone().into());
                 metadata.insert("model".into(), launch.model.clone().into());
             }
-            Self::Antigravity { args, .. } => {
-                if let Some(model) = flag_value(args, "--model") {
+            Self::Antigravity {
+                args,
+                preferences,
+                initial_model,
+                initial_effort,
+                ..
+            } => {
+                if let Some(values) = preferences.as_object() {
+                    metadata.extend(values.clone());
+                }
+                if let Some(model) = initial_model
+                    .clone()
+                    .or_else(|| flag_value(args, "--model"))
+                {
                     metadata.insert("model".into(), model.into());
                 }
-                metadata.insert("permissionMode".into(), "default".into());
+                if let Some(effort) = initial_effort {
+                    metadata.insert("agentEffort".into(), effort.clone().into());
+                }
+                metadata
+                    .entry("permissionMode")
+                    .or_insert_with(|| "default".into());
             }
             Self::Claude { settings, .. } => {
                 if let Some(values) = settings.as_object() {
@@ -371,6 +403,25 @@ fn prepare_claude(
     };
     let mut args = prepared.launch.launch.argv;
     remove_resume_args(&mut args);
+    let is_foreman_worker = prepared
+        .launch
+        .launch
+        .env
+        .get(std::ffi::OsStr::new("MATOU_FOREMAN_DEPTH"))
+        .is_some_and(|depth| !depth.is_empty());
+    if !is_foreman_worker
+        && let Some(roles_markdown) = input.foreman_roles_markdown.as_deref()
+        && !args.iter().any(|arg| arg == "--append-system-prompt")
+    {
+        let instructions = format!(
+            "Matou host control is active in this Matou-managed conversation session.\n\n\
+             For any request about another, adjacent, left, or right Matou card, session, or terminal, use `mt identify -> mt list -> mt read/history/commands`.\n\n\
+             {}\n\n{}",
+            crate::provider_hook::FOREMAN_CAPABILITY_INDEX,
+            roles_markdown
+        );
+        args.extend(["--append-system-prompt".into(), instructions]);
+    }
     let direct = !inherited_endpoint && subscriptions.is_none()
         && prepared.launch.gateway.is_none() && prepared.launch.subscription_settings.is_none()
         && prepared.launch.model == crate::host::provider_model_discovery::FLASH;
@@ -415,13 +466,56 @@ fn prepare_codex(
     )
     .map_err(|error| classify_provider_error("Codex", error))?
     .0;
+    let mut argv = launch.launch.argv;
+    if let Some(identity_file) = input.control_identity_file.as_deref()
+        && let Some(override_arg) = crate::codex_launch::shell_environment_path_arg(
+            crate::host_control::CONTROL_IDENTITY_FILE_ENV,
+            identity_file,
+        )
+    {
+        argv.splice(..0, ["-c".into(), override_arg]);
+    }
+    let is_foreman_worker = launch
+        .launch
+        .env
+        .get(std::ffi::OsStr::new("MATOU_FOREMAN_DEPTH"))
+        .is_some_and(|depth| !depth.is_empty());
+    if let Some(roles_markdown) = input
+        .foreman_roles_markdown
+        .as_deref()
+        .filter(|_| !is_foreman_worker)
+    {
+        let status_dir = launch
+            .launch
+            .env
+            .get(std::ffi::OsStr::new("MATOU_AGENT_STATUS_DIR"))
+            .map(PathBuf::from);
+        let roles_file = input
+            .data_root
+            .join(matou_native_core::dispatch_roles::ROLES_FILENAME);
+        crate::codex_launch::finish_argv(
+            &mut argv,
+            status_dir.as_deref(),
+            &roles_file,
+            None,
+        );
+        let instructions = crate::provider_hook::compose_managed_instructions(
+            include_str!("../../control-assets/providers/codex-developer-instructions.md"),
+            true,
+            Some(roles_markdown),
+        );
+        argv.extend([
+            "-c".into(),
+            format!("developer_instructions={}", serde_json::json!(instructions)),
+        ]);
+    }
     let transports: Option<Arc<dyn Send + Sync>> =
         (launch.router.is_some() || launch.search.is_some())
             .then(|| Arc::new((launch.router, launch.search)) as Arc<dyn Send + Sync>);
     Ok(ConversationLaunchPlan::Codex {
         launch: CodexLaunch {
             executable: launch.launch.executable,
-            args: launch.launch.argv.into_iter().map(OsString::from).collect(),
+            args: argv.into_iter().map(OsString::from).collect(),
             env: launch.launch.env,
             inherit_env: true,
             transports,
@@ -431,35 +525,147 @@ fn prepare_codex(
     })
 }
 
+fn extract_control_environment(
+    environment: &BTreeMap<OsString, OsString>,
+) -> BTreeMap<OsString, OsString> {
+    const KEYS: &[&str] = &[
+        "MATOU_CONTROL_ENDPOINT",
+        "MATOU_CONTROL_TOKEN",
+        "MATOU_CONTROL_PROTOCOL",
+        "MATOU_CONTROL_CALLER_SESSION",
+        "MATOU_CONTROL_CALLER_RUN",
+        "MATOU_CONTROL_RUNTIME",
+        "MATOU_DATA_ROOT",
+        "MATOU_SESSION_ID",
+        "MATOU_FOREMAN_ROLES_FILE",
+        "MATOU_AGENT_STATUS_DIR",
+    ];
+    environment
+        .iter()
+        .filter(|(k, _)| {
+            KEYS.iter()
+                .any(|name| k.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 fn prepare_antigravity(
     input: ConversationLaunchInput,
     resume_id: Option<String>,
 ) -> Result<ConversationLaunchPlan, AdapterError> {
+    use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+
     let mut environment = input.environment;
+    let inferred_home = input.antigravity_home.clone().or_else(|| {
+        antigravity_launch::env_value(&environment, "HOME")
+            .or_else(|| antigravity_launch::env_value(&environment, "USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     if let Some(home) = input.antigravity_home.as_deref() {
         antigravity_launch::prepare_environment(home, &mut environment)
             .map_err(|error| classify_provider_error("Antigravity", error))?;
+    } else if input.foreman_roles_markdown.is_some()
+        && let Some(home) = inferred_home.as_deref().filter(|h| h.is_dir())
+    {
+        let _ = antigravity_launch::prepare_environment(home, &mut environment);
     }
-    let permission = input
+
+    let metadata = input
         .binding
         .as_ref()
-        .and_then(|binding| binding.metadata["permissionMode"].as_str())
+        .map(|binding| binding.metadata.clone())
+        .unwrap_or(serde_json::Value::Null);
+    let permission = metadata["permissionMode"]
+        .as_str()
         .map(PermissionMode::from_saved)
         .unwrap_or_default();
-    let model = input
-        .binding
-        .as_ref()
-        .and_then(|binding| binding.metadata["model"].as_str());
-    let plan = antigravity_launch::prepare_acp(LaunchInput {
-        cwd: &input.cwd,
-        settings_path: None,
-        model,
-        permission,
-        mode: LaunchMode::Fresh,
-        inherited_environment: environment,
-        run_environment: BTreeMap::new(),
-    })
+    let mode = match &resume_id {
+        Some(id) => LaunchMode::Resume(id.clone()),
+        None => LaunchMode::Fresh,
+    };
+    let fresh_default = resume_id.is_none() && input.binding.is_none();
+    let store = ProviderConfigStore::new(&input.data_root, ProviderConfigLocale::En);
+    let route = crate::host::agent_switch::route_for_launch(
+        &store,
+        &metadata,
+        &mode,
+        None,
+        fresh_default,
+    )
     .map_err(|error| classify_provider_error("Antigravity", error))?;
+    let access = input.subscriptions.as_ref().map(|service| {
+        crate::codex_launch::compaction::SubscriptionAccess {
+            service: Arc::clone(service),
+            blocked: Arc::clone(&input.blocked_gateway_families),
+        }
+    });
+
+    let mut control_env = extract_control_environment(&environment);
+    let is_foreman_worker = environment
+        .get(std::ffi::OsStr::new("MATOU_FOREMAN_DEPTH"))
+        .is_some_and(|depth| !depth.is_empty());
+    let mut system_message_assets = None;
+    if let Some(roles_markdown) = input
+        .foreman_roles_markdown
+        .as_deref()
+        .filter(|_| !is_foreman_worker)
+        && let Ok(dir) = tempfile::Builder::new().prefix("matou-agy-acp-").tempdir()
+    {
+        let system_message = crate::provider_hook::compose_managed_instructions(
+            include_str!("../../control-assets/providers/antigravity-system-message.md"),
+            true,
+            Some(roles_markdown),
+        );
+        let payload = serde_json::json!({
+            "injectSteps": [{"systemMessage": {"systemMessage": system_message}}]
+        });
+        let path = dir.path().join("antigravity-system-message.json");
+        if let Ok(bytes) = serde_json::to_vec(&payload)
+            && std::fs::write(&path, bytes).is_ok()
+        {
+            control_env.insert(
+                "MATOU_ANTIGRAVITY_SYSTEM_MESSAGE_FILE".into(),
+                path.into_os_string(),
+            );
+            system_message_assets = Some(dir);
+        }
+    }
+
+    let model = metadata["model"].as_str();
+    let mut plan = antigravity_launch::prepare_acp_with_access(
+        LaunchInput {
+            cwd: &input.cwd,
+            settings_path: None,
+            model,
+            permission,
+            mode,
+            inherited_environment: environment,
+            run_environment: BTreeMap::new(),
+        },
+        route,
+        access.clone(),
+        control_env,
+    )
+    .map_err(|error| classify_provider_error("Antigravity", error))?;
+
+    if plan.route.is_some()
+        && let Some(search) = store
+            .agent_search("antigravity", (!fresh_default).then_some(&metadata))
+            .map_err(|error| classify_provider_error("Antigravity", error))?
+    {
+        crate::agent_search::antigravity_with_access(&search, &mut plan, access)
+            .map_err(|error| classify_provider_error("Antigravity", error))?;
+    }
+
+    let (initial_model, initial_effort) = match (&resume_id, &plan.route) {
+        (None, Some((target, _, effort))) => {
+            (Some(target.model.clone()), effort.clone())
+        }
+        (None, None) => (model.map(str::to_owned), None),
+        _ => (None, None),
+    };
     let mut args = plan.argv.clone();
     append_acp_binding_args(
         &mut args,
@@ -473,6 +679,9 @@ fn prepare_antigravity(
                 value.to_string_lossy().into_owned(),
             )
         }));
+    let transports: Option<Arc<dyn Send + Sync>> =
+        (plan.search.is_some() || system_message_assets.is_some())
+            .then(|| Arc::new((plan.search, system_message_assets)) as Arc<dyn Send + Sync>);
     Ok(ConversationLaunchPlan::Antigravity {
         agent,
         executable: plan.executable,
@@ -480,6 +689,10 @@ fn prepare_antigravity(
         environment: plan.environment,
         limitations: plan.limitations,
         resume_id,
+        preferences: plan.preferences,
+        initial_model,
+        initial_effort,
+        transports,
     })
 }
 
@@ -513,13 +726,8 @@ fn prepare_dsh(
     input: ConversationLaunchInput,
     resume_id: Option<String>,
 ) -> Result<ConversationLaunchPlan, AdapterError> {
-    // A new default must not overwrite an existing thread's recorded model.
-    let model = match (&resume_id, &input.binding) {
-        (Some(id), Some(binding)) if binding.resumable && binding.provider_session_id == *id => {
-            binding.metadata["model"].as_str().filter(|v| !v.trim().is_empty())
-        }
-        _ => None,
-    }.unwrap_or(matou_native_core::dispatch_roles::model_options("dsh")[0].0).to_owned();
+    use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+
     let mut environment = input.environment;
     if let Some(root) = input.dsh_session_root.as_deref() {
         matou_native_core::pty::set_var(
@@ -528,24 +736,143 @@ fn prepare_dsh(
             root.as_os_str().to_owned(),
         );
     }
+    let control_env = extract_control_environment(&environment);
+    let is_foreman_worker = environment
+        .get(std::ffi::OsStr::new("MATOU_FOREMAN_DEPTH"))
+        .is_some_and(|depth| !depth.is_empty());
+    let system_message = input
+        .foreman_roles_markdown
+        .as_deref()
+        .filter(|_| !is_foreman_worker && input.run_id.is_some())
+        .map(|roles_markdown| {
+            crate::provider_hook::compose_managed_instructions(
+                include_str!("../../control-assets/providers/dsh-system-message.md"),
+                true,
+                Some(roles_markdown),
+            )
+        });
+
     let plan = dsh_launch::prepare(DshLaunchInput {
         cwd: &input.cwd,
         patch_path: None,
         resume_session_id: None,
         inherited_environment: environment,
-        run_environment: BTreeMap::new(),
+        run_environment: control_env,
     })
     .map_err(|error| classify_provider_error("DSH", error))?;
+
+    let prior = input
+        .binding
+        .as_ref()
+        .filter(|b| b.resumable && resume_id.as_deref() == Some(b.provider_session_id.as_str()))
+        .map(|b| &b.metadata);
+    let store = ProviderConfigStore::new(&input.data_root, ProviderConfigLocale::En);
+    let mut route = store
+        .agent_launch("dsh", prior)
+        .map_err(|error| classify_provider_error("DSH", error))?;
+    if let Some(r) = &mut route
+        && crate::dsh_launch::needs_adapter(r)
+        && r.effort.is_none()
+    {
+        r.effort = store
+            .default_effort_for("dsh", &r.target)
+            .map_err(|error| classify_provider_error("DSH", error))?;
+    }
+
+    let mut env = plan.environment.clone();
+    let mut provider = "deepseek-official".to_owned();
+    // A new default must not overwrite an existing thread's recorded model.
+    let mut model = match (&resume_id, &input.binding) {
+        (Some(id), Some(binding)) if binding.resumable && binding.provider_session_id == *id => {
+            binding.metadata["model"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+        }
+        _ => None,
+    }
+    .unwrap_or(matou_native_core::dispatch_roles::model_options("dsh")[0].0)
+    .to_owned();
+    let mut route_patch = None;
+    let mut route_metadata = serde_json::Value::Null;
+    let mut transports: Option<Arc<dyn Send + Sync>> = None;
+
+    if let Some(route) = route {
+        let access = input.subscriptions.as_ref().map(|service| {
+            crate::codex_launch::compaction::SubscriptionAccess {
+                service: Arc::clone(service),
+                blocked: Arc::clone(&input.blocked_gateway_families),
+            }
+        });
+        let config_dump = crate::host::dump_dsh_sdk_config(&plan, &input.data_root)
+            .map_err(|error| classify_provider_error("DSH", error))?;
+        if route.compaction.is_some() {
+            crate::host::verify_dsh_sdk_summary(&plan, &input.data_root, &config_dump, &route)
+                .map_err(|error| classify_provider_error("DSH", error))?;
+        }
+        let search = store
+            .agent_search("dsh", prior)
+            .map_err(|error| classify_provider_error("DSH", error))?
+            .map(|s| {
+                let router = crate::agent_search::start_dsh(
+                    &s,
+                    &config_dump,
+                    &plan.environment,
+                    access.clone(),
+                )?;
+                Ok::<_, anyhow::Error>((s, router))
+            })
+            .transpose()
+            .map_err(|error| classify_provider_error("DSH", error))?;
+        let bridges = crate::dsh_bridges::Bridges::prepare(
+            Some(&route),
+            &plan.environment,
+            access.as_ref(),
+        )
+        .map_err(|error| classify_provider_error("DSH", error))?;
+        route_metadata = route.binding();
+        let mut secrets = Vec::new();
+        let mut patch = bridges
+            .apply(
+                &route,
+                &config_dump,
+                &mut env,
+                &mut route_metadata,
+                &mut secrets,
+                &[],
+            )
+            .map_err(|error| classify_provider_error("DSH", error))?;
+        if let Some((ref search_route, ref router)) = search {
+            crate::agent_search::apply_dsh(
+                search_route,
+                router,
+                &mut route_metadata,
+                &mut patch,
+                &mut env,
+            );
+        }
+        provider = format!("matou-{}", &route.endpoint_hash()[..16]);
+        model = route.target.model.clone();
+        route_patch = Some(patch);
+        if bridges.active() || search.is_some() {
+            transports = Some(Arc::new((bridges, search)) as Arc<dyn Send + Sync>);
+        }
+    }
+
     Ok(ConversationLaunchPlan::Dsh {
         launch: DshLaunch {
             executable: plan.executable,
             args: vec!["--profile".into(), "sdk".into()],
-            env: plan.environment,
+            env,
             inherit_env: false,
-            provider: "deepseek-official".into(),
+            provider,
             model,
             composer_v1: true,
             expected_created: None,
+            route_patch,
+            route_metadata,
+            run_id: input.run_id,
+            system_message,
+            transports,
         },
         resume_id,
     })
@@ -638,11 +965,23 @@ pub fn adapter(
             subscriptions,
         ).with_handoff(reserved_id)),
         ConversationLaunchPlan::Codex { launch, .. } => Box::new(CodexAdapter::new(launch, spec)),
-        ConversationLaunchPlan::Antigravity { agent, environment, .. } => {
+        ConversationLaunchPlan::Antigravity {
+            agent,
+            environment,
+            initial_model,
+            initial_effort,
+            transports,
+            ..
+        } => {
             let root = antigravity_launch::env_value(&environment, "HOME")
                 .map(|home| crate::antigravity_catalog::catalog_root(Path::new(home), &environment))
                 .filter(|root| root.is_absolute());
-            Box::new(AntigravityAdapter::new(AcpAgent::new(agent), spec).with_catalog(root))
+            Box::new(
+                AntigravityAdapter::new(AcpAgent::new(agent), spec)
+                    .with_catalog(root)
+                    .with_transports(transports)
+                    .with_initial_selection(initial_model, initial_effort),
+            )
         }
         ConversationLaunchPlan::Dsh { launch, .. } => Box::new(DshAdapter::new(launch, spec)),
     })
@@ -676,5 +1015,181 @@ fn direct_flash_freezes_only_the_configured_route() {
         assert!(!launch.env.contains_key(std::ffi::OsStr::new("ANTHROPIC_API_KEY")));
         assert_eq!(launch.args[1], "deepseek-flash");
         assert_eq!(!launch.inherit_env, direct);
+    }
+}
+
+#[cfg(test)]
+mod round2_launch_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn antigravity_conversation_inherits_configured_route_and_foreman_control_env() {
+        use matou_native_core::provider_config::{
+            AgentChoice, AgentTarget, ProviderConfigLocale, ProviderConfigStore,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::En);
+        let saved = store
+            .upsert(&serde_json::json!({
+                "cli": "codex",
+                "name": "Shared Gateway",
+                "model": "legacy",
+                "endpoint": "https://gateway.example.invalid/genai",
+                "apiKey": "secret-agy-key",
+                "agentCatalogs": {
+                    "antigravity": {
+                        "protocol": "gemini",
+                        "models": [{"id": "gemini-4-neon", "contextWindow": 200000}]
+                    }
+                }
+            }))
+            .unwrap();
+        let provider_id = saved["id"].as_str().unwrap().to_owned();
+        store
+            .save_agent_choice(
+                "antigravity",
+                false,
+                Some(&AgentChoice {
+                    target: AgentTarget {
+                        source: "codex".into(),
+                        provider_id: provider_id.clone(),
+                        model: "gemini-4-neon".into(),
+                    },
+                    effort: None,
+                    context_window: None,
+                    compact_at: None,
+                    compaction_effort: None,
+                    compaction: None,
+                }),
+            )
+            .unwrap();
+        let mut input =
+            ConversationLaunchInput::new(root.path(), root.path(), ProviderId::Antigravity);
+        input.card_id = Some("card-agy".into());
+        input.run_id = Some("run-agy-1".into());
+        input.foreman_roles_markdown = Some("### Role: reviewer -> codex".into());
+        input.environment = [
+            (
+                "MATOU_ANTIGRAVITY_COMMAND".into(),
+                std::env::current_exe().unwrap().into_os_string(),
+            ),
+            ("MATOU_CONTROL_ENDPOINT".into(), "/tmp/matou.sock".into()),
+            ("MATOU_CONTROL_TOKEN".into(), "tok-123".into()),
+            ("MATOU_CONTROL_PROTOCOL".into(), "1".into()),
+            ("MATOU_CONTROL_CALLER_SESSION".into(), "card-agy".into()),
+            ("MATOU_CONTROL_CALLER_RUN".into(), "run-agy-1".into()),
+            (
+                "MATOU_FOREMAN_ROLES_FILE".into(),
+                root.path().join("dispatch-roles.json").into_os_string(),
+            ),
+            (
+                "MATOU_AGENT_STATUS_DIR".into(),
+                root.path().join("agent-status/card-agy").into_os_string(),
+            ),
+        ]
+        .into();
+
+        let plan = prepare(input).expect("prepare antigravity conversation");
+        let meta = plan.binding_metadata(root.path());
+        assert_eq!(meta["model"], "gemini-4-neon");
+        assert_eq!(meta["providerConfigId"], provider_id);
+        let ConversationLaunchPlan::Antigravity {
+            args,
+            environment,
+            initial_model,
+            transports,
+            ..
+        } = plan
+        else {
+            panic!("expected Antigravity launch plan");
+        };
+        assert_eq!(args, vec![OsString::from("acp")]);
+        assert_eq!(initial_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(
+            environment.get(OsStr::new("AGY_LLM_GATEWAY_URL")).and_then(|v| v.to_str()),
+            Some("https://gateway.example.invalid/genai")
+        );
+        assert_eq!(
+            environment.get(OsStr::new("AGY_LLM_GATEWAY_MODELS")).and_then(|v| v.to_str()),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            environment.get(OsStr::new("AGY_LLM_GATEWAY_WIRE_PROTOCOL")).and_then(|v| v.to_str()),
+            Some("genai")
+        );
+        assert_eq!(
+            environment.get(OsStr::new("MATOU_CONTROL_CALLER_RUN")).and_then(|v| v.to_str()),
+            Some("run-agy-1")
+        );
+        assert!(environment.contains_key(OsStr::new("MATOU_AGENT_STATUS_DIR")));
+        let sys_msg_path = PathBuf::from(
+            environment
+                .get(OsStr::new("MATOU_ANTIGRAVITY_SYSTEM_MESSAGE_FILE"))
+                .expect("system message file injected"),
+        );
+        let sys_msg_json = std::fs::read_to_string(&sys_msg_path).unwrap();
+        assert!(sys_msg_json.contains("mt-foreman"));
+        assert!(sys_msg_json.contains("Role: reviewer -> codex"));
+        assert!(transports.is_some());
+    }
+
+    #[test]
+    fn claude_and_codex_conversation_launches_inject_foreman_instructions() {
+        let root = tempfile::tempdir().unwrap();
+        let identity_file = root.path().join("codex-control-id.json");
+        std::fs::write(&identity_file, "{}").unwrap();
+
+        let mut claude_in =
+            ConversationLaunchInput::new(root.path(), root.path(), ProviderId::Claude);
+        claude_in.foreman_roles_markdown = Some("### Role: architect -> claude-code".into());
+        claude_in.environment = [
+            (
+                "MATOU_CLAUDE_COMMAND".into(),
+                std::env::current_exe().unwrap().into_os_string(),
+            ),
+            ("ANTHROPIC_API_KEY".into(), "sk-test".into()),
+        ]
+        .into();
+        let ConversationLaunchPlan::Claude { launch: claude_launch, .. } =
+            prepare(claude_in).expect("claude launch")
+        else {
+            panic!()
+        };
+        assert!(claude_launch
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--append-system-prompt"
+                && pair[1].to_string_lossy().contains("Role: architect -> claude-code")));
+
+        let mut codex_in =
+            ConversationLaunchInput::new(root.path(), root.path(), ProviderId::Codex);
+        codex_in.foreman_roles_markdown = Some("### Role: auditor -> codex".into());
+        codex_in.control_identity_file = Some(identity_file);
+        codex_in.environment = [
+            (
+                "MATOU_CODEX_COMMAND".into(),
+                std::env::current_exe().unwrap().into_os_string(),
+            ),
+            (
+                "MATOU_AGENT_STATUS_DIR".into(),
+                root.path().join("agent-status/card-codex").into_os_string(),
+            ),
+        ]
+        .into();
+        let ConversationLaunchPlan::Codex { launch: codex_launch, .. } =
+            prepare(codex_in).expect("codex launch")
+        else {
+            panic!()
+        };
+        let joined: Vec<String> = codex_launch
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(joined.iter().any(|a| a.contains("MATOU_CONTROL_IDENTITY_FILE")));
+        assert!(joined.iter().any(|a| a.contains("MATOU_FOREMAN_ROLES_FILE")));
+        assert!(joined.iter().any(|a| a.contains("MATOU_AGENT_STATUS_DIR")));
+        assert!(joined.iter().any(|a| a.starts_with("developer_instructions=") && a.contains("Role: auditor -> codex")));
     }
 }
