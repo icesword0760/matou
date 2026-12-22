@@ -59,15 +59,6 @@ _matou_precmd() {
 typeset -ga preexec_functions precmd_functions
 preexec_functions=(_matou_preexec ${preexec_functions:#_matou_preexec})
 precmd_functions=(_matou_precmd ${precmd_functions:#_matou_precmd})
-
-unalias cc 2>/dev/null
-cc() {
-  if [[ $# -eq 0 && -n "$MATOU_CONTROL_ENDPOINT" && -n "$MATOU_CONTROL_TOKEN" ]] && command -v mt >/dev/null 2>&1; then
-    mt create session --canvas current --profile claude-code --permission-mode bypassPermissions --cwd "$PWD" --enter >/dev/null
-    return $?
-  fi
-  claude --dangerously-skip-permissions "$@"
-}
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +77,8 @@ pub struct HistorySeamProfile {
 }
 
 impl LaunchProfile {
+    pub const DEFAULT_AGENT_PREFERENCE: &'static str = "default-agent-profile.json";
+
     pub fn kind(self) -> &'static str {
         match self {
             Self::Shell => "shell",
@@ -94,6 +87,48 @@ impl LaunchProfile {
             Self::Dsh => "dsh",
             Self::Antigravity => "antigravity",
         }
+    }
+
+    pub fn is_agent(self) -> bool {
+        !matches!(self, Self::Shell)
+    }
+
+    pub fn default_title(self) -> &'static str {
+        match self {
+            Self::Shell => "Shell",
+            Self::ClaudeCode => "Claude",
+            Self::Codex => "Codex",
+            Self::Dsh => "DSH",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    pub fn from_agent_kind(kind: &str) -> Option<Self> {
+        match kind.trim() {
+            "codex" => Some(Self::Codex),
+            "claude-code" | "claude" => Some(Self::ClaudeCode),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "dsh" => Some(Self::Dsh),
+            _ => None,
+        }
+    }
+
+    pub fn default_agent(data_root: &Path) -> Self {
+        fs::read_to_string(data_root.join(Self::DEFAULT_AGENT_PREFERENCE))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+            .and_then(|kind| Self::from_agent_kind(&kind))
+            .unwrap_or(Self::Codex)
+    }
+
+    pub fn save_default_agent(self, data_root: &Path) -> Result<()> {
+        ensure!(self.is_agent(), "Default primary agent cannot be Shell");
+        fs::create_dir_all(data_root)?;
+        let mut file = tempfile::NamedTempFile::new_in(data_root)?;
+        serde_json::to_writer(&mut file, self.kind())?;
+        file.as_file().sync_all()?;
+        file.persist(data_root.join(Self::DEFAULT_AGENT_PREFERENCE))?;
+        Ok(())
     }
 
     pub fn history_seam(self) -> Option<HistorySeamProfile> {
@@ -1053,6 +1088,21 @@ mod windows_termination_tests {
         .unwrap();
         assert!(!tree_called);
         assert!(missing_pid.killed);
+    }
+
+    #[test]
+    fn default_agent_profile_persists_and_zsh_rc_keeps_cc_untouched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(LaunchProfile::default_agent(dir.path()), LaunchProfile::Codex);
+        LaunchProfile::ClaudeCode.save_default_agent(dir.path())?;
+        assert_eq!(
+            LaunchProfile::default_agent(dir.path()),
+            LaunchProfile::ClaudeCode
+        );
+        assert!(LaunchProfile::Shell.save_default_agent(dir.path()).is_err());
+        assert!(!ZSH_RC.contains("unalias cc"));
+        assert!(!ZSH_RC.contains("mt create session"));
+        Ok(())
     }
 
     #[cfg(windows)]

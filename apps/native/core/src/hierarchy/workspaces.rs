@@ -12,7 +12,10 @@ use super::{
         register_window, restore_navigation_in_transaction, settle_departing_scene_pending,
     },
 };
-use crate::storage::{CommandMetadata, DomainEventInput, execute};
+use crate::{
+    pty::LaunchProfile,
+    storage::{CommandMetadata, DomainEventInput, execute},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +110,26 @@ pub fn create_workspace(
     default_task_title: &str,
     committed_at: i64,
 ) -> Result<Value> {
+    create_workspace_with_profile(
+        connection,
+        command,
+        input,
+        ids,
+        default_task_title,
+        LaunchProfile::Shell,
+        committed_at,
+    )
+}
+
+pub fn create_workspace_with_profile(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    input: &CreateWorkspaceInput,
+    ids: &HierarchyIds,
+    default_task_title: &str,
+    initial_profile: LaunchProfile,
+    committed_at: i64,
+) -> Result<Value> {
     let commit = execute(connection, command, committed_at, |tx, events| {
         register_window(tx, &input.window_id, input.now)?;
         let navigation = read_navigation(tx, &input.window_id)?;
@@ -131,6 +154,7 @@ pub fn create_workspace(
                     now: input.now,
                     is_default: false,
                     is_pinned: false,
+                    initial_profile,
                 },
                 ids,
                 default_task_title,

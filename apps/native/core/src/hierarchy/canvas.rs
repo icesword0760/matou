@@ -120,6 +120,26 @@ pub fn create_canvas(
     messages: &CanvasMessages<'_>,
     committed_at: i64,
 ) -> Result<Value> {
+    create_canvas_with_profile(
+        connection,
+        command,
+        input,
+        ids,
+        messages,
+        crate::pty::LaunchProfile::Shell,
+        committed_at,
+    )
+}
+
+pub fn create_canvas_with_profile(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    input: &CreateCanvasInput,
+    ids: &CanvasIds,
+    messages: &CanvasMessages<'_>,
+    initial_profile: crate::pty::LaunchProfile,
+    committed_at: i64,
+) -> Result<Value> {
     let commit = execute(connection, command, committed_at, |tx, events| {
         let window_id = &input.window_id;
         let task_id = &input.task_id;
@@ -187,15 +207,19 @@ pub fn create_canvas(
             "INSERT INTO scene_nodes (id, scene_id, kind, ordinal, created_at) VALUES (?, ?, 'root', 0, ?)",
             params![ids.root_node_id, ids.scene_id, now],
         )?;
+        let session_kind = initial_profile.kind();
+        let session_title = initial_profile.default_title();
         tx.execute(
             "INSERT INTO sessions (
                id, task_id, execution_context_id, kind, status, title, cwd,
                created_at, updated_at, last_activity_at, version
-             ) VALUES (?, ?, ?, 'shell', 'created', 'Shell', ?, ?, ?, ?, 1)",
+             ) VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, 1)",
             params![
                 ids.session_id,
                 task_id,
                 execution_context_id,
+                session_kind,
+                session_title,
                 root,
                 now,
                 now,

@@ -118,7 +118,6 @@ impl Commands {
                         | "native-goal"
                         | "dsh-goal"
                         | "dsh-feedback"
-                        | "local-terminal"
                 )
     }
 }

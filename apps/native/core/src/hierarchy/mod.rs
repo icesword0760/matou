@@ -11,7 +11,10 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{CommandMetadata, DomainEventInput, execute};
+use crate::{
+    pty::LaunchProfile,
+    storage::{CommandMetadata, DomainEventInput, execute},
+};
 
 pub use model::{
     ExecutionContext, HierarchyResult, Mount, Scene, Session, Task, WindowNavigation, Workspace,
@@ -51,6 +54,26 @@ pub fn bootstrap_window(
     input: &BootstrapWindowInput,
     ids: &HierarchyIds,
     default_task_title: &str,
+    committed_at: i64,
+) -> Result<HierarchyResult> {
+    bootstrap_window_with_profile(
+        connection,
+        command,
+        input,
+        ids,
+        default_task_title,
+        LaunchProfile::Shell,
+        committed_at,
+    )
+}
+
+pub fn bootstrap_window_with_profile(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    input: &BootstrapWindowInput,
+    ids: &HierarchyIds,
+    default_task_title: &str,
+    initial_profile: LaunchProfile,
     committed_at: i64,
 ) -> Result<HierarchyResult> {
     let commit = execute(connection, command, committed_at, |tx, events| {
@@ -94,6 +117,7 @@ pub fn bootstrap_window(
                         now: input.now,
                         is_default: true,
                         is_pinned: true,
+                        initial_profile,
                     },
                     ids,
                     default_task_title,
@@ -126,6 +150,7 @@ struct CompleteHierarchy<'a> {
     now: i64,
     is_default: bool,
     is_pinned: bool,
+    initial_profile: LaunchProfile,
 }
 
 fn create_complete_hierarchy(
@@ -187,6 +212,8 @@ fn create_complete_hierarchy(
             now
         ],
     )?;
+    let session_kind = input.initial_profile.kind();
+    let session_title = input.initial_profile.default_title();
     tx.execute(
         "INSERT INTO scenes (
            id, task_id, name, mode, root_node_id, title_pinned, sort_key,
@@ -195,7 +222,7 @@ fn create_complete_hierarchy(
         params![
             ids.scene_id,
             ids.task_id,
-            format!("Shell · {root}"),
+            format!("{session_title} · {root}"),
             ids.root_node_id,
             now,
             now
@@ -210,11 +237,13 @@ fn create_complete_hierarchy(
         "INSERT INTO sessions (
            id, task_id, execution_context_id, kind, status, title,
            created_at, updated_at, last_activity_at, version
-         ) VALUES (?, ?, ?, 'shell', 'created', 'Shell', ?, ?, ?, 1)",
+         ) VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, 1)",
         params![
             ids.session_id,
             ids.task_id,
             ids.execution_context_id,
+            session_kind,
+            session_title,
             now,
             now,
             now

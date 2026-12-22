@@ -1319,6 +1319,8 @@ impl Workspace {
         }) {
             self.dismiss_wiring_overlay(window, cx);
         }
+        self.sync_conversation_launchpads(cx);
+        self.finish_converted_shell_focus(window, cx);
         self.refresh_live_wiring(cx);
     }
 
@@ -1512,85 +1514,6 @@ impl Workspace {
                         .locale
                         .text("恢复自动标题", "Restore automatic title")
                         .into(),
-                    disabled_reason,
-                    show_readiness_hint: false,
-                    danger: false,
-                },
-            );
-        }
-        if presentation == CardPresentation::Attached
-            && !archived
-            && matou_native_runtime::protocol::Features::local().composer_v1
-            && ProviderProfile::for_card_kind(kind).is_ok()
-        {
-            let current_mode = self.conversation.mode(id);
-            let label = match current_mode {
-                ConversationMode::Conversation => self
-                    .locale
-                    .text("此卡切换至终端", "Switch this card to terminal"),
-                ConversationMode::Terminal => self
-                    .locale
-                    .text("此卡切换至会话界面", "Switch this card to conversation view"),
-            };
-            let disabled_reason = if self.read_only.is_some() {
-                Some(
-                    self.locale
-                        .text(
-                            "数据库处于只读恢复模式",
-                            "The database is in read-only recovery mode",
-                        )
-                        .into(),
-                )
-            } else if self.storage_fault_sessions.contains(id) {
-                Some(
-                    self.locale
-                        .text(
-                            "终端存储异常，请先恢复或结束当前会话",
-                            "Terminal storage failed. Recover or end the current session first.",
-                        )
-                        .into(),
-                )
-            } else if !self.active_path_valid() || self.environment_unavailable(id) {
-                Some(
-                    self.locale
-                        .text(
-                            "当前运行环境需要先恢复或交接",
-                            "The current environment must be recovered or handed off first.",
-                        )
-                        .into(),
-                )
-            } else if (has_terminal || self.conversation_view(id).is_some())
-                && self.card_recovery_blocked(id)
-            {
-                Some(
-                    self.locale
-                        .text("当前卡片仍在恢复", "This card is still recovering.")
-                        .into(),
-                )
-            } else if self.agent_view_changing || self.conversation.blocks_input(id) {
-                Some(
-                    self.locale
-                        .text("正在切换界面，请稍候", "Switching view, please wait")
-                        .into(),
-                )
-            } else {
-                None
-            };
-            let insert_at = menu
-                .items
-                .iter()
-                .position(|item| item.action == CardMenuAction::RestoreAutomaticTitle)
-                .or_else(|| {
-                    menu.items
-                        .iter()
-                        .position(|item| item.action == CardMenuAction::Rename)
-                })
-                .map_or(menu.items.len(), |idx| idx + 1);
-            menu.items.insert(
-                insert_at,
-                CardMenuItem {
-                    action: CardMenuAction::SwitchConversationMode,
-                    label: label.into(),
                     disabled_reason,
                     show_readiness_hint: false,
                     danger: false,

@@ -91,10 +91,31 @@ impl ConversationWiring {
         card: &str,
         provider: Option<ProviderProfile>,
     ) {
+        if provider.is_none() {
+            if self.modes.contains_key(card)
+                || self.views.contains_key(card)
+                || self.inspected.get(card).is_some_and(Option::is_some)
+            {
+                self.remove(card);
+            }
+            return;
+        }
         if let Some(known) = self.inspected.get_mut(card) {
-            *known = provider;
+            if *known != provider {
+                *known = provider;
+                self.views.remove(card);
+                self.modes.remove(card);
+                let _ = send(runtime, generation, card, ConversationAction::Inspect);
+            }
         } else if send(runtime, generation, card, ConversationAction::Inspect) {
             self.inspected.insert(card.into(), provider);
+        }
+    }
+
+    pub fn prepare_reconfigure(&mut self, card: &str, to_plain_shell: bool) {
+        self.remove(card);
+        if !to_plain_shell {
+            self.track_agent_view(card, ConversationMode::Conversation);
         }
     }
 
@@ -182,6 +203,10 @@ impl ConversationWiring {
         (self.mode(card) == ConversationMode::Conversation || self.history_cards.contains(card))
             .then(|| self.views.get(card))
             .flatten()
+    }
+
+    pub fn mounted_views(&self) -> impl Iterator<Item = (&String, &Entity<ConversationView>)> {
+        self.views.iter()
     }
 
     pub fn menu_handles_tab(&self, reverse: bool, window: &gpui::Window, cx: &App) -> bool {

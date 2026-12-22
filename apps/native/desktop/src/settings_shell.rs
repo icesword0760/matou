@@ -6922,10 +6922,6 @@ impl SettingsShell {
             }
             SettingsPage::Dispatch => unreachable!("dispatch renders its own page"),
             SettingsPage::SessionCards => {
-                body = body.child(self.agent_launch_content(cx));
-                if let Some(notice) = self.agent_view_notice(cx) {
-                    body = body.child(notice);
-                }
                 if self.data_root.is_some()
                     && matou_native_runtime::protocol::Features::local().composer_v1
                 {

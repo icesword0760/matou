@@ -183,6 +183,12 @@ pub(super) struct ReplayTimeline {
     disconnected: bool,
 }
 
+impl ReplayTimeline {
+    pub(in crate::conversation_view) fn has_history_binding(&self) -> bool {
+        self.binding.is_some() || self.pending.is_some()
+    }
+}
+
 fn replay_text(row: &HistoryRow) -> Option<&str> {
     if row.kind == HistoryItemKind::User && row.payload["noRecordedReply"] == true {
         row.payload["content"].as_str()

@@ -390,6 +390,41 @@ impl ConversationView {
     }
 
     pub(crate) fn composer_edited(&mut self, cx: &mut Context<Self>) {
+        if self.is_empty_launchpad_visible() {
+            let matched = {
+                let editor = self.input.draft.read(cx);
+                if editor.composing() {
+                    None
+                } else {
+                    crate::conversation_view::launchpad::parse_agent_prefix_shortcut(&editor.text)
+                        .map(|(prefix_len, target)| {
+                            (prefix_len, target, editor.text[prefix_len..].to_owned())
+                        })
+                }
+            };
+            if let Some((prefix_len, target_kind, remaining)) = matched {
+                self.input
+                    .draft
+                    .update(cx, |e, cx| e.complete_word(0..prefix_len, "", cx));
+                self.composer.close();
+                self.launchpad.dir_menu_open = false;
+                if target_kind != self.current_agent_kind() {
+                    if let Some(cb) = self.launchpad_action.clone() {
+                        cb(
+                            crate::conversation_view::launchpad::LaunchpadAction::SelectAgent {
+                                target_kind: target_kind.to_owned(),
+                                draft_text: remaining,
+                            },
+                            cx,
+                        );
+                    }
+                } else {
+                    self.sync_composer_draft(cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
         let editor = self.input.draft.read(cx);
         // Removing the slash token notifies the editor on the next GPUI
         // update. That notification belongs to the panel just opened.
@@ -864,26 +899,6 @@ impl ConversationView {
             }
             return;
         }
-        if e.id == "local-terminal" && (!tab || token.is_none()) {
-            if let Some(range) = &token
-                && (!editor.text[..range.start].trim().is_empty()
-                    || !editor.text[range.end..].trim().is_empty())
-            {
-                self.composer.feedback = Some(
-                    self.strip_locale
-                        .text(
-                            "请单独使用这条指令，草稿已保留",
-                            "Use this command on its own. Draft kept.",
-                        )
-                        .into(),
-                );
-            } else {
-                self.switch_this_card_to_terminal(cx);
-            }
-            w.focus(&self.input.focus);
-            cx.notify();
-            return;
-        }
         if matches!(e.kind, Kind::Export | Kind::Archive | Kind::Diff) && (!tab || token.is_none()) {
             if let Some(range) = &token && (!editor.text[..range.start].trim().is_empty()
                 || !editor.text[range.end..].trim().is_empty()) {
@@ -1077,9 +1092,6 @@ impl ConversationView {
         match self.composer.plan(self.strip_locale, text) {
             Ok(Plan::Open(key)) if matches!(key.id.as_str(), "local-export" | "dsh-archive") => self.open_export(key, cx),
             Ok(Plan::Open(key)) if key.id == "local-diff" => self.open_diff(key, cx),
-            Ok(Plan::Open(key)) if key.id == "local-terminal" => {
-                self.switch_this_card_to_terminal(cx)
-            }
             Ok(Plan::Text) if self.composer.rich && expected_turn.is_none() => {
                 let Some(d) = &self.input.authority else {
                     return true;
@@ -1592,6 +1604,28 @@ impl ConversationView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.launchpad.dir_menu_open && e.keystroke.key == "escape" {
+            self.launchpad.dir_menu_open = false;
+            w.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        if self.is_empty_launchpad_visible()
+            && !self.input.composing(cx)
+            && e.keystroke.modifiers.alt
+            && !e.keystroke.modifiers.platform
+            && !e.keystroke.modifiers.control
+            && let Some(target_kind) =
+                crate::conversation_view::launchpad::agent_kind_for_alt_digit(
+                    e.keystroke.key.as_str(),
+                )
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            self.trigger_launchpad_agent(target_kind, cx);
+            return true;
+        }
         if self.composer.menu.is_none() {
             if self.composer.vim == crate::rename_input::composer_vim::Mode::Off
                 || self.input.composing(cx)
@@ -2224,20 +2258,6 @@ impl ConversationView {
                     detail: locale.text("仅已跟踪文件", "Tracked files").into(),
                     kind: Kind::Diff, disabled: None, exact_only: false,
                 });
-                if self.agent_card_action.is_some() {
-                    entries.push(Entry {
-                        id: "local-terminal".into(),
-                        source: locale.text("本卡", "This card").into(),
-                        version: "1".into(),
-                        label: locale.text("此卡切换至终端", "Switch this card to terminal").into(),
-                        native: "terminal".into(),
-                        aliases: vec!["cli".into(), "切换终端".into(), "切回终端".into()],
-                        detail: locale.text("保留当前会话上下文", "Keep current session").into(),
-                        kind: Kind::Command(Args::None),
-                        disabled: None,
-                        exact_only: false,
-                    });
-                }
                 self.install_composer(
                     ComposerSnapshot {
                         connection: self.composer.connection,

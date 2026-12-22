@@ -24,7 +24,8 @@ pub struct CodexLaunch {
     pub env: BTreeMap<OsString, OsString>,
     pub inherit_env: bool,
     pub settings: serde_json::Value,
-    pub(crate) transports: Option<std::sync::Arc<dyn Send + Sync>>,
+    #[doc(hidden)]
+    pub transports: Option<std::sync::Arc<dyn Send + Sync>>,
 }
 
 impl Default for CodexLaunch {

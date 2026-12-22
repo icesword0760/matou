@@ -19,6 +19,7 @@ use super::{
     },
 };
 use crate::{
+    pty::LaunchProfile,
     session_graph::{has_card_layout, project_scene_graph},
     sessions::{get_run, interrupt_run_in_transaction, require_no_active_run},
     storage::{CommandMetadata, DomainEventInput, execute},
@@ -62,6 +63,29 @@ pub fn close_card(
     replacement_ids: &HierarchyIds,
     default_task_title: &str,
     owned_run_id: Option<&str>,
+    committed_at: i64,
+) -> Result<Value> {
+    close_card_with_profile(
+        db,
+        command,
+        input,
+        replacement_ids,
+        default_task_title,
+        owned_run_id,
+        LaunchProfile::Shell,
+        committed_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn close_card_with_profile(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    input: &CloseSessionCardInput,
+    replacement_ids: &HierarchyIds,
+    default_task_title: &str,
+    owned_run_id: Option<&str>,
+    replacement_profile: LaunchProfile,
     committed_at: i64,
 ) -> Result<Value> {
     let result = execute(db, command, committed_at, |tx, events| {
@@ -195,6 +219,7 @@ pub fn close_card(
                             title: default_task_title,
                             now,
                             last_opened_at: now,
+                            initial_profile: replacement_profile,
                         },
                     )?;
                     outcome = "default-task-created";

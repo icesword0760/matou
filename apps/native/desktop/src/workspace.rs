@@ -2787,6 +2787,7 @@ const CONTROLS: &[&str] = &[
     "skin-error-restore",
     "skin-error-close",
     "split",
+    "plain-terminal",
     "quick-skin",
     "shortcuts",
     "project-instructions",
@@ -4327,6 +4328,8 @@ pub struct Workspace {
     locale: InterfaceLocale,
     locale_preference: LocalePreference,
     data_root: Option<PathBuf>,
+    primary_agent_kind: String,
+    pending_converted_shell_focus: Option<String>,
     agent_readiness: Option<Vec<matou_native_runtime::agent_readiness::AgentStatus>>,
     terminal_font_size: u8,
     shortcut_alt_down: bool,
@@ -5592,6 +5595,15 @@ impl Workspace {
             }),
             locale_preference,
             conversation_prefs: crate::conversation_preferences::Store::load(data_root.as_deref()),
+            primary_agent_kind: data_root
+                .as_deref()
+                .map_or(
+                    matou_native_core::pty::LaunchProfile::Codex,
+                    matou_native_core::pty::LaunchProfile::default_agent,
+                )
+                .kind()
+                .to_owned(),
+            pending_converted_shell_focus: None,
             data_root,
             agent_readiness: None,
             terminal_font_size,
@@ -7208,6 +7220,8 @@ impl Workspace {
                 &command,
                 Command::FocusSession { .. }
                     | Command::CreateShellSibling { .. }
+                    | Command::CreatePrimarySessionSibling { .. }
+                    | Command::ReconfigureEmptyCard { .. }
                     | Command::CreateAgentSibling { .. }
                     | Command::ForkSession { .. }
             )
@@ -7263,6 +7277,8 @@ impl Workspace {
                 &command,
                 Command::ReorderPinnedWorkspace { .. }
                     | Command::CreateShellSibling { .. }
+                    | Command::CreatePrimarySessionSibling { .. }
+                    | Command::ReconfigureEmptyCard { .. }
                     | Command::CreateAgentSibling { .. }
                     | Command::ReorderScene { .. }
             )
@@ -8546,9 +8562,16 @@ impl Workspace {
                 }
                 if new_tab
                     && window.focused(cx).is_none()
-                    && let Some(id) = self.active_level_focus()
+                    && let Some(id) = self.active_level_focus().map(str::to_owned)
                 {
-                    self.focus_created_shell(id, window, cx);
+                    if self.graph_node(&id).is_some_and(|node| node["currentMode"] == "shell") {
+                        self.focus_created_shell(&id, window, cx);
+                    } else if self.conversation_view(&id).is_none() {
+                        self.conversation
+                            .track_agent_view(&id, ConversationMode::Conversation);
+                    } else if let Some(focus) = self.card_content_focus(&id, cx) {
+                        window.focus(&focus);
+                    }
                 }
                 self.sync_terminal_input(window, cx);
                 if scene_changed
@@ -9456,6 +9479,18 @@ impl Workspace {
             view.preferences=self.conversation_prefs.effective(view.workspace_id.as_deref());
             view.agent_directory = self.graph_node(id)
                 .and_then(|node|node["cwd"].as_str()).map(str::to_owned);
+            let keep_dir_open = view.launchpad.dir_menu_open;
+            view.launchpad = self.build_launchpad_state(id, keep_dir_open);
+            let (launchpad_host, launchpad_card) = (parent.clone(), target.clone());
+            view.launchpad_action = Some(Rc::new(move |action, cx| {
+                let (launchpad_host, launchpad_card) =
+                    (launchpad_host.clone(), launchpad_card.clone());
+                cx.defer(move |cx| {
+                    let _ = launchpad_host.update(cx, |this, cx| {
+                        this.handle_launchpad_action(&launchpad_card, action, cx);
+                    });
+                });
+            }));
             let (host,card)=(parent.clone(),target.clone());
             view.agent_card_action=Some(Rc::new(move|action,window,cx|{
                 let (host,card)=(host.clone(),card.clone());
@@ -9494,6 +9529,200 @@ impl Workspace {
                 });
             }));
         });
+    }
+
+    fn build_launchpad_state(
+        &self,
+        id: &str,
+        keep_menu_open: bool,
+    ) -> crate::conversation_view::launchpad::LaunchpadState {
+        let workspace_root = self
+            .hierarchy
+            .as_ref()
+            .and_then(|h| h.workspace.as_ref())
+            .filter(|w| !w.root_directory.is_empty())
+            .map(|w| PathBuf::from(&w.root_directory));
+        let node = self.graph_node(id).or_else(|| self.hud_node(id));
+        let current_cwd = node
+            .and_then(|n| n["cwd"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| workspace_root.clone());
+        let current_branch = node.and_then(|n| {
+            n["worktree"]["branch"]
+                .as_str()
+                .or_else(|| n["git"]["branch"].as_str())
+        });
+        let mut known_worktrees = Vec::new();
+        for peer in session_levels::nodes(&self.graph) {
+            if let (Some(branch), Some(wt_path)) = (
+                peer["worktree"]["branch"].as_str(),
+                peer["worktree"]["path"].as_str(),
+            ) && !wt_path.is_empty()
+            {
+                known_worktrees.push((branch.to_owned(), PathBuf::from(wt_path)));
+            }
+        }
+        let is_english = matches!(self.locale, InterfaceLocale::English);
+        let (current_dir_badge, dir_entries) =
+            crate::conversation_view::launchpad::collect_workspace_directories(
+                workspace_root.as_deref(),
+                current_cwd.as_deref(),
+                current_branch,
+                &known_worktrees,
+                is_english,
+            );
+        crate::conversation_view::launchpad::LaunchpadState {
+            enabled: true,
+            primary_kind: self.primary_agent_kind.clone(),
+            current_cwd,
+            current_dir_badge,
+            dir_entries,
+            dir_menu_open: keep_menu_open,
+        }
+    }
+
+    pub(super) fn sync_conversation_launchpads(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, Entity<ConversationView>)> = self
+            .conversation
+            .mounted_views()
+            .map(|(id, view)| (id.clone(), view.clone()))
+            .collect();
+        for (id, view) in targets {
+            let next_cwd_str = self
+                .graph_node(&id)
+                .and_then(|n| n["cwd"].as_str())
+                .map(str::to_owned);
+            let keep_open = view.read(cx).launchpad.dir_menu_open;
+            let next_state = self.build_launchpad_state(&id, keep_open);
+            view.update(cx, |v, cx| {
+                let changed = v.launchpad.primary_kind != next_state.primary_kind
+                    || v.launchpad.current_cwd != next_state.current_cwd
+                    || v.launchpad.current_dir_badge != next_state.current_dir_badge
+                    || v.agent_directory != next_cwd_str;
+                if let Some(cwd) = next_cwd_str {
+                    v.agent_directory = Some(cwd);
+                }
+                v.launchpad = next_state;
+                if changed {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(super) fn finish_converted_shell_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.pending_converted_shell_focus.clone() else {
+            return;
+        };
+        if !self.order.contains(&target) {
+            self.pending_converted_shell_focus = None;
+            return;
+        }
+        if self
+            .graph_node(&target)
+            .is_some_and(|n| n["currentMode"] == "shell")
+            && self.terminals.contains_key(&target)
+        {
+            self.pending_converted_shell_focus = None;
+            self.focus_created_shell(&target, window, cx);
+        }
+    }
+
+    fn handle_launchpad_action(
+        &mut self,
+        id: &str,
+        action: crate::conversation_view::launchpad::LaunchpadAction,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::conversation_view::launchpad::LaunchpadAction;
+        if self.dialog.is_some()
+            || self.agent_view_changing
+            || self.is_read_only()
+            || !self.active_path_valid()
+        {
+            return;
+        }
+        match action {
+            LaunchpadAction::SetPrimaryAgent(kind) => {
+                let Some(profile) = matou_native_core::pty::LaunchProfile::from_agent_kind(&kind)
+                else {
+                    return;
+                };
+                if let Some(root) = self.data_root.as_deref()
+                    && let Err(err) = profile.save_default_agent(root)
+                {
+                    eprintln!("[launchpad] save_default_agent failed: {err:#}");
+                    self.show_error_toast(
+                        self.locale.text(
+                            "保存默认主力 Agent 失败，请重试。",
+                            "Could not save default primary agent.",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                self.primary_agent_kind = profile.kind().to_owned();
+                self.sync_conversation_launchpads(cx);
+                cx.notify();
+            }
+            LaunchpadAction::SelectAgent {
+                target_kind,
+                draft_text,
+            } => {
+                self.conversation.prepare_reconfigure(id, false);
+                self.send(
+                    Command::ReconfigureEmptyCard {
+                        session_id: id.to_owned(),
+                        target_kind,
+                        target_cwd: None,
+                        draft_text: Some(draft_text),
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            LaunchpadAction::SelectDirectory {
+                target_cwd,
+                draft_text,
+            } => {
+                let target_kind = self
+                    .graph_node(id)
+                    .and_then(|n| n["currentMode"].as_str())
+                    .filter(|k| *k != "shell")
+                    .unwrap_or("codex")
+                    .to_owned();
+                self.conversation.prepare_reconfigure(id, false);
+                self.send(
+                    Command::ReconfigureEmptyCard {
+                        session_id: id.to_owned(),
+                        target_kind,
+                        target_cwd: Some(target_cwd.to_string_lossy().into_owned()),
+                        draft_text: Some(draft_text),
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            LaunchpadAction::ConvertToPlainShell => {
+                self.conversation.prepare_reconfigure(id, true);
+                self.pending_converted_shell_focus = Some(id.to_owned());
+                self.send(
+                    Command::ReconfigureEmptyCard {
+                        session_id: id.to_owned(),
+                        target_kind: "shell".into(),
+                        target_cwd: None,
+                        draft_text: None,
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+        }
     }
 
     fn agent_card_action(
@@ -13811,6 +14040,35 @@ impl Workspace {
         }
     }
 
+    fn create_primary_session_sibling(&mut self, cx: &mut Context<Self>) {
+        if !self.active_path_valid() || self.wiring.board_open {
+            return;
+        }
+        let (Some(scene), Some(source)) = (self.active_scene_id(), self.active_level_focus())
+        else {
+            return;
+        };
+        let command = Command::CreatePrimarySessionSibling {
+            scene_id: scene.to_owned(),
+            source_session_id: source.to_owned(),
+            parent_session_id: self.level_parent().map(str::to_owned),
+            target_kind: None,
+        };
+        self.flush_geometry(cx);
+        if self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_ok()
+        {
+            self.clear_pending_split();
+            self.cancel_new_card_reveal();
+            self.record_pending_shell_focus(true);
+            cx.notify();
+        } else {
+            self.clear_pending_shell_focus();
+        }
+    }
+
     fn create_shell_sibling(&mut self, cx: &mut Context<Self>) {
         if !self.active_path_valid() || self.wiring.board_open {
             return;
@@ -17476,7 +17734,7 @@ impl Workspace {
         }
         match (stroke.key.as_str(), mods.shift) {
             ("i", false) => self.toggle_theme_shortcut(cx),
-            ("d", false) => self.create_shell_sibling(cx),
+            ("d", false) => self.create_primary_session_sibling(cx),
             ("d", true) => {
                 if let Some(source) = self.active_level_focus().map(str::to_owned) {
                     self.split_pane(&source, SplitDirection::Vertical, cx);
@@ -17490,6 +17748,7 @@ impl Workspace {
                 }
             }
             ("t", false) => self.create_canvas(window, cx),
+            ("t", true) => self.create_shell_sibling(cx),
             ("]", false) => self.step_session(1, cx),
             ("[", false) => self.step_session(-1, cx),
             ("]" | "}", true) => self.step_scene(1, cx),
@@ -18475,10 +18734,51 @@ impl Workspace {
             } else {
                 self.button(
                     split_btn.cursor_pointer().tooltip({
-                        let label = self.locale.text("横向新增卡", "Add shell card");
+                        let label = self.locale.text("横向新增会话卡 (⌘D)", "Add conversation card");
                         move |_, cx| cx.new(|_| CardTooltip(label.into())).into()
                     }),
                     &self.control_focus["split"],
+                    |this, _, cx| this.create_primary_session_sibling(cx),
+                    cx,
+                )
+                .into_any_element()
+            }
+        })
+        .child({
+            let shell_disabled = !path_valid
+                || self.active_scene_id().is_none()
+                || self.active_level_focus().is_none();
+            let shell_btn = div()
+                .id("create-plain-terminal")
+                .relative()
+                .children(workspace_wiring::wiring_probe_bounds("create-plain-terminal".into()))
+                .size(px(28.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(
+                    "provider-shell",
+                    16.,
+                    rgba(palette.tabs.action_text),
+                ));
+            if self.read_only.is_some() {
+                self.read_only_disabled(shell_btn).into_any_element()
+            } else if shell_disabled {
+                shell_btn
+                    .opacity(0.5)
+                    .cursor(CursorStyle::OperationNotAllowed)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .into_any_element()
+            } else {
+                self.button(
+                    shell_btn.cursor_pointer().tooltip({
+                        let label = self
+                            .locale
+                            .text("横向新增普通本地终端 (⇧⌘T)", "Add local terminal");
+                        move |_, cx| cx.new(|_| CardTooltip(label.into())).into()
+                    }),
+                    &self.control_focus["plain-terminal"],
                     |this, _, cx| this.create_shell_sibling(cx),
                     cx,
                 )
@@ -29970,59 +30270,35 @@ mod conversation_workspace_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn agent_launch_switch_leaves_new_cards_as_shells_and_moves_focus_on_promotion() {
+    fn agent_launch_defaults_to_conversation_and_splits_primary_session_from_plain_shell() {
         use matou_native_runtime::protocol::ConversationAction;
         let root = tempfile::tempdir().unwrap();
         let mut app = TestAppContext::single();
         let card = "first";
         let (host, drain) = open_with_kind(&mut app, root.path(), card, "shell");
-        let toggle = |app: &mut TestAppContext| {
-            host.update(app, |view, window, cx| {
-                view.toggle_settings(window, cx);
-                view.settings
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .update(cx, |settings, cx| {
-                        settings.select_page(SettingsPage::SessionCards, window, cx);
-                        settings.focus_agent_launch_switch(window);
-                    });
-            })
-            .unwrap();
-            let mut visual = VisualTestContext::from_window(host.into(), app);
-            visual.update(|window, cx| window.draw(cx).clear());
-            visual.simulate_keystrokes("enter");
-            let mode = drain().into_iter().find_map(|cmd| match cmd {
-                Command::SetAgentView { mode } => Some(mode),
-                _ => None,
-            }).expect("settings requested a global change");
-            assert_ne!(ConversationMode::agent_launch_mode(root.path()), mode);
-            mode.save_agent_launch_mode(root.path()).unwrap();
-            host.update(app, |view, window, cx| {
-                view.apply(BridgeEvent::Runtime { generation: 0,
-                    event: Event::AgentViewResult { mode, error: None, folder: None } }, window, cx);
-                view.close_settings(window, cx);
-            }).unwrap();
-        };
-        toggle(&mut app);
         assert_eq!(
             ConversationMode::agent_launch_mode(root.path()),
             ConversationMode::Conversation
         );
         host.update(&mut app, |view, _, cx| {
             assert!(view.conversation_view(card).is_none());
-            view.create_shell_sibling(cx);
+            view.create_primary_session_sibling(cx);
         })
         .unwrap();
         let commands = drain();
         assert!(commands.iter().any(|cmd| matches!(
-            cmd, Command::CreateShellSibling { source_session_id, .. } if source_session_id == card
+            cmd,
+            Command::CreatePrimarySessionSibling { source_session_id, .. } if source_session_id == card
         )));
-        assert!(
-            !commands
-                .iter()
-                .any(|cmd| matches!(cmd, Command::Conversation { .. }))
-        );
+        host.update(&mut app, |view, _, cx| {
+            view.create_shell_sibling(cx);
+        })
+        .unwrap();
+        let shell_commands = drain();
+        assert!(shell_commands.iter().any(|cmd| matches!(
+            cmd,
+            Command::CreateShellSibling { source_session_id, .. } if source_session_id == card
+        )));
         host.update(&mut app, |view, window, cx| {
             view.clear_pending_shell_focus();
             window.focus(&view.terminals[card].read(cx).focus);
@@ -30043,28 +30319,44 @@ mod conversation_workspace_tests {
             cmd, Command::Conversation { card_id, action: ConversationAction::Inspect } if card_id == card
         )));
         confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            visual.debug_bounds("conversation-empty-launchpad").is_some(),
+            "empty conversation card renders the scheme-1 launchpad before the first message"
+        );
         host.update(&mut app, |view, window, cx| {
+            let menu = view.wiring_card_menu(card);
+            assert!(
+                !menu.items.iter().any(|item| {
+                    item.action == crate::card_context_menu::CardMenuAction::SwitchConversationMode
+                }),
+                "card context menu must no longer expose SwitchConversationMode"
+            );
             let surface = view.conversation_view(card).unwrap();
             assert!(surface.read(cx).focus().is_focused(window));
+            surface.update(cx, |conv, cx| {
+                conv.input.draft.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "@claude 帮我梳理登录逻辑", window, cx);
+                });
+                conv.composer_edited(cx);
+            });
         })
         .unwrap();
-        toggle(&mut app);
-        assert_eq!(
-            ConversationMode::agent_launch_mode(root.path()),
-            ConversationMode::Terminal
+        visual.update(|window, cx| window.draw(cx).clear());
+        let reconfigured = drain();
+        assert!(
+            reconfigured.iter().any(|cmd| matches!(
+                cmd,
+                Command::ReconfigureEmptyCard {
+                    session_id,
+                    target_kind,
+                    target_cwd: None,
+                    draft_text: Some(text),
+                } if session_id == card && target_kind == "claude-code" && text == "帮我梳理登录逻辑"
+            )),
+            "typing @claude + space on an empty card reconfigures the card in-place while preserving the remaining draft"
         );
-        confirm_mode(&mut app, host, card, ConversationMode::Terminal);
-        host.update(&mut app, |view, _, _| {
-            assert!(view.conversation_view(card).is_none())
-        })
-        .unwrap();
-        assert!(!drain().iter().any(|cmd| matches!(
-            cmd,
-            Command::Conversation {
-                action: ConversationAction::SetMode { .. },
-                ..
-            }
-        )));
     }
 
     #[::core::prelude::v1::test]
@@ -30487,6 +30779,11 @@ mod conversation_workspace_tests {
         index: usize,
         drain: &impl Fn() -> Vec<Command>,
     ) -> ConversationMode {
+        let target = if index == 0 {
+            ConversationMode::Terminal
+        } else {
+            ConversationMode::Conversation
+        };
         host.update(app, |view, window, cx| {
             view.toggle_settings(window, cx);
             view.settings
@@ -30495,24 +30792,21 @@ mod conversation_workspace_tests {
                 .0
                 .update(cx, |settings, cx| {
                     settings.select_page(SettingsPage::SessionCards, window, cx);
-                    settings.configure_agent_launch_mode(if index == 0 {
-                        ConversationMode::Conversation
-                    } else { ConversationMode::Terminal });
-                    settings.focus_agent_launch_switch(window);
                 });
+            view.send(Command::SetAgentView { mode: target }, cx);
         })
         .unwrap();
         let mut visual = VisualTestContext::from_window(host.into(), app);
         visual.update(|window, cx| window.draw(cx).clear());
-        visual.simulate_keystrokes("enter");
-        let mode = drain().into_iter().find_map(|command| match command {
-            Command::SetAgentView { mode } => Some(mode),
-            _ => None,
-        }).expect("settings send one global mode to the runtime");
-        assert_eq!(mode, if index == 0 { ConversationMode::Terminal } else { ConversationMode::Conversation });
+        let mode = drain()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::SetAgentView { mode } => Some(mode),
+                _ => None,
+            })
+            .expect("settings send one global mode to the runtime");
+        assert_eq!(mode, target);
         host.update(app, |view, _, _| assert!(view.settings.is_some())).unwrap();
-        let mut visual = VisualTestContext::from_window(host.into(), app);
-        visual.update(|window, cx| window.draw(cx).clear());
         mode
     }
 

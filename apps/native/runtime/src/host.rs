@@ -1300,6 +1300,21 @@ pub enum Command {
         source_session_id: String,
         parent_session_id: Option<String>,
     },
+    CreatePrimarySessionSibling {
+        scene_id: String,
+        source_session_id: String,
+        parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+    },
+    ReconfigureEmptyCard {
+        session_id: String,
+        target_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_text: Option<String>,
+    },
     SelectScene {
         scene_id: String,
     },
@@ -5222,7 +5237,21 @@ fn run_writable(
             .into_owned(),
         now: now(),
     };
-    let hierarchy = hierarchy::bootstrap_window(
+    let initial_bootstrap_profile = if wiring.composer_v1 && wiring.restore_verification_v1 {
+        LaunchProfile::default_agent(&data_root)
+    } else {
+        LaunchProfile::Shell
+    };
+    let bootstrap_ids = HierarchyIds {
+        workspace_id: id(),
+        execution_context_id: id(),
+        task_id: id(),
+        scene_id: id(),
+        root_node_id: id(),
+        session_id: id(),
+        mount_id: id(),
+    };
+    let hierarchy = hierarchy::bootstrap_window_with_profile(
         &mut connection,
         &CommandMetadata {
             command_id: id(),
@@ -5232,21 +5261,26 @@ fn run_writable(
             correlation_id: None,
         },
         &input,
-        &HierarchyIds {
-            workspace_id: id(),
-            execution_context_id: id(),
-            task_id: id(),
-            scene_id: id(),
-            root_node_id: id(),
-            session_id: id(),
-            mount_id: id(),
-        },
+        &bootstrap_ids,
         "默认",
+        initial_bootstrap_profile,
         now(),
     )?;
     let mut owner = ShellOwner::new(connection, ownership, id)?;
     owner.restore_verification_v1 = wiring.restore_verification_v1;
     owner.composer_v1 = wiring.composer_v1;
+    if initial_bootstrap_profile.is_agent()
+        && hierarchy
+            .session
+            .as_ref()
+            .is_some_and(|s| s.id == bootstrap_ids.session_id)
+    {
+        let _ = owner.open_promoted_agent_in_conversation(
+            &data_root,
+            &bootstrap_ids.session_id,
+            "default",
+        );
+    }
     let (sessions, clean_exit) = match run_writable_domain(
         options,
         incoming,
@@ -6862,6 +6896,8 @@ fn run_writable_domain(
                     | Command::DeleteTask { .. }
                     | Command::CreateCanvas { .. }
                     | Command::CreateShellSibling { .. }
+                    | Command::CreatePrimarySessionSibling { .. }
+                    | Command::ReconfigureEmptyCard { .. }
                     | Command::CreateAgentSibling { .. }
                     | Command::ForkSession { .. }
                     | Command::RetryFork { .. }
@@ -6921,6 +6957,8 @@ fn run_writable_domain(
                         | Command::SelectTask { .. }
                         | Command::CreateCanvas { .. }
                         | Command::CreateShellSibling { .. }
+                        | Command::CreatePrimarySessionSibling { .. }
+                        | Command::ReconfigureEmptyCard { .. }
                         | Command::CreateAgentSibling { .. }
                         | Command::RetryFork { .. }
                         | Command::SelectScene { .. }
@@ -9351,6 +9389,8 @@ fn run_writable_domain(
                 | Command::DeleteTask { .. }
                 | Command::CreateCanvas { .. }
                 | Command::CreateShellSibling { .. }
+                | Command::CreatePrimarySessionSibling { .. }
+                | Command::ReconfigureEmptyCard { .. }
                 | Command::CreateAgentSibling { .. }
                 | Command::ForkSession { .. }
                 | Command::RetryFork { .. }
@@ -15699,6 +15739,11 @@ fn navigate(
         } => Some((resume.clone(), branch.clone(), text_history.clone())),
         _ => None,
     };
+    let default_card_profile = if owner.unified_agent_view() {
+        LaunchProfile::default_agent(data_root)
+    } else {
+        LaunchProfile::Shell
+    };
     match command {
         Command::CreateWorkspace { root_directory } => {
             let directory = resolve_workspace_directory(&root_directory)?;
@@ -15712,12 +15757,23 @@ fn navigate(
                 navigation: None,
                 now: time,
             };
-            owner.create_workspace(
+            let new_ids = hierarchy_ids();
+            let result = owner.create_workspace_with_profile(
                 &metadata("hierarchy.create-workspace", &serde_json::to_value(&input)?),
                 &input,
-                &hierarchy_ids(),
+                &new_ids,
+                default_card_profile,
                 time,
             )?;
+            if default_card_profile.is_agent()
+                && result["created"]["session"]["id"].as_str() == Some(new_ids.session_id.as_str())
+            {
+                owner.open_promoted_agent_in_conversation(
+                    data_root,
+                    &new_ids.session_id,
+                    "default",
+                )?;
+            }
         }
         Command::SelectWorkspace { workspace_id } => {
             owner.select_workspace(&workspaces::SelectWorkspaceInput {
@@ -15800,12 +15856,23 @@ fn navigate(
                 navigation: None,
                 now: time,
             };
-            owner.create_task(
+            let new_ids = hierarchy_ids();
+            let result = owner.create_task_with_profile(
                 &metadata("hierarchy.create-task", &serde_json::to_value(&input)?),
                 &input,
-                &hierarchy_ids(),
+                &new_ids,
+                default_card_profile,
                 time,
             )?;
+            if default_card_profile.is_agent()
+                && result["created"]["session"]["id"].as_str() == Some(new_ids.session_id.as_str())
+            {
+                owner.open_promoted_agent_in_conversation(
+                    data_root,
+                    &new_ids.session_id,
+                    "default",
+                )?;
+            }
         }
         Command::SelectTask { task_id } => {
             owner.select_task(&tasks::SelectTaskInput {
@@ -15865,12 +15932,25 @@ fn navigate(
                 task_id,
                 now: time,
             };
-            let disposed = owner.delete_task(
+            let replacement_ids = hierarchy_ids();
+            let (disposed, _) = owner.delete_task_with_profile(
                 &metadata("hierarchy.delete-task", &serde_json::to_value(&input)?),
                 &input,
-                &hierarchy_ids(),
+                &replacement_ids,
+                default_card_profile,
                 time,
             )?;
+            if default_card_profile.is_agent()
+                && owner
+                    .session(&replacement_ids.session_id)?
+                    .is_some_and(|s| s.archived_at.is_none())
+            {
+                owner.open_promoted_agent_in_conversation(
+                    data_root,
+                    &replacement_ids.session_id,
+                    "default",
+                )?;
+            }
             return Ok((owner.hierarchy(window_id)?, disposed, None));
         }
         Command::CreateCanvas { task_id } => {
@@ -15881,12 +15961,69 @@ fn navigate(
                 navigation: None,
                 now: time,
             };
-            owner.create_canvas(
+            owner.create_canvas_with_profile(
                 &metadata("hierarchy.create-canvas", &serde_json::to_value(&input)?),
                 &input,
                 &ids,
                 &messages,
+                default_card_profile,
                 time,
+            )?;
+            if default_card_profile.is_agent() {
+                owner.open_promoted_agent_in_conversation(data_root, &ids.session_id, "default")?;
+            }
+        }
+        Command::CreatePrimarySessionSibling {
+            scene_id,
+            source_session_id,
+            parent_session_id,
+            target_kind,
+        } => {
+            let profile = match target_kind.as_deref() {
+                None | Some("default" | "") => LaunchProfile::default_agent(data_root),
+                Some(explicit) => LaunchProfile::from_agent_kind(explicit)
+                    .with_context(|| format!("Unknown agent kind: {explicit}"))?,
+            };
+            let input = CreateShellSiblingInput {
+                window_id: window_id.into(),
+                scene_id,
+                source_session_id,
+                parent_session_id,
+                execution_context_id: None,
+                title: None,
+                navigation: None,
+                now: time,
+            };
+            owner.create_primary_session_sibling(
+                data_root,
+                &metadata(
+                    "hierarchy.create-primary-sibling",
+                    &json!({"input": input, "profile": profile.kind()}),
+                ),
+                &input,
+                &ids,
+                &messages,
+                profile,
+                time,
+            )?;
+        }
+        Command::ReconfigureEmptyCard {
+            session_id,
+            target_kind,
+            target_cwd,
+            draft_text,
+        } => {
+            let profile = match target_kind.trim() {
+                "shell" => LaunchProfile::Shell,
+                other => LaunchProfile::from_agent_kind(other)
+                    .with_context(|| format!("Unknown target card kind: {other}"))?,
+            };
+            owner.reconfigure_empty_card(
+                data_root,
+                &session_id,
+                profile,
+                target_cwd.as_deref(),
+                draft_text.as_deref(),
             )?;
         }
         Command::CreateAgentSibling {
@@ -16059,12 +16196,23 @@ fn navigate(
                 preserve_scene_on_last_session,
                 now: time,
             };
-            let result = owner.close_session_card(
+            let replacement_ids = hierarchy_ids();
+            let result = owner.close_session_card_with_profile(
                 &metadata("hierarchy.delete-session", &serde_json::to_value(&input)?),
                 &input,
-                &hierarchy_ids(),
+                &replacement_ids,
+                default_card_profile,
                 time,
             )?;
+            if default_card_profile.is_agent()
+                && result["outcome"].as_str() == Some("default-task-created")
+            {
+                owner.open_promoted_agent_in_conversation(
+                    data_root,
+                    &replacement_ids.session_id,
+                    "default",
+                )?;
+            }
             let disposed = serde_json::from_value(result["disposedSessionIds"].clone())?;
             let action = json!({
                 "action": "close-session-card",

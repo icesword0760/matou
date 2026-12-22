@@ -13,7 +13,10 @@ use super::{
         settle_departing_scene_pending,
     },
 };
-use crate::storage::{CommandMetadata, DomainEventInput, execute};
+use crate::{
+    pty::LaunchProfile,
+    storage::{CommandMetadata, DomainEventInput, execute},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +120,28 @@ pub fn create_task(
     workspace_path_invalid: &str,
     committed_at: i64,
 ) -> Result<Value> {
+    create_task_with_profile(
+        connection,
+        command,
+        input,
+        ids,
+        new_task_title,
+        workspace_path_invalid,
+        LaunchProfile::Shell,
+        committed_at,
+    )
+}
+
+pub fn create_task_with_profile(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    input: &CreateTaskInput,
+    ids: &HierarchyIds,
+    new_task_title: &str,
+    workspace_path_invalid: &str,
+    initial_profile: LaunchProfile,
+    committed_at: i64,
+) -> Result<Value> {
     let commit = execute(connection, command, committed_at, |tx, events| {
         let window_id = &input.window_id;
         let now = input.now;
@@ -146,6 +171,7 @@ pub fn create_task(
                 title: &title,
                 now,
                 last_opened_at: 0,
+                initial_profile,
             },
         )?;
         if input.navigation.as_deref() == Some("preserve") {
@@ -511,6 +537,26 @@ pub fn delete_task(
     default_task_title: &str,
     committed_at: i64,
 ) -> Result<Value> {
+    delete_task_with_profile(
+        connection,
+        command,
+        input,
+        ids,
+        default_task_title,
+        LaunchProfile::Shell,
+        committed_at,
+    )
+}
+
+pub fn delete_task_with_profile(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    input: &DeleteTaskInput,
+    ids: &HierarchyIds,
+    default_task_title: &str,
+    replacement_profile: LaunchProfile,
+    committed_at: i64,
+) -> Result<Value> {
     ensure!(
         input.confirmed_intent.as_deref()
             == Some(format!("delete-task:{}", input.task_id).as_str()),
@@ -569,6 +615,7 @@ pub fn delete_task(
                     title: default_task_title,
                     now,
                     last_opened_at: now,
+                    initial_profile: replacement_profile,
                 },
             )?;
         } else {
@@ -634,6 +681,7 @@ pub(super) struct NewTask<'a> {
     pub(super) title: &'a str,
     pub(super) now: i64,
     pub(super) last_opened_at: i64,
+    pub(super) initial_profile: LaunchProfile,
 }
 
 pub(super) fn insert_task_hierarchy(
@@ -649,6 +697,7 @@ pub(super) fn insert_task_hierarchy(
         title,
         now,
         last_opened_at,
+        initial_profile,
     } = task;
     let mut order = Vec::new();
     let mut exists =
@@ -682,6 +731,8 @@ pub(super) fn insert_task_hierarchy(
             last_opened_at
         ],
     )?;
+    let session_kind = initial_profile.kind();
+    let session_title = initial_profile.default_title();
     tx.execute(
         "INSERT INTO scenes (id, task_id, name, mode, root_node_id, title_pinned, sort_key,
            layout_revision, created_at, updated_at)
@@ -689,7 +740,7 @@ pub(super) fn insert_task_hierarchy(
         params![
             ids.scene_id,
             ids.task_id,
-            format!("Shell · {root}"),
+            format!("{session_title} · {root}"),
             ids.root_node_id,
             now,
             now
@@ -703,11 +754,13 @@ pub(super) fn insert_task_hierarchy(
     tx.execute(
         "INSERT INTO sessions (id, task_id, execution_context_id, kind, status, title,
            created_at, updated_at, last_activity_at, version)
-         VALUES (?, ?, ?, 'shell', 'created', 'Shell', ?, ?, ?, 1)",
+         VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, 1)",
         params![
             ids.session_id,
             ids.task_id,
             ids.execution_context_id,
+            session_kind,
+            session_title,
             now,
             now,
             now

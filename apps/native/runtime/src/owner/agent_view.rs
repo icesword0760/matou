@@ -1154,4 +1154,68 @@ mod tests {
         assert!(!after_global.manual_override);
         Ok(())
     }
+
+    #[test]
+    fn empty_card_reconfigure_switches_agent_cwd_and_shell_and_blocks_after_prompt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let sub_dir = root.join("packages/web");
+        std::fs::create_dir_all(&sub_dir)?;
+
+        let mut owner = open_owner_with_card(root, "empty-card")?;
+        owner.conversation_fixtures = false;
+        owner.composer_v1 = true;
+        owner.restore_verification_v1 = true;
+        assert!(!owner.tracks_shell_input("empty-card"));
+        assert_eq!(ConversationMode::agent_launch_mode(root), Conversation);
+
+        owner.promote_shell_to_agent("empty-card", LaunchProfile::Codex)?;
+        owner.open_promoted_agent_in_conversation(root, "empty-card", "default")?;
+
+        let sub_str = sub_dir.to_string_lossy().into_owned();
+        owner.reconfigure_empty_card(
+            root,
+            "empty-card",
+            LaunchProfile::ClaudeCode,
+            Some(&sub_str),
+            Some("保留的草稿内容"),
+        )?;
+        let updated = owner.session("empty-card")?.expect("reconfigured session");
+        assert_eq!(updated.kind, "claude-code");
+        assert_eq!(updated.title, "Claude");
+        assert_eq!(updated.cwd, sub_str);
+        assert!(owner.fresh_sibling_session("empty-card")?);
+        let saved_record = ConversationModeRecord::load(root, "empty-card")?;
+        assert_eq!(saved_record.conversation_mode, Conversation);
+        assert_eq!(
+            saved_record.draft.as_ref().map(|d| d.text.as_str()),
+            Some("保留的草稿内容")
+        );
+
+        // Once a user prompt has been recorded in provider_bindings, launchpad reconfiguration must refuse.
+        owner.connection.execute(
+            "INSERT INTO provider_bindings (
+               id, session_id, provider, provider_session_id, resume_state, metadata_json,
+               created_at, updated_at
+             ) VALUES ('b1', 'empty-card', 'claude-code', 's1', 'available', '{\"observedUserPrompt\":true}', 1, 1)",
+            [],
+        )?;
+        assert!(
+            owner
+                .reconfigure_empty_card(root, "empty-card", LaunchProfile::Dsh, None, None)
+                .is_err()
+        );
+
+        // Clear the synthetic binding and verify converting an untouched card to plain Shell.
+        owner
+            .connection
+            .execute("DELETE FROM provider_bindings WHERE session_id='empty-card'", [])?;
+        owner.reconfigure_empty_card(root, "empty-card", LaunchProfile::Shell, None, None)?;
+        let shell_session = owner.session("empty-card")?.expect("converted shell");
+        assert_eq!(shell_session.kind, "shell");
+        assert_eq!(shell_session.title, "Shell");
+        assert_eq!(shell_session.cwd, sub_str);
+        assert!(!owner.conversation_modes.contains("empty-card"));
+        Ok(())
+    }
 }

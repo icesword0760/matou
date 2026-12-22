@@ -78,6 +78,36 @@ impl Entry {
         self.id!="card-action" && !s.is_empty() && (self.native == s || self.aliases.iter().any(|a| a == s))
     }
 }
+
+impl Composer {
+    pub(in crate::conversation_view) fn has_submitted(&self) -> bool {
+        self.submitted.is_some()
+    }
+
+    pub(in crate::conversation_view) fn active_model_summary(&self) -> Option<String> {
+        let catalog = self.catalog.as_ref()?;
+        let model = catalog
+            .control
+            .confirmed_model
+            .as_deref()
+            .or(catalog.control.model.as_deref())?
+            .trim();
+        if model.is_empty() {
+            return None;
+        }
+        if let Some(effort) = catalog
+            .control
+            .confirmed_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            Some(format!("{model} · {effort}"))
+        } else {
+            Some(model.to_owned())
+        }
+    }
+}
 #[derive(Clone, Default)]
 pub struct ControlState {
     pub expected_turn: Option<String>,
@@ -608,16 +638,6 @@ impl Composer {
         if e.id == "agent-panel" {
             return if args.is_empty() { Ok(Plan::Open(key)) } else {
                 Err(locale.text("请在指令面板中填写参数，草稿已保留", "Use the command panel. Draft kept."))
-            };
-        }
-        if e.id == "local-terminal" {
-            return if args.is_empty() {
-                Ok(Plan::Open(key))
-            } else {
-                Err(locale.text(
-                    "请单独使用这条指令，草稿已保留",
-                    "Use this command on its own. Draft kept.",
-                ))
             };
         }
         let mut consume = if token.is_some() || use_body {

@@ -981,12 +981,17 @@ pub enum ConversationMode {
 impl ConversationMode {
     const AGENT_LAUNCH_PREFERENCE: &str = "agent-launch-view.json";
 
-    /// The global preference is committed after all active agents switch.
+    /// The global preference defaults to Conversation in UI-only agent mode.
     pub fn agent_launch_mode(root: &Path) -> Self {
         std::fs::read(root.join(Self::AGENT_LAUNCH_PREFERENCE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or(Self::Conversation)
+    }
+
+    pub fn enforce_conversation_only(root: &Path) -> Result<()> {
+        Self::Conversation.save_agent_launch_mode(root)?;
+        ConversationModeRecord::clear_manual_overrides(root)
     }
 
     pub fn save_agent_launch_mode(self, root: &Path) -> Result<()> {
@@ -5494,8 +5499,34 @@ impl ShellOwner {
              JOIN command_deduplication AS command ON command.command_id = event.command_id
              JOIN sessions AS session ON session.id = event.session_id
              WHERE session.id = ? AND session.status = 'created' AND session.archived_at IS NULL
-               AND event.event_type = 'session.created'
-               AND command.command_type IN ('structure.create.session', 'hierarchy.rescue-session', 'hierarchy.create-agent-sibling', 'hierarchy.import-session-text')
+               AND (
+                 (event.event_type = 'session.created'
+                  AND command.command_type IN (
+                    'structure.create.session',
+                    'hierarchy.rescue-session',
+                    'hierarchy.create-agent-sibling',
+                    'hierarchy.create-primary-sibling',
+                    'hierarchy.import-session-text'
+                  ))
+                 OR (event.event_type = 'session.created'
+                     AND command.command_type IN (
+                       'window.bootstrap',
+                       'hierarchy.create-workspace',
+                       'hierarchy.create-task',
+                       'hierarchy.delete-task',
+                       'hierarchy.delete-session',
+                       'hierarchy.create-canvas'
+                     )
+                     AND json_valid(event.payload_json)
+                     AND COALESCE(
+                       json_extract(event.payload_json, '$.kind'),
+                       json_extract(event.payload_json, '$.session.kind')
+                     ) IS NOT 'shell')
+                 OR (event.event_type = 'session.updated'
+                     AND command.command_type = 'session.reconfigure-untouched'
+                     AND json_valid(event.payload_json)
+                     AND json_extract(event.payload_json, '$.session.kind') IS NOT 'shell')
+               )
                AND NOT EXISTS (SELECT 1 FROM session_runs WHERE session_id = session.id))",
             [session_id], |row| row.get(0),
         )?)
@@ -6770,12 +6801,24 @@ impl ShellOwner {
         ids: &HierarchyIds,
         committed_at: i64,
     ) -> Result<Value> {
-        workspaces::create_workspace(
+        self.create_workspace_with_profile(command, input, ids, LaunchProfile::Shell, committed_at)
+    }
+
+    pub fn create_workspace_with_profile(
+        &mut self,
+        command: &CommandMetadata,
+        input: &workspaces::CreateWorkspaceInput,
+        ids: &HierarchyIds,
+        initial_profile: LaunchProfile,
+        committed_at: i64,
+    ) -> Result<Value> {
+        workspaces::create_workspace_with_profile(
             &mut self.connection,
             command,
             input,
             ids,
             "默认",
+            initial_profile,
             committed_at,
         )
     }
@@ -6956,13 +6999,25 @@ impl ShellOwner {
         ids: &HierarchyIds,
         committed_at: i64,
     ) -> Result<Value> {
-        tasks::create_task(
+        self.create_task_with_profile(command, input, ids, LaunchProfile::Shell, committed_at)
+    }
+
+    pub fn create_task_with_profile(
+        &mut self,
+        command: &CommandMetadata,
+        input: &tasks::CreateTaskInput,
+        ids: &HierarchyIds,
+        initial_profile: LaunchProfile,
+        committed_at: i64,
+    ) -> Result<Value> {
+        tasks::create_task_with_profile(
             &mut self.connection,
             command,
             input,
             ids,
             "新事项",
             "工作区目录不可用，请先在本地恢复原路径，或移出该工作区",
+            initial_profile,
             committed_at,
         )
     }
@@ -7014,17 +7069,31 @@ impl ShellOwner {
         ids: &HierarchyIds,
         committed_at: i64,
     ) -> Result<Vec<String>> {
-        let result = tasks::delete_task(
+        let (disposed, _) =
+            self.delete_task_with_profile(command, input, ids, LaunchProfile::Shell, committed_at)?;
+        Ok(disposed)
+    }
+
+    pub fn delete_task_with_profile(
+        &mut self,
+        command: &CommandMetadata,
+        input: &tasks::DeleteTaskInput,
+        ids: &HierarchyIds,
+        replacement_profile: LaunchProfile,
+        committed_at: i64,
+    ) -> Result<(Vec<String>, Value)> {
+        let result = tasks::delete_task_with_profile(
             &mut self.connection,
             command,
             input,
             ids,
             "默认",
+            replacement_profile,
             committed_at,
         )?;
         let disposed: Vec<String> = serde_json::from_value(result["disposedSessionIds"].clone())?;
         self.retire_sessions(&disposed);
-        Ok(disposed)
+        Ok((disposed, result))
     }
 
     pub fn geometry(
@@ -7075,14 +7144,184 @@ impl ShellOwner {
         messages: &canvas::CanvasMessages<'_>,
         committed_at: i64,
     ) -> Result<Value> {
-        canvas::create_canvas(
+        self.create_canvas_with_profile(
+            command,
+            input,
+            ids,
+            messages,
+            LaunchProfile::Shell,
+            committed_at,
+        )
+    }
+
+    pub fn create_canvas_with_profile(
+        &mut self,
+        command: &CommandMetadata,
+        input: &canvas::CreateCanvasInput,
+        ids: &canvas::CanvasIds,
+        messages: &canvas::CanvasMessages<'_>,
+        initial_profile: LaunchProfile,
+        committed_at: i64,
+    ) -> Result<Value> {
+        canvas::create_canvas_with_profile(
+            &mut self.connection,
+            command,
+            input,
+            ids,
+            messages,
+            initial_profile,
+            committed_at,
+        )
+    }
+
+    pub fn create_primary_session_sibling(
+        &mut self,
+        root: &Path,
+        command: &CommandMetadata,
+        input: &canvas::CreateShellSiblingInput,
+        ids: &canvas::CanvasIds,
+        messages: &canvas::CanvasMessages<'_>,
+        profile: LaunchProfile,
+        committed_at: i64,
+    ) -> Result<Value> {
+        ensure!(profile.is_agent(), "Primary session sibling must be an agent profile");
+        let session = self
+            .session(&input.source_session_id)?
+            .filter(|s| s.archived_at.is_none())
+            .context("Session does not exist")?;
+        let sibling_profile = canvas::SessionSiblingProfile {
+            kind: profile,
+            cwd: Some(&session.cwd),
+            initial_options: None,
+        };
+        let created = canvas::create_session_sibling(
             &mut self.connection,
             command,
             input,
             ids,
             messages,
             committed_at,
-        )
+            &sibling_profile,
+        )?;
+        self.open_promoted_agent_in_conversation(root, &ids.session_id, "default")?;
+        Ok(created)
+    }
+
+    pub fn reconfigure_empty_card(
+        &mut self,
+        root: &Path,
+        session_id: &str,
+        target_profile: LaunchProfile,
+        target_cwd: Option<&str>,
+        draft_text: Option<&str>,
+    ) -> Result<()> {
+        ensure!(!self.control_is_read_only()?, "当前为只读模式，无法修改会话。");
+        let stored = self
+            .session(session_id)?
+            .filter(|s| s.archived_at.is_none())
+            .context("会话不存在或已关闭。")?;
+        ensure!(
+            stored.kind != "shell",
+            "仅尚未发送消息的空会话卡可原地切换。"
+        );
+        ensure!(
+            !self.has_shell_worker(session_id)
+                && !self.mode_switches.contains_key(session_id)
+                && !self.asides.contains_key(session_id),
+            "当前卡片忙碌中，无法原地切换。"
+        );
+        let record = ConversationModeRecord::load(root, session_id)?;
+        ensure!(
+            record.continuations.empty() && record.backfill.is_none(),
+            "已有对话记录的卡片不能从空卡启动台改写。"
+        );
+        if let Some(card) = self.conversation_cards.get(session_id) {
+            ensure!(
+                !card.submitted
+                    && !card.has_unresolved_submit()
+                    && card.pending.is_none()
+                    && !card.outbox.active()
+                    && !matches!(
+                        card.state,
+                        EngineState::Ready {
+                            idle: false,
+                            ..
+                        } | EngineState::Ready {
+                            root_running: true,
+                            ..
+                        }
+                    ),
+                "首条消息已发出，无法再按空卡改写。"
+            );
+        }
+        let validated_cwd = match target_cwd {
+            Some(raw) => {
+                let path = Path::new(raw.trim());
+                ensure!(path.is_absolute() && path.is_dir(), "所选目录不存在或不可访问。");
+                Some(raw.trim().to_owned())
+            }
+            None => None,
+        };
+        let mut preserved_draft = self
+            .conversation_cards
+            .get(session_id)
+            .map(|c| c.draft.clone())
+            .or(record.draft);
+        if let Some(latest_text) = draft_text {
+            let mut updated = preserved_draft.unwrap_or_default();
+            updated.text = latest_text.to_owned();
+            updated.version = updated.version.saturating_add(1);
+            preserved_draft = Some(updated);
+        }
+        let preserved_reattach = self
+            .conversation_cards
+            .get(session_id)
+            .map_or(record.reattach_materials, |c| !c.materials.anchors.is_empty());
+        let owned_run_id = self
+            .conversation_cards
+            .get(session_id)
+            .and_then(|c| c.conversation_run_id.clone());
+
+        if let Some(card) = self.conversation_cards.remove(session_id) {
+            self.retired_workers.retain_mut(|(_, worker)| !worker.finished_ok());
+            self.retired_workers.push((session_id.to_owned(), card.worker.retire()));
+        }
+        self.conversation_timelines.remove(session_id);
+        self.conversation_replay.remove(session_id);
+        self.switch_blocked.remove(session_id);
+
+        let cmd_id = (self.next_id)();
+        let commit = sessions::reconfigure_untouched_session(
+            &mut self.connection,
+            &command(
+                cmd_id.clone(),
+                "session.reconfigure-untouched",
+                format!("{session_id}:{cmd_id}"),
+            ),
+            session_id,
+            target_profile,
+            validated_cwd.as_deref(),
+            owned_run_id.as_deref(),
+            now(),
+        )?;
+        self.pending.push(OwnerEvent::Domain(commit));
+
+        if target_profile == LaunchProfile::Shell {
+            let _ = std::fs::remove_file(conversation_mode_path(root, session_id));
+            self.conversation_modes.remove(session_id);
+            self.pending_conversation_starts.remove(session_id);
+        } else {
+            let next_record = ConversationModeRecord {
+                conversation_mode: ConversationMode::Conversation,
+                draft: preserved_draft,
+                reattach_materials: preserved_reattach,
+                ..Default::default()
+            };
+            next_record.save(root, session_id)?;
+            self.conversation_modes.insert(session_id.to_owned());
+            self.pending_conversation_starts.insert(session_id.to_owned());
+        }
+        Ok(())
     }
 
     pub fn create_shell_sibling(
@@ -7214,18 +7453,41 @@ impl ShellOwner {
         replacement_ids: &HierarchyIds,
         committed_at: i64,
     ) -> Result<Value> {
-        let run_id = self
+        self.close_session_card_with_profile(
+            command,
+            input,
+            replacement_ids,
+            LaunchProfile::Shell,
+            committed_at,
+        )
+    }
+
+    pub fn close_session_card_with_profile(
+        &mut self,
+        command: &CommandMetadata,
+        input: &cards::CloseSessionCardInput,
+        replacement_ids: &HierarchyIds,
+        replacement_profile: LaunchProfile,
+        committed_at: i64,
+    ) -> Result<Value> {
+        let owned_run_id = self
             .shells
             .get(&input.session_id)
             .filter(|shell| !shell.ended && (!shell.retiring || shell.stop_completion.is_some()))
-            .map(|shell| shell.run_id.as_str());
-        let result = cards::close_card(
+            .map(|shell| shell.run_id.clone())
+            .or_else(|| {
+                self.conversation_cards
+                    .get(&input.session_id)
+                    .and_then(|card| card.conversation_run_id.clone())
+            });
+        let result = cards::close_card_with_profile(
             &mut self.connection,
             command,
             input,
             replacement_ids,
             "默认",
-            run_id,
+            owned_run_id.as_deref(),
+            replacement_profile,
             committed_at,
         )?;
         self.retire_sessions(std::slice::from_ref(&input.session_id));
@@ -8083,9 +8345,13 @@ impl ShellOwner {
     }
 
     pub(crate) fn tracks_shell_input(&self, session_id: &str) -> bool {
-        self.shells
-            .get(session_id)
-            .is_some_and(|shell| shell.is_shell && !shell.ended && !shell.retiring)
+        // In composer_v1 (UI-only agent mode), plain Shell cards pass all commands
+        // straight through to the shell without intercepting or promoting agent CLIs.
+        !self.composer_v1
+            && self
+                .shells
+                .get(session_id)
+                .is_some_and(|shell| shell.is_shell && !shell.ended && !shell.retiring)
     }
 
     pub(crate) fn restore_shell_input(&self, session_id: &str, before: ShellInput) {
@@ -11062,7 +11328,8 @@ impl ShellOwner {
             }
         }
         #[cfg(any(unix, windows))]
-        let alias_input = is_shell.then(|| ShellInput::with_shell_environment(&options.launch));
+        let alias_input = (is_shell && !self.composer_v1)
+            .then(|| ShellInput::with_shell_environment(&options.launch));
         #[cfg(windows)]
         if !is_shell {
             let batch = crate::codex_launch::is_batch(&options.launch.executable);

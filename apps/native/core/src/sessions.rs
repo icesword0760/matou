@@ -571,6 +571,110 @@ pub fn promote_shell_to_agent(
     })
 }
 
+/// Reconfigure an untouched UI conversation card on the empty-card launchpad:
+/// switch to another agent profile, change its working directory, or convert
+/// it to a plain local Shell card before the first prompt is submitted.
+pub fn reconfigure_untouched_session(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    session_id: &str,
+    target_profile: LaunchProfile,
+    target_cwd: Option<&str>,
+    owned_run_id: Option<&str>,
+    now: i64,
+) -> Result<DomainCommit> {
+    let normalized_cwd = target_cwd.map(trim);
+    if let Some(cwd) = normalized_cwd {
+        ensure!(!cwd.is_empty(), "Session cwd must not be empty");
+    }
+    execute(db, command, now, |tx, events| {
+        let before = require_session(tx, session_id)?;
+        ensure!(
+            before.kind != "shell" && before.archived_at.is_none(),
+            "only an active agent card can be reconfigured from the empty launchpad"
+        );
+        let has_prompt: bool = tx.query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM provider_bindings
+                WHERE session_id = ?1
+                  AND json_valid(metadata_json)
+                  AND json_extract(metadata_json, '$.observedUserPrompt') = 1
+             )",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !has_prompt,
+            "cannot reconfigure a card that already has submitted conversation history"
+        );
+        if let Some(run_id) = owned_run_id
+            && let Some(run) = get_run(tx, run_id)?
+            && run.session_id == session_id
+            && matches!(run.status.as_str(), "starting" | "running")
+        {
+            let _ = interrupt_run_in_transaction(tx, command, run_id, now)?;
+        }
+        require_no_active_run(tx, session_id)?;
+        // Clear never-submitted startup runs/bindings so the new target opens as a clean card.
+        tx.execute(
+            "DELETE FROM provider_bindings WHERE session_id = ?",
+            [session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM session_runs WHERE session_id = ?",
+            [session_id],
+        )?;
+        let next_cwd = normalized_cwd.unwrap_or(&before.cwd);
+        let target_title = target_profile.default_title();
+        tx.execute(
+            "UPDATE sessions
+                SET kind = ?,
+                    status = 'created',
+                    work_status = 'idle',
+                    cwd = ?,
+                    title = CASE
+                        WHEN title_source = 'default'
+                          OR title IN ('Claude', 'Codex', 'DSH', 'Antigravity', 'Shell')
+                          OR title = id
+                        THEN ?
+                        ELSE title
+                    END,
+                    updated_at = ?,
+                    last_activity_at = ?,
+                    version = version + 1
+              WHERE id = ?",
+            params![
+                target_profile.kind(),
+                next_cwd,
+                target_title,
+                now,
+                now,
+                session_id
+            ],
+        )?;
+        let session = require_session(tx, session_id)?;
+        if next_cwd != before.cwd {
+            let mut cwd_event = session_event(
+                command,
+                "session.cwd-updated",
+                &before,
+                now,
+                json!({"cwd": next_cwd}),
+            );
+            cwd_event.event_id.push_str(":cwd");
+            events.push(cwd_event);
+        }
+        events.push(session_event(
+            command,
+            "session.updated",
+            &before,
+            now,
+            json!({"session": session}),
+        ));
+        Ok(serde_json::to_value(session)?)
+    })
+}
+
 pub fn return_promoted_claude_to_shell(
     db: &mut Connection,
     command: &CommandMetadata,

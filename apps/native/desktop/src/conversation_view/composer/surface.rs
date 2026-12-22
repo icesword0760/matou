@@ -52,7 +52,6 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
             "dsh-feedback" | "codex-feedback" => "icons/send.svg",
             "compact" | "compact-task" => "icons/compact.svg",
             "codex-review" => "icons/search.svg",
-            "local-terminal" => "icons/provider-shell.svg",
             "agent-panel" | "card-action" => match entry.native.as_str() {
                 "theme" | "color" => "icons/palette.svg",
                 "keybindings" | "keymap" => "icons/keyboard.svg",
@@ -194,6 +193,26 @@ impl ConversationView {
 
     pub(crate) fn composer_placeholder(&self) -> &'static str {
         let locale = self.strip_locale;
+        if self.is_empty_launchpad_visible() {
+            return match self.provider.map(|p| p.id()) {
+                Some(ProviderId::Codex) | None => locale.text(
+                    "发消息给 Codex，@ 引用文件（敲 @claude 空格 换家）",
+                    "Message Codex, @ files (@claude + Space to switch)",
+                ),
+                Some(ProviderId::Claude) => locale.text(
+                    "发消息给 Claude，@ 引用文件（敲 @codex 空格 换家）",
+                    "Message Claude, @ files (@codex + Space to switch)",
+                ),
+                Some(ProviderId::Antigravity) => locale.text(
+                    "发消息给 Antigravity，@ 引用文件（敲 @codex 空格 换家）",
+                    "Message Antigravity, @ files (@codex + Space to switch)",
+                ),
+                Some(ProviderId::Dsh) => locale.text(
+                    "发消息给 DSH，@ 引用文件（敲 @codex 空格 换家）",
+                    "Message DSH, @ files (@codex + Space to switch)",
+                ),
+            };
+        }
         let Some(c) = self.composer.catalog.as_ref().filter(|c| c.status == Status::Ready) else {
             return locale.text("输入消息…", "Message…");
         };

@@ -69,6 +69,11 @@ fn main() -> Result<()> {
     else {
         return Ok(());
     };
+    if matou_native_runtime::protocol::Features::local().composer_v1 {
+        let _ = matou_native_runtime::owner::ConversationMode::enforce_conversation_only(
+            &options.data_root,
+        );
+    }
     let probe = if dag_probe {
         Some(Probe::DagWindow)
     } else if cfg!(debug_assertions) {

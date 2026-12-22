@@ -38,6 +38,7 @@ use crate::{
 pub use crate::card_status_strip::{ConversationStateView, HostStatus, StatusAction};
 
 pub mod composer;
+pub mod launchpad;
 mod history_panel;
 use history_panel::HistoryPanel;
 mod history_process_group;
@@ -152,6 +153,8 @@ pub struct ConversationView {
     requests_only: bool,
     pub agent_directory: Option<String>,
     pub agent_card_action: Option<std::rc::Rc<dyn Fn(AgentCardAction, &mut Window, &mut App)>>,
+    pub launchpad: launchpad::LaunchpadState,
+    pub launchpad_action: Option<launchpad::LaunchpadCallback>,
     pub(super) timeline: Timeline,
     copied_message: Option<(SharedString, Task<()>)>,
     live_rows: LiveRows,
@@ -240,6 +243,8 @@ impl ConversationView {
             open_settings: None,
             agent_directory: None,
             agent_card_action: None,
+            launchpad: launchpad::LaunchpadState::default(),
+            launchpad_action: None,
             strip: conversation_states::StripControls::new(cx),
             host_statuses: Vec::new(),
             strip_commands: None,
@@ -1714,9 +1719,16 @@ impl Render for ConversationView {
                             && !self.history_open,
                         |well| {
                             let input = self.input.focus.clone();
-                            well.on_mouse_down(MouseButton::Left, move |_, window, _| {
-                                window.focus(&input)
-                            })
+                            well.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, window, cx| {
+                                    if view.launchpad.dir_menu_open {
+                                        view.launchpad.dir_menu_open = false;
+                                        cx.notify();
+                                    }
+                                    window.focus(&input);
+                                }),
+                            )
                         },
                     )
                     // Let the column stretch the viewport across the card. A percentage
@@ -1768,6 +1780,13 @@ impl Render for ConversationView {
                         .flex_1()
                         .size_full()
                         .min_h_0(),
+                    )
+                    .when(
+                        self.is_empty_launchpad_visible() && request.is_none(),
+                        |well| {
+                            let width = f32::from(self.list.viewport_bounds().size.width);
+                            well.child(self.render_empty_launchpad(style, width, window, cx))
+                        },
                     )
                     .child(
                         div()

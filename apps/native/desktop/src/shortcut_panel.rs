@@ -104,6 +104,12 @@ const SPLITS: &[ShortcutEntry] = &[
 
 const TABS: &[ShortcutEntry] = &[
     ShortcutEntry::new("新建标签页", "New tab", &["⌘", "T"], &["Ctrl", "T"]),
+    ShortcutEntry::new(
+        "横向新增普通本地终端",
+        "New local terminal card",
+        &["⌘", "Shift", "T"],
+        &["Ctrl", "Shift", "T"],
+    ),
     ShortcutEntry::new("关闭标签页", "Close tab", &["⌘", "W"], &["Ctrl", "W"]),
     ShortcutEntry::new(
         "切换到下一个标签页",
@@ -248,6 +254,7 @@ mod tests {
 关闭当前 pane|⌘ W
 标签页
 新建标签页|⌘ T
+横向新增普通本地终端|⌘ Shift T
 关闭标签页|⌘ W
 切换到下一个标签页|⌘ Shift ]
 切换到上一个标签页|⌘ Shift [
@@ -271,6 +278,7 @@ mod tests {
 关闭当前 pane|Ctrl W
 标签页
 新建标签页|Ctrl T
+横向新增普通本地终端|Ctrl Shift T
 关闭标签页|Ctrl W
 切换到下一个标签页|Ctrl Tab
 切换到上一个标签页|Ctrl Shift Tab
