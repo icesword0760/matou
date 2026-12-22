@@ -53,23 +53,43 @@ fn effort_suffix(model: &str, effort: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn supported(facts: &RestoreFacts) -> bool {
-    facts.provider == ProviderId::Antigravity
+    supported_profile(facts, false)
+}
+
+pub(crate) fn supported_profile(facts: &RestoreFacts, managed_gateway: bool) -> bool {
+    let base = facts.provider == ProviderId::Antigravity
         && facts.source == restore::Source::Reply
         && facts.confirmed
         && launch::valid_conversation_id(&facts.id)
-        && permission(facts).is_some()
-        && MODELS.iter().any(|(id, _)| {
-            Some(*id) == facts.model.as_deref()
-                && facts
-                    .effort
-                    .as_deref()
-                    .and_then(|effort| effort_suffix(id, effort))
-                    .is_some()
-        })
+        && permission(facts).is_some();
+    if !base {
+        return false;
+    }
+    let official_match = MODELS.iter().any(|(id, _)| {
+        Some(*id) == facts.model.as_deref()
+            && facts
+                .effort
+                .as_deref()
+                .and_then(|effort| effort_suffix(id, effort))
+                .is_some()
+    });
+    if official_match {
+        return true;
+    }
+    managed_gateway
+        && facts
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty() && launch::valid_model_override(m))
+        && facts
+            .effort
+            .as_deref()
+            .is_none_or(|e| !e.trim().is_empty() && !e.chars().any(char::is_control))
 }
 
 pub(crate) fn same_settings(a: &Baseline, b: &Baseline) -> bool {
-    supported(&a.facts)
+    let managed = a.fingerprint.contains("\ngateway:");
+    supported_profile(&a.facts, managed)
         && a == b
         && !a.fingerprint.is_empty()
         && a.fingerprint != "absent"
@@ -199,6 +219,34 @@ pub(crate) fn native_profile(env: &Environment) -> Option<String> {
         project.len()
     ))
 }
+pub(crate) fn managed_gateway_profile(env: &Environment) -> Option<String> {
+    let get = |key| launch::env_value(env, key).and_then(|s| s.to_str());
+    if [
+        "GEMINI_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    ]
+    .iter()
+    .any(|k| get(k).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let url = get("AGY_LLM_GATEWAY_URL").filter(|v| !v.trim().is_empty())?;
+    let key = get("AGY_LLM_GATEWAY_API_KEY").filter(|v| !v.trim().is_empty())?;
+    if get("MATOU_AGY_CARD_GATEWAY") != Some("1") && !url.starts_with("managed/") {
+        return None;
+    }
+    let home_str = get("HOME").or_else(|| get("USERPROFILE"))?;
+    let home = Path::new(home_str);
+    let root = catalog::catalog_root(home, env);
+    if !home.is_absolute() || root != home.join(".gemini/antigravity-cli") {
+        return None;
+    }
+    Some(format!("gateway/{url}/{}", !key.is_empty()))
+}
+
 // Never change the user's onboarding, trust, sandbox or global settings.
 pub(crate) fn check_profile(
     expected: &Baseline,
@@ -220,41 +268,50 @@ pub(crate) fn check_profile(
     let endpoint = launch::env_value(env, "GOOGLE_GEMINI_BASE_URL")
         .map(|v| v.to_str().context(Blocked::Profile))
         .transpose()?;
+    let native = native_profile(env).is_some();
+    let managed = managed_gateway_profile(env).is_some();
     ensure!(
         same_settings(expected, &original)
             && Client::capture(executable).as_ref() == Some(client)
-            && (native_profile(env).is_some()
+            && (native
+                || managed
                 || (super::gemini_endpoint(endpoint).is_some()
                     && get("GEMINI_API_KEY").is_some_and(|s| !s.trim().is_empty()))),
         Blocked::Profile
     );
-    let home = Path::new(get("HOME").context(Blocked::Profile)?);
+    let home = Path::new(
+        get("HOME")
+            .or_else(|| get("USERPROFILE"))
+            .context(Blocked::Profile)?,
+    );
     let root = catalog::catalog_root(home, env);
     ensure!(
         home.is_absolute() && root == home.join(".gemini/antigravity-cli"),
         Blocked::Profile
     );
     let settings = read_config(&root.join("settings.json")).context(Blocked::Profile)?;
-    let native = native_profile(env).is_some();
-    // An existing method cache must agree with the profile on both clients.
-    let method = root.join("cache/acp-auth-state.json");
-    if method
-        .try_exists()
-        .map_err(|_| anyhow::anyhow!(Blocked::Profile))?
-    {
-        ensure!(
-            read_config(&method).context(Blocked::Profile)?["methodId"]
-                == if native {
-                    "oauth-personal"
-                } else {
-                    "gemini-api-key"
-                },
-            Blocked::Profile
-        );
+    // An existing method cache must agree with the profile on both clients
+    // unless a Matou per-card gateway explicitly overrides the transport.
+    if !managed {
+        let method = root.join("cache/acp-auth-state.json");
+        if method
+            .try_exists()
+            .map_err(|_| anyhow::anyhow!(Blocked::Profile))?
+        {
+            ensure!(
+                read_config(&method).context(Blocked::Profile)?["methodId"]
+                    == if native {
+                        "oauth-personal"
+                    } else {
+                        "gemini-api-key"
+                    },
+                Blocked::Profile
+            );
+        }
     }
     ensure!(
-        (native || settings["modelProvider"] == "gemini")
-            && settings["customModelsConfig"].is_null()
+        (native || managed || settings["modelProvider"] == "gemini")
+            && (managed || settings["customModelsConfig"].is_null())
             && settings["agent"].is_null()
             && settings["enableTerminalSandbox"] != true
             && settings["allowNonWorkspaceAccess"] != true
@@ -290,6 +347,15 @@ pub(crate) fn terminal(
     client: &Client,
     env: Environment,
 ) -> Result<(LaunchPlan, PermissionMode)> {
+    terminal_with_run_env(expected, client, env, Default::default())
+}
+
+pub(crate) fn terminal_with_run_env(
+    expected: &Baseline,
+    client: &Client,
+    env: Environment,
+    run_environment: Environment,
+) -> Result<(LaunchPlan, PermissionMode)> {
     let permission = permission(&expected.facts).context(Blocked::Profile)?;
     let mut plan = launch::prepare(LaunchInput {
         cwd: &expected.cwd,
@@ -298,19 +364,48 @@ pub(crate) fn terminal(
         permission,
         mode: LaunchMode::Resume(expected.facts.id.clone()),
         inherited_environment: env,
-        run_environment: Default::default(),
+        run_environment,
     })
     .map_err(|_| anyhow::anyhow!(Blocked::Profile))?;
     check_profile(expected, client, &plan.executable, &plan.environment)?;
-    plan.argv.extend([
-        "--effort".into(),
-        expected
-            .facts
-            .effort
-            .as_deref()
-            .context(Blocked::Profile)?
-            .into(),
-    ]);
+    if let Some(effort) = expected.facts.effort.as_deref() {
+        plan.argv.extend(["--effort".into(), effort.into()]);
+    } else {
+        ensure!(
+            managed_gateway_profile(&plan.environment).is_some(),
+            Blocked::Profile
+        );
+    }
+    Ok((plan, permission))
+}
+
+pub(crate) fn verify_prepared_terminal(
+    expected: &Baseline,
+    client: &Client,
+    mut plan: LaunchPlan,
+    metadata: &Value,
+) -> Result<(LaunchPlan, PermissionMode)> {
+    let permission = permission(&expected.facts).context(Blocked::Profile)?;
+    ensure!(
+        plan.mode == LaunchMode::Resume(expected.facts.id.clone()),
+        Blocked::Profile
+    );
+    let mut check_env = plan.environment.clone();
+    restore::normalize_antigravity_gateway_env(&mut check_env, metadata);
+    check_profile(expected, client, &plan.executable, &check_env)?;
+    let has_effort_flag = plan.argv.iter().any(|arg| arg == "--effort");
+    if !has_effort_flag {
+        if let Some(effort) = expected.facts.effort.as_deref() {
+            if plan.search.is_none() {
+                plan.argv.extend(["--effort".into(), effort.into()]);
+            }
+        } else {
+            ensure!(
+                managed_gateway_profile(&check_env).is_some(),
+                Blocked::Profile
+            );
+        }
+    }
     Ok((plan, permission))
 }
 
@@ -320,6 +415,7 @@ pub(crate) struct Guard {
     pub(crate) admitted: bool,
     pub(crate) rejected: bool,
     native_login: bool,
+    managed_gateway: bool,
     pub(crate) unsupported: bool,
     last_input: std::sync::Mutex<Option<Instant>>,
     idle: Option<(Instant, Baseline)>,
@@ -329,12 +425,16 @@ impl Guard {
     // A regular terminal predates the first ACP connection. Observe it
     // without changing its launch policy, binding, or permission to type.
     pub(crate) fn watch(plan: &LaunchPlan, permission: PermissionMode) -> Option<Self> {
+        let mut norm_env = plan.environment.clone();
+        restore::normalize_antigravity_gateway_env(&mut norm_env, &plan.preferences);
         if !matches!(
             permission,
             PermissionMode::Default | PermissionMode::Ask | PermissionMode::Plan
         ) || matches!(plan.mode, LaunchMode::Fork(_))
-            || (native_profile(&plan.environment).is_none()
-                && launch::env_value(&plan.environment, "GEMINI_API_KEY")?.is_empty())
+            || (native_profile(&norm_env).is_none()
+                && managed_gateway_profile(&norm_env).is_none()
+                && launch::env_value(&norm_env, "GEMINI_API_KEY")
+                    .is_none_or(|v| v.is_empty()))
         {
             return None;
         }
@@ -342,7 +442,7 @@ impl Guard {
         let launch = restore::Launch::from_environment(
             ProviderId::Antigravity,
             &plan.cwd,
-            &plan.environment,
+            &norm_env,
         );
         let facts = RestoreFacts::launch(
             ProviderId::Antigravity,
@@ -351,7 +451,7 @@ impl Guard {
             None,
         );
         let mut guard =
-            Self::new(client, launch.snapshot(&plan.cwd, facts)).with_profile(&plan.environment);
+            Self::new(client, launch.snapshot(&plan.cwd, facts)).with_profile(&norm_env);
         guard.admitted = true;
         Some(guard)
     }
@@ -367,6 +467,7 @@ impl Guard {
             admitted: false,
             rejected: false,
             native_login: false,
+            managed_gateway: false,
             unsupported: false,
             last_input: Default::default(),
             idle: None,
@@ -375,6 +476,7 @@ impl Guard {
 
     pub(crate) fn with_profile(mut self, env: &Environment) -> Self {
         self.native_login = native_profile(env).is_some();
+        self.managed_gateway = managed_gateway_profile(env).is_some();
         self
     }
 
@@ -445,7 +547,7 @@ impl Guard {
         {
             return;
         }
-        let actual = read_status(&self.expected, status, self.native_login);
+        let actual = read_status(&self.expected, status, self.native_login, self.managed_gateway);
         self.unsupported = actual.is_none();
         if let Some(s) = &actual
             && self.expected.facts.id.is_empty()
@@ -469,6 +571,7 @@ fn read_status(
     expected: &Baseline,
     status: &serde_json::Map<String, Value>,
     native_login: bool,
+    managed_gateway: bool,
 ) -> Option<Baseline> {
     let field = |k| status.get(k)?.as_str();
     let id = field("session_id")?;
@@ -485,7 +588,13 @@ fn read_status(
         || status.get("sandbox")?["enabled"] != false
         // A personal sign-in reports an email, while an explicit API
         // profile must not. Do not retain it in the snapshot or diagnostics.
-        || if native_login { field("email").is_none_or(|v| v.trim().is_empty()) } else { status.contains_key("email") }
+        || if native_login {
+            field("email").is_none_or(|v| v.trim().is_empty())
+        } else if !managed_gateway {
+            status.contains_key("email")
+        } else {
+            false
+        }
         || [
             "agent",
             "permission_mode",
@@ -508,22 +617,37 @@ fn read_status(
         _ => return None,
     };
     let model = status.get("model")?;
-    let effort = model["effort"].as_str()?;
     let label = model["id"].as_str()?;
     if model["display_name"] != label {
         return None;
     }
-    let (model_id, _) = MODELS.iter().find(|(id, display)| {
-        label
-            .strip_prefix(*display)
-            .is_some_and(|suffix| Some(suffix) == effort_suffix(id, effort))
-    })?;
+    let reported_effort = model["effort"].as_str().filter(|s| !s.is_empty());
+    let (model_id, effort) = if let Some(effort) = reported_effort
+        && let Some((official_id, _)) = MODELS.iter().find(|(id, display)| {
+            label
+                .strip_prefix(*display)
+                .is_some_and(|suffix| Some(suffix) == effort_suffix(id, effort))
+        })
+    {
+        ((*official_id).to_owned(), Some(effort.to_owned()))
+    } else if managed_gateway
+        && !label.trim().is_empty()
+        && launch::valid_model_override(label)
+        && reported_effort.is_none_or(|e| !e.chars().any(char::is_control))
+    {
+        let effective_effort = reported_effort
+            .map(str::to_owned)
+            .or_else(|| expected.facts.effort.clone());
+        (label.to_owned(), effective_effort)
+    } else {
+        return None;
+    };
     let mut actual = expected.clone();
     actual.facts.id = id.to_owned();
     actual.facts.confirmed = true;
     actual.facts.source = restore::Source::Reply;
-    actual.facts.model = Some((*model_id).to_owned());
-    actual.facts.effort = Some(effort.to_owned());
+    actual.facts.model = Some(model_id);
+    actual.facts.effort = effort;
     actual.facts.permission = Some(Antigravity(mode));
     Some(actual)
 }

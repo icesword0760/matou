@@ -944,6 +944,18 @@ pub struct ConversationPermissionWrite<'a> {
     pub codex_target: Option<&'a str>,
 }
 
+fn codex_yolo_verified(facts: &Value) -> bool {
+    let policy = &facts["permission"]["Codex"];
+    facts["provider"] == "Codex"
+        && facts["network"] == true
+        && facts["confirmed"] == true
+        && facts["source"] == "Reply"
+        && facts["read_scope"] == "Unrestricted"
+        && policy["sandbox"] == "Unrestricted"
+        && policy["approval"] == "Never"
+        && policy["plan"].is_boolean()
+}
+
 fn codex_approval_pair(facts: &Value) -> Result<(&'static str, &'static str, &'static str)> {
     let policy = &facts["permission"]["Codex"];
     ensure!(facts["provider"] == "Codex" && facts["network"] == false
@@ -1009,7 +1021,9 @@ pub fn write_conversation_permission(
             (prior.id(), profile.id(), profile.id())
         } else if plan {
             ensure!(
-                CodexProfile::verified(facts).is_some() || codex_approval_pair(facts).is_ok(),
+                CodexProfile::verified(facts).is_some()
+                    || codex_approval_pair(facts).is_ok()
+                    || codex_yolo_verified(facts),
                 "Unverified Codex session settings"
             );
             match facts["permission"]["Codex"]["plan"].as_bool() {
@@ -1104,6 +1118,7 @@ pub enum SelectionProvider {
     Dsh { created: u64 },
     Codex,
     Antigravity,
+    Claude,
 }
 
 pub struct ConversationSelection<'a> {
@@ -1115,7 +1130,7 @@ pub struct ConversationSelection<'a> {
     pub generation: &'a str,
     pub cwd: &'a Path,
     pub model: &'a str,
-    pub effort: &'a str,
+    pub effort: Option<&'a str>,
 }
 
 /// Remember exactly what the running root read back. A late result must
@@ -1126,6 +1141,7 @@ pub fn write_conversation_selection(db: &Connection, choice: ConversationSelecti
         SelectionProvider::Dsh { .. } => ("dsh", dsh_binding(&tx, choice.card)?),
         SelectionProvider::Codex => ("codex", codex_binding(&tx, choice.card)?),
         SelectionProvider::Antigravity => ("antigravity", antigravity_binding(&tx, choice.card)?),
+        SelectionProvider::Claude => ("claude-code", claude_binding(&tx, choice.card)?),
     };
     let mut binding = current
         .filter(|b| b.resumable && b.id == choice.binding && b.provider_session_id == choice.native)
@@ -1134,35 +1150,74 @@ pub fn write_conversation_selection(db: &Connection, choice: ConversationSelecti
     let meta = &mut binding.metadata;
     let baseline = &meta["restore_baseline"];
     let facts = &baseline["facts"];
+    let requires_confirmed = !matches!(choice.provider, SelectionProvider::Claude);
     ensure!(meta["provider"] == kind && meta["cwd"] == cwd
         && meta.get("catalogRollback").is_none() && baseline["cwd"] == cwd && baseline["version"] == 1
-        && facts["id"] == choice.native && facts["confirmed"] == true
-        && !choice.model.is_empty() && !choice.effort.is_empty(), "Conversation selection baseline changed");
+        && facts["id"] == choice.native && (!requires_confirmed || facts["confirmed"] == true)
+        && !choice.model.is_empty() && choice.effort.is_none_or(|e| !e.is_empty()),
+        "Conversation selection baseline changed");
     match choice.provider {
         SelectionProvider::Dsh { created } => {
             ensure!(meta["dshPermissionPending"].is_null() && facts["provider"] == "Dsh"
                 && facts["dsh_created"] == created && created > 0, "DSH selection baseline changed");
         }
         SelectionProvider::Codex => {
+            ensure!(choice.effort.is_some(), "Missing Codex reasoning effort");
             ensure!(meta["codexPermissionPending"].is_null(), "Codex permissions unconfirmed");
-            ensure!(CodexProfile::verified(facts).is_some() || codex_approval_pair(facts).is_ok(),
-                "Unverified Codex selection");
-            if meta.get("reasoningEffort").is_some() {
-                meta["reasoningEffort"] = json!(choice.effort);
+            ensure!(
+                CodexProfile::verified(facts).is_some()
+                    || codex_approval_pair(facts).is_ok()
+                    || codex_yolo_verified(facts),
+                "Unverified Codex selection"
+            );
+            if let Some(effort) = choice.effort
+                && meta.get("reasoningEffort").is_some()
+            {
+                meta["reasoningEffort"] = json!(effort);
             }
         }
         SelectionProvider::Antigravity => {
+            let gateway = baseline["fingerprint"]
+                .as_str()
+                .is_some_and(|fp| fp.contains("\ngateway:"));
+            ensure!(
+                choice.effort.is_some() || gateway,
+                "Missing Antigravity reasoning effort"
+            );
             ensure!(meta["acpPermissionPending"].is_null() && facts["provider"] == "Antigravity"
                 && facts["source"] == "Reply" && facts["permission"]["Antigravity"].is_string(),
                 "Antigravity selection baseline changed");
         }
+        SelectionProvider::Claude => {
+            ensure!(
+                meta["claudePermissionPending"].is_null()
+                    && facts["provider"] == "Claude"
+                    && facts["route"].is_string()
+                    && facts["token_source"].is_string(),
+                "Claude selection baseline changed"
+            );
+            if let Some(effort) = choice.effort {
+                meta["effort"] = json!(effort);
+            } else if let Some(obj) = meta.as_object_mut() {
+                obj.remove("effort");
+            }
+        }
     }
     meta["model"] = json!(choice.model);
-    if meta.get("providerSource").is_some() || meta.get("agentEffort").is_some() {
-        meta["agentEffort"] = json!(choice.effort);
+    if !matches!(choice.provider, SelectionProvider::Claude) {
+        if let Some(effort) = choice.effort {
+            if meta.get("providerSource").is_some() || meta.get("agentEffort").is_some() {
+                meta["agentEffort"] = json!(effort);
+            }
+        } else if let Some(obj) = meta.as_object_mut() {
+            obj.remove("agentEffort");
+        }
     }
     meta["restore_baseline"]["facts"]["model"] = json!(choice.model);
-    meta["restore_baseline"]["facts"]["effort"] = json!(choice.effort);
+    meta["restore_baseline"]["facts"]["effort"] = match choice.effort {
+        Some(effort) => json!(effort),
+        None => Value::Null,
+    };
     let changed = tx.execute(
         "UPDATE provider_bindings SET metadata_json=?1 WHERE id=?2 AND session_id=?3
          AND EXISTS (SELECT 1 FROM sessions WHERE id=?3 AND cwd=?4 AND archived_at IS NULL AND kind=?7)
@@ -5353,6 +5408,177 @@ mod tests {
             start_claude_run(&mut db, "replacement-run", "first-generation", 4)?;
             assert_session_status(&db, "running", status)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn write_conversation_selection_supports_effortless_dsh_claude_and_codex_yolo() -> Result<()> {
+        let db = shell_session_fixture(Connection::open_in_memory()?)?;
+        let cwd: String = db.query_row("SELECT cwd FROM sessions WHERE id = 'session'", [], |r| r.get(0))?;
+        let cwd_path = Path::new(&cwd);
+
+        // 1. DSH switching to a model without reasoning effort clears agentEffort & facts.effort.
+        db.execute("UPDATE sessions SET kind = 'dsh' WHERE id = 'session'", [])?;
+        db.execute(
+            "INSERT INTO session_runs (id, session_id, ordinal, runtime_generation, profile, status, started_at)
+             VALUES ('run-dsh', 'session', 1, 'gen-1', 'dsh', 'running', 10)",
+            [],
+        )?;
+        let dsh_meta = json!({
+            "provider": "dsh",
+            "cwd": cwd,
+            "providerSource": "codex",
+            "model": "deepseek-reasoner",
+            "agentEffort": "high",
+            "restore_baseline": {
+                "version": 1,
+                "cwd": cwd,
+                "fingerprint": "fp-dsh",
+                "transcript": null,
+                "facts": {
+                    "id": "dsh-native-1",
+                    "provider": "Dsh",
+                    "dsh_created": 42,
+                    "confirmed": true,
+                    "model": "deepseek-reasoner",
+                    "effort": "high"
+                }
+            }
+        });
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, metadata_json, resume_state, restore_state, validated_at, created_at, updated_at)
+             VALUES ('bind-dsh', 'session', 'dsh', 'dsh-native-1', ?1, 'available', 'none', 10, 10, 10)",
+            [serde_json::to_string(&dsh_meta)?],
+        )?;
+        write_conversation_selection(
+            &db,
+            ConversationSelection {
+                card: "session",
+                native: "dsh-native-1",
+                provider: SelectionProvider::Dsh { created: 42 },
+                binding: "bind-dsh",
+                run: "run-dsh",
+                generation: "gen-1",
+                cwd: cwd_path,
+                model: "deepseek-chat",
+                effort: None,
+            },
+        )?;
+        let updated_dsh = dsh_binding(&db, "session")?.unwrap();
+        assert_eq!(updated_dsh.metadata["model"], "deepseek-chat");
+        assert!(updated_dsh.metadata.get("agentEffort").is_none());
+        assert!(updated_dsh.metadata["restore_baseline"]["facts"]["effort"].is_null());
+
+        // 2. Codex --yolo (Unrestricted + Never) persists model & effort selection.
+        db.execute("UPDATE sessions SET kind = 'codex' WHERE id = 'session'", [])?;
+        db.execute(
+            "INSERT INTO session_runs (id, session_id, ordinal, runtime_generation, profile, status, started_at)
+             VALUES ('run-codex', 'session', 2, 'gen-1', 'codex', 'running', 20)",
+            [],
+        )?;
+        let codex_meta = json!({
+            "provider": "codex",
+            "cwd": cwd,
+            "model": "gpt-5.4",
+            "reasoningEffort": "high",
+            "restore_baseline": {
+                "version": 1,
+                "cwd": cwd,
+                "fingerprint": "fp-codex",
+                "transcript": null,
+                "facts": {
+                    "id": "codex-native-1",
+                    "provider": "Codex",
+                    "confirmed": true,
+                    "source": "Reply",
+                    "network": true,
+                    "read_scope": "Unrestricted",
+                    "model": "gpt-5.4",
+                    "effort": "high",
+                    "permission": {
+                        "Codex": {
+                            "sandbox": "Unrestricted",
+                            "approval": "Never",
+                            "reviewer": "User",
+                            "plan": false
+                        }
+                    }
+                }
+            }
+        });
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, metadata_json, resume_state, restore_state, validated_at, created_at, updated_at)
+             VALUES ('bind-codex', 'session', 'codex', 'codex-native-1', ?1, 'available', 'none', 20, 20, 20)",
+            [serde_json::to_string(&codex_meta)?],
+        )?;
+        write_conversation_selection(
+            &db,
+            ConversationSelection {
+                card: "session",
+                native: "codex-native-1",
+                provider: SelectionProvider::Codex,
+                binding: "bind-codex",
+                run: "run-codex",
+                generation: "gen-1",
+                cwd: cwd_path,
+                model: "gpt-5.4",
+                effort: Some("low"),
+            },
+        )?;
+        let updated_codex = codex_binding(&db, "session")?.unwrap();
+        assert_eq!(updated_codex.metadata["reasoningEffort"], "low");
+        assert_eq!(updated_codex.metadata["restore_baseline"]["facts"]["effort"], "low");
+
+        // 3. Claude persists effort updates into metadata and restore_baseline.
+        db.execute("UPDATE sessions SET kind = 'claude-code' WHERE id = 'session'", [])?;
+        db.execute(
+            "INSERT INTO session_runs (id, session_id, ordinal, runtime_generation, profile, status, started_at)
+             VALUES ('run-claude', 'session', 3, 'gen-1', 'claude-code', 'running', 30)",
+            [],
+        )?;
+        let claude_meta = json!({
+            "provider": "claude-code",
+            "cwd": cwd,
+            "model": "matou-role/sonnet",
+            "effort": "high",
+            "restore_baseline": {
+                "version": 1,
+                "cwd": cwd,
+                "fingerprint": "fp-claude",
+                "transcript": true,
+                "facts": {
+                    "id": "claude-native-1",
+                    "provider": "Claude",
+                    "confirmed": false,
+                    "route": "anthropic",
+                    "token_source": "env",
+                    "model": "matou-role/sonnet",
+                    "effort": "high"
+                }
+            }
+        });
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, metadata_json, resume_state, restore_state, validated_at, created_at, updated_at)
+             VALUES ('bind-claude', 'session', 'claude-code', 'claude-native-1', ?1, 'available', 'none', 30, 30, 30)",
+            [serde_json::to_string(&claude_meta)?],
+        )?;
+        write_conversation_selection(
+            &db,
+            ConversationSelection {
+                card: "session",
+                native: "claude-native-1",
+                provider: SelectionProvider::Claude,
+                binding: "bind-claude",
+                run: "run-claude",
+                generation: "gen-1",
+                cwd: cwd_path,
+                model: "matou-role/sonnet",
+                effort: Some("low"),
+            },
+        )?;
+        let updated_claude = claude_binding(&db, "session")?.unwrap();
+        assert_eq!(updated_claude.metadata["effort"], "low");
+        assert_eq!(updated_claude.metadata["restore_baseline"]["facts"]["effort"], "low");
         Ok(())
     }
 }

@@ -19,11 +19,15 @@ impl AgTransfer {
                 && plan.args() == [std::ffi::OsString::from("acp")],
             Blocked::Changed
         );
+        let mut env = plan.environment();
+        if let ConversationLaunchPlan::Antigravity { preferences, .. } = plan {
+            restore::normalize_antigravity_gateway_env(&mut env, preferences);
+        }
         ag_handoff::check_profile(
             &self.settings,
             &self.client,
             plan.executable(),
-            &plan.environment(),
+            &env,
         )
     }
 }
@@ -187,8 +191,12 @@ impl ShellOwner {
         Ok(())
     }
 
-    pub(super) fn prepare_ag_switch(&self, before: AgTransfer) -> Result<SwitchPhase> {
+    pub(super) fn prepare_ag_switch(&self, id: &str, before: AgTransfer) -> Result<SwitchPhase> {
         let mut env = self.launch_environment();
+        let mut run_env = ag_handoff::Environment::default();
+        if let Some(binding) = self.antigravity_binding(id)? {
+            restore::normalize_antigravity_gateway_env(&mut run_env, &binding.metadata);
+        }
         let home = self.antigravity_home.clone();
         let check = before.clone();
         let (tx, rx) = mpsc::channel();
@@ -200,7 +208,7 @@ impl ShellOwner {
                         antigravity_launch::prepare_environment(&home, &mut env)
                             .map_err(|_| anyhow::anyhow!(Blocked::Changed))?;
                     }
-                    ag_handoff::terminal(&check.settings, &check.client, env)?;
+                    ag_handoff::terminal_with_run_env(&check.settings, &check.client, env, run_env)?;
                     Ok(())
                 })();
                 let _ = tx.send(result);
@@ -241,7 +249,7 @@ impl ShellOwner {
                         .context(Blocked::Changed)?,
                 };
                 self.check_ag_source(id, switch, &before)?;
-                switch.phase = self.prepare_ag_switch(before)?;
+                switch.phase = self.prepare_ag_switch(id, before)?;
             }
             SwitchPhase::PrepareAg(before, reply) => {
                 match reply.try_recv() {

@@ -358,7 +358,7 @@ impl RunningShell {
     }
 }
 
-mod codex_model;
+pub(crate) mod codex_model;
 pub(crate) mod native_selection;
 
 #[derive(Clone, Debug)]
@@ -10019,8 +10019,15 @@ impl ShellOwner {
             if let Some(transfer) = &self.launching_ag {
                 ensure!(transfer.client == client && transfer.settings == saved, UNVERIFIED_RESTORE_MESSAGE);
             }
-            let (checked, mode) = ag_handoff::terminal(&saved, &client, plan.environment)?;
-            let guard = ag_handoff::Guard::new(client, saved).with_profile(&checked.environment);
+            let (checked, mode) = ag_handoff::verify_prepared_terminal(
+                &saved,
+                &client,
+                plan,
+                &bound.metadata,
+            )?;
+            let mut guard_env = checked.environment.clone();
+            restore::normalize_antigravity_gateway_env(&mut guard_env, &bound.metadata);
+            let guard = ag_handoff::Guard::new(client, saved).with_profile(&guard_env);
             (checked, mode, Some(guard))
         } else {
             ensure!(self.launching_ag.is_none(), UNVERIFIED_RESTORE_MESSAGE);

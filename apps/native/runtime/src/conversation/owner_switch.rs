@@ -1325,7 +1325,7 @@ impl ShellOwner {
                 match route {
                     TerminalRoute::Antigravity => {
                         let before = self.ag_terminal_source(id).map_err(|e| ag_handoff::Blocked::localized(root, e))?;
-                        switch.phase = self.prepare_ag_switch(before)?;
+                        switch.phase = self.prepare_ag_switch(id, before)?;
                     }
                     TerminalRoute::Dsh => {
                         let shell = self.shells.get_mut(id).context("原终端已关闭")?;

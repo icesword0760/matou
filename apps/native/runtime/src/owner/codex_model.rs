@@ -53,7 +53,7 @@ fn title_matches(display: &str, model: &str) -> bool {
         }
 }
 
-fn compatible_version(version: &str) -> bool {
+pub(crate) fn compatible_version(version: &str) -> bool {
     let core = version.split(['-', '+']).next().unwrap_or(version);
     let mut parts = core.split('.');
     let (Some(maj), Some(min), Some(pat), None) =

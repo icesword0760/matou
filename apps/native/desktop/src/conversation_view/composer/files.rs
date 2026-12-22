@@ -474,7 +474,7 @@ impl ConversationView {
                     .label(if references {
                         l.text("引用路径", "Attach path")
                     } else {
-                        l.text("添加原图", "Attach original")
+                        l.text("添加图片", "Attach image")
                     })
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.close_sheet();

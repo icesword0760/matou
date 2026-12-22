@@ -464,8 +464,14 @@ impl Relay<'_> {
             let CodexInbound::ServerRequest { id, method, mut params } = frame else { return Err(unverified()); };
             let expected = &source.readback.facts.id;
             if step == 0 {
-                if method != "initialize" || params["clientInfo"]["version"] != "0.169.1"
-                    || params["clientInfo"]["name"].as_str().is_none_or(str::is_empty) { return Err(unverified()); }
+                if method != "initialize"
+                    || !params["clientInfo"]["version"]
+                        .as_str()
+                        .is_some_and(crate::owner::codex_model::compatible_version)
+                    || params["clientInfo"]["name"].as_str().is_none_or(str::is_empty)
+                {
+                    return Err(unverified());
+                }
             } else {
                 if method == "thread/resume" {
                     // The native TUI fills these two defaults from its own

@@ -165,6 +165,34 @@ pub(crate) struct Launch {
     projects: Option<PathBuf>,
     pub(crate) ag_client: Option<super::antigravity::handoff::Client>,
 }
+pub(crate) fn normalize_antigravity_gateway_env(
+    env: &mut std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    preferences: &Value,
+) {
+    if let Some(hash) = preferences["agentEndpointHash"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        let source = preferences["providerSource"].as_str().unwrap_or_default();
+        let id = preferences["providerConfigId"].as_str().unwrap_or_default();
+        matou_native_core::pty::set_var(
+            env,
+            "MATOU_AGY_CARD_GATEWAY".into(),
+            "1".into(),
+        );
+        matou_native_core::pty::set_var(
+            env,
+            "AGY_LLM_GATEWAY_URL".into(),
+            format!("managed/{source}/{id}/{hash}").into(),
+        );
+        matou_native_core::pty::set_var(
+            env,
+            "AGY_LLM_GATEWAY_API_KEY".into(),
+            "managed".into(),
+        );
+    }
+}
+
 impl Launch {
     pub fn capture(plan: &ConversationLaunchPlan, cwd: &Path) -> Self {
         let mut env = plan.environment();
@@ -175,23 +203,8 @@ impl Launch {
                 &mut env, "ANTHROPIC_BASE_URL".into(), format!("subscription/{}", route.provider_id).into(),
             );
         }
-        if let ConversationLaunchPlan::Antigravity { preferences, .. } = plan
-            && let Some(hash) = preferences["agentEndpointHash"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-        {
-            let source = preferences["providerSource"].as_str().unwrap_or_default();
-            let id = preferences["providerConfigId"].as_str().unwrap_or_default();
-            matou_native_core::pty::set_var(
-                &mut env,
-                "AGY_LLM_GATEWAY_URL".into(),
-                format!("managed/{source}/{id}/{hash}").into(),
-            );
-            matou_native_core::pty::set_var(
-                &mut env,
-                "AGY_LLM_GATEWAY_API_KEY".into(),
-                "managed".into(),
-            );
+        if let ConversationLaunchPlan::Antigravity { preferences, .. } = plan {
+            normalize_antigravity_gateway_env(&mut env, preferences);
         }
         let mut capture = Self::from_environment(plan.provider(), cwd, &env);
         if plan.provider() == ProviderId::Antigravity && plan.args() == [std::ffi::OsString::from("acp")] {
@@ -234,15 +247,11 @@ impl Launch {
                     .map(|v| v["modelProvider"].to_string())
                     .unwrap_or_default();
                 let gateway_url = get("AGY_LLM_GATEWAY_URL");
-                let gateway_models = get("AGY_LLM_GATEWAY_MODELS");
-                let window_model = get("MATOU_AGY_WINDOW_MODEL");
-                let gateway_extra = if gateway_url.is_empty()
-                    && gateway_models.is_empty()
-                    && window_model.is_empty()
-                {
+                let gateway_key = get("AGY_LLM_GATEWAY_API_KEY");
+                let gateway_extra = if gateway_url.is_empty() && gateway_key.is_empty() {
                     String::new()
                 } else {
-                    format!("\ngateway:{gateway_url}:{gateway_models}:{window_model}")
+                    format!("\ngateway:{gateway_url}:{gateway_key}")
                 };
                 (
                     get("GOOGLE_GEMINI_BASE_URL"),
@@ -456,17 +465,15 @@ impl Baseline {
         // Even without a prior baseline the target must report a comparable mode.
         permission(previous.map_or(b, |old| &old.facts), b)?;
         if b.model.is_none()
-            || (b.provider == ProviderId::Antigravity && b.effort.is_none())
-            || (b.provider == ProviderId::Dsh
+            || (b.provider == ProviderId::Antigravity
                 && b.effort.is_none()
-                && !b.route.as_deref().is_some_and(is_managed_dsh_provider))
+                && !self.fingerprint.contains("\ngateway:"))
             || previous.is_some_and(|old| {
                 old.facts.model.is_none()
                     || old.facts.source != b.source
-                    || (b.provider == ProviderId::Antigravity && old.facts.effort.is_none())
-                    || (b.provider == ProviderId::Dsh
+                    || (b.provider == ProviderId::Antigravity
                         && old.facts.effort.is_none()
-                        && !old.facts.route.as_deref().is_some_and(is_managed_dsh_provider))
+                        && !old.fingerprint.contains("\ngateway:"))
             })
         {
             return Err(Reason::ModelUnreadable);

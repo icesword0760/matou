@@ -669,6 +669,17 @@ impl PermissionFact {
         }
     }
 
+    pub fn is_codex_yolo(self) -> bool {
+        matches!(
+            self,
+            Self::Codex {
+                sandbox: SandboxScope::Unrestricted,
+                approval: ApprovalPolicy::Never,
+                ..
+            }
+        )
+    }
+
     pub fn planning(self) -> Option<bool> {
         match self {
             Self::Dsh { plan, .. } | Self::Codex { plan, .. } => Some(plan),

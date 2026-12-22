@@ -78,6 +78,45 @@ fn image_picker_requires_an_explicit_provider_and_a_receipt_on_this_connection()
 }
 
 #[test]
+fn managed_gateway_antigravity_enables_images_and_terminal_detach_without_gemini_api_key() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("settings.json"), "{}").unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let peer = AcpAgent::from_args([
+        "node",
+        "-e",
+        PEER,
+        log.path().to_str().unwrap(),
+        "choice-image-ok",
+    ])
+    .unwrap()
+    .into_config()
+    .env("HOME", home.path().to_str().unwrap())
+    .env("MATOU_AGY_CARD_GATEWAY", "1")
+    .env("AGY_LLM_GATEWAY_URL", "http://127.0.0.1:49999/genai")
+    .env("AGY_LLM_GATEWAY_API_KEY", "managed-session-token")
+    .env("AGY_LLM_GATEWAY_MODELS", "gemini-4-neon");
+    let mut adapter = AntigravityAdapter::new(AcpAgent::new(peer), spec())
+        .with_catalog(Some(root));
+    adapter.start(spec()).unwrap();
+    wait_for_catalog(&mut adapter, "choice-image-ok");
+    let input = adapter
+        .workspace_input()
+        .expect("managed gateway workspace input available");
+    assert!(
+        input.images,
+        "managed gateway Antigravity must grant image attachments"
+    );
+    assert!(
+        adapter.preflight_detach().is_some(),
+        "managed gateway Antigravity must pass terminal handoff preflight"
+    );
+    adapter.shutdown().unwrap();
+}
+
+#[test]
 fn missing_capability_stale_identity_pending_permission_and_revoked_grants_write_nothing() {
     for mode in ["ok", "image-off", "image-pending", "image-on"] {
         let log = tempfile::NamedTempFile::new().unwrap();

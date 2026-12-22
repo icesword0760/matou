@@ -351,9 +351,22 @@ fn prepare_claude(
     }
     let preferences = host::load_role_preferences(&input.data_root);
     let catalog = host::native_role_catalog();
+    let has_saved_provider_selection = input.binding.is_some()
+        && binding_metadata.as_object().is_some_and(|obj| {
+            obj.contains_key("providerConfigId")
+                || obj.contains_key("assignedRole")
+                || obj.contains_key("model")
+        });
     let target = if let Some(id) = resume_id.as_deref() {
         Some(matou_native_core::provider_launch::ClaudeTarget::Restart {
             resume_id: Some(id),
+            remembered: false,
+            preferences: &preferences,
+            native_catalog: &|| catalog.clone(),
+        })
+    } else if has_saved_provider_selection {
+        Some(matou_native_core::provider_launch::ClaudeTarget::Restart {
+            resume_id: None,
             remembered: false,
             preferences: &preferences,
             native_catalog: &|| catalog.clone(),
@@ -1397,5 +1410,74 @@ mod round2_launch_tests {
             2,
             "R2 P1-07: DSH choices must expose all compatible models on the active provider"
         );
+        assert!(crate::owner::codex_model::compatible_version("0.169.1"));
+        assert!(crate::owner::codex_model::compatible_version("0.179.0"));
+        assert!(!crate::owner::codex_model::compatible_version("0.169.0"));
+    }
+
+    #[test]
+    fn claude_continuation_with_non_resumable_binding_preserves_original_shared_provider() {
+        use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+        use matou_native_core::sessions::ProviderBinding;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::En);
+        let provider_a = store
+            .upsert(&serde_json::json!({
+                "cli": "claude-code",
+                "name": "Claude Provider A",
+                "model": "claude-sonnet-4-6",
+                "endpoint": "https://claude-a.example.invalid",
+                "apiKey": "sk-claude-a-secret",
+                "activate": true
+            }))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let provider_b = store
+            .upsert(&serde_json::json!({
+                "cli": "claude-code",
+                "name": "Claude Provider B",
+                "model": "claude-sonnet-4-6",
+                "endpoint": "https://claude-b.example.invalid",
+                "apiKey": "sk-claude-b-secret",
+                "activate": true
+            }))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(provider_a, provider_b);
+
+        let mut rebuild_in =
+            ConversationLaunchInput::new(root.path(), root.path(), ProviderId::Claude);
+        rebuild_in.environment = [(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe().unwrap().into_os_string(),
+        )]
+        .into();
+        rebuild_in.binding = Some(ProviderBinding {
+            id: "pending:card-1".into(),
+            provider_session_id: "pending-card-1".into(),
+            metadata: serde_json::json!({
+                "provider": "claude-code",
+                "providerConfigId": provider_a,
+                "model": "claude-sonnet-4-6",
+                "modelSelection": "exact",
+                "effort": "low",
+                "permissionMode": "default"
+            }),
+            resumable: false,
+            restore_state: "none".into(),
+        });
+
+        let plan = prepare(rebuild_in).expect("claude continuation plan");
+        let meta = plan.binding_metadata(root.path());
+        assert_eq!(
+            meta["providerConfigId"], provider_a,
+            "Claude continuation must preserve the original card's providerConfigId"
+        );
+        assert_eq!(meta["effort"], "low");
     }
 }

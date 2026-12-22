@@ -202,7 +202,7 @@ impl ClaudeAdapter {
         accepted: bool,
     ) {
         use OperationOutcome::*;
-        let result = if !accepted {
+        let mut result = if !accepted {
             Rejected
         } else {
             match self.query_model() {
@@ -218,6 +218,17 @@ impl ClaudeAdapter {
                 Err(_) => Unknown,
             }
         };
+        if result == Applied
+            && let CheckedAction::ClaudeSetEffort { effort } = op.action()
+            && let Some(lease) = &self._subscriptions
+            && let Some(role) = requested.strip_prefix("matou-role/")
+            && lease
+                .gateway
+                .set_session_effort(role, Some(effort.clone()))
+                .is_err()
+        {
+            result = Unknown;
+        }
         self.outcome = Some((
             op.op_id().into(),
             op.source().into(),

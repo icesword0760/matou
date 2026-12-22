@@ -11,9 +11,12 @@ fn verified_settings(facts: &restore::RestoreFacts) -> bool {
         && facts.permission.is_some_and(|permission| {
             permission.codex_profile().is_some_and(|profile| {
                 profile.network() == facts.network && profile.read_scope() == facts.read_scope
-            }) || permission.plan_change(ProviderId::Codex).is_some()
-                && facts.network == Some(false)
-                && facts.read_scope.is_some()
+            }) || (permission.is_codex_yolo()
+                && facts.network == CodexProfile::Unrestricted.network()
+                && facts.read_scope == CodexProfile::Unrestricted.read_scope())
+                || (permission.plan_change(ProviderId::Codex).is_some()
+                    && facts.network == Some(false)
+                    && facts.read_scope.is_some())
         })
 }
 
@@ -26,7 +29,9 @@ pub(super) fn sibling_settings(card: &ConversationCard) -> Result<Value> {
     ensure!(
         !card.composer.permission_locked()
             && card.live_permission(&card.composer.menu) == facts.permission
-            && facts.permission.and_then(|p| p.codex_profile()).is_some()
+            && facts
+                .permission
+                .is_some_and(|p| p.codex_profile().is_some() || p.is_codex_yolo())
             && facts.model.is_some()
             && facts.route.is_some()
             && verified_settings(&facts),
@@ -42,7 +47,9 @@ pub(super) fn read_sibling_settings(value: &Value) -> Result<restore::RestoreFac
         facts.id.is_empty()
             && facts.model.is_some()
             && facts.route.is_some()
-            && facts.permission.and_then(|p| p.codex_profile()).is_some()
+            && facts
+                .permission
+                .is_some_and(|p| p.codex_profile().is_some() || p.is_codex_yolo())
             && verified_settings(&facts),
         "无法沿用新会话的模型和权限。"
     );
@@ -1438,50 +1445,90 @@ impl ConversationCard {
             ProviderId::Dsh => true,
             ProviderId::Codex => self.gate.managed_codex.is_some()
                 && self.gate.current.as_ref().is_some_and(|b| verified_settings(&b.facts)),
-            ProviderId::Antigravity => self.gate.current.as_ref().is_some_and(|b|
-                b.facts.confirmed && b.facts.permission.is_some() && b.facts.effort.is_some()),
-            _ => false,
+            ProviderId::Antigravity => self.gate.current.as_ref().is_some_and(|b| {
+                b.facts.confirmed
+                    && b.facts.permission.is_some()
+                    && (b.facts.effort.is_some() || b.fingerprint.contains("\ngateway:"))
+            }),
+            ProviderId::Claude => self
+                .gate
+                .current
+                .as_ref()
+                .is_some_and(|b| b.facts.route.is_some() && b.facts.token_source.is_some()),
         }
     }
 
-    fn save_selection(&self, store: Option<(&Connection, &str)>, op: &Submit) -> Result<(String, String)> {
+    fn save_selection(&self, store: Option<(&Connection, &str)>, op: &Submit) -> Result<(String, Option<String>)> {
         let (db, generation) = store.context("Missing settings store")?;
         let (binding, worker) = self.composer.permission_binding.as_ref().context("Missing Ready binding")?;
-        let current = &self.gate.current.as_ref().context("Missing settings baseline")?.facts;
+        let baseline = self.gate.current.as_ref().context("Missing settings baseline")?;
+        let current = &baseline.facts;
         ensure!(*worker == self.worker_generation && self.binding_recorded
             && self.identity.as_ref() == Some(&current.id), "Conversation worker changed");
         let (provider, model, effort) = {
             let menu = self.worker.models.lock().unwrap();
             let model = menu.model.as_ref().context("Missing model")?;
-            let effort = menu.reasoning.as_ref().context("Missing reasoning effort")?;
-            let selected = if op.binding.key.id == "model-value" { model } else { effort };
-            ensure!(selected.current == op.binding.key.version, "Selection changed");
+            let effort = menu.reasoning.as_ref();
+            if op.binding.key.id == "model-value" {
+                ensure!(model.current == op.binding.key.version, "Selection changed");
+            } else {
+                let selected_effort = effort.context("Missing reasoning effort")?;
+                ensure!(selected_effort.current == op.binding.key.version, "Selection changed");
+            }
             let provider = match self.spec.provider {
                 ProviderId::Dsh => {
-                    ensure!(model.source == effort.source, "DSH settings changed");
+                    if let Some(effort) = effort {
+                        ensure!(model.source == effort.source, "DSH settings changed");
+                    }
                     sessions::SelectionProvider::Dsh {
                         created: current.dsh_created.context("Missing DSH creation time")?,
                     }
                 }
                 ProviderId::Codex => {
+                    let effort = effort.context("Missing reasoning effort")?;
                     let source = model.source.strip_suffix(":model").context("Missing Codex model source")?;
                     ensure!(!source.is_empty() && effort.source.strip_suffix(":effort") == Some(source)
                         && self.permission_source(&menu).is_some(), "Codex settings changed");
                     sessions::SelectionProvider::Codex
                 }
                 ProviderId::Antigravity => {
-                    ensure!(model.source == effort.source && self.live_permission(&menu) == current.permission,
+                    if let Some(effort) = effort {
+                        ensure!(model.source == effort.source, "Antigravity settings changed");
+                    } else {
+                        ensure!(
+                            baseline.fingerprint.contains("\ngateway:"),
+                            "Missing Antigravity reasoning effort"
+                        );
+                    }
+                    ensure!(self.live_permission(&menu) == current.permission,
                         "Antigravity settings changed");
                     sessions::SelectionProvider::Antigravity
                 }
-                _ => anyhow::bail!("Unsupported selection"),
+                ProviderId::Claude => {
+                    let stamp = model
+                        .source
+                        .strip_prefix("claude:settings:")
+                        .context("Missing Claude model source")?;
+                    ensure!(!stamp.is_empty(), "Invalid Claude model source");
+                    if let Some(effort) = effort {
+                        ensure!(
+                            effort.source.strip_prefix("claude:effort:") == Some(stamp),
+                            "Claude settings changed"
+                        );
+                    }
+                    sessions::SelectionProvider::Claude
+                }
             };
-            (provider, model.current.clone(), effort.current.clone())
+            (
+                provider,
+                model.current.clone(),
+                effort.map(|entry| entry.current.clone()),
+            )
         };
         sessions::write_conversation_selection(db, sessions::ConversationSelection {
             card: &self.spec.card_id, native: &current.id, binding, generation, cwd: &self.spec.cwd,
             run: self.conversation_run_id.as_deref().context("Missing conversation run")?, provider,
-            model: &model, effort: &effort,
+            model: &model, effort: effort.as_deref(),
         })?;
         Ok((model, effort))
     }
@@ -1979,12 +2026,52 @@ impl ConversationCard {
         {
             match self.save_selection(store, op) {
                 Ok((model, effort)) => {
-                    if self.spec.provider == ProviderId::Dsh {
-                        self.launch_metadata["model"] = json!(model);
+                    self.launch_metadata["model"] = json!(model);
+                    if self.spec.provider == ProviderId::Claude {
+                        if let Some(level) = &effort {
+                            self.launch_metadata["effort"] = json!(level);
+                        } else if let Some(obj) = self.launch_metadata.as_object_mut() {
+                            obj.remove("effort");
+                        }
+                        if let (Some((db, _)), Some(role), Some(provider_id)) = (
+                            store,
+                            model.strip_prefix("matou-role/"),
+                            self.launch_metadata["providerConfigId"]
+                                .as_str()
+                                .filter(|s| !s.is_empty()),
+                        ) {
+                            let key = matou_native_core::provider_config::AgentTarget {
+                                source: format!("claude-role/{role}/claude-code"),
+                                provider_id: provider_id.to_owned(),
+                                model: model.clone(),
+                            };
+                            let _ = ShellOwner::save_card_effort(
+                                db,
+                                &self.spec.card_id,
+                                "claude-code",
+                                &key,
+                                effort.as_deref(),
+                            );
+                        }
+                    } else {
+                        if let Some(level) = &effort {
+                            if self.launch_metadata.get("providerSource").is_some()
+                                || self.launch_metadata.get("agentEffort").is_some()
+                            {
+                                self.launch_metadata["agentEffort"] = json!(level);
+                            }
+                            if self.spec.provider == ProviderId::Codex
+                                && self.launch_metadata.get("reasoningEffort").is_some()
+                            {
+                                self.launch_metadata["reasoningEffort"] = json!(level);
+                            }
+                        } else if let Some(obj) = self.launch_metadata.as_object_mut() {
+                            obj.remove("agentEffort");
+                        }
                     }
                     if let Some(current) = &mut self.gate.current {
                         current.facts.model = Some(model);
-                        current.facts.effort = Some(effort);
+                        current.facts.effort = effort;
                     }
                     outcome
                 }

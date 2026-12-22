@@ -397,6 +397,18 @@ impl CodexAdapter {
                     params["permissions"] = json!(profile.id());
                     params["approvalPolicy"] = json!("on-request");
                     params["approvalsReviewer"] = json!("user");
+                } else if saved
+                    .permission
+                    .is_some_and(crate::protocol::PermissionFact::is_codex_yolo)
+                {
+                    if saved.network != crate::protocol::CodexProfile::Unrestricted.network()
+                        || saved.read_scope
+                            != crate::protocol::CodexProfile::Unrestricted.read_scope()
+                    {
+                        return Err(unverified());
+                    }
+                    params["sandbox"] = json!("danger-full-access");
+                    params["approvalPolicy"] = json!("never");
                 }
                 if saved.permission.and_then(|p| p.plan_change(ProviderId::Codex))
                     .is_some_and(|(mode, _)| mode == "untrusted")

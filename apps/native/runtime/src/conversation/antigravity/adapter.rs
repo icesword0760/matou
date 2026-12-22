@@ -1705,10 +1705,16 @@ impl Adapter for AntigravityAdapter {
                     .collect();
                 super::handoff::native_profile(&env).is_some()
             };
+        let managed_images = receiver.is_none()
+            && !oauth_images
+            && worker.images
+            && self.catalog_root.is_some()
+            && self.managed_gateway_active()
+            && !known_text_only_model(model);
         Some(crate::conversation::WorkspaceInput {
             session: s.id().to_owned(),
             label: receiver.map_or_else(|| model.clone(), |host| format!("{model} · {host}")),
-            images: receiver.is_some() || oauth_images,
+            images: receiver.is_some() || oauth_images || managed_images,
         })
     }
 
@@ -1717,6 +1723,7 @@ impl Adapter for AntigravityAdapter {
         let session = self.session.as_ref()?;
         let menu = session.settings.as_ref()?;
         let facts = self.restore_facts()?;
+        let managed = self.managed_gateway_active();
         // A session id alone doesn't establish the active API account. Reuse
         // the live authentication handshake, including its endpoint checks.
         if !self.handoff_authenticated() || worker.generation != session.meta.generation
@@ -1725,8 +1732,8 @@ impl Adapter for AntigravityAdapter {
             || session.usage_query.is_some() || session.compaction.is_some()
             || session.config.as_ref().is_some_and(|c| !c.ticket.retains_model_grant())
             || facts.id != session.id() || facts.model.as_ref() != Some(&menu.model.current)
-            || facts.effort.as_ref() != Some(&menu.effort.as_ref()?.current)
-            || !super::handoff::supported(&facts)
+            || facts.effort.as_deref() != menu.effort.as_ref().map(|e| e.current.as_str())
+            || !super::handoff::supported_profile(&facts, managed)
         {
             return None;
         }
@@ -2007,24 +2014,56 @@ enum CancelPhase {
     Failed,
 }
 
+fn known_text_only_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("deepseek-chat")
+        || lower.contains("deepseek-reasoner")
+        || lower.contains("deepseek-v3")
+        || lower.contains("deepseek-r1")
+        || lower.contains("deepseek-v4-pro")
+        || lower.contains("o1-mini")
+        || lower.contains("o3-mini")
+        || lower.starts_with("qwq")
+}
+
 impl AntigravityAdapter {
+    fn managed_gateway_active(&self) -> bool {
+        if self
+            .launch
+            .arguments()
+            .iter()
+            .any(|v| matches!(v.as_str(), "--app-data-dir" | "--settings" | "--agent"))
+        {
+            return false;
+        }
+        let env: std::collections::BTreeMap<_, _> = self
+            .launch
+            .environment()
+            .iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        super::handoff::managed_gateway_profile(&env).is_some()
+    }
+
     fn handoff_authenticated(&self) -> bool {
         self.worker.as_ref().is_some_and(|worker| {
             worker.builtins.is_some_and(ServerBuild::supports_handoff)
-                && (worker.image_receiver.is_some() || {
-                    let env = self
-                        .launch
-                        .environment()
-                        .iter()
-                        .map(|(k, v)| (k.into(), v.into()))
-                        .collect();
-                    !self
-                        .launch
-                        .arguments()
-                        .iter()
-                        .any(|v| matches!(v.as_str(), "--app-data-dir" | "--settings" | "--agent"))
-                        && super::handoff::native_profile(&env).is_some()
-                })
+                && (worker.image_receiver.is_some()
+                    || self.managed_gateway_active()
+                    || {
+                        let env = self
+                            .launch
+                            .environment()
+                            .iter()
+                            .map(|(k, v)| (k.into(), v.into()))
+                            .collect();
+                        !self
+                            .launch
+                            .arguments()
+                            .iter()
+                            .any(|v| matches!(v.as_str(), "--app-data-dir" | "--settings" | "--agent"))
+                            && super::handoff::native_profile(&env).is_some()
+                    })
         })
     }
     fn cancel_active(&mut self) -> Result<(), AdapterError> {
