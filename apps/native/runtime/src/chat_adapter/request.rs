@@ -71,6 +71,106 @@ fn name(namespace: Option<&str>, function: &str) -> Result<String> {
         .collect();
     Ok(format!("{prefix}_{}", &digest[..32]))
 }
+fn normalize_gemini_type(raw: &str) -> Option<&'static str> {
+    match raw {
+        "OBJECT" | "object" => Some("object"),
+        "STRING" | "string" => Some("string"),
+        "INTEGER" | "integer" => Some("integer"),
+        "NUMBER" | "number" => Some("number"),
+        "BOOLEAN" | "boolean" => Some("boolean"),
+        "ARRAY" | "array" => Some("array"),
+        "NULL" | "null" => Some("null"),
+        _ => None,
+    }
+}
+
+/// Convert a Gemini OpenAPI/Protobuf `Schema` object (e.g. `type: "OBJECT"`,
+/// `type: "INTEGER"`, `nullable: true`) into standard lowercase JSON Schema
+/// accepted by strict OpenAI Chat Completions providers.
+pub(crate) fn normalize_gemini_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    let nullable = obj.get("nullable").and_then(Value::as_bool) == Some(true);
+    for (k, v) in obj {
+        match k.as_str() {
+            "nullable" | "propertyOrdering" => continue,
+            "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties"
+            | "maxProperties" => {
+                if let Some(n) = v.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                    out.insert(k.clone(), json!(n));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "minimum" | "maximum" => {
+                if let Some(n) = v.as_str().and_then(|s| s.parse::<f64>().ok()) {
+                    out.insert(k.clone(), json!(n));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "type" => {
+                if let Some(raw) = v.as_str()
+                    && let Some(lower) = normalize_gemini_type(raw)
+                {
+                    if nullable && lower != "null" {
+                        out.insert(k.clone(), json!([lower, "null"]));
+                    } else {
+                        out.insert(k.clone(), json!(lower));
+                    }
+                } else if let Some(arr) = v.as_array() {
+                    let mapped: Vec<Value> = arr
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .and_then(normalize_gemini_type)
+                                .map(|s| json!(s))
+                                .unwrap_or_else(|| item.clone())
+                        })
+                        .collect();
+                    out.insert(k.clone(), Value::Array(mapped));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "properties" | "$defs" | "definitions" => {
+                if let Some(map) = v.as_object() {
+                    let mut next = serde_json::Map::with_capacity(map.len());
+                    for (prop_name, prop_schema) in map {
+                        next.insert(prop_name.clone(), normalize_gemini_schema(prop_schema));
+                    }
+                    out.insert(k.clone(), Value::Object(next));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "items" | "additionalProperties" | "not" => {
+                if v.is_object() {
+                    out.insert(k.clone(), normalize_gemini_schema(v));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                if let Some(arr) = v.as_array() {
+                    out.insert(
+                        k.clone(),
+                        Value::Array(arr.iter().map(normalize_gemini_schema).collect()),
+                    );
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 fn declaration(
     tools: &mut Vec<Value>,
     names: &mut Names,
@@ -145,8 +245,11 @@ fn translate_tools(protocol: Protocol, data: &Value, body: &mut Value) -> Result
                 }
                 Protocol::Gemini if t.as_object().is_some_and(|o| o.len() == 1) => {
                     for f in list(&t["functionDeclarations"])? {
-                        let schema = f.get("parametersJsonSchema").unwrap_or(&f["parameters"]);
-                        declaration(&mut tools, &mut names, f, None, schema, false)?;
+                        let schema = match f.get("parametersJsonSchema") {
+                            Some(s) if !s.is_null() => s.clone(),
+                            _ => normalize_gemini_schema(&f["parameters"]),
+                        };
+                        declaration(&mut tools, &mut names, f, None, &schema, false)?;
                     }
                 }
                 _ => bail!("Unsupported tool"),

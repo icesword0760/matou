@@ -662,6 +662,7 @@ fn stdio_plan(root: &std::path::Path, log: &std::path::Path) -> anyhow::Result<C
         ]
         .into(),
         inherit_env: false,
+        ..Default::default()
     };
     Ok(ConversationLaunchPlan::Codex { launch, resume_id: None, reservation: None })
 }
@@ -1535,6 +1536,39 @@ fn desktop_image_is_private_bounded_and_not_a_path() {
     // The private pipe reader must recompute pixel validity. Never defer
     // expensive decoding of this invalid payload to the owner event loop.
     assert!(image.selection(std::path::Path::new(".")).is_err());
-    let oversized = serde_json::json!({"Image":{"data":"A".repeat(2_000_000),"file":null,"revision":1}});
+    let oversized = serde_json::json!({"Image":{"data":"A".repeat(6_000_000),"file":null,"revision":1}});
     assert!(serde_json::from_value::<MaterialPick>(oversized).is_err());
+}
+
+#[test]
+fn git_worktree_and_subdirectory_sessions_allow_workspace_path_references() -> anyhow::Result<()> {
+    let ((_dir, _reserved), root, owner, _record) = isolated_workspace()?;
+    let worktree = root.join("wt-feature");
+    let sub = worktree.join("packages").join("app");
+    std::fs::create_dir_all(&sub)?;
+    std::fs::write(worktree.join("README.md"), b"hello")?;
+    owner.connection.execute(
+        "UPDATE execution_contexts SET kind='git-worktree', cwd=?1 WHERE id='e'",
+        [worktree.to_str()],
+    )?;
+    owner.connection.execute(
+        "UPDATE sessions SET cwd=?1 WHERE id='c'",
+        [sub.to_str()],
+    )?;
+    let target = Target {
+        user: Workspace::principal(std::path::Path::new(owner.connection.path().unwrap()))
+            .unwrap()
+            .0,
+        workspace: "w".into(),
+        card: "c".into(),
+        session: "s".into(),
+        provider: ProviderId::Codex,
+        account: "acct".into(),
+        route: "route".into(),
+        label: "Codex".into(),
+    };
+    let resolved = Workspace::resolve(&owner.connection, &target, 1).expect("worktree + subdir resolved");
+    assert_eq!(resolved.root, worktree.canonicalize()?);
+    assert_eq!(resolved.cwd, sub);
+    Ok(())
 }

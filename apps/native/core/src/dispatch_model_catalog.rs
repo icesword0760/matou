@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::{
     agent_cli::{AgentCli, executable_id},
     dispatch_roles::{
-        AGY_EFFORTS, CODEX_EFFORTS, CODEX_MODELS, DSH_EFFORTS, DispatchRolesConfig,
+        AGY_EFFORTS, CODEX_MODELS, CODEX_NATIVE_EFFORTS, DSH_EFFORTS, DispatchRolesConfig,
         agy_effort_suffix, effort_is_fixed, write_dispatch_json,
     },
 };
@@ -82,7 +82,7 @@ fn codex_alias(index: usize) -> DispatchModel {
         CODEX_DYNAMIC,
         value,
         &format!("{value} · {}", CODEX_ALIASES[index]),
-        &CODEX_EFFORTS,
+        &[],
     )
 }
 
@@ -146,7 +146,7 @@ impl Default for DispatchModelCatalog {
                 "gpt-5.6-luna",
             ]
             .into_iter()
-            .map(|id| model(CODEX_INSTALLED, id, id, &CODEX_EFFORTS)),
+            .map(|id| model(CODEX_INSTALLED, id, id, &[])),
         );
 
         let mut agy = [
@@ -426,11 +426,10 @@ fn parse_codex(output: &str) -> Option<Vec<DispatchModel>> {
         .filter(|entry| entry["visibility"] == "list" && entry["supported_in_api"] == true)
         .filter_map(|entry| {
             let slug = entry["slug"].as_str()?;
-            let efforts = entry["supported_reasoning_levels"]
-                .as_array()
+            let levels = crate::provider_config::declared_efforts(entry).unwrap_or_default();
+            let efforts = CODEX_NATIVE_EFFORTS
                 .into_iter()
-                .flatten()
-                .filter_map(|level| level.as_str().or_else(|| level["effort"].as_str()))
+                .filter(|v| levels.contains(v))
                 .collect::<Vec<_>>();
             let (version, series) = slug
                 .strip_prefix("gpt-")
@@ -467,6 +466,10 @@ fn parse_codex(output: &str) -> Option<Vec<DispatchModel>> {
         let matches = |entry: &&(_, _, &str, _, DispatchModel)| {
             entry.0 < CODEX_SERIES.len() && (keyword == "best" || entry.2 == keyword)
         };
+        alias.efforts = CODEX_NATIVE_EFFORTS
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         for effort in &alias.efforts {
             let candidates = || {
                 models

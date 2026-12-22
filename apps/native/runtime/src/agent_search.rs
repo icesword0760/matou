@@ -2,7 +2,9 @@
 //! the CLI. No search API key, conversation or account headers cross providers.
 use crate::{
     antigravity_launch as agy,
+    codex_launch::compaction::SubscriptionAccess,
     http_proxy::{self, ProxyEnvironment},
+    subscription_service::{LaunchIssue, TargetBinding},
 };
 use anyhow::{Context, Result, ensure};
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
@@ -20,6 +22,7 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     ffi::{OsStr, OsString},
+    future::Future,
     net::{Ipv4Addr, TcpListener},
     sync::Arc,
     thread,
@@ -33,6 +36,8 @@ use tokio::{
 use tower_service::Service;
 
 mod protocols;
+pub(crate) mod services;
+use matou_native_core::provider_config::SearchService;
 #[cfg(test)]
 use protocols::{citations, gemini_query};
 #[cfg(test)]
@@ -89,17 +94,68 @@ impl Destination {
         Some(format!("/v1beta/models/{}:{operation}", self.model))
     }
 }
+struct SubscriptionSearch {
+    access: SubscriptionAccess,
+    binding: Arc<TargetBinding>,
+    model: String,
+}
+enum SearchReceiver {
+    Api(Destination),
+    Subscription(SubscriptionSearch),
+}
+impl SearchReceiver {
+    fn from_route(route: &AgentRoute, access: Option<SubscriptionAccess>) -> Result<Self> {
+        if route.is_managed_subscription() {
+            let access = access
+                .filter(|a| a.allowed_for(route))
+                .context("Subscription connection unavailable")?;
+            let binding = access.service.bind_subscription(route)?;
+            ensure!(
+                !route.target.model.trim().is_empty(),
+                "Invalid search model"
+            );
+            Ok(Self::Subscription(SubscriptionSearch {
+                access,
+                binding,
+                model: route.target.model.clone(),
+            }))
+        } else {
+            ensure!(
+                !route.needs_adapter(),
+                "独立搜索需要原生搜索接口，不能通过聊天转换器调用"
+            );
+            Ok(Self::Api(Destination::new(
+                &route.endpoint,
+                &route.api_key,
+                &route.target.model,
+            )?))
+        }
+    }
+    fn model(&self) -> &str {
+        match self {
+            Self::Api(dest) => &dest.model,
+            Self::Subscription(sub) => &sub.model,
+        }
+    }
+    fn binding(&self) -> Option<Arc<TargetBinding>> {
+        match self {
+            Self::Api(_) => None,
+            Self::Subscription(sub) => Some(sub.binding.clone()),
+        }
+    }
+}
 struct State {
     host: String,
     bearer: String,
     protocol: Protocol,
-    search: Destination,
+    search: SearchReceiver,
     effort: Option<String>,
     proxy: ProxyEnvironment,
 }
 pub(crate) struct Router {
     // Gemini requests may need a Chat transport below the search splitter.
     chat: Option<crate::chat_adapter::ChatAdapter>,
+    managed: Option<crate::managed_bridge::ManagedBridge>,
     url: String,
     token: String,
     identity: Option<(String, String)>,
@@ -115,12 +171,13 @@ impl Drop for Router {
     }
 }
 impl Router {
-    fn start(protocol: Protocol, route: &AgentRoute, env: &Env) -> Result<Self> {
-        ensure!(
-            !route.via_chat,
-            "独立搜索需要原生搜索接口，不能通过聊天转换器调用"
-        );
-        let search = Destination::new(&route.endpoint, &route.api_key, &route.target.model)?;
+    fn start(
+        protocol: Protocol,
+        route: &AgentRoute,
+        env: &Env,
+        access: Option<SubscriptionAccess>,
+    ) -> Result<Self> {
+        let search = SearchReceiver::from_route(route, access)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let host = listener.local_addr()?.to_string();
@@ -154,6 +211,7 @@ impl Router {
             token,
             identity: None,
             chat: None,
+            managed: None,
             stop: Some(stop),
             worker: Some(worker),
         })
@@ -167,6 +225,16 @@ impl Router {
         let (local, real) = self.identity.as_ref()?;
         (reported == local).then_some(real)
     }
+    pub(crate) fn has_hot_chat(&self) -> bool {
+        self.chat.is_some()
+    }
+    pub(crate) fn update_chat_target(&self, next: crate::chat_adapter::HotTarget) -> bool {
+        let Some(chat) = &self.chat else {
+            return false;
+        };
+        chat.update_target(next);
+        true
+    }
 }
 pub(crate) fn agy_chat(route: &AgentRoute, env: &mut Env) -> Result<Router> {
     let chat = crate::chat_adapter::ChatAdapter::start("antigravity", route, env)?;
@@ -179,11 +247,29 @@ pub(crate) fn agy_chat(route: &AgentRoute, env: &mut Env) -> Result<Router> {
         token: chat.token.clone(),
         identity,
         chat: Some(chat),
+        managed: None,
         stop: None,
         worker: None,
     })
 }
-fn bypass_loopback(env: &mut Env) {
+pub(crate) fn agy_subscription(
+    bridge: crate::managed_bridge::ManagedBridge,
+    hash: &str,
+    env: &mut Env,
+) -> Router {
+    bypass_loopback(env);
+    Router {
+        identity: Some((agy::endpoint_hash(&bridge.base_url), hash.to_owned())),
+        url: bridge.base_url.clone(),
+        token: bridge.token.clone(),
+        chat: None,
+        managed: Some(bridge),
+        stop: None,
+        worker: None,
+    }
+}
+
+pub(crate) fn bypass_loopback(env: &mut Env) {
     for key in ["NO_PROXY", "no_proxy"] {
         let mut value = env
             .get(OsStr::new(key))
@@ -213,13 +299,23 @@ fn bind(metadata: &mut Value, search: &AgentRoute) {
         metadata["agentWebSearchEffort"] = json!(level);
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn codex(
     search: &AgentRoute,
     metadata: &mut Value,
     argv: &mut Vec<String>,
     env: &mut Env,
 ) -> Result<Router> {
-    let router = Router::start(Protocol::Codex, search, env)?;
+    codex_with_access(search, metadata, argv, env, None)
+}
+pub(crate) fn codex_with_access(
+    search: &AgentRoute,
+    metadata: &mut Value,
+    argv: &mut Vec<String>,
+    env: &mut Env,
+    access: Option<SubscriptionAccess>,
+) -> Result<Router> {
+    let router = Router::start(Protocol::Codex, search, env, access)?;
     let server = format!(
         "mcp_servers.matou_web_{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -238,7 +334,15 @@ pub(crate) fn codex(
     bind(metadata, search);
     Ok(router)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn antigravity(search: &AgentRoute, plan: &mut agy::LaunchPlan) -> Result<()> {
+    antigravity_with_access(search, plan, None)
+}
+pub(crate) fn antigravity_with_access(
+    search: &AgentRoute,
+    plan: &mut agy::LaunchPlan,
+    access: Option<SubscriptionAccess>,
+) -> Result<()> {
     let (target, hash, _) = plan
         .route
         .as_ref()
@@ -259,7 +363,7 @@ pub(crate) fn antigravity(search: &AgentRoute, plan: &mut agy::LaunchPlan) -> Re
     let digest = agy::endpoint_hash(base);
     ensure!(
         match &plan.search {
-            Some(r) => r.chat.is_some() && r.upstream_hash(&digest) == Some(hash.as_str()),
+            Some(r) => (r.chat.is_some() || r.managed.is_some()) && r.upstream_hash(&digest) == Some(hash.as_str()),
             None => digest == *hash,
         },
         "Gemini destination changed"
@@ -267,14 +371,18 @@ pub(crate) fn antigravity(search: &AgentRoute, plan: &mut agy::LaunchPlan) -> Re
     let main = Destination::new(base, get("AGY_LLM_GATEWAY_API_KEY")?, &target.model)?;
     ensure!(
         main.gemini_path("generateContent").is_some()
-            && Destination::new(&search.endpoint, &search.api_key, &search.target.model)?
-                .gemini_path("generateContent")
-                .is_some(),
+            && (search.is_managed_subscription()
+                || Destination::new(&search.endpoint, &search.api_key, &search.target.model)?
+                    .gemini_path("generateContent")
+                    .is_some()),
         "Invalid Gemini model"
     );
-    let mut router = Router::start(Protocol::Gemini { main }, search, env)?;
+    let mut router = Router::start(Protocol::Gemini { main }, search, env, access)?;
     router.identity = Some((agy::endpoint_hash(&router.url), hash.clone()));
-    router.chat = plan.search.take().and_then(|mut r| r.chat.take());
+    if let Some(mut primary) = plan.search.take() {
+        router.chat = primary.chat.take();
+        router.managed = primary.managed.take();
+    }
     bypass_loopback(env);
     env.insert("AGY_LLM_GATEWAY_URL".into(), router.url.clone().into());
     env.insert(
@@ -327,6 +435,30 @@ pub(crate) fn check_dsh(dump: &str) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) fn start_dsh(
+    search: &AgentRoute,
+    dump: &str,
+    env: &Env,
+    access: Option<SubscriptionAccess>,
+) -> Result<Router> {
+    check_dsh(dump)?;
+    ensure!(search.effort.is_none(), "DSH search has no reasoning level");
+    Router::start(Protocol::Dsh, search, env, access)
+}
+pub(crate) fn apply_dsh(
+    search: &AgentRoute,
+    router: &Router,
+    metadata: &mut Value,
+    patch: &mut String,
+    env: &mut Env,
+) {
+    let config = json!({"apiKeyEnv":SEARCH_KEY,"baseURL":router.url,"model":search.target.model});
+    patch.push_str(&format!("- id: web-search-deepseek\n  config: {config}\n"));
+    bypass_loopback(env);
+    env.insert(SEARCH_KEY.into(), router.token.clone().into());
+    bind(metadata, search);
+}
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dsh(
     search: &AgentRoute,
     dump: &str,
@@ -334,14 +466,8 @@ pub(crate) fn dsh(
     patch: &mut String,
     env: &mut Env,
 ) -> Result<Router> {
-    check_dsh(dump)?;
-    ensure!(search.effort.is_none(), "DSH search has no reasoning level");
-    let router = Router::start(Protocol::Dsh, search, env)?;
-    let config = json!({"apiKeyEnv":SEARCH_KEY,"baseURL":router.url,"model":search.target.model});
-    patch.push_str(&format!("- id: web-search-deepseek\n  config: {config}\n"));
-    bypass_loopback(env);
-    env.insert(SEARCH_KEY.into(), router.token.clone().into());
-    bind(metadata, search);
+    let router = start_dsh(search, dump, env, None)?;
+    apply_dsh(search, &router, metadata, patch, env);
     Ok(router)
 }
 async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
@@ -360,6 +486,7 @@ async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
         let state = state.clone();
         tokio::spawn(async move {
             let _slot = slot;
+            let binding = state.search.binding();
             let service = service_fn(move |request| {
                 let state = state.clone();
                 async move {
@@ -373,7 +500,24 @@ async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10))
                 .serve_connection(TokioIo::new(socket), service);
-            let _ = timeout(Duration::from_secs(1800), conn).await;
+            let exchange = timeout(Duration::from_secs(1800), conn);
+            if let Some(binding) = binding {
+                if binding.is_revoked() {
+                    return;
+                }
+                let mut revoked = std::pin::pin!(binding.cancelled());
+                let mut exchange = std::pin::pin!(exchange);
+                std::future::poll_fn(|cx| {
+                    if revoked.as_mut().poll(cx).is_ready() {
+                        std::task::Poll::Ready(())
+                    } else {
+                        exchange.as_mut().poll(cx).map(|_| ())
+                    }
+                })
+                .await;
+            } else {
+                let _ = exchange.await;
+            }
         });
     }
 }
@@ -432,24 +576,117 @@ impl State {
             _ => Err(StatusCode::NOT_FOUND),
         }
     }
+}
+impl SubscriptionSearch {
+    async fn fetch(&self, path: &str, request: Value) -> Result<Value, SearchError> {
+        if !self.access.allowed_binding(&self.binding) || self.binding.is_revoked() {
+            return Err(SearchError::Auth);
+        }
+        let service = self.access.service.clone();
+        let binding = self.binding.clone();
+        let connection =
+            tokio::task::spawn_blocking(move || service.subscription_connection(&binding))
+                .await
+                .map_err(|_| SearchError::Network)?
+                .map_err(|err| {
+                    if err
+                        .downcast_ref::<LaunchIssue>()
+                        .is_some_and(LaunchIssue::quota_blocked)
+                    {
+                        SearchError::Limited
+                    } else {
+                        SearchError::Auth
+                    }
+                })?;
+        if !self.access.allowed_binding(&self.binding) || self.binding.is_revoked() {
+            return Err(SearchError::Auth);
+        }
+        let uri: Uri = format!("{}{path}", connection.base_url())
+            .parse()
+            .map_err(|_| SearchError::Network)?;
+        let outbound = Request::post(uri.path_and_query().ok_or(SearchError::Network)?.as_str())
+            .header(header::HOST, uri.authority().ok_or(SearchError::Network)?.as_str())
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", connection.client_key),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(request.to_string())))
+            .map_err(|_| SearchError::Network)?;
+        timeout(Duration::from_secs(50), async {
+            let socket = http_proxy::http_connector()
+                .call(uri)
+                .await
+                .map_err(|_| SearchError::Network)?;
+            let (mut sender, _guard) = http_proxy::connect_http1(socket)
+                .await
+                .map_err(|_| SearchError::Network)?;
+            if !self.access.allowed_binding(&self.binding) || self.binding.is_revoked() {
+                return Err(SearchError::Auth);
+            }
+            let response = sender
+                .send_request(outbound)
+                .await
+                .map_err(|_| SearchError::Network)?;
+            match response.status().as_u16() {
+                200..=299 => (),
+                401 | 403 => return Err(SearchError::Auth),
+                429 => return Err(SearchError::Limited),
+                400..=499 => return Err(SearchError::Rejected),
+                _ => return Err(SearchError::Network),
+            }
+            let data = Limited::new(response.into_body(), SEARCH_LIMIT)
+                .collect()
+                .await
+                .map_err(|_| SearchError::Unverified)?
+                .to_bytes();
+            let mut result: Value =
+                serde_json::from_slice(&data).map_err(|_| SearchError::Unverified)?;
+            let key = &connection.client_key;
+            if !result["error"].is_null()
+                || (!key.is_empty()
+                    && (data.windows(key.len()).any(|w| w == key.as_bytes())
+                        || result.to_string().contains(key)))
+            {
+                return Err(SearchError::Unverified);
+            }
+            crate::managed_bridge::sanitize_value(
+                &mut result,
+                self.binding.model_prefix(),
+                &self.model,
+                &[connection.client_key],
+            );
+            if !result["error"].is_null() {
+                return Err(SearchError::Unverified);
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(|_| SearchError::Network)?
+    }
+}
+impl Destination {
     async fn post(
         &self,
-        target: &Destination,
+        proxy_env: &ProxyEnvironment,
         path: &str,
         data: Bytes,
     ) -> Option<(Response<Incoming>, http_proxy::AbortOnDrop)> {
-        let uri: Uri = format!("{}{path}", target.base).parse().ok()?;
+        let uri: Uri = format!("{}{path}", self.base).parse().ok()?;
         let mut req = Request::post(uri.path_and_query()?.as_str())
             .header(header::HOST, uri.authority()?.as_str())
-            .header(header::AUTHORIZATION, format!("Bearer {}", target.key))
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.key))
             .header(header::CONTENT_TYPE, "application/json");
-        if matches!(self.protocol, Protocol::Dsh) {
+        if path.is_empty() && SearchService::at(&self.base) == Some(SearchService::MiniMax) {
+            req = req.header("MM-API-Source", "Minimax-MCP");
+        }
+        if path == "/messages" {
             req = req
-                .header("x-api-key", &target.key)
+                .header("x-api-key", &self.key)
                 .header("anthropic-version", "2023-06-01");
         }
         let mut req = req.body(Full::new(data)).ok()?;
-        let (mut sender, driver) = if let Some(proxy) = self.proxy.resolve(&uri, || None).ok()? {
+        let (mut sender, driver) = if let Some(proxy) = proxy_env.resolve(&uri, || None).ok()? {
             http_proxy::connect_proxy(&proxy, &uri, &mut req)
                 .await
                 .ok()?
@@ -465,10 +702,15 @@ impl State {
         let res = sender.send_request(req).await.ok()?;
         Some((res, driver))
     }
-    async fn query(&self, path: &str, request: Value) -> Result<Value, SearchError> {
+    async fn fetch(
+        &self,
+        proxy: &ProxyEnvironment,
+        path: &str,
+        request: Value,
+    ) -> Result<Value, SearchError> {
         timeout(Duration::from_secs(50), async {
             let (response, _guard) = self
-                .post(&self.search, path, request.to_string().into())
+                .post(proxy, path, request.to_string().into())
                 .await
                 .ok_or(SearchError::Network)?;
             match response.status().as_u16() {
@@ -487,9 +729,9 @@ impl State {
                 serde_json::from_slice(&data).map_err(|_| SearchError::Unverified)?;
             if !result["error"].is_null()
                 || data
-                    .windows(self.search.key.len())
-                    .any(|w| w == self.search.key.as_bytes())
-                || result.to_string().contains(&self.search.key)
+                    .windows(self.key.len())
+                    .any(|w| w == self.key.as_bytes())
+                || result.to_string().contains(&self.key)
             {
                 return Err(SearchError::Unverified);
             }

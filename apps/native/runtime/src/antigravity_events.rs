@@ -149,6 +149,10 @@ impl Run {
         self.conversation.as_deref()
     }
 
+    pub(crate) fn untouched(&self) -> bool {
+        self.mode == LaunchMode::Fresh && self.conversation.is_none() && !self.observed_prompt && !self.observed_stop && !self.retired
+    }
+
     pub fn work_status(&self) -> WorkStatus {
         self.work_status
     }

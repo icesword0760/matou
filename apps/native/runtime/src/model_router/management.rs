@@ -20,6 +20,7 @@ use super::{
 };
 use crate::subscription_launch::{ModelAlias, SubscriptionProvider};
 
+const OAUTH_CALLBACK: &str = "/oauth/callback";
 const DEFAULT_LIMIT: usize = 1024 * 1024;
 const MODEL_LIMIT: usize = 4 * DEFAULT_LIMIT;
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -101,7 +102,8 @@ impl<'a> ManagementClient<'a> {
     ) -> Result<()> {
         let mut body = json!({"provider": provider.router_provider(), "state": state});
         body[parameter] = json!(value);
-        self.json(Method::POST, "/oauth/callback", Some(body), DEFAULT_LIMIT)?;
+        let reply = self.json(Method::POST, OAUTH_CALLBACK, Some(body), DEFAULT_LIMIT)?;
+        ensure!(reply["status"] == "ok", "Invalid model router response");
         Ok(())
     }
 
@@ -340,6 +342,9 @@ impl<'a> ManagementClient<'a> {
                 .map_err(|_| anyhow!("Invalid model router management key"))?;
         bearer.set_sensitive(true);
         let data = body.map_or_else(Vec::new, |json| json.to_string().into_bytes());
+        // The bundled v8 router registers this POST outside its version middleware.
+        // Start and status still require VERSION, as does any explicit version here.
+        let callback = method == Method::POST && path == OAUTH_CALLBACK;
         let request = Request::builder()
             .method(method)
             .uri(format!("/v8/management{path}"))
@@ -356,7 +361,7 @@ impl<'a> ManagementClient<'a> {
         let pinned = response
             .headers()
             .get("x-cpa-version")
-            .is_some_and(|value| value == VERSION);
+            .map_or(callback, |value| value == VERSION);
         if !status.is_success() || !pinned {
             return Ok((status, pinned, Bytes::new()));
         }
@@ -427,10 +432,11 @@ fn query(path: &str, key: &str, value: &str) -> String {
 
 fn check_status(status: StatusCode, pinned: bool) -> Result<()> {
     ensure!(pinned, "Model router version does not match {VERSION}");
-    ensure!(
-        status.is_success(),
-        "Model router management request failed ({status})"
-    );
+    if !status.is_success() {
+        return Err(
+            anyhow!(status).context(format!("Model router management request failed ({status})"))
+        );
+    }
     Ok(())
 }
 

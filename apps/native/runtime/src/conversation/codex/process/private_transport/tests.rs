@@ -108,6 +108,7 @@ pub(crate) fn isolated_launch() -> (CodexLaunch, tempfile::TempDir, PathBuf) {
         )
         .collect(),
         args: vec![],
+        ..Default::default()
     };
     (launch, home, root)
 }

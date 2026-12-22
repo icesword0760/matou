@@ -3,12 +3,15 @@ mod agy_catalog;
 mod agents;
 mod dsh_standard;
 pub use dsh_standard::{standard_summary,verify_standard_summary};
-pub use agents::{chat_fallback,verify_dsh_models,CODEX_SUBSCRIPTION,codex_subscription_catalog};
+pub use agents::{SearchService,CHAT_EFFORTS,DEEPSEEK_SEARCH,preset_efforts,preset_chat_endpoint,preset_limit,search_catalog,chat_fallback,verify_dsh_models,CODEX_SUBSCRIPTION,ANTIGRAVITY_SUBSCRIPTION,codex_subscription_catalog,managed_subscription_catalog,is_chat_model,upstream_fallback};
 pub(crate) use agents::project_claude;
 pub use agents::{claude_reference,dsh_summary_config,verify_dsh_summary_patch};
 pub use agents::{AgentChoice, AgentRoute, AgentTarget, CODEX_EFFORTS, antigravity_efforts, codex_compaction_endpoint};
 mod format;
 mod models;
+mod efforts;
+pub use efforts::{effort_options, declared_efforts, thinking_types, deepseek_model, canonical_effort, default_concrete_effort};
+pub(crate) use efforts::options as model_effort_options;
 
 use std::{
     collections::BTreeMap,
@@ -184,16 +187,26 @@ impl ProviderConfigStore {
 
     /// Read a redacted ProviderConfigSnapshot. Repairs stay in memory until a write.
     pub fn snapshot(&self) -> Result<Value> {
+        snapshot(&self.routing_state()?)
+    }
+
+    // A rejected credential can invalidate a still-ready persisted account.
+    // Apply that transient status only to readers, never to unrelated writes.
+    fn routing_state(&self) -> Result<Value> {
         let mut state = self.read()?;
+        self.apply_account_status(&mut state);
+        Ok(state)
+    }
+
+    fn apply_account_status(&self, state: &mut Value) {
         let statuses = self.subscription_status.lock().unwrap();
-        for row in list_mut(&mut state, CLIS[0]) {
+        for row in list_mut(state, CLIS[0]) {
             if let Some(identity) = subscription_identity(row)
                 && row["id"].as_str().and_then(|id| statuses.get(id)) == Some(&identity)
             {
                 row["subscription"]["account"]["status"] = json!("needs-sign-in");
             }
         }
-        snapshot(&state)
     }
 
     pub fn has_subscription(&self, provider: &str) -> Result<bool> {
@@ -272,7 +285,7 @@ impl ProviderConfigStore {
         let saved = state["providers"][cli]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == id));
-        if saved.is_some_and(|row| row["kind"] == "subscription") {
+        if saved.is_some_and(|row| row["kind"] == "subscription" || row["builtIn"] == true) {
             return Ok(None);
         }
         if !draft_key.is_empty() {
@@ -782,8 +795,10 @@ impl ProviderConfigStore {
                     row["id"] == id && subscription_identity(row).as_ref() == Some(identity)
                 })
                 .context("Subscription account changed during refresh")?;
-            row["subscription"]["modelMetadata"] =
-                Value::Array(models.iter().map(subscription_model).collect());
+            row["subscription"]["modelMetadata"] = Value::Array(
+                models.iter().filter(|m| is_chat_model(m)).map(subscription_model).collect(),
+            );
+            agents::validate_references(state, CLIS[0], id, true)?;
             bump_revision(state);
             Ok(())
         })
@@ -897,7 +912,7 @@ impl ProviderConfigStore {
         subscription.insert("account".into(), Value::Object(account));
         subscription.insert(
             "modelMetadata".into(),
-            Value::Array(models.iter().map(subscription_model).collect()),
+            Value::Array(models.iter().filter(|m| is_chat_model(m)).map(subscription_model).collect()),
         );
         let id = self.id_for(&row);
         row.insert("id".into(), id);
@@ -914,6 +929,7 @@ impl ProviderConfigStore {
         let row = Value::Object(row);
         let public = view(&row)?;
         replace_row(list, row);
+        agents::validate_references(state, CLIS[0], public["id"].as_str().context("Missing subscription")?, true)?;
         bump_revision(state);
         Ok(public)
     }
@@ -1098,7 +1114,7 @@ fn validate_subscription_role(
     let normalized = id.to_ascii_lowercase();
     let model = models
         .iter()
-        .find(|model| model["id"] == id)
+        .find(|model| model["id"] == id && is_chat_model(model))
         .filter(|_| {
             !id.is_empty()
                 && !["image", "video", "codex-auto-review"]
@@ -1108,11 +1124,11 @@ fn validate_subscription_role(
         .context("Selected model is not available")?;
     if let Some(effort) = effort.filter(|effort| *effort != "follow") {
         let supported = model["supportedEfforts"].as_array().map_or_else(
-            || effort != "max" || subscription_max_effort(subscription, model),
+            || CHAT_EFFORTS.contains(&effort) && (effort != "max" || subscription_max_effort(subscription, model)),
             |values| values.iter().any(|value| value == effort),
         );
         ensure!(
-            supported && (effort != "max" || subscription["provider"] != "codex"),
+            supported && (subscription["provider"] != "codex" || CODEX_EFFORTS.contains(&effort)),
             "Selected model does not support this reasoning effort"
         );
     }
@@ -1277,7 +1293,14 @@ fn subscription_max_effort(subscription: &Value, model: &Value) -> bool {
 
 fn snapshot(state: &Value) -> Result<Value> {
     let mut available;
-    let state=if CLIS.iter().any(|cli|state["providers"][cli].as_array().is_some_and(|rows|rows.iter().any(|r|r["agentCatalogs"]["claude-code"].is_object() || chat_fallback(r,"claude-code").is_some()))) {
+    let state = if CLIS.iter().any(|cli| {
+        state["providers"][cli].as_array().is_some_and(|rows| rows.iter().any(|row| {
+            let row = agents::effective_provider(row);
+            row["agentCatalogs"]["claude-code"].is_object()
+                || chat_fallback(&row, "claude-code").is_some()
+                || upstream_fallback(&row, "claude-code").is_some()
+        }))
+    }) {
         available=state.clone();
         agents::project_claude_catalog(&mut available)?;
         &available
@@ -1324,7 +1347,12 @@ fn redact(value: &Value) -> Value {
 }
 
 fn view(row: &Value) -> Result<Value> {
+    let effective = agents::effective_provider(row);
+    let row = effective.as_ref();
     let mut public = Map::new();
+    if matches!(effective, std::borrow::Cow::Owned(_)) && row["agentCatalogs"]["dsh"].is_object() {
+        public.insert("automaticChat".into(), json!(true));
+    }
     copy_strings(
         &mut public,
         row,
@@ -1340,6 +1368,12 @@ fn view(row: &Value) -> Result<Value> {
         ),
     );
     copy_present(&mut public, row, &["modelMetadata"]);
+    if row["viaChat"] == true {
+        public.insert("viaChat".into(), json!(true));
+    }
+    if matches!(row["upstreamProtocol"].as_str(), Some("gemini" | "openai-responses")) {
+        public.insert("upstreamProtocol".into(), row["upstreamProtocol"].clone());
+    }
     if let Some(catalogs) = row.get("agentCatalogs") {
         public.insert("agentCatalogs".into(), agents::public_catalogs(catalogs));
     }

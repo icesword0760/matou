@@ -2137,6 +2137,7 @@ impl ShellOwner {
             }).context("未收到会话就绪确认")?)
         } else { None };
         let previous = switch.record.conversation_mode;
+        let previous_manual_override = switch.record.manual_override;
         let previous_backfill = switch.record.backfill.clone();
         if switch.failure.is_none() && mode == ConversationMode::Conversation {
             if let Some(identity) = self.conversation_cards[id].identity.as_ref() {
@@ -2180,10 +2181,18 @@ impl ShellOwner {
                 .as_str()
                 .map(str::to_owned);
         }
+        if switch.failure.is_none() {
+            if self.changing_agent_view(id) {
+                switch.record.manual_override = false;
+            } else if !self.starting_agent_terminals.contains_key(id) {
+                switch.record.manual_override = true;
+            }
+        }
         switch.record.conversation_mode = mode;
         switch.record.switching = false;
         if let Err(error) = switch.record.save(root, id) {
             switch.record.conversation_mode = previous;
+            switch.record.manual_override = previous_manual_override;
             switch.record.backfill = previous_backfill;
             switch.record.switching = true;
             eprintln!(
@@ -2201,6 +2210,7 @@ impl ShellOwner {
                 Ok(events) => self.pending.extend(events),
                 Err(error) => {
                     switch.record.conversation_mode = previous;
+                    switch.record.manual_override = previous_manual_override;
                     switch.record.backfill = previous_backfill;
                     switch.record.switching = true;
                     switch.record.save(root, id)?;

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use super::{copy_present, copy_strings, copy_truthy, trim};
-use crate::{model_windows::known_context_window, provider_launch::EFFORTS};
+use crate::model_windows::known_context_window;
 
 const MAX_MODELS: usize = 1500;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -12,6 +12,10 @@ const TOKEN_FIELDS: [&str; 3] = ["contextWindow", "maxContextWindow", "maxOutput
 pub(super) fn normalize_metadata(value: &Value) -> Option<Value> {
     let mut by_id = HashMap::<&str, Map<String, Value>>::new();
     for raw in value.as_array()? {
+        // Filter before reducing metadata to the public whitelist, which drops type.
+        if !super::is_chat_model(raw) {
+            continue;
+        }
         let Some(id) = model_text(&raw["id"]) else {
             continue;
         };
@@ -19,6 +23,9 @@ pub(super) fn normalize_metadata(value: &Value) -> Option<Value> {
         model.insert("id".into(), json!(id));
         if let Some(name) = model_text(&raw["displayName"]) {
             model.insert("displayName".into(), json!(name));
+        }
+        if let Some(search) = raw["webSearch"].as_bool() {
+            model.insert("webSearch".into(), json!(search));
         }
         for field in TOKEN_FIELDS {
             if let Some(count) = raw[field]
@@ -28,18 +35,20 @@ pub(super) fn normalize_metadata(value: &Value) -> Option<Value> {
                 model.insert(field.into(), json!(count as u64));
             }
         }
-        if let Some(values) = raw["supportedEfforts"].as_array() {
-            let mut efforts = Vec::new();
-            for level in values.iter().filter_map(Value::as_str) {
-                if EFFORTS[1..].contains(&level) && !efforts.contains(&level) {
-                    efforts.push(level);
-                }
-            }
-            if !efforts.is_empty() {
-                model.insert("supportedEfforts".into(), json!(efforts));
-            }
+        if let Some(efforts) = super::declared_efforts(raw) {
+            model.insert("supportedEfforts".into(), json!(efforts));
+        }
+        if let Some(types) = super::thinking_types(raw) {
+            model.insert("thinkingTypes".into(), json!(types));
         }
         let existing = by_id.entry(id).or_default();
+        if existing.len() > 1 {
+            for field in ["supportedEfforts", "thinkingTypes"] {
+                if let Some(value) = model.remove(field) {
+                    existing.entry(field).or_insert(value);
+                }
+            }
+        }
         if existing.is_empty() || (existing.len() == 1 && model.len() > 1) {
             *existing = model;
         } else if known_context_window(id).is_some()

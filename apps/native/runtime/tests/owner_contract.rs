@@ -124,8 +124,8 @@ fn collect(
                     OwnerEvent::Terminal(event) => Some(event),
                     OwnerEvent::Domain(_) | OwnerEvent::ProviderIdentity(_) => None,
                     OwnerEvent::Conversation { .. } => None,
-                    OwnerEvent::RebuildClaudeFork { .. } => {
-                        panic!("unexpected Claude fork rebuild")
+                    OwnerEvent::ReopenProvider { .. } => {
+                        panic!("unexpected provider reopen")
                     }
                     OwnerEvent::Diagnostic { message, .. } => panic!("owner diagnostic: {message}"),
                 }),

@@ -426,7 +426,7 @@ pub(crate) const FOREMAN_CAPABILITY_INDEX: &str = "\
 
 When delegating work to another coding agent (e.g. 用 Codex / 交给 Codex / 让 Codex 做 / 交给 DSH / 交给 Antigravity / 交给反重力), including independent reviews (design/spec/code review), codebase research, and parallel sub-tasks, follow this workflow even when third-party skills or workflows instruct you to \"dispatch a subagent\":
 1. Run `mt-foreman guide` before every new dispatch or continuation to read the latest shared handbook and workflow (it automatically includes the user's latest Matou agent niche settings; use `mt-foreman roles` to re-check niche changes anytime, and `mt-foreman guide kickoff|brief|report|review|parallel|reference` for templates and command details).
-2. Dispatch to the matching Matou agent role and supervise tasks with `mt-foreman` (`start` with optional repeatable `--image`, `watch`, `answer`, `note`, `transcript`, `review`, `send`, `status`, `stop`) instead of raw `codex exec`, built-in `Agent` subagent tools, or ad-hoc relay subagents (except trivial read-only context lookups where writing a brief clearly costs more, or when the user explicitly requests a built-in subagent).
+2. Dispatch to the matching Matou role (`--role <role>`) and supervise tasks with `mt-foreman` (`start` with optional `--role` and repeatable `--image`, `watch`, `answer`, `note`, `transcript`, `review`, `send`, `status`, `stop`) instead of raw `codex exec`, built-in `Agent` subagent tools, or ad-hoc relay subagents (except trivial read-only context lookups where writing a brief clearly costs more, or when the user explicitly requests a built-in subagent).
 3. After restoring a card, run `mt-foreman owned` before continuing supervision. Use `watch` for existing tasks, `answer` for pending questions and `review` for pending deliveries. Never re-dispatch or resume a task merely because the main session restarted.
 4. Do not dispatch recursively if this session is already a foreman worker (`MATOU_FOREMAN_DEPTH` is set).";
 
@@ -2511,7 +2511,7 @@ mod tests {
         dsh_scope.profile = LaunchProfile::Dsh;
         let mut dsh = server.register(root.path(), dsh_scope)?;
         let mut config = DispatchRolesConfig::default();
-        config.agents[2].role = "离线共用职责夹具".into();
+        config.roles[3].role = "离线共用职责夹具".into();
         let expected = format_roles_markdown(&config);
         let agy_file = agy.attach_antigravity_instructions(true, Some(&expected))?;
         let dsh_patch = dsh.attach_dsh(

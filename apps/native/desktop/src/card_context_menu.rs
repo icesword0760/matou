@@ -9,6 +9,7 @@ const DANGER_TOP_GAP: f32 = 4.;
 pub enum CardMenuAction {
     Rename,
     RestoreAutomaticTitle,
+    SwitchConversationMode,
     RestoreAutomaticWidth,
     Fork,
     ForkWorktree,

@@ -74,24 +74,83 @@ impl ImageBytes {
     // Desktop only. Use the pixels already decoded for validation and never
     // reopen a selected path or serialize the thumbnail on the private pipe.
     pub(crate) fn with_thumbnail(data: Vec<u8>) -> Option<(Self, ::image::RgbaImage)> {
-        let mut pixels = decode_image(&data, crate::protocol::DesktopImage::MAX_BYTES)?;
-        // Show the start of panoramas and tall screenshots. The lightbox and
-        // outbound request still use the complete, unmodified original.
-        let (w, h) = (pixels.width(), pixels.height());
+        Self::with_thumbnail_and_compression(data).map(|(bytes, thumb, _)| (bytes, thumb))
+    }
+
+    pub(crate) fn with_thumbnail_and_compression(
+        data: Vec<u8>,
+    ) -> Option<(Self, ::image::RgbaImage, bool)> {
+        const RAW_PASSTHROUGH_BYTES: usize = 768 * 1024;
+        let decoded = decode_image(&data, crate::protocol::DesktopImage::MAX_SOURCE_BYTES)?;
+        let mut preview_pixels = decoded.clone();
+        let (w, h) = (preview_pixels.width(), preview_pixels.height());
         if w > 4 * h || h > 4 * w {
-            pixels = pixels.crop_imm(0, 0, w.min(h * 4), h.min(w * 4));
+            preview_pixels = preview_pixels.crop_imm(0, 0, w.min(h * 4), h.min(w * 4));
         }
-        let thumb = if pixels.width().max(pixels.height()) > 240 {
-            pixels.thumbnail(240, 240).into_rgba8()
+        let thumb = if preview_pixels.width().max(preview_pixels.height()) > 240 {
+            preview_pixels.thumbnail(240, 240).into_rgba8()
         } else {
-            pixels.into_rgba8()
+            preview_pixels.into_rgba8()
         };
-        Some((Self { data: data.into(), valid: true }, thumb))
+        if data.len() <= RAW_PASSTHROUGH_BYTES {
+            return Some((
+                Self {
+                    data: data.into(),
+                    valid: true,
+                },
+                thumb,
+                false,
+            ));
+        }
+        let compressed = compress_large_image(
+            &decoded,
+            crate::protocol::DesktopImage::SINGLE_IMAGE_TARGET_BYTES,
+        )?;
+        Some((
+            Self {
+                data: compressed.into(),
+                valid: true,
+            },
+            thumb,
+            true,
+        ))
     }
     pub(crate) fn checked(&self) -> Result<&[u8], Error> {
         self.valid.then_some(self.data.as_ref()).ok_or(Error::Unsupported)
     }
     pub(crate) fn len(&self) -> usize { self.data.len() }
+}
+
+fn compress_large_image(decoded: &::image::DynamicImage, target_bytes: usize) -> Option<Vec<u8>> {
+    for (max_edge, quality) in [(2048u32, 85u8), (1600, 78), (1280, 70), (1024, 62)] {
+        let scaled = if decoded.width().max(decoded.height()) > max_edge {
+            decoded.thumbnail(max_edge, max_edge)
+        } else {
+            decoded.clone()
+        };
+        let rgba = scaled.to_rgba8();
+        let mut rgb = ::image::RgbImage::new(rgba.width(), rgba.height());
+        for (src, dst) in rgba.pixels().zip(rgb.pixels_mut()) {
+            let a = u16::from(src[3]);
+            let inv = 255 - a;
+            dst.0 = [
+                ((u16::from(src[0]) * a + 255 * inv) / 255) as u8,
+                ((u16::from(src[1]) * a + 255 * inv) / 255) as u8,
+                ((u16::from(src[2]) * a + 255 * inv) / 255) as u8,
+            ];
+        }
+        let mut encoded = Vec::new();
+        let mut encoder =
+            ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality);
+        if encoder.encode_image(&rgb).is_ok()
+            && !encoded.is_empty()
+            && encoded.len() <= target_bytes
+            && valid_image(&encoded, crate::protocol::DesktopImage::MAX_BYTES)
+        {
+            return Some(encoded);
+        }
+    }
+    None
 }
 
 fn known(s: &str) -> bool {

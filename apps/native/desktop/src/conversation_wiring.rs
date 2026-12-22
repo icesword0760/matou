@@ -148,6 +148,23 @@ impl ConversationWiring {
         }
     }
 
+    pub fn change_mode(
+        &mut self,
+        runtime: &impl RuntimeSender,
+        generation: u64,
+        card: &str,
+        mode: ConversationMode,
+    ) -> bool {
+        if self.pending_modes.contains_key(card) {
+            return true;
+        }
+        let sent = send(runtime, generation, card, ConversationAction::SetMode { mode });
+        if sent {
+            self.pending_modes.insert(card.into(), mode);
+        }
+        sent
+    }
+
     pub fn send_switch_action(
         &self, runtime: &impl RuntimeSender, generation: u64, card: &str, action: ConversationAction,
     ) -> bool {

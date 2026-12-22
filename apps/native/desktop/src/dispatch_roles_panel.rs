@@ -1,7 +1,7 @@
-//! Unified Matou-local dispatch settings and the live Foreman instruction preview.
+//! Unified Matou-local dispatch settings (multi-role roster) and live prompt previews.
 
-mod handbook;
 mod guides;
+mod handbook;
 
 use guides::Topic;
 
@@ -12,11 +12,18 @@ enum Page {
     Guide(Topic),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    Lead,
+    Worker,
+}
+
 use std::{
-    sync::Arc,
     cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,10 +33,11 @@ use matou_native_core::{
         DispatchModelCatalog, foreman::ForemanModelResolution, probe_local_cli_models,
     },
     dispatch_roles::{
-        AGY_EFFORTS, AgentRoleConfig, BUILTIN_AGENTS, CODEX_EFFORTS, DSH_EFFORTS, DispatchRoleMode,
-        DispatchDocument, DispatchRolesConfig, DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS,
-        agent_display_name, agy_effort_suffix, default_role_text, effort_is_fixed, effort_label_zh,
-        format_roles_markdown, speed_options,
+        BUILTIN_AGENTS, DispatchDocument, DispatchRole, DispatchRoleMode, DispatchRolesConfig,
+        DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS, ROLE_NAME_MAX_CHARS,
+        STARTER_ROLE_TEMPLATES, agent_display_name, agy_effort_suffix, default_agent_params,
+        effort_is_fixed, format_roles_markdown, format_worker_role_preview, speed_options,
+        valid_role_name,
     },
     sessions::InterfaceLocale,
 };
@@ -43,7 +51,6 @@ use crate::{
 };
 
 const NUMBER_LIMITS: [(f64, f64); 4] = [(1., 60.), (5., 180.), (1., 60.), (0., 5.)];
-const CHOICES: usize = 1 + BUILTIN_AGENTS.len() * 4;
 
 #[cfg(debug_assertions)]
 #[derive(Default)]
@@ -86,9 +93,11 @@ fn observe_layout(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Choice {
     Default,
+    PreviewWorker,
+    Agent(usize),
     Mode(usize),
     Model(usize),
     Effort(usize),
@@ -99,34 +108,21 @@ impl Choice {
     fn slot(self) -> usize {
         match self {
             Self::Default => 0,
-            Self::Mode(index) => 1 + 4 * index,
-            Self::Model(index) => 2 + 4 * index,
-            Self::Effort(index) => 3 + 4 * index,
-            Self::Speed(index) => 4 + 4 * index,
+            Self::PreviewWorker => 1,
+            Self::Agent(index) => 2 + 5 * index,
+            Self::Mode(index) => 3 + 5 * index,
+            Self::Model(index) => 4 + 5 * index,
+            Self::Effort(index) => 5 + 5 * index,
+            Self::Speed(index) => 6 + 5 * index,
         }
     }
 }
-
-const CHOICE_ORDER: [Choice; CHOICES] = [
-    Choice::Default,
-    Choice::Mode(0),
-    Choice::Model(0),
-    Choice::Effort(0),
-    Choice::Speed(0),
-    Choice::Mode(1),
-    Choice::Model(1),
-    Choice::Effort(1),
-    Choice::Speed(1),
-    Choice::Mode(2),
-    Choice::Model(2),
-    Choice::Effort(2),
-    Choice::Speed(2),
-];
 
 struct ChoiceItem {
     value: String,
     label: String,
     group: String,
+    disabled: bool,
 }
 
 impl ChoiceItem {
@@ -135,6 +131,16 @@ impl ChoiceItem {
             value: value.into(),
             label: label.into(),
             group: String::new(),
+            disabled: false,
+        }
+    }
+
+    fn disabled(value: &str, label: &str) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            group: String::new(),
+            disabled: true,
         }
     }
 }
@@ -142,6 +148,24 @@ impl ChoiceItem {
 struct Menu {
     choice: Choice,
     active: usize,
+}
+
+struct RoleWidgets {
+    id: String,
+    name_input: Entity<RenameInput>,
+    role_input: Entity<RenameInput>,
+    enabled_focus: FocusHandle,
+    agent_focus: FocusHandle,
+    mode_focus: FocusHandle,
+    model_focus: FocusHandle,
+    effort_focus: FocusHandle,
+    speed_focus: FocusHandle,
+    up_focus: FocusHandle,
+    down_focus: FocusHandle,
+    delete_focus: FocusHandle,
+    reset_focus: FocusHandle,
+    starter_focus: [FocusHandle; 3],
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +265,15 @@ impl Colors {
             .bg(rgba(self.control))
             .text_size(px(12.))
     }
+
+    fn agent_dot(self, agent: &str) -> u32 {
+        match agent {
+            "codex" => 0x10a37fff,
+            "dsh" => 0x7c5cffff,
+            "agy" => 0x3362e6ff,
+            _ => self.palette.muted,
+        }
+    }
 }
 
 pub struct DispatchRolesPanel {
@@ -260,23 +293,26 @@ pub struct DispatchRolesPanel {
     catalog: DispatchModelCatalog,
     last_resolution: Option<ForemanModelResolution>,
     numbers: [Entity<RenameInput>; 4],
-    roles: [Entity<RenameInput>; 3],
+    role_widgets: Vec<RoleWidgets>,
     search: Entity<RenameInput>,
     locale: InterfaceLocale,
     skin: Arc<ResolvedSkin>,
-    choice_focus: [FocusHandle; CHOICES],
-    anchor_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; CHOICES]>>,
+    default_role_focus: FocusHandle,
+    preview_worker_focus: FocusHandle,
+    preview_tab_focus: [FocusHandle; 2],
+    anchor_bounds: Rc<RefCell<HashMap<Choice, Bounds<Pixels>>>>,
     menu: Option<Menu>,
     menu_scroll: ScrollHandle,
     agent_scroll: ScrollHandle,
     pane_width: Rc<Cell<Pixels>>,
+    add_role_focus: FocusHandle,
     refresh_focus: FocusHandle,
     preview_focus: FocusHandle,
-    enabled_focus: [FocusHandle; 3],
-    role_reset_focus: [FocusHandle; 3],
     restore_focus: FocusHandle,
     save_focus: FocusHandle,
     preview: bool,
+    preview_mode: PreviewMode,
+    preview_worker_id: String,
     refreshing: bool,
     refresh_status: Option<&'static str>,
     refresh_generation: u64,
@@ -310,27 +346,18 @@ impl DispatchRolesPanel {
             }));
             input
         });
-        let roles = std::array::from_fn(|index| {
-            let focus = cx.focus_handle().tab_stop(true);
-            let input = cx.new(|cx| {
-                let mut input =
-                    RenameInput::instructions(saved.agents[index].role.clone(), focus, cx);
-                input.set_inline_document_layout(px(8.));
-                input
-            });
-            subscriptions.push(cx.subscribe(&input, move |this, input, event, cx| {
-                if matches!(event, RenameInputEvent::Changed)
-                    && !input.read(cx).composing()
-                    && this.draft.agents[index].role != input.read(cx).text
-                {
-                    this.draft.agents[index]
-                        .role
-                        .clone_from(&input.read(cx).text);
-                    this.changed(cx);
-                }
-            }));
-            input
-        });
+        let role_widgets = saved
+            .roles
+            .iter()
+            .map(|role| Self::make_role_widgets(role, cx))
+            .collect();
+        let preview_worker_id = saved
+            .roles
+            .iter()
+            .find(|r| r.id == "review")
+            .or_else(|| saved.roles.first())
+            .map(|r| r.id.clone())
+            .unwrap_or_default();
         let search = cx.new(|cx| Self::compact_input(String::new(), cx));
         subscriptions.push(cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, RenameInputEvent::Changed)
@@ -368,23 +395,26 @@ impl DispatchRolesPanel {
             saved,
             catalog,
             numbers,
-            roles,
+            role_widgets,
             search,
             locale,
             skin: skin.clone(),
-            choice_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            default_role_focus: cx.focus_handle().tab_stop(true),
+            preview_worker_focus: cx.focus_handle().tab_stop(true),
+            preview_tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             anchor_bounds: Rc::default(),
             menu: None,
             menu_scroll: ScrollHandle::new(),
             agent_scroll: ScrollHandle::new(),
             pane_width: Rc::default(),
+            add_role_focus: cx.focus_handle().tab_stop(true),
             refresh_focus: cx.focus_handle().tab_stop(true),
             preview_focus: cx.focus_handle().tab_stop(true),
-            enabled_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            role_reset_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             restore_focus: cx.focus_handle().tab_stop(true),
             save_focus: cx.focus_handle().tab_stop(true),
             preview: false,
+            preview_mode: PreviewMode::Lead,
+            preview_worker_id,
             refreshing: false,
             refresh_status: None,
             refresh_generation: 0,
@@ -395,7 +425,9 @@ impl DispatchRolesPanel {
         // Filesystem and login-shell discovery must not delay the first frame.
         let snapshot = panel.catalog.clone();
         let roles = panel.draft.clone();
-        let stale = cx.background_executor().spawn(async move { snapshot.is_stale(&roles) });
+        let stale = cx
+            .background_executor()
+            .spawn(async move { snapshot.is_stale(&roles) });
         cx.spawn(async move |this, cx| {
             if stale.await {
                 let _ = this.update(cx, |panel, cx| {
@@ -407,6 +439,102 @@ impl DispatchRolesPanel {
         })
         .detach();
         panel
+    }
+
+    fn make_role_widgets(role: &DispatchRole, cx: &mut Context<Self>) -> RoleWidgets {
+        let id = role.id.clone();
+        let mut subscriptions = Vec::new();
+        let name_input = cx.new(|cx| Self::compact_input(role.name.clone(), cx));
+        let name_role_id = id.clone();
+        subscriptions.push(cx.subscribe(&name_input, move |this, input, event, cx| {
+            if matches!(event, RenameInputEvent::Changed)
+                && !input.read(cx).composing()
+                && let Some(item) = this.draft.roles.iter_mut().find(|r| r.id == name_role_id)
+                && item.name != input.read(cx).text
+            {
+                item.name.clone_from(&input.read(cx).text);
+                this.changed(cx);
+            }
+        }));
+        let role_focus = cx.focus_handle().tab_stop(true);
+        let role_input = cx.new(|cx| {
+            let mut input = RenameInput::instructions(role.role.clone(), role_focus, cx);
+            input.set_inline_document_layout(px(8.));
+            input
+        });
+        let text_role_id = id.clone();
+        subscriptions.push(cx.subscribe(&role_input, move |this, input, event, cx| {
+            if matches!(event, RenameInputEvent::Changed)
+                && !input.read(cx).composing()
+                && let Some(item) = this.draft.roles.iter_mut().find(|r| r.id == text_role_id)
+                && item.role != input.read(cx).text
+            {
+                item.role.clone_from(&input.read(cx).text);
+                this.changed(cx);
+            }
+        }));
+        let focus = || cx.focus_handle().tab_stop(true);
+        RoleWidgets {
+            id,
+            name_input,
+            role_input,
+            enabled_focus: focus(),
+            agent_focus: focus(),
+            mode_focus: focus(),
+            model_focus: focus(),
+            effort_focus: focus(),
+            speed_focus: focus(),
+            up_focus: focus(),
+            down_focus: focus(),
+            delete_focus: focus(),
+            reset_focus: focus(),
+            starter_focus: std::array::from_fn(|_| focus()),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn style_input(
+        input: &Entity<RenameInput>,
+        text_color: Rgba,
+        placeholder_color: Rgba,
+        placeholder: &str,
+        cx: &mut App,
+    ) {
+        let current = input.read(cx);
+        if current.text_color != Some(text_color)
+            || current.placeholder_color != Some(placeholder_color)
+            || current.placeholder != placeholder
+        {
+            input.update(cx, |input, cx| {
+                input.text_color = Some(text_color);
+                input.placeholder_color = Some(placeholder_color);
+                input.placeholder = placeholder.into();
+                cx.notify();
+            });
+        }
+    }
+
+    fn style_role_widget(&self, widget: &RoleWidgets, cx: &mut App) {
+        let colors = Colors::new(&self.skin);
+        let input_text = rgba(colors.input_text);
+        let muted = rgba(colors.palette.muted);
+        Self::style_input(
+            &widget.name_input,
+            input_text,
+            muted,
+            self.text("输入岗位名称…", "Role name…"),
+            cx,
+        );
+        Self::style_input(
+            &widget.role_input,
+            input_text,
+            muted,
+            self.text(
+                "用 2～4 句写清：何时派给该岗位、站在什么视角负责什么、不能做什么…",
+                "2–4 sentences: when to route here, perspective, and boundaries…",
+            ),
+            cx,
+        );
     }
 
     pub fn configure(
@@ -421,25 +549,26 @@ impl DispatchRolesPanel {
         let colors = Colors::new(&self.skin);
         let input_text = rgba(colors.input_text);
         let muted = rgba(colors.palette.muted);
-        for input in self.numbers.iter().chain(&self.roles).chain([&self.search]).chain(&self.reader)
-            .chain(self.documents.iter().flat_map(|doc| [&doc.editor, &doc.original])) {
+        for input in self
+            .numbers
+            .iter()
+            .chain([&self.search])
+            .chain(&self.reader)
+            .chain(
+                self.documents
+                    .iter()
+                    .flat_map(|doc| [&doc.editor, &doc.original]),
+            )
+        {
             let placeholder = if *input == self.search {
                 self.text("搜索模型…", "Search models…")
             } else {
                 ""
             };
-            let current = input.read(cx);
-            if current.text_color != Some(input_text)
-                || current.placeholder_color != Some(muted)
-                || current.placeholder != placeholder
-            {
-                input.update(cx, |input, cx| {
-                    input.text_color = Some(input_text);
-                    input.placeholder_color = Some(muted);
-                    input.placeholder = placeholder.into();
-                    cx.notify();
-                });
-            }
+            Self::style_input(input, input_text, muted, placeholder, cx);
+        }
+        for widget in &self.role_widgets {
+            self.style_role_widget(widget, cx);
         }
         if changed {
             cx.notify();
@@ -512,22 +641,84 @@ impl DispatchRolesPanel {
         cx.notify();
     }
 
-    fn enabled_agent_exists(&self) -> bool {
-        self.draft.agents[..BUILTIN_AGENTS.len()]
-            .iter()
-            .any(|agent| agent.enabled)
+    fn enabled_role_exists(&self) -> bool {
+        self.draft.roles.iter().any(|role| role.enabled)
+    }
+
+    fn duplicate_names(&self, cx: &App) -> HashSet<String> {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for widget in &self.role_widgets {
+            let key = widget.name_input.read(cx).text.trim().to_lowercase();
+            if !key.is_empty() && !seen.insert(key.clone()) {
+                duplicates.insert(key);
+            }
+        }
+        duplicates
+    }
+
+    fn validation_error(&self, cx: &App) -> Option<String> {
+        if !self.enabled_role_exists() {
+            return Some(
+                self.text("至少保留一个启用的岗位", "Enable at least one role")
+                    .to_owned(),
+            );
+        }
+        let mut seen = HashSet::new();
+        for (role, widget) in self.draft.roles.iter().zip(&self.role_widgets) {
+            let name_raw = &widget.name_input.read(cx).text;
+            let trimmed = name_raw.trim();
+            if trimmed.is_empty() {
+                return Some(self.text("岗位名称不能为空", "Role name is required").to_owned());
+            }
+            if !valid_role_name(trimmed) {
+                return Some(if self.locale == InterfaceLocale::Chinese {
+                    format!(
+                        "岗位名「{trimmed}」不能含空格、引号或斜杠，且不超过 {ROLE_NAME_MAX_CHARS} 字"
+                    )
+                } else {
+                    format!(
+                        "Role “{trimmed}” cannot contain spaces, quotes or slashes (max {ROLE_NAME_MAX_CHARS} chars)"
+                    )
+                });
+            }
+            let lower = trimmed.to_lowercase();
+            if !seen.insert(lower) {
+                return Some(if self.locale == InterfaceLocale::Chinese {
+                    format!("岗位名称「{trimmed}」重复，请区分命名")
+                } else {
+                    format!("Duplicate role name “{trimmed}”")
+                });
+            }
+            let len = widget
+                .role_input
+                .read(cx)
+                .text
+                .replace("\r\n", "\n")
+                .chars()
+                .count();
+            if len > ROLE_MAX_CHARS {
+                return Some(if self.locale == InterfaceLocale::Chinese {
+                    format!("「{}」的职责文案超出 {ROLE_MAX_CHARS} 字上限", role.name.trim())
+                } else {
+                    format!(
+                        "“{}” exceeds the {ROLE_MAX_CHARS}-character limit",
+                        role.name.trim()
+                    )
+                });
+            }
+        }
+        if !(0..4).all(|index| self.parsed_number(index, cx).is_some()) {
+            return Some(
+                self.text("请修正标红的监督参数", "Fix the highlighted supervision values")
+                    .to_owned(),
+            );
+        }
+        None
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        self.draft != self.saved
-            && self.enabled_agent_exists()
-            && (0..4).all(|index| self.parsed_number(index, cx).is_some())
-            && self.roles.iter().all(|input| {
-                let input = input.read(cx);
-                !input.composing()
-                    && input.text.replace("\r\n", "\n").chars().count() <= ROLE_MAX_CHARS
-            })
-            && self.numbers.iter().all(|input| !input.read(cx).composing())
+        self.draft != self.saved && self.validation_error(cx).is_none() && !self.composing(cx)
     }
 
     fn replace_input(input: &Entity<RenameInput>, text: &str, window: &mut Window, cx: &mut App) {
@@ -541,16 +732,130 @@ impl DispatchRolesPanel {
         });
     }
 
-    fn sync_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (index, input) in self.numbers.iter().enumerate() {
             Self::replace_input(input, &Self::number_text(&self.draft, index), window, cx);
         }
-        for (index, input) in self.roles.iter().enumerate() {
-            Self::replace_input(input, &self.draft.agents[index].role, window, cx);
+        let mut existing: HashMap<String, RoleWidgets> = self
+            .role_widgets
+            .drain(..)
+            .map(|widget| (widget.id.clone(), widget))
+            .collect();
+        let mut next = Vec::with_capacity(self.draft.roles.len());
+        for role in &self.draft.roles {
+            if let Some(widget) = existing.remove(&role.id) {
+                Self::replace_input(&widget.name_input, &role.name, window, cx);
+                Self::replace_input(&widget.role_input, &role.role, window, cx);
+                next.push(widget);
+            } else {
+                let widget = Self::make_role_widgets(role, cx);
+                self.style_role_widget(&widget, cx);
+                next.push(widget);
+            }
+        }
+        self.role_widgets = next;
+        if !self.draft.roles.iter().any(|r| r.id == self.preview_worker_id) {
+            self.preview_worker_id = self
+                .draft
+                .roles
+                .iter()
+                .find(|r| r.id == "review")
+                .or_else(|| self.draft.roles.first())
+                .map(|r| r.id.clone())
+                .unwrap_or_default();
         }
     }
 
+    fn add_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.anchor_bounds.borrow_mut().clear();
+        let role = DispatchRole::new_custom("codex");
+        let id = role.id.clone();
+        let widget = Self::make_role_widgets(&role, cx);
+        self.style_role_widget(&widget, cx);
+        let name_focus = widget.name_input.read(cx).focus.clone();
+        self.draft.roles.insert(0, role);
+        self.role_widgets.insert(0, widget);
+        self.preview_worker_id = id;
+        self.agent_scroll.set_offset(point(px(0.), px(0.)));
+        window.focus(&name_focus);
+        self.changed(cx);
+    }
+
+    fn move_role(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        let Some(target) = index.checked_add_signed(delta) else {
+            return;
+        };
+        if index >= self.draft.roles.len() || target >= self.draft.roles.len() {
+            return;
+        }
+        self.menu = None;
+        self.anchor_bounds.borrow_mut().clear();
+        self.draft.roles.swap(index, target);
+        self.role_widgets.swap(index, target);
+        self.changed(cx);
+    }
+
+    fn delete_role(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.draft.roles.len() <= 1 || index >= self.draft.roles.len() {
+            return;
+        }
+        self.menu = None;
+        self.anchor_bounds.borrow_mut().clear();
+        let removed = self.draft.roles.remove(index);
+        self.role_widgets.remove(index);
+        if self.preview_worker_id == removed.id {
+            self.preview_worker_id = self
+                .draft
+                .roles
+                .first()
+                .map(|r| r.id.clone())
+                .unwrap_or_default();
+        }
+        self.draft.normalize_default_role();
+        self.changed(cx);
+    }
+
+    fn apply_starter(
+        &mut self,
+        index: usize,
+        starter_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tpl) = STARTER_ROLE_TEMPLATES.get(starter_idx) else {
+            return;
+        };
+        let base_name = self.text(tpl.name_zh, tpl.name_en);
+        let mut candidate = base_name.to_owned();
+        let mut suffix = 2usize;
+        while self.draft.roles.iter().enumerate().any(|(i, r)| {
+            i != index && r.name.trim().eq_ignore_ascii_case(candidate.trim())
+        }) {
+            candidate = format!("{base_name}-{suffix}");
+            suffix += 1;
+        }
+        let (_, _, default_speed) = default_agent_params(tpl.agent);
+        if let Some(role) = self.draft.roles.get_mut(index) {
+            role.name = candidate.clone();
+            role.agent = tpl.agent.into();
+            role.model = tpl.model.into();
+            role.effort = tpl.effort.into();
+            role.speed = default_speed.map(str::to_owned);
+            role.mode = tpl.mode;
+            role.role = tpl.role.into();
+        }
+        if let Some(widget) = self.role_widgets.get(index) {
+            Self::replace_input(&widget.name_input, &candidate, window, cx);
+            Self::replace_input(&widget.role_input, tpl.role, window, cx);
+        }
+        self.draft.normalize_default_role();
+        self.changed(cx);
+    }
+
     fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.anchor_bounds.borrow_mut().clear();
         self.draft = DispatchRolesConfig::default();
         self.sync_inputs(window, cx);
         self.changed(cx);
@@ -560,6 +865,8 @@ impl DispatchRolesPanel {
         if !self.can_save(cx) {
             return;
         }
+        self.menu = None;
+        self.anchor_bounds.borrow_mut().clear();
         match self.store.save(self.draft.clone()) {
             Ok(snapshot) => {
                 self.saved = snapshot.config.clone();
@@ -595,7 +902,9 @@ impl DispatchRolesPanel {
                     this.refreshing = false;
                     this.refresh_status = show_feedback.then_some(
                         match [result.codex_updated, result.agy_updated, result.dsh_updated]
-                            .into_iter().filter(|updated| *updated).count()
+                            .into_iter()
+                            .filter(|updated| *updated)
+                            .count()
                         {
                             0 if requested == 0 => "disabled",
                             0 => "failed",
@@ -629,70 +938,90 @@ impl DispatchRolesPanel {
 
     fn mode_label(&self, mode: DispatchRoleMode) -> &'static str {
         match mode {
-            DispatchRoleMode::Auto => self.text("按职责自动派", "Auto by responsibility"),
+            DispatchRoleMode::Auto => self.text("按职责自动派", "Auto by role"),
             DispatchRoleMode::Explicit => self.text("仅点名时派", "Only when named"),
         }
     }
 
     fn effort_label(&self, effort: &str) -> String {
-        if self.locale == InterfaceLocale::Chinese {
-            return effort_label_zh(effort).to_owned();
-        }
-        match effort {
-            "off" => "Off",
-            "none" => "None",
-            "minimal" => "Minimal",
-            "low" => "Low",
-            "medium" => "Medium",
-            "high" => "High",
-            "xhigh" => "Extra high",
-            "max" => "Maximum",
-            other => other,
-        }
-        .to_owned()
+        crate::provider_settings::effort_label(effort,self.locale).into()
     }
 
-    fn efforts(&self, agent: &AgentRoleConfig) -> Vec<String> {
-        if effort_is_fixed(&agent.id, &agent.model) {
+    fn efforts(&self, role: &DispatchRole) -> Vec<String> {
+        if effort_is_fixed(&role.agent, &role.model) {
             return Vec::new();
         }
-        if agent.id == "agy"
-            && let Some(effort) = agy_effort_suffix(&agent.model)
+        if role.agent == "agy"
+            && let Some(effort) = agy_effort_suffix(&role.model)
         {
             return vec![effort.into()];
         }
         if let Some(model) = self
             .catalog
-            .models(&agent.id)
+            .models(&role.agent)
             .iter()
-            .find(|model| model.value == agent.model)
+            .find(|model| model.value == role.model)
         {
             return model.efforts.clone();
         }
-        let efforts: &[&str] = match agent.id.as_str() {
-            "codex" => &CODEX_EFFORTS,
-            "dsh" => &DSH_EFFORTS,
-            _ => &AGY_EFFORTS,
-        };
-        efforts.iter().map(|effort| (*effort).to_owned()).collect()
+        Vec::new()
+    }
+
+    fn choice_focus(&self, choice: Choice) -> Option<&FocusHandle> {
+        match choice {
+            Choice::Default => Some(&self.default_role_focus),
+            Choice::PreviewWorker => Some(&self.preview_worker_focus),
+            Choice::Agent(i) => self.role_widgets.get(i).map(|w| &w.agent_focus),
+            Choice::Mode(i) => self.role_widgets.get(i).map(|w| &w.mode_focus),
+            Choice::Model(i) => self.role_widgets.get(i).map(|w| &w.model_focus),
+            Choice::Effort(i) => self.role_widgets.get(i).map(|w| &w.effort_focus),
+            Choice::Speed(i) => self.role_widgets.get(i).map(|w| &w.speed_focus),
+        }
+    }
+
+    fn all_choices(&self) -> Vec<Choice> {
+        let mut out = vec![Choice::Default, Choice::PreviewWorker];
+        for i in 0..self.draft.roles.len() {
+            out.push(Choice::Agent(i));
+            out.push(Choice::Mode(i));
+            out.push(Choice::Model(i));
+            out.push(Choice::Effort(i));
+            out.push(Choice::Speed(i));
+        }
+        out
     }
 
     fn selected(&self, choice: Choice) -> &str {
         match choice {
-            Choice::Default => &self.draft.default_agent,
-            Choice::Mode(index) => self.draft.agents[index].mode.as_str(),
-            Choice::Model(index) => &self.draft.agents[index].model,
-            Choice::Effort(index) => {
-                let agent = &self.draft.agents[index];
-                if agent.id == "agy" {
-                    agy_effort_suffix(&agent.model).unwrap_or(&agent.effort)
+            Choice::Default => &self.draft.default_role,
+            Choice::PreviewWorker => &self.preview_worker_id,
+            Choice::Agent(index) => self
+                .draft
+                .roles
+                .get(index)
+                .map_or("", |role| role.agent.as_str()),
+            Choice::Mode(index) => self
+                .draft
+                .roles
+                .get(index)
+                .map_or("auto", |role| role.mode.as_str()),
+            Choice::Model(index) => self
+                .draft
+                .roles
+                .get(index)
+                .map_or("", |role| role.model.as_str()),
+            Choice::Effort(index) => self.draft.roles.get(index).map_or("", |role| {
+                if role.agent == "agy" {
+                    agy_effort_suffix(&role.model).unwrap_or(&role.effort)
                 } else {
-                    &agent.effort
+                    &role.effort
                 }
-            }
-            Choice::Speed(index) => self.draft.agents[index]
-                .speed
-                .as_deref()
+            }),
+            Choice::Speed(index) => self
+                .draft
+                .roles
+                .get(index)
+                .and_then(|role| role.speed.as_deref())
                 .unwrap_or("default"),
         }
     }
@@ -739,45 +1068,95 @@ impl DispatchRolesPanel {
 
     fn choices(&self, choice: Choice) -> Vec<ChoiceItem> {
         match choice {
-            Choice::Default => self.draft.agents[..3]
+            Choice::Default => self
+                .draft
+                .roles
                 .iter()
-                .filter(|agent| agent.enabled)
-                .map(|agent| ChoiceItem::new(&agent.id, &self.agent_label(&agent.id)))
+                .filter(|role| role.enabled)
+                .map(|role| {
+                    let name = if role.name.trim().is_empty() {
+                        self.text("未命名岗位", "Untitled role")
+                    } else {
+                        role.name.trim()
+                    };
+                    ChoiceItem::new(
+                        &role.id,
+                        &format!(
+                            "{name}（{} · {}）",
+                            self.agent_label(&role.agent),
+                            role.model
+                        ),
+                    )
+                })
                 .collect(),
+            Choice::PreviewWorker => self
+                .draft
+                .roles
+                .iter()
+                .map(|role| {
+                    let name = if role.name.trim().is_empty() {
+                        self.text("未命名岗位", "Untitled role")
+                    } else {
+                        role.name.trim()
+                    };
+                    ChoiceItem::new(&role.id, name)
+                })
+                .collect(),
+            Choice::Agent(_) => vec![
+                ChoiceItem::new("codex", &self.agent_label("codex")),
+                ChoiceItem::new("dsh", &self.agent_label("dsh")),
+                ChoiceItem::new("agy", &self.agent_label("agy")),
+                ChoiceItem::disabled(
+                    "claude",
+                    self.text(
+                        "Claude Code（二期接入执行器）",
+                        "Claude Code (Phase 2 executor)",
+                    ),
+                ),
+            ],
             Choice::Mode(_) => [DispatchRoleMode::Auto, DispatchRoleMode::Explicit]
                 .into_iter()
                 .map(|mode| ChoiceItem::new(mode.as_str(), self.mode_label(mode)))
                 .collect(),
             Choice::Model(index) => {
-                let agent = &self.draft.agents[index];
-                let entries = self.catalog.models(&agent.id);
+                let Some(role) = self.draft.roles.get(index) else {
+                    return Vec::new();
+                };
+                let entries = self.catalog.models(&role.agent);
                 let mut options = Vec::with_capacity(entries.len() + 1);
-                if !entries.iter().any(|entry| entry.value == agent.model) {
+                if !entries.iter().any(|entry| entry.value == role.model) {
                     options.push(ChoiceItem::new(
-                        &agent.model,
+                        &role.model,
                         &format!(
                             "{}{}",
-                            agent.model,
+                            role.model,
                             self.text("（当前已保存）", " (Current selection)")
                         ),
                     ));
                 }
                 options.extend(entries.iter().map(|entry| ChoiceItem {
                     value: entry.value.clone(),
-                    label: self.model_label(&entry.value, &entry.label_for_effort(&agent.effort)),
-                    group: if agent.id == "dsh" {
+                    label: self.model_label(&entry.value, &entry.label_for_effort(&role.effort)),
+                    group: if role.agent == "dsh" {
                         entry.group.clone()
                     } else {
                         self.group_label(&entry.group)
                     },
+                    disabled: false,
                 }));
                 options
             }
             Choice::Effort(index) => self
-                .efforts(&self.draft.agents[index])
-                .into_iter()
-                .map(|effort| ChoiceItem::new(&effort, &self.effort_label(&effort)))
-                .collect(),
+                .draft
+                .roles
+                .get(index)
+                .map(|role| {
+                    self.efforts(role)
+                        .into_iter()
+                        .map(|effort| ChoiceItem::new(&effort, &self.effort_label(&effort)))
+                        .collect()
+                })
+                .unwrap_or_default(),
             Choice::Speed(_) => speed_options("codex")
                 .iter()
                 .zip(["Standard", "Fast", "Ultra fast"])
@@ -788,7 +1167,11 @@ impl DispatchRolesPanel {
 
     fn choice_disabled(&self, choice: Choice, options: &[ChoiceItem]) -> bool {
         match choice {
-            Choice::Mode(index) => self.draft.default_agent == self.draft.agents[index].id,
+            Choice::Mode(index) => self
+                .draft
+                .roles
+                .get(index)
+                .is_none_or(|role| !role.enabled || self.draft.default_role == role.id),
             Choice::Effort(_) => options.len() <= 1,
             _ => options.is_empty(),
         }
@@ -824,7 +1207,8 @@ impl DispatchRolesPanel {
             .update(cx, |input, cx| input.clear_sensitive(cx));
         let active = options
             .iter()
-            .position(|item| item.value == self.selected(choice))
+            .position(|item| !item.disabled && item.value == self.selected(choice))
+            .or_else(|| options.iter().position(|item| !item.disabled))
             .unwrap_or(0);
         self.menu = Some(Menu { choice, active });
         self.menu_scroll.set_offset(point(px(0.), px(0.)));
@@ -833,8 +1217,8 @@ impl DispatchRolesPanel {
         }
         if matches!(choice, Choice::Model(_)) {
             window.focus(&self.search.read(cx).focus);
-        } else {
-            window.focus(&self.choice_focus[choice.slot()]);
+        } else if let Some(focus) = self.choice_focus(choice) {
+            window.focus(focus);
         }
         cx.notify();
     }
@@ -848,16 +1232,18 @@ impl DispatchRolesPanel {
         let Some(menu) = self.menu.take() else {
             return false;
         };
-        window.focus(&self.choice_focus[menu.choice.slot()]);
+        if let Some(focus) = self.choice_focus(menu.choice) {
+            window.focus(focus);
+        }
         cx.notify();
         true
     }
 
     pub fn composing(&self, cx: &App) -> bool {
-        self.numbers
-            .iter()
-            .chain(&self.roles)
-            .any(|input| input.read(cx).composing())
+        self.numbers.iter().any(|input| input.read(cx).composing())
+            || self.role_widgets.iter().any(|widget| {
+                widget.name_input.read(cx).composing() || widget.role_input.read(cx).composing()
+            })
             || (self.menu.is_some() && self.search.read(cx).composing())
     }
 
@@ -871,36 +1257,69 @@ impl DispatchRolesPanel {
         self.close_menu(window, cx);
         match choice {
             Choice::Default => {
-                self.draft.default_agent = value;
-                self.draft.normalize_default_agent();
+                self.draft.default_role = value;
+                self.draft.normalize_default_role();
             }
-            Choice::Mode(index) => {
-                self.draft.agents[index].mode = if value == "auto" {
-                    DispatchRoleMode::Auto
-                } else {
-                    DispatchRoleMode::Explicit
-                };
+            Choice::PreviewWorker => {
+                self.preview_worker_id = value;
+                cx.notify();
+                return;
             }
-            Choice::Model(index) => {
-                let agent = &mut self.draft.agents[index];
-                if agent.model == value {
+            Choice::Agent(index) => {
+                if !BUILTIN_AGENTS.contains(&value.as_str()) {
                     return;
                 }
-                agent.model = value;
-                let efforts = self.efforts(&self.draft.agents[index]);
-                let agent = &mut self.draft.agents[index];
-                if !efforts.contains(&agent.effort) {
+                if let Some(role) = self.draft.roles.get_mut(index) {
+                    if role.agent == value {
+                        return;
+                    }
+                    let (model, effort, speed) = default_agent_params(&value);
+                    role.agent = value;
+                    role.model = model.into();
+                    role.effort = effort.into();
+                    role.speed = speed.map(str::to_owned);
+                    self.draft.normalize_default_role();
+                }
+            }
+            Choice::Mode(index) => {
+                if let Some(role) = self.draft.roles.get_mut(index) {
+                    role.mode = if value == "auto" {
+                        DispatchRoleMode::Auto
+                    } else {
+                        DispatchRoleMode::Explicit
+                    };
+                }
+            }
+            Choice::Model(index) => {
+                let Some(role) = self.draft.roles.get_mut(index) else {
+                    return;
+                };
+                if role.model == value {
+                    return;
+                }
+                role.model = value;
+                let efforts = self.efforts(&self.draft.roles[index]);
+                let role = &mut self.draft.roles[index];
+                if !efforts.contains(&role.effort) {
                     if let Some(effort) = efforts
                         .iter()
                         .find(|effort| *effort == "high")
                         .or_else(|| efforts.last())
                     {
-                        agent.effort.clone_from(effort);
+                        role.effort.clone_from(effort);
                     }
                 }
             }
-            Choice::Effort(index) => self.draft.agents[index].effort = value,
-            Choice::Speed(index) => self.draft.agents[index].speed = Some(value),
+            Choice::Effort(index) => {
+                if let Some(role) = self.draft.roles.get_mut(index) {
+                    role.effort = value;
+                }
+            }
+            Choice::Speed(index) => {
+                if let Some(role) = self.draft.roles.get_mut(index) {
+                    role.speed = Some(value);
+                }
+            }
         }
         self.changed(cx);
     }
@@ -938,7 +1357,9 @@ impl DispatchRolesPanel {
                 }
             }
             "enter" | "space" if key == "enter" || !search => {
-                if let Some(option) = options.into_iter().nth(active) {
+                if let Some(option) = options.into_iter().nth(active)
+                    && !option.disabled
+                {
                     self.apply_choice(choice, option.value, window, cx);
                 }
             }
@@ -946,10 +1367,19 @@ impl DispatchRolesPanel {
                 if len > 0 && (!search || matches!(key, "up" | "down")) =>
             {
                 let next = match key {
-                    "up" => (active + len - 1) % len,
-                    "down" => (active + 1) % len,
-                    "home" => 0,
-                    _ => len - 1,
+                    "home" => options.iter().position(|item| !item.disabled).unwrap_or(0),
+                    "end" => options
+                        .iter()
+                        .rposition(|item| !item.disabled)
+                        .unwrap_or(len - 1),
+                    "up" => (1..=len)
+                        .map(|step| (active + len - step) % len)
+                        .find(|&idx| !options[idx].disabled)
+                        .unwrap_or(active),
+                    _ => (1..=len)
+                        .map(|step| (active + step) % len)
+                        .find(|&idx| !options[idx].disabled)
+                        .unwrap_or(active),
                 };
                 self.menu.as_mut().unwrap().active = next;
                 if next == 0 {
@@ -974,7 +1404,7 @@ impl DispatchRolesPanel {
     ) -> Stateful<Div> {
         let button = base.id(id).relative();
         if !enabled {
-            return button.opacity(0.55);
+            return button.opacity(0.45);
         }
         let action = Rc::new(action);
         let key_action = action.clone();
@@ -1069,6 +1499,53 @@ impl DispatchRolesPanel {
             .child(div().relative().child(label))
     }
 
+    fn accent_outline_action(&self, colors: Colors, label: &'static str) -> Div {
+        div()
+            .relative()
+            .h(px(28.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .px(px(11.))
+            .rounded(px(6.))
+            .border_1()
+            .font_weight(FontWeight(600.))
+            .text_size(px(11.))
+            .border_color(rgba(colors.palette.accent))
+            .text_color(rgba(colors.palette.accent))
+            .bg(rgba(colors.palette.accent_soft))
+            .child(div().relative().child(label))
+    }
+
+    fn icon_button(&self, colors: Colors, glyph: &'static str, danger: bool) -> Div {
+        div()
+            .relative()
+            .size(px(26.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgba(colors.palette.line_strong))
+            .bg(rgba(colors.control))
+            .text_size(px(11.))
+            .text_color(rgba(colors.palette.muted))
+            .hover(move |style| {
+                if danger {
+                    style
+                        .border_color(rgba(colors.error))
+                        .text_color(rgba(colors.error))
+                } else {
+                    style
+                        .border_color(rgba(colors.palette.accent))
+                        .text_color(rgba(colors.palette.text))
+                }
+            })
+            .child(glyph)
+    }
+
     fn label(colors: Colors, label: impl Into<SharedString>) -> Div {
         Self::label_style(colors).child(label.into())
     }
@@ -1091,14 +1568,13 @@ impl DispatchRolesPanel {
         let disabled = self.choice_disabled(choice, options);
         let open = self.menu.as_ref().is_some_and(|menu| menu.choice == choice);
         let label = if let Choice::Effort(index) = choice {
-            if effort_is_fixed(
-                &self.draft.agents[index].id,
-                &self.draft.agents[index].model,
-            ) {
+            if let Some(role) = self.draft.roles.get(index)
+                && effort_is_fixed(&role.agent, &role.model)
+            {
                 self.text("固定（无独立档位）", "Fixed (no separate level)")
                     .to_owned()
             } else if options.is_empty() {
-                self.text("无可选档位", "No available level").to_owned()
+                self.text("档位未确认", "Unverified levels").to_owned()
             } else {
                 self.effort_label(selected)
             }
@@ -1107,12 +1583,13 @@ impl DispatchRolesPanel {
                 .iter()
                 .find(|option| option.value == selected)
                 .map(|option| option.label.clone())
-                .unwrap_or_else(|| self.text("无可用执行者", "No enabled agent").to_owned())
+                .unwrap_or_else(|| self.text("无可用岗位", "No enabled role").to_owned())
         };
-        let slot = choice.slot();
         let bounds = self.anchor_bounds.clone();
+        let compact_height = matches!(choice, Choice::PreviewWorker | Choice::Mode(_));
         let base = colors
             .field()
+            .when(compact_height, |el| el.h(px(28.)))
             .w_full()
             .when(open, |el| el.border_color(rgba(colors.palette.accent)))
             .child(
@@ -1130,7 +1607,7 @@ impl DispatchRolesPanel {
                     canvas(
                         |_, _, _| (),
                         move |rect, _, window, _| {
-                            let previous = bounds.borrow_mut()[slot].replace(rect);
+                            let previous = bounds.borrow_mut().insert(choice, rect);
                             if open && previous != Some(rect) {
                                 window.request_animation_frame();
                             }
@@ -1141,10 +1618,13 @@ impl DispatchRolesPanel {
                     .size_full(),
                 )
             });
+        let focus = self
+            .choice_focus(choice)
+            .unwrap_or(&self.default_role_focus);
         Self::button(
-            ("dispatch-choice", slot),
+            ("dispatch-choice", choice.slot()),
             base,
-            &self.choice_focus[slot],
+            focus,
             !disabled,
             move |this, window, cx| this.open_menu(choice, window, cx),
             cx,
@@ -1168,7 +1648,7 @@ impl DispatchRolesPanel {
     ) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let choice = menu.choice;
-        let anchor = self.anchor_bounds.borrow()[choice.slot()]?;
+        let anchor = self.anchor_bounds.borrow().get(&choice).copied()?;
         let options = self.filtered_choices(choice, cx);
         let empty = options.is_empty();
         let selected = self.selected(choice);
@@ -1178,9 +1658,15 @@ impl DispatchRolesPanel {
         let width = anchor
             .size
             .width
-            .max(px(if search { 380. } else { 160. }))
+            .max(px(if search {
+                380.
+            } else if matches!(choice, Choice::Agent(_)) {
+                248.
+            } else {
+                180.
+            }))
             .min(viewport.width - margin * 2.);
-        let preferred_height = px(if search { 438. } else { 230. });
+        let preferred_height = px(if search { 438. } else { 240. });
         let below = viewport.height - anchor.bottom() - margin - gap;
         let above = anchor.top() - margin - gap;
         let open_above = below < preferred_height && above > below;
@@ -1210,10 +1696,10 @@ impl DispatchRolesPanel {
             } else {
                 None
             };
-            let selected = option.value == selected;
-            let active = index == menu.active;
+            let is_selected = !option.disabled && option.value == selected;
+            let active = !option.disabled && index == menu.active;
             let accent = colors.palette.accent_soft;
-            let row = div()
+            let mut row = div()
                 .id(("dispatch-menu-item", index))
                 .h(px(28.))
                 .px(px(7.))
@@ -1221,20 +1707,21 @@ impl DispatchRolesPanel {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .cursor_pointer()
                 .text_size(px(12.))
-                .when(selected || active, |el| el.bg(rgba(accent)))
-                .when(selected, |el| el.text_color(rgba(colors.palette.accent)))
-                .hover(move |el| el.bg(rgba(accent)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_choice(choice, option.value.clone(), window, cx);
-                    cx.stop_propagation();
-                }))
+                .when(option.disabled, |el| {
+                    el.opacity(0.5).text_color(rgba(colors.palette.muted))
+                })
+                .when(!option.disabled, |el| {
+                    el.cursor_pointer()
+                        .when(is_selected || active, |el| el.bg(rgba(accent)))
+                        .when(is_selected, |el| el.text_color(rgba(colors.palette.accent)))
+                        .hover(move |el| el.bg(rgba(accent)))
+                })
                 .child(
                     div()
                         .w(px(13.))
                         .flex_none()
-                        .child(if selected { "✓" } else { "" }),
+                        .child(if is_selected { "✓" } else { "" }),
                 )
                 .child(
                     div()
@@ -1245,6 +1732,13 @@ impl DispatchRolesPanel {
                         .text_ellipsis()
                         .child(option.label),
                 );
+            if !option.disabled {
+                let value = option.value.clone();
+                row = row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.apply_choice(choice, value.clone(), window, cx);
+                    cx.stop_propagation();
+                }));
+            }
             list = list.child(div().flex_none().children(heading).child(row));
         }
         if empty {
@@ -1305,8 +1799,10 @@ impl DispatchRolesPanel {
                                 cx.stop_propagation();
                                 return;
                             }
-                            let target = CHOICE_ORDER.into_iter().find(|choice| {
-                                this.anchor_bounds.borrow()[choice.slot()]
+                            let target = this.all_choices().into_iter().find(|choice| {
+                                this.anchor_bounds
+                                    .borrow()
+                                    .get(choice)
                                     .is_some_and(|bounds| bounds.contains(&event.position))
                                     && !this.choice_disabled(*choice, &this.choices(*choice))
                             });
@@ -1341,13 +1837,21 @@ impl DispatchRolesPanel {
                 "Updated available results. Could not write the cache.",
             ),
             Some("ok") => self.text("已刷新本机模型", "Local models refreshed"),
-            Some("disabled") => self.text("未启用执行者", "No agents enabled"),
+            Some("disabled") => self.text("未启用岗位", "No roles enabled"),
             Some("partial") => self.text(
                 "部分刷新成功，未能读取的目录保持不变",
                 "Partial refresh. Unavailable catalogs were kept.",
             ),
             _ => "",
         };
+        let add_role = Self::button(
+            "dispatch-add-role",
+            self.accent_outline_action(colors, self.text("＋ 新增岗位", "+ Add role")),
+            &self.add_role_focus,
+            true,
+            Self::add_role,
+            cx,
+        );
         let refresh = Self::button(
             "dispatch-refresh",
             self.action(colors, label, false),
@@ -1358,35 +1862,97 @@ impl DispatchRolesPanel {
         );
         let intro = match self.page {
             Page::Guide(topic) => self.guide_intro(topic),
-            Page::Document(DispatchDocument::Handbook) => self.text("主会话和协作者每轮共同遵循的原则。",
-                "Shared each round. Edit briefs and reports in Templates."),
-            Page::Document(DispatchDocument::Kickoff) => self.text("双方按这份约定对齐目标、处理分歧和等待答复。",
-                "How both parties align, handle disagreements and wait for answers."),
-            Page::Document(DispatchDocument::Review) => self.text("主会话按这份约定检查成果、补验和安排返工。",
-                "How the lead verifies the work and requests changes."),
-            Page::Document(DispatchDocument::Brief) => self.text("派活前，主会话按这份模板写交代书。每栏必填，没有就写「无」。",
-                "The lead fills every brief field before dispatch. Write “None” if not applicable."),
-            Page::Document(DispatchDocument::Report) => self.text("交活时，协作者按这份模板向主会话汇报。每栏必填，没有就写「无」。",
-                "The collaborator reports to the lead. Fill every field or write “None”."),
-            Page::Agents => self.text("设置模型和职责。保存后新派活生效，旧任务保留原执行者。",
-                "Changes apply to new tasks. Existing tasks keep their agent."),
+            Page::Document(DispatchDocument::Handbook) => self.text(
+                "主会话和协作者每轮共同遵循的原则。",
+                "Shared each round. Edit briefs and reports in Templates.",
+            ),
+            Page::Document(DispatchDocument::Kickoff) => self.text(
+                "双方按这份约定对齐目标、处理分歧和等待答复。",
+                "How both parties align, handle disagreements and wait for answers.",
+            ),
+            Page::Document(DispatchDocument::Review) => self.text(
+                "主会话按这份约定检查成果、补验和安排返工。",
+                "How the lead verifies the work and requests changes.",
+            ),
+            Page::Document(DispatchDocument::Brief) => self.text(
+                "派活前，主会话按这份模板写交代书。每栏必填，没有就写「无」。",
+                "The lead fills every brief field before dispatch. Write “None” if not applicable.",
+            ),
+            Page::Document(DispatchDocument::Report) => self.text(
+                "交活时，协作者按这份模板向主会话汇报。每栏必填，没有就写「无」。",
+                "The collaborator reports to the lead. Fill every field or write “None”.",
+            ),
+            Page::Agents => self.text(
+                "按团队岗位配置工具、模型和职责（同一段职责由主会话选人与协作者接活共用）。保存后对新派活生效。",
+                "Configure roles, tools, models and shared responsibilities. Changes apply to new tasks.",
+            ),
         };
         let stack_tabs = compact || self.pane_width.get() < px(520.);
         let lookup = self.lookup_button(colors, cx);
-        div().flex().flex_col().gap(px(5.)).flex_none()
-            .child(div().flex().items_center().justify_between().gap(px(8.))
-                .pr(px(36.))
-                .child(div().text_size(px(19.)).line_height(px(23.)).font_weight(FontWeight(680.))
-                    .child(self.text("派活", "Dispatch")))
-                .child(div().flex().items_center().gap(px(12.))
-                    .when(!stack_tabs, |el| el.child(self.tabs(colors, cx))
-                        .child(div().w(px(1.)).h(px(18.)).bg(rgba(colors.palette.line_strong))))
-                    .child(lookup)))
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .flex_none()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .pr(px(36.))
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .line_height(px(23.))
+                            .font_weight(FontWeight(680.))
+                            .child(self.text("派活", "Dispatch")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .when(!stack_tabs, |el| {
+                                el.child(self.tabs(colors, cx)).child(
+                                    div()
+                                        .w(px(1.))
+                                        .h(px(18.))
+                                        .bg(rgba(colors.palette.line_strong)),
+                                )
+                            })
+                            .child(lookup),
+                    ),
+            )
             .when(stack_tabs, |el| el.child(self.tabs(colors, cx)))
-            .child(div().flex().gap(px(6.)).items_center().justify_between()
-                .child(Self::label(colors, intro).flex_1().min_w_0().whitespace_normal())
-                .when(self.page == Page::Agents, |el| el.child(refresh)))
-            .when(self.page == Page::Agents && !feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .when(compact, |el| el.flex_col().items_start())
+                    .child(
+                        Self::label(colors, intro)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    )
+                    .when(self.page == Page::Agents, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(add_role)
+                                .child(refresh),
+                        )
+                    }),
+            )
+            .when(self.page == Page::Agents && !feedback.is_empty(), |el| {
+                el.child(Self::label(colors, feedback))
+            })
     }
 
     fn number_field(&self, index: usize, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -1455,6 +2021,122 @@ impl DispatchRolesPanel {
             })
     }
 
+    fn preview_box(
+        &self,
+        viewport: Size<Pixels>,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let preview_text = match self.preview_mode {
+            PreviewMode::Lead => format_roles_markdown(&self.draft),
+            PreviewMode::Worker => self
+                .draft
+                .roles
+                .iter()
+                .find(|r| r.id == self.preview_worker_id)
+                .or_else(|| self.draft.roles.first())
+                .map(format_worker_role_preview)
+                .unwrap_or_default(),
+        };
+        let worker_options = self.choices(Choice::PreviewWorker);
+        let tab = |idx: usize, mode: PreviewMode, label: &'static str, cx: &mut Context<Self>| {
+            let active = self.preview_mode == mode;
+            Self::button(
+                ("dispatch-preview-mode", idx),
+                div()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight(if active { 600. } else { 450. }))
+                    .when(active, |el| {
+                        el.bg(rgba(colors.card))
+                            .text_color(rgba(colors.palette.text))
+                    })
+                    .when(!active, |el| el.text_color(rgba(colors.palette.muted)))
+                    .child(label),
+                &self.preview_tab_focus[idx],
+                true,
+                move |this, _, cx| {
+                    this.preview_mode = mode;
+                    cx.notify();
+                },
+                cx,
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgba(colors.palette.line))
+            .bg(rgba(colors.control))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .border_b_1()
+                    .border_color(rgba(colors.palette.line))
+                    .bg(rgba(colors.palette.line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(tab(
+                                0,
+                                PreviewMode::Lead,
+                                self.text(
+                                    "1. 主会话岗位清单（mt-foreman roles）",
+                                    "1. Lead roster (mt-foreman roles)",
+                                ),
+                                cx,
+                            ))
+                            .child(tab(
+                                1,
+                                PreviewMode::Worker,
+                                self.text("2. 协作者接活收到的岗位定位", "2. Worker role prompt"),
+                                cx,
+                            )),
+                    )
+                    .when(self.preview_mode == PreviewMode::Worker, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(Self::label(colors, self.text("预览岗位：", "Role:")))
+                                .child(div().w(px(136.)).child(self.trigger(
+                                    Choice::PreviewWorker,
+                                    &worker_options,
+                                    colors,
+                                    cx,
+                                ))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("dispatch-markdown-preview")
+                    .max_h((viewport.height / 3.).min(px(260.)))
+                    .overflow_y_scroll()
+                    .p(px(9.))
+                    .text_size(px(11.))
+                    .line_height(px(17.))
+                    .whitespace_normal()
+                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                    .child(preview_text),
+            )
+    }
+
     fn policy(
         &self,
         narrow: bool,
@@ -1464,8 +2146,8 @@ impl DispatchRolesPanel {
         cx: &mut Context<Self>,
     ) -> Div {
         let description = self.text(
-            "只有直接打开的主会话可以派活或续跑。执行者需要协作时会向发起方提问。",
-            "Only main sessions can dispatch or resume work. Workers ask the supervisor for help.",
+            "未指定 --role 时走默认兜底岗位。建议保持 3～6 个边界清晰的核心岗位，避免主会话选人犹豫。",
+            "Used when --role is omitted. Keep 3–6 distinct roles so the lead can route clearly.",
         );
         let default = self.choices(Choice::Default);
         let fallback = div()
@@ -1473,7 +2155,7 @@ impl DispatchRolesPanel {
             .items_center()
             .gap(px(10.))
             .min_w_0()
-            .child(Self::label(colors, self.text("默认兜底执行者", "Default agent")).flex_none())
+            .child(Self::label(colors, self.text("默认兜底岗位", "Default role")).flex_none())
             .child(div().flex_1().min_w_0().child(self.trigger(
                 Choice::Default,
                 &default,
@@ -1521,9 +2203,9 @@ impl DispatchRolesPanel {
                         Self::label(
                             colors,
                             if self.preview {
-                                self.text("收起分工预览", "Hide role preview")
+                                self.text("收起提示预览", "Hide prompt preview")
                             } else {
-                                self.text("查看分工预览", "Preview roles")
+                                self.text("查看双方实际收到的提示预览", "Preview lead & worker prompts")
                             },
                         )
                         .text_color(rgba(colors.palette.accent)),
@@ -1554,22 +2236,7 @@ impl DispatchRolesPanel {
             )
             .child(numbers)
             .when(self.preview, |el| {
-                el.child(
-                    div()
-                        .id("dispatch-markdown-preview")
-                        .max_h((viewport.height / 3.).min(px(300.)))
-                        .overflow_y_scroll()
-                        .p(px(9.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgba(colors.palette.line))
-                        .bg(rgba(colors.control))
-                        .text_size(px(11.))
-                        .line_height(px(17.))
-                        .whitespace_normal()
-                        .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
-                        .child(format_roles_markdown(&self.draft)),
-                )
+                el.child(self.preview_box(viewport, colors, cx))
             });
         #[cfg(debug_assertions)]
         let card = observe_layout(card, |probe, children| {
@@ -1578,26 +2245,38 @@ impl DispatchRolesPanel {
         card
     }
 
-    fn agent_card(
+    fn role_card(
         &self,
         index: usize,
+        duplicates: &HashSet<String>,
         narrow: bool,
         compact: bool,
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let agent = &self.draft.agents[index];
-        let fallback = self.draft.default_agent == agent.id && agent.enabled;
-        let fixed = effort_is_fixed(&agent.id, &agent.model);
+        let role = &self.draft.roles[index];
+        let widget = &self.role_widgets[index];
+        let role_count = self.draft.roles.len();
+        let fallback = self.draft.default_role == role.id && role.enabled;
+        let fixed = effort_is_fixed(&role.agent, &role.model);
         let modes = self.choices(Choice::Mode(index));
-        let customized_role = agent.role != default_role_text(&agent.id);
-        let role_len = self.roles[index]
+        let preset_default = role.preset_default_text();
+        let customized_role = preset_default.is_some_and(|default| role.role != default);
+        let name_text = widget.name_input.read(cx).text.clone();
+        let trimmed_name = name_text.trim();
+        let name_invalid =
+            !valid_role_name(trimmed_name) || duplicates.contains(&trimmed_name.to_lowercase());
+        let role_len = widget
+            .role_input
             .read(cx)
             .text
             .replace("\r\n", "\n")
             .chars()
             .count();
-        let role_input = self.roles[index].clone();
+        let name_input = widget.name_input.clone();
+        let name_focus = name_input.read(cx).focus.clone();
+        let role_input = widget.role_input.clone();
+
         let mut form = div()
             .flex()
             .flex_col()
@@ -1605,11 +2284,12 @@ impl DispatchRolesPanel {
             .min_w_0()
             .when(!narrow, |el| el.w(px(332.)).flex_none());
         for (choice, label) in [
+            (Choice::Agent(index), self.text("执行工具", "CLI agent")),
             (Choice::Model(index), self.text("默认模型", "Default model")),
             (Choice::Effort(index), self.text("推理档位", "Reasoning")),
             (Choice::Speed(index), self.text("推理速度", "Speed")),
         ] {
-            if matches!(choice, Choice::Speed(_)) && agent.id != "codex" {
+            if matches!(choice, Choice::Speed(_)) && role.agent != "codex" {
                 continue;
             }
             let options = self.choices(choice);
@@ -1626,7 +2306,7 @@ impl DispatchRolesPanel {
                             .child(self.trigger(choice, &options, colors, cx)),
                     ),
             );
-            if agent.id == "codex"
+            if role.agent == "codex"
                 && matches!(choice, Choice::Model(_))
                 && let Some(message) = self
                     .last_resolution
@@ -1652,9 +2332,18 @@ impl DispatchRolesPanel {
                 .pl(px(72.)),
             );
         }
+
+        let cli_hint = if trimmed_name.is_empty() {
+            self.text("--role <岗位名>", "--role <name>").to_owned()
+        } else {
+            format!("--role {trimmed_name}")
+        };
+        let show_starters = role.preset_key.is_none() && role.role.trim().is_empty();
+
         colors
             .card()
             .flex_none()
+            .when(!role.enabled, |el| el.opacity(0.68))
             .child(
                 div()
                     .flex()
@@ -1666,6 +2355,7 @@ impl DispatchRolesPanel {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(7.))
                             .min_w_0()
                             .child(Self::button(
@@ -1673,21 +2363,42 @@ impl DispatchRolesPanel {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight(700.))
-                                    .child(Self::checkbox(agent.enabled, colors))
-                                    .child(self.agent_label(&agent.id)),
-                                &self.enabled_focus[index],
+                                    .child(Self::checkbox(role.enabled, colors)),
+                                &widget.enabled_focus,
                                 true,
                                 move |this, _, cx| {
-                                    let agent = &mut this.draft.agents[index];
-                                    agent.enabled = !agent.enabled;
-                                    this.draft.normalize_default_agent();
+                                    if let Some(item) = this.draft.roles.get_mut(index) {
+                                        item.enabled = !item.enabled;
+                                    }
+                                    this.draft.normalize_default_role();
                                     this.changed(cx);
                                 },
                                 cx,
                             ))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(rgba(colors.agent_dot(&role.agent))),
+                            )
+                            .child(
+                                colors
+                                    .field()
+                                    .id(("dispatch-role-name", index))
+                                    .h(px(28.))
+                                    .w(px(148.))
+                                    .flex_none()
+                                    .font_weight(FontWeight(700.))
+                                    .when(name_invalid, |el| el.border_color(rgba(colors.error)))
+                                    .child(name_input)
+                                    .child(focus_ring_with(
+                                        name_focus,
+                                        6.,
+                                        true,
+                                        FocusRingStyle::Shell,
+                                    )),
+                            )
                             .when(fallback, |el| {
                                 el.child(
                                     Self::label(
@@ -1696,9 +2407,21 @@ impl DispatchRolesPanel {
                                     )
                                     .text_size(px(10.))
                                     .px(px(5.))
+                                    .py(px(1.))
                                     .rounded(px(5.))
                                     .bg(rgba(colors.palette.accent_soft))
                                     .text_color(rgba(colors.palette.accent)),
+                                )
+                            })
+                            .when(!compact, |el| {
+                                el.child(
+                                    Self::label(colors, cli_hint)
+                                        .font_family(if cfg!(windows) {
+                                            "Consolas"
+                                        } else {
+                                            "Menlo"
+                                        })
+                                        .text_size(px(10.5)),
                                 )
                             }),
                     )
@@ -1706,25 +2429,48 @@ impl DispatchRolesPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .flex_none()
                             .when(compact, |el| el.w_full())
                             .child(
-                                Self::label(colors, self.text("调度方式", "Dispatch mode"))
-                                    .flex_none(),
+                                Self::label(colors, self.text("调度方式", "Mode")).flex_none(),
                             )
                             .child(
                                 div()
                                     .when(compact, |el| el.flex_1().min_w_0())
                                     .when(!compact, |el| {
                                         el.w(px(if self.locale == InterfaceLocale::English {
-                                            162.
+                                            142.
                                         } else {
-                                            146.
+                                            132.
                                         }))
                                     })
                                     .child(self.trigger(Choice::Mode(index), &modes, colors, cx)),
-                            ),
+                            )
+                            .child(Self::button(
+                                ("dispatch-move-up", index),
+                                self.icon_button(colors, "↑", false),
+                                &widget.up_focus,
+                                index > 0,
+                                move |this, _, cx| this.move_role(index, -1, cx),
+                                cx,
+                            ))
+                            .child(Self::button(
+                                ("dispatch-move-down", index),
+                                self.icon_button(colors, "↓", false),
+                                &widget.down_focus,
+                                index + 1 < role_count,
+                                move |this, _, cx| this.move_role(index, 1, cx),
+                                cx,
+                            ))
+                            .child(Self::button(
+                                ("dispatch-delete-role", index),
+                                self.icon_button(colors, "✕", true),
+                                &widget.delete_focus,
+                                role_count > 1,
+                                move |this, _, cx| this.delete_role(index, cx),
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -1746,47 +2492,109 @@ impl DispatchRolesPanel {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(6.))
-                                    .child(Self::label(
-                                        colors,
-                                        format!(
-                                            "{}  {role_len} {}",
-                                            self.text("生态位与职责", "Responsibilities"),
-                                            self.text("字", "characters")
-                                        ),
-                                    ))
-                                    .child(Self::button(
-                                        ("dispatch-reset-role", index),
+                                    .child(
                                         Self::label(
                                             colors,
-                                            self.text("恢复默认文案", "Restore default text"),
+                                            format!(
+                                                "{}  {role_len} / {ROLE_MAX_CHARS} {}",
+                                                self.text(
+                                                    "职责与岗位准则（主会话选人 & 协作者接活共用）",
+                                                    "Responsibilities (shared by lead & worker)",
+                                                ),
+                                                self.text("字", "chars")
+                                            ),
                                         )
-                                        .text_color(rgba(
-                                            if customized_role {
+                                        .when(role_len > ROLE_MAX_CHARS, |el| {
+                                            el.text_color(rgba(colors.error))
+                                        }),
+                                    )
+                                    .when_some(preset_default, |el, default_text| {
+                                        el.child(Self::button(
+                                            ("dispatch-reset-role", index),
+                                            Self::label(
+                                                colors,
+                                                self.text("恢复默认文案", "Restore default"),
+                                            )
+                                            .text_color(rgba(if customized_role {
                                                 colors.palette.accent
                                             } else {
                                                 colors.palette.muted
+                                            })),
+                                            &widget.reset_focus,
+                                            customized_role,
+                                            move |this, window, cx| {
+                                                if let Some(item) = this.draft.roles.get_mut(index) {
+                                                    item.role = default_text.into();
+                                                }
+                                                if let Some(w) = this.role_widgets.get(index) {
+                                                    Self::replace_input(
+                                                        &w.role_input,
+                                                        default_text,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                this.changed(cx);
+                                            },
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .when(show_starters, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .py(px(1.))
+                                        .child(Self::label(
+                                            colors,
+                                            self.text("一键填入常用模板：", "Starter templates:"),
+                                        ))
+                                        .children(STARTER_ROLE_TEMPLATES.iter().enumerate().map(
+                                            |(tpl_idx, tpl)| {
+                                                Self::button(
+                                                    ("dispatch-starter", index * 3 + tpl_idx),
+                                                    div()
+                                                        .px(px(7.))
+                                                        .py(px(2.))
+                                                        .rounded(px(5.))
+                                                        .border_1()
+                                                        .border_color(rgba(
+                                                            colors.palette.line_strong,
+                                                        ))
+                                                        .bg(rgba(colors.control))
+                                                        .text_size(px(11.))
+                                                        .text_color(rgba(colors.palette.text))
+                                                        .hover(move |s| {
+                                                            s.border_color(rgba(
+                                                                colors.palette.accent,
+                                                            ))
+                                                            .text_color(rgba(
+                                                                colors.palette.accent,
+                                                            ))
+                                                        })
+                                                        .child(self.text(
+                                                            tpl.title_zh,
+                                                            tpl.title_en,
+                                                        )),
+                                                    &widget.starter_focus[tpl_idx],
+                                                    true,
+                                                    move |this, window, cx| {
+                                                        this.apply_starter(
+                                                            index, tpl_idx, window, cx,
+                                                        );
+                                                    },
+                                                    cx,
+                                                )
                                             },
                                         )),
-                                        &self.role_reset_focus[index],
-                                        customized_role,
-                                        move |this, window, cx| {
-                                            let agent = &mut this.draft.agents[index];
-                                            let role = default_role_text(&agent.id);
-                                            agent.role = role.into();
-                                            Self::replace_input(
-                                                &this.roles[index],
-                                                role,
-                                                window,
-                                                cx,
-                                            );
-                                            this.changed(cx);
-                                        },
-                                        cx,
-                                    )),
-                            )
+                                )
+                            })
                             .child(
                                 div()
-                                    .h(px(84.))
+                                    .h(px(90.))
                                     .min_w_0()
                                     .flex()
                                     .rounded(px(6.))
@@ -1816,18 +2624,15 @@ impl DispatchRolesPanel {
     }
 
     fn footer(&self, compact: bool, colors: Colors, cx: &mut Context<Self>) -> Div {
-        let notice = if !self.enabled_agent_exists() {
-            Some((
-                self.text("至少保留一个启用的执行者", "Enable at least one agent")
-                    .to_owned(),
-                colors.error,
-            ))
+        let validation = self.validation_error(cx);
+        let notice = if let Some(error) = validation {
+            Some((error, colors.error))
         } else {
             self.save_status.as_ref().map(|status| match status {
                 Ok(()) => (
                     self.text(
-                        "已保存，立即对新派活生效；进行中或续跑的旧任务仍沿用原执行者",
-                        "Saved. Applies to new dispatches immediately; ongoing or resumed tasks keep their original agent.",
+                        "已保存，立即对新派活生效；进行中或续跑的旧任务仍沿用原配置",
+                        "Saved. Applies to new dispatches immediately; ongoing or resumed tasks keep their original role.",
                     )
                     .to_owned(),
                     colors.success,
@@ -1941,7 +2746,9 @@ impl DispatchRolesPanel {
 
     #[cfg(debug_assertions)]
     pub fn probe_focus_model(&self, index: usize, window: &mut Window) {
-        window.focus(&self.choice_focus[Choice::Model(index).slot()]);
+        if let Some(widget) = self.role_widgets.get(index) {
+            window.focus(&widget.model_focus);
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -1975,7 +2782,8 @@ impl Render for DispatchRolesPanel {
         // Previous-frame anchors are read by the menu. Each enabled trigger
         // publishes its new bounds in the current frame.
         let menu = self.render_menu(viewport, colors, cx);
-        let backdrop = (menu.is_some() || self.guides.menu_open).then(|| self.backdrop(viewport, cx));
+        let backdrop =
+            (menu.is_some() || self.guides.menu_open).then(|| self.backdrop(viewport, cx));
         let root = div();
         #[cfg(debug_assertions)]
         let root = observe_layout(root, |probe, children| {
@@ -2013,9 +2821,13 @@ impl Render for DispatchRolesPanel {
         }
         let root = root.child(self.header(colors, compact, cx));
         if let Page::Document(kind) = self.page {
-            return root.capture_key_down(cx.listener(Self::document_key))
-                .child(self.document_view(kind, colors, compact, cx)).children(backdrop);
+            return root
+                .capture_key_down(cx.listener(Self::document_key))
+                .child(self.document_view(kind, colors, compact, cx))
+                .children(backdrop);
         }
+        let duplicates = self.duplicate_names(cx);
+        let role_count = self.draft.roles.len();
         root.child(self.policy(narrow, compact, viewport, colors, cx))
             .child(
                 div()
@@ -2027,9 +2839,9 @@ impl Render for DispatchRolesPanel {
                     .gap(px(10.))
                     .overflow_y_scroll()
                     .track_scroll(&self.agent_scroll)
-                    .children(
-                        (0..3).map(|index| self.agent_card(index, narrow, compact, colors, cx)),
-                    ),
+                    .children((0..role_count).map(|index| {
+                        self.role_card(index, &duplicates, narrow, compact, colors, cx)
+                    })),
             )
             .child(self.footer(compact, colors, cx))
             .children(backdrop)
@@ -2068,7 +2880,14 @@ mod tests {
                 println!("{actual} {locale:?} {hint:?}");
                 if actual == "gpt-6.2-astra" {
                     let text = hint.unwrap();
-                    for part in ["gpt-6.3-astra", actual, "best", "medium", "0.169.1", "CODEX_BIN"] {
+                    for part in [
+                        "gpt-6.3-astra",
+                        actual,
+                        "best",
+                        "medium",
+                        "0.169.1",
+                        "CODEX_BIN",
+                    ] {
                         assert!(text.contains(part));
                     }
                 } else {

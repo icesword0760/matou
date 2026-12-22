@@ -1532,18 +1532,291 @@ fn codex_subscription_uses_the_confirmed_account_without_an_api_key() -> Result<
     let snap=db.edit_agent_allocation(CODEX,false,rev(),Some(&plan))?;
     let primary=db.agent_default(CODEX)?.unwrap();
     assert!(primary.api_key.is_empty());
-    assert_eq!(primary.capacity,272000);
+    assert_eq!(primary.capacity,512000);
     let binding=primary.binding();
     let menu=db.agent_model_menu(CODEX,&binding)?;
     assert_eq!(menu["groups"][0]["source"],"codex-subscription");
     assert_eq!(menu["groups"][0]["models"].as_array().unwrap().len(),1);
     assert_eq!(menu["groups"][0]["models"][0]["id"],"demo-sub");
+    assert_eq!(menu["groups"][0]["models"][0]["contextWindow"],512000);
     for v in [&menu,&binding,&snap["agentSettings"]] {assert_redacted(&v.to_string());assert!(!v.to_string().contains("test-index"));assert!(!v.to_string().contains("first@example.invalid"));}
     assert!(db.delete(CLAUDE,id).is_err());
-    for field in ["webSearch","compaction"] {let mut bad=plan.clone();bad[field]=t.clone();assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());}
+    for field in ["webSearch","compaction"] {
+        let mut with_sub=plan.clone();
+        with_sub[field]=t.clone();
+        db.edit_agent_allocation(CODEX,false,rev(),Some(&with_sub))?;
+    }
+    db.edit_agent_allocation(CODEX,false,rev(),Some(&plan))?;
     let mut bad=plan.clone();bad["rows"][0]["effort"]=json!("low");assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());
-    assert!(db.resolve_agent("dsh",&target).is_err());
+    assert!(db.resolve_agent("dsh",&target)?.is_managed_subscription());
     let mut changed=state(&root);changed["providers"][CLAUDE][1]["subscription"]["account"]["email"]=json!("second@example.invalid");edit_disk(&root,&changed)?;
     assert!(db.agent_launch(CODEX,Some(&binding)).is_err());
+    Ok(())
+}
+
+#[test]
+fn managed_subscription_exposes_max_context_window_compaction_and_search_across_agents() -> Result<()> {
+    let dir = temp();
+    let root = root(&dir);
+    let db = store(&root);
+    let mut account = subscription("codex");
+    account["model"] = json!("gpt-6.3-astra");
+    account["modelMapping"] = json!({"opus": "gpt-6.3-astra", "sonnet": "gpt-6.3-astra", "haiku": "gpt-6.3-astra"});
+    account["subscription"]["modelMetadata"] = json!([
+        {"id": "gpt-6.3-astra", "contextWindow": 272000, "maxContextWindow": 872000, "supportedEfforts": ["low", "medium", "high", "xhigh"]},
+        {"id": "gpt-5.6-luna", "contextWindow": 921000, "maxContextWindow": 872000, "supportedEfforts": ["high"]}
+    ]);
+    let row = db.adopt_subscription(&account)?;
+    let id = row["id"].as_str().unwrap();
+    let astra = json!({"source": "codex-subscription", "providerId": id, "model": "gpt-6.3-astra"});
+    let luna = json!({"source": "codex-subscription", "providerId": id, "model": "gpt-5.6-luna"});
+    let rev = || db.snapshot().unwrap()["revision"].as_u64().unwrap();
+
+    // Antigravity accepts exact maxContextWindow (872K), rejects above 872K, keeps 921K unshrunk.
+    let agy_plan = json!({
+        "defaultIndex": 0,
+        "rows": [
+            {"target": astra, "effort": "high", "contextWindow": 872000},
+            {"target": luna, "effort": "high"}
+        ],
+        "compaction": astra,
+        "compactionEffort": "low",
+        "webSearch": astra,
+        "webSearchEffort": "medium"
+    });
+    db.edit_agent_allocation("antigravity", false, rev(), Some(&agy_plan))?;
+    let agy_route = db.agent_default("antigravity")?.unwrap();
+    assert_eq!(agy_route.capacity, 872000);
+    assert_eq!(agy_route.context_window, Some(872000));
+    assert_eq!(agy_route.compaction.as_ref().unwrap().target.model, "gpt-6.3-astra");
+    assert_eq!(agy_route.compaction.as_ref().unwrap().effort.as_deref(), Some("low"));
+    let agy_search = db.agent_search("antigravity", None)?.unwrap();
+    assert!(agy_search.is_managed_subscription());
+    assert_eq!(agy_search.effort.as_deref(), Some("medium"));
+    assert_eq!(db.agy_summary(None)?.unwrap().capacity, 872000);
+    let agy_menu = db.agent_model_menu("antigravity", &Value::Null)?;
+    let luna_item = agy_menu["groups"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gpt-5.6-luna")
+        .unwrap();
+    assert_eq!(luna_item["contextWindow"], 921000);
+
+    let mut too_large = agy_plan.clone();
+    too_large["rows"][0]["contextWindow"] = json!(872001);
+    assert!(db.edit_agent_allocation("antigravity", false, rev(), Some(&too_large)).is_err());
+
+    // Codex and DSH accept managed subscription for primary, compaction, and web search.
+    let codex_plan = json!({
+        "defaultIndex": 0,
+        "rows": [{"target": astra, "contextWindow": 872000}],
+        "compaction": astra,
+        "compactionEffort": "low",
+        "webSearch": astra,
+        "webSearchEffort": "low"
+    });
+    db.edit_agent_allocation(CODEX, false, rev(), Some(&codex_plan))?;
+    assert_eq!(db.agent_default(CODEX)?.unwrap().compaction.unwrap().capacity, 872000);
+    assert_eq!(db.agent_search(CODEX, None)?.unwrap().effort.as_deref(), Some("low"));
+
+    let dsh_plan = json!({
+        "defaultIndex": 0,
+        "rows": [{"target": astra, "contextWindow": 872000}],
+        "compaction": astra,
+        "webSearch": astra
+    });
+    db.edit_agent_allocation("dsh", false, rev(), Some(&dsh_plan))?;
+    assert_eq!(db.agent_default("dsh")?.unwrap().capacity, 872000);
+    assert!(db.agent_search("dsh", None)?.unwrap().is_managed_subscription());
+    let mut bad_dsh_effort = dsh_plan.clone();
+    bad_dsh_effort["webSearchEffort"] = json!("low");
+    assert!(db.edit_agent_allocation("dsh", false, rev(), Some(&bad_dsh_effort)).is_err());
+
+    // Native Codex allows independent web search (MCP, no main proxy) while still blocking compaction,
+    // and omits own-brand codex-subscription from the footer menu when not bound.
+    let deepseek = db.upsert(&json!({
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": KEY,
+        "model": "deepseek-flash",
+        "modelMetadata": [{"id": "deepseek-flash", "contextWindow": 1048576}]
+    }))?;
+    let ds_id = deepseek["id"].as_str().unwrap();
+    let ds_target = json!({"source": "claude-code", "providerId": ds_id, "model": "deepseek-flash"});
+    let native_codex_search = json!({
+        "defaultIndex": 0,
+        "rows": [{"target": {"source": "codex-native", "providerId": "", "model": ""}}],
+        "webSearch": ds_target
+    });
+    db.edit_agent_allocation(CODEX, false, rev(), Some(&native_codex_search))?;
+    assert!(db.agent_default(CODEX)?.is_none());
+    let codex_native_search = db.agent_search(CODEX, None)?.unwrap();
+    assert_eq!(codex_native_search.target.model, "deepseek-flash");
+    let codex_menu = db.agent_model_menu(CODEX, &Value::Null)?;
+    assert!(!codex_menu["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["source"] == "codex-subscription"));
+    let mut bad_native_compact = native_codex_search.clone();
+    bad_native_compact["compaction"] = ds_target;
+    assert!(db.edit_agent_allocation(CODEX, false, rev(), Some(&bad_native_compact)).is_err());
+    Ok(())
+}
+
+#[test]
+fn known_preset_models_are_shared_automatically_across_agents() -> Result<()> {
+    use matou_native_core::provider_config::AgentTarget;
+    let dir = temp();
+    let data_root = root(&dir);
+    let provider = json!({
+        "id": "deepseek",
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": KEY,
+        "model": "deepseek-flash",
+        "modelMetadata": [{"id": "deepseek-flash", "contextWindow": 1048576}]
+    });
+    edit_disk(&data_root, &json!({
+        "version": 1,
+        "revision": 1,
+        "activeProviderIds": {"claude-code": "deepseek", "codex": "openai-official"},
+        "providers": {
+            "claude-code": [
+                {"id": "anthropic-official", "cli": "claude-code", "name": "Anthropic", "endpoint": "https://api.anthropic.com", "model": "", "builtIn": true},
+                provider
+            ],
+            "codex": [
+                {"id": "openai-official", "cli": "codex", "name": "OpenAI", "endpoint": "https://api.openai.com/v1", "model": "", "builtIn": true}
+            ]
+        }
+    }))?;
+    let db = store(&data_root);
+    let snapshot = db.snapshot()?;
+    let public = snapshot["providers"]["claude-code"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "deepseek")
+        .unwrap();
+    assert_eq!(public["agentCatalogs"]["dsh"]["protocol"], "openai-completions");
+    assert_eq!(public["agentCatalogs"]["dsh"]["endpoint"], "https://api.deepseek.com/v1");
+    assert_eq!(
+        public["agentCatalogs"]["dsh"]["models"],
+        json!([{"id": "deepseek-flash", "contextWindow": 1048576}])
+    );
+    assert_public(&snapshot);
+
+    let target = AgentTarget {
+        source: "claude-code".into(),
+        provider_id: "deepseek".into(),
+        model: "deepseek-flash".into(),
+    };
+    for agent in ["antigravity", "codex", "dsh"] {
+        let menu = db.agent_model_menu(agent, &Value::Null)?;
+        let group = menu["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["providerId"] == "deepseek" && group["name"] == "DeepSeek")
+            .unwrap_or_else(|| panic!("missing automatic model in {agent} menu: {menu}"));
+        assert_eq!(group["models"][0]["id"], "deepseek-flash", "{agent}");
+        assert_eq!(group["models"][0]["contextWindow"], 1048576, "{agent}");
+        let route = db.resolve_agent(agent, &target)?;
+        assert_eq!(route.endpoint, "https://api.deepseek.com/v1", "{agent}");
+        assert_eq!(route.via_chat, agent != "dsh", "{agent}");
+        assert_eq!(route.capacity, 1048576, "{agent}");
+    }
+    let claude = db.resolve_agent("claude-code", &target)?;
+    assert_eq!(claude.endpoint, "https://api.deepseek.com/anthropic");
+    assert!(!claude.via_chat);
+
+    // A rename must not freeze the derived directory. Refreshing a model must
+    // update the displayed and the launched capacity without another edit.
+    let mut edit = json!({"id":"deepseek","cli":CLAUDE,"name":"Renamed","model":"deepseek-flash",
+        "endpoint":"https://api.deepseek.com/anthropic"});
+    db.upsert(&edit)?;
+    assert!(state(&data_root)["providers"][CLAUDE][1].get("agentCatalogs").is_none());
+    edit["modelMetadata"] = json!([{"id":"deepseek-flash","contextWindow":256000,"supportedEfforts":["low","high","max"]}]);
+    let updated = db.upsert(&edit)?;
+    assert_eq!(db.resolve_agent("codex", &target)?.capacity, 256000);
+    let search = matou_native_core::provider_config::search_catalog;
+    assert_eq!(search(&updated, "dsh").unwrap()["endpoint"], "https://api.deepseek.com/anthropic/v1");
+    for agent in ["codex", "antigravity"] {
+        assert_eq!(search(&updated, agent).unwrap()["endpoint"], "https://api.deepseek.com/anthropic/v1");
+        let plan = json!({"rows":[{"target":target,"effort":"high"}],"defaultIndex":0,"webSearch":target});
+        db.edit_agent_allocation(agent,false,db.snapshot()?["revision"].as_u64().unwrap(),Some(&plan))?;
+        assert_eq!(db.agent_search(agent,None)?.unwrap().endpoint,"https://api.deepseek.com/anthropic/v1");
+        assert_eq!(db.agent_default(agent)?.unwrap().effort.as_deref(),Some("high"));
+    }
+    for endpoint in ["https://api.deepseek.com/private", "https://api.deepseek.com.example.invalid/v1", "http://api.deepseek.com/v1"] {
+        assert!(matou_native_core::provider_config::preset_chat_endpoint(endpoint).is_none());
+    }
+
+    // A confirmed Messages directory is sufficient for single-protocol fallback.
+    let custom_dir = temp();
+    let custom_root = root(&custom_dir);
+    edit_disk(&custom_root, &json!({
+        "version": 1,
+        "revision": 1,
+        "activeProviderIds": {"claude-code": "custom", "codex": "openai-official"},
+        "providers": {
+            "claude-code": [
+                {"id": "anthropic-official", "cli": "claude-code", "name": "Anthropic", "endpoint": "https://api.anthropic.com", "model": "", "builtIn": true},
+                {"id": "custom", "cli": "claude-code", "name": "Custom", "endpoint": "https://example.invalid/anthropic", "apiKey": KEY, "model": "demo", "modelMetadata": [{"id": "demo", "contextWindow": 128000}]}
+            ],
+            "codex": [
+                {"id": "openai-official", "cli": "codex", "name": "OpenAI", "endpoint": "https://api.openai.com/v1", "model": "", "builtIn": true}
+            ]
+        }
+    }))?;
+    let custom = store(&custom_root);
+    assert_eq!(custom.snapshot()?["providers"]["claude-code"][1]["agentCatalogs"]["claude-code"]["protocol"],"anthropic-messages");
+    assert!(custom.resolve_agent("antigravity", &AgentTarget {
+        source: "claude-code".into(),
+        provider_id: "custom".into(),
+        model: "demo".into(),
+    })?.needs_adapter());
+    Ok(())
+}
+
+#[test]
+fn both_managed_subscriptions_protect_allocated_agy_and_dsh_accounts() -> Result<()> {
+    for provider in ["codex","antigravity"] {
+        for agent in ["antigravity","dsh"] {
+            let dir=temp(); let data_root=root(&dir); let db=store(&data_root);
+            if provider=="antigravity" { db.confirm_antigravity_risk()?; }
+            let row=db.adopt_subscription(&subscription(provider))?;
+            let id=row["id"].as_str().unwrap();
+            let source=if provider=="codex" {"codex-subscription"} else {"antigravity-subscription"};
+            let target=json!({"source":source,"providerId":id,"model":"demo-sub"});
+            let plan=json!({"defaultIndex":0,"rows":[{"target":target,"effort":"high"}]});
+            let rev=db.snapshot()?["revision"].as_u64().unwrap();
+            db.edit_agent_allocation(agent,false,rev,Some(&plan))?;
+            let route=db.agent_default(agent)?.unwrap();
+            assert!(route.is_managed_subscription());
+            assert!(route.api_key.is_empty());
+            assert_eq!(route.subscription_prefix(),Some(if provider=="codex" {"matou-chatgpt/"}else{"matou-antigravity/"}));
+            assert!(db.delete(CLAUDE,id).is_err());
+            let account = db.subscription(id)?.unwrap();
+            assert!(db.cache_subscription_models(id, &account.identity, &[]).is_err());
+            let mut replacement = subscription(provider);
+            replacement["subscription"]["modelMetadata"][0]["id"] = json!("unassigned");
+            replacement["modelMapping"] = json!({"opus":"unassigned","sonnet":"unassigned","haiku":"unassigned"});
+            assert!(db.adopt_subscription(&replacement).is_err());
+            assert!(db.agent_default(agent)?.is_some());
+            db.mark_subscription_needs_sign_in(id, &account.identity)?;
+            assert!(db.agent_default(agent).is_err());
+            assert!(db.agent_model_menu(agent,&Value::Null)?["groups"].as_array().unwrap().is_empty());
+            let rev=db.snapshot()?["revision"].as_u64().unwrap();
+            assert!(db.edit_agent_allocation(agent,false,rev,Some(&plan)).is_err());
+            let native = if agent=="antigravity" {"agy-native"} else {"dsh-native"};
+            db.edit_agent_allocation(agent,false,rev,Some(&json!({"defaultIndex":0,"rows":[{"target":{"source":native,"providerId":"","model":""}}]})))?;
+            db.delete(CLAUDE,id)?;
+        }
+    }
     Ok(())
 }

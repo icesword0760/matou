@@ -85,7 +85,7 @@ impl Output {
         }
         data
     }
-    fn begin(&self) -> String {
+    pub(super) fn begin(&self) -> String {
         match self.protocol {
             Protocol::Responses => event(
                 json!({"type":"response.created","response":self.responses(json!([]),"in_progress")}),
@@ -96,7 +96,7 @@ impl Output {
             Protocol::Gemini => String::new(),
         }
     }
-    fn delta(&mut self, chunk: &Value, stream: bool) -> Result<String> {
+    pub(super) fn delta(&mut self, chunk: &Value, stream: bool) -> Result<String> {
         ensure!(chunk["error"].is_null(), "Chat error");
         if let Some(n) = chunk["usage"]["prompt_tokens"].as_u64() {
             self.input = n
@@ -211,7 +211,7 @@ impl Output {
     }
     // Tool arguments are not executable until every fragment and the finish reason
     // have arrived. A truncated or unrecognised call fails the entire response.
-    fn finish(self, stream: bool) -> Result<(Value, String)> {
+    pub(super) fn finish(self, stream: bool) -> Result<(Value, String)> {
         let truncated = match self.reason.as_deref() {
             Some("length") if self.calls.is_empty() => true,
             Some("stop") if self.calls.is_empty() => false,
@@ -362,7 +362,10 @@ impl Output {
     }
 }
 
-struct Events(mpsc::Receiver<Bytes>, tokio::task::JoinHandle<()>);
+pub(super) struct Events(
+    pub(super) mpsc::Receiver<Bytes>,
+    pub(super) tokio::task::JoinHandle<()>,
+);
 impl Drop for Events {
     fn drop(&mut self) {
         self.1.abort();
@@ -457,4 +460,34 @@ async fn pump(mut body: Incoming, tx: &mpsc::Sender<Bytes>, mut output: Output) 
         }
     }
     anyhow::bail!("Chat stream interrupted")
+}
+
+pub(super) fn relay(mut body: Incoming, guard: http_proxy::AbortOnDrop, stream: bool) -> Reply {
+    let (tx, rx) = mpsc::channel(4);
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else {
+                let _ = tx.send(Bytes::new()).await;
+                break;
+            };
+            if let Ok(bytes) = frame.into_data()
+                && !bytes.is_empty()
+                && tx.send(bytes).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    Response::builder()
+        .header(
+            header::CONTENT_TYPE,
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .body(Events(rx, task).boxed_unsync())
+        .unwrap()
 }

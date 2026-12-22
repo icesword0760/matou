@@ -506,12 +506,16 @@ impl crate::owner::ShellOwner {
         }) {
             return Err(Error::Denied);
         }
-        if workspace.task_context.as_ref() != Some(&workspace.context)
-            || workspace.root != local_root
+        #[cfg(unix)]
+        let local_within_root = local_root
+            .canonicalize()
+            .is_ok_and(|canon| canon.starts_with(&workspace.root));
+        #[cfg(windows)]
+        let local_within_root = local_root.starts_with(&workspace.root);
+        if !local_within_root
             || workspace.root.parent().is_none()
             || workspace.cwd != card.spec.cwd
-            || workspace.cwd != local_root
-            || workspace.kind != "plain-directory"
+            || !matches!(workspace.kind.as_str(), "plain-directory" | "git-worktree")
             || !limits.literal
             || limits.count == 0
             || limits.bytes == 0

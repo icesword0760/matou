@@ -7,15 +7,16 @@ use super::mail::{
 use super::{
     AGENTS, DEFAULT_WATCH_MINUTES, Store, USAGE, WatcherState, agent_id, agent_name, clear_watcher,
     clock, final_text, mailbox_path, materials, now_ms, numbered_mail, pid_alive, read_json, short,
-    task_argument, terminal_code, timestamp_ms, turns, watcher_status,
+    task_argument, terminal_code, timestamp_ms, turns, watcher_announced_question, watcher_status,
 };
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
 use matou_native_core::dispatch_model_catalog::{DispatchModelCatalog, dsh};
-use matou_native_core::dispatch_roles::DSH_PROVIDER_EFFORTS;
+use matou_native_core::dispatch_roles::{CODEX_NATIVE_EFFORTS, DSH_PROVIDER_EFFORTS};
 use matou_native_core::dispatch_roles::{
-    CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRolesConfig, agy_effort_suffix,
-    effort_is_fixed, effort_label_zh, normalize_codex_speed as normalize_codex_tier, speed_options,
+    CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRole, DispatchRolesConfig,
+    agy_effort_suffix, effort_is_fixed, format_worker_role_section,
+    normalize_codex_speed as normalize_codex_tier, speed_options,
 };
 use matou_native_core::git_repo::git_command;
 use regex::Regex;
@@ -48,6 +49,7 @@ pub(super) struct LaunchSettings {
 struct Arguments {
     settings: LaunchSettings,
     agent: Option<String>,
+    role: Option<String>,
     values: Map<String, Value>,
 }
 
@@ -61,6 +63,7 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
     };
     let mut values = Map::new();
     let mut agent = None;
+    let mut role = None;
     let mut add_dirs = Vec::new();
     let mut flags = options.iter().copied();
     while let Some(flag) = flags.next() {
@@ -104,6 +107,14 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
                 let value = next()?;
                 ensure!(AGENTS.contains(&value), "--agent must be codex, dsh or agy");
                 agent = Some(value.into());
+            }
+            "--role" => {
+                let value = next()?;
+                ensure!(
+                    !value.contains('\0') && !value.trim().is_empty(),
+                    "无效的 --role"
+                );
+                role = Some(value.trim().into());
             }
             "--model" => {
                 let model = next()?;
@@ -157,6 +168,7 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
     Ok(Arguments {
         settings,
         agent,
+        role,
         values,
     })
 }
@@ -258,9 +270,10 @@ fn saved_options(store: &Store, agent: &str) -> SavedOptions {
 
 pub(super) fn config(store: &Store) -> Result<i32> {
     let roles = store.role_config();
-    let agent = roles
-        .as_ref()
-        .map(|config| config.default_agent.clone())
+    let default_role = roles.as_ref().and_then(DispatchRolesConfig::default_role_config);
+    let agent = default_role
+        .map(|role| role.agent.clone())
+        .or_else(|| roles.as_ref().map(|config| config.default_agent.clone()))
         .or_else(|| store.legacy_default_agent())
         .unwrap_or_else(|| "codex".into());
     let SavedOptions {
@@ -269,11 +282,14 @@ pub(super) fn config(store: &Store) -> Result<i32> {
         ignored,
         mut values,
     } = saved_options(store, &agent);
-    role_options(&agent, roles.as_ref(), &mut values, false);
+    role_options(default_role, roles.as_ref(), &mut values, false);
     values.remove("addDirs");
     values.remove("allowDshSubDispatch");
     values.remove("subDispatchPeers");
     values.insert("agent".into(), json!(agent));
+    if let Some(role) = default_role {
+        values.insert("role".into(), json!(role.name));
+    }
     let mut defaults = Value::Object(values);
     let mut report = json!({"path": path, "exists": exists, "ignored": ignored});
     defaults["allowSubDispatch"] = json!(false);
@@ -294,7 +310,7 @@ pub(super) fn config(store: &Store) -> Result<i32> {
 }
 
 fn role_options(
-    agent: &str,
+    selected: Option<&DispatchRole>,
     roles: Option<&DispatchRolesConfig>,
     options: &mut Map<String, Value>,
     resume: bool,
@@ -304,39 +320,46 @@ fn role_options(
     options.remove("speedFromRoles");
     options.remove("subDispatchPeers");
     options.remove("allowDshSubDispatch");
-    let Some(roles) = roles else { return };
-    for (key, value) in SUPERVISION_FIELDS.into_iter().zip([
-        json!(roles.idle_min),
-        json!(roles.max_min),
-        json!(roles.ask_wait_min),
-        json!(roles.retries),
-    ]) {
-        options.insert(key.into(), value);
-    }
-    if let Some(role) = roles.agents.iter().find(|role| role.id == agent) {
-        options.insert("rolesAuthoritative".into(), json!(true));
-        if !resume {
-            if !role.model.trim().is_empty() {
-                options.insert("model".into(), json!(role.model.trim()));
-            }
-            let efforts: &[&str] = if agent == "dsh" {
-                &DSH_PROVIDER_EFFORTS
-            } else {
-                &["low", "medium", "high", "xhigh"]
-            };
-            if efforts.contains(&role.effort.as_str())
-                || agent == "codex" && role.effort == "minimal"
-            {
-                options.insert("effort".into(), json!(role.effort));
-            }
+    if let Some(roles) = roles {
+        for (key, value) in SUPERVISION_FIELDS.into_iter().zip([
+            json!(roles.idle_min),
+            json!(roles.max_min),
+            json!(roles.ask_wait_min),
+            json!(roles.retries),
+        ]) {
+            options.insert(key.into(), value);
         }
-        if agent == "codex" {
-            let speed = role
-                .speed
-                .as_deref()
-                .and_then(normalize_codex_tier)
-                .unwrap_or("default");
-            options.insert("serviceTier".into(), json!(speed));
+    }
+    let Some(role) = selected else { return };
+    let agent = role.agent.as_str();
+    if roles.is_some() {
+        options.insert("rolesAuthoritative".into(), json!(true));
+    }
+    if !resume {
+        if !role.model.trim().is_empty() {
+            options.insert("model".into(), json!(role.model.trim()));
+        }
+        let efforts: &[&str] = if agent == "dsh" {
+            &DSH_PROVIDER_EFFORTS
+        } else if agent == "codex" {
+            &CODEX_NATIVE_EFFORTS
+        } else {
+            &["low", "medium", "high", "xhigh"]
+        };
+        if efforts.contains(&role.effort.as_str())
+            || agent == "codex" && role.effort == "minimal"
+        {
+            options.insert("effort".into(), json!(role.effort));
+        }
+    }
+    if agent == "codex" {
+        let speed = role
+            .speed
+            .as_deref()
+            .and_then(normalize_codex_tier)
+            .unwrap_or("default");
+        options.insert("serviceTier".into(), json!(speed));
+        if roles.is_some() {
             options.insert("speedFromRoles".into(), json!(true));
             options.remove("speedOverride");
         }
@@ -433,15 +456,58 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
     let dir = store.task_dir(task)?;
     let Arguments {
         mut settings,
-        agent,
+        agent: requested_agent,
+        role: requested_role,
         mut values,
     } = parse(args, false)?;
     let roles = dispatch_roles(store)?;
-    let agent = agent
-        .or_else(|| roles.as_ref().map(|config| config.default_agent.clone()))
-        .or_else(|| store.legacy_default_agent())
-        .unwrap_or_else(|| "codex".into());
-    check_target(roles.as_ref(), &agent)?;
+    let (selected_role, agent) = if let Some(query) = requested_role.as_deref() {
+        let fallback_defaults;
+        let catalog = match roles.as_ref() {
+            Some(config) => config,
+            None => {
+                fallback_defaults = DispatchRolesConfig::default();
+                &fallback_defaults
+            }
+        };
+        let role = catalog
+            .find_role(query)
+            .with_context(|| format!("未找到岗位「{query}」，请运行 mt-foreman roles 查看可用岗位。"))?;
+        ensure!(
+            role.enabled,
+            "岗位「{}」已在 Matou 派活设置中停用，禁止派活。",
+            role.name
+        );
+        if let Some(explicit) = requested_agent.as_deref() {
+            ensure!(
+                explicit == role.agent,
+                "岗位「{}」绑定的执行工具是 {}，与 --agent {explicit} 冲突。",
+                role.name,
+                role.agent
+            );
+        }
+        (Some(role.clone()), role.agent.clone())
+    } else if let Some(explicit) = requested_agent {
+        check_target(roles.as_ref(), &explicit)?;
+        let matched = roles
+            .as_ref()
+            .and_then(|config| config.find_role_for_agent(&explicit))
+            .cloned();
+        (matched, explicit)
+    } else if let Some(config) = roles.as_ref() {
+        let default_role = config.default_role_config().cloned();
+        let agent = default_role
+            .as_ref()
+            .map(|r| r.agent.clone())
+            .unwrap_or_else(|| config.default_agent.clone());
+        check_target(Some(config), &agent)?;
+        (default_role, agent)
+    } else {
+        let agent = store
+            .legacy_default_agent()
+            .unwrap_or_else(|| "codex".into());
+        (None, agent)
+    };
     let cwd = values
         .get("cd")
         .and_then(Value::as_str)
@@ -453,7 +519,7 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
         "Task {task} already exists; use resume or pick a new name."
     );
     let mut options = saved_options(store, &agent).values;
-    role_options(&agent, roles.as_ref(), &mut options, false);
+    role_options(selected_role.as_ref(), roles.as_ref(), &mut options, false);
     if options.get("rolesAuthoritative") == Some(&Value::Bool(true)) {
         for (key, flag) in [
             ("model", "--model"),
@@ -479,6 +545,11 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
         "task": task, "agent": agent, "createdAt": timestamp(), "status": "new", "threadId": null,
         "pid": null, "turns": [], "options": options, "ownerSession": null
     });
+    if let Some(role) = &selected_role {
+        state["roleId"] = json!(role.id);
+        state["roleName"] = json!(role.name);
+        state["roleText"] = json!(role.role);
+    }
     if !store.has_override {
         ensure!(
             state["options"]["gitRoot"].is_string()
@@ -518,6 +589,7 @@ pub(super) fn prepare_resume(
     let Arguments {
         mut settings,
         agent: requested,
+        role: requested_role,
         mut values,
     } = parse(args, true)?;
     let agent = agent_id(state).to_owned();
@@ -527,12 +599,51 @@ pub(super) fn prepare_resume(
             .is_none_or(|requested| requested == agent),
         "Task uses --agent {agent}; cannot switch agents on resume."
     );
+    if let Some(req_role) = requested_role.as_deref() {
+        let same = state["roleId"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(req_role))
+            || state["roleName"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(req_role));
+        ensure!(
+            same,
+            "任务已绑定原有岗位，续跑不能更换 --role {req_role}。"
+        );
+    }
     let roles = dispatch_roles(store)?;
     check_target(roles.as_ref(), &agent)?;
+    let had_role = state["roleId"].as_str().is_some() || state["roleName"].as_str().is_some();
+    let exact_role = roles.as_ref().and_then(|config| {
+        state["roleId"]
+            .as_str()
+            .and_then(|id| config.find_role(id))
+            .or_else(|| {
+                state["roleName"]
+                    .as_str()
+                    .and_then(|name| config.find_role(name))
+            })
+            .filter(|role| role.agent == agent)
+            .cloned()
+    });
+    let matched_role = exact_role.clone().or_else(|| {
+        roles
+            .as_ref()
+            .and_then(|config| config.find_role_for_agent(&agent))
+            .cloned()
+    });
+    if let Some(role) = exact_role
+        .as_ref()
+        .or_else(|| (!had_role).then_some(matched_role.as_ref()).flatten())
+    {
+        state["roleId"] = json!(role.id);
+        state["roleName"] = json!(role.name);
+        state["roleText"] = json!(role.role);
+    }
     let options = state["options"]
         .as_object_mut()
         .context("任务缺少运行设置")?;
-    role_options(&agent, roles.as_ref(), options, true);
+    role_options(matched_role.as_ref(), roles.as_ref(), options, true);
     if options.get("speedFromRoles") == Some(&Value::Bool(true))
         && values.remove("speedOverride").is_some()
     {
@@ -622,7 +733,7 @@ pub(super) fn launch_turn_locked(
                 .filter(|_| agent == "agy")
                 .or_else(|| options["effort"].as_str())
                 .unwrap_or_default();
-            specs.push(format!("推理 {}", effort_label_zh(effort)));
+            specs.push(format!("推理 {effort}"));
         }
         if ignored_role_flags.contains(&"--speed") && agent == "codex" {
             let tier = codex_tier(options);
@@ -815,7 +926,7 @@ fn finish(
         let msg = format!(
             "任务 {task} 第 {round} 轮已结束（{label}，当前无 watch 跟踪），请运行 mt-foreman status {arg} 查看并处理"
         );
-        notify_owner_wakeup(dir, state, round, &msg);
+        notify_owner_wakeup(dir, state, round, &msg, true);
         clear_watcher(dir);
     }
     Ok(code)
@@ -1258,7 +1369,7 @@ fn configure_codex(
     let options = &mut state["options"];
     let effort = required_str(options, "effort")?.to_owned();
     ensure!(
-        ["minimal", "low", "medium", "high", "xhigh"].contains(&effort.as_str()),
+        CODEX_NATIVE_EFFORTS.contains(&effort.as_str()),
         "无效的 Codex --effort"
     );
     let request = options["modelRequest"]
@@ -1970,7 +2081,7 @@ fn common_instructions(
         .filter(|path| !path.is_empty())
         .map(|path| {
             format!(
-                "- 交代书是发起方的转述摘要，不是圣旨。涉及产品目标、视觉交互细节、关键取舍或你怀疑交代书漏掉/压缩了用户原意时，运行 `{prefix}mt-foreman transcript {argument}` 直接查看用户原话和主会话讨论脉络（加 `--last N` 或 `--all` 调整范围；原始记录：{path}）。对话里中途被用户否掉的想法以用户后续确认为准。\n"
+                "- 交代书是发起方的转述摘要，不是圣旨。实现、界面还原和方案取舍类任务，开工前先运行 `{prefix}mt-foreman transcript {argument}` 扫一遍用户原话和主会话讨论脉络，再对照交代书；调研、只读审查等轻量任务按需查看（加 `--last N` 或 `--all` 调整范围；原始记录：{path}）。对话里中途被用户否掉的想法以用户后续确认为准。\n"
             )
         })
         .unwrap_or_default();
@@ -1987,6 +2098,23 @@ fn common_instructions(
             "\n## 本轮附图\n{list}\n（如当前工具支持多模态看图已直接附带；需要核对原图细节时也可直接读取上述路径。）\n"
         )
     };
+    let role_section = {
+        let role_name = state["roleName"].as_str().unwrap_or_default();
+        let role_text = state["roleText"].as_str().unwrap_or_default();
+        let agent = agent_id(state);
+        let model = options["model"].as_str().unwrap_or_default();
+        let effort = if agent == "agy" {
+            agy_effort_suffix(model).or_else(|| options["effort"].as_str())
+        } else {
+            options["effort"].as_str()
+        };
+        let block = format_worker_role_section(role_name, agent, model, effort, role_text);
+        if block.is_empty() {
+            String::new()
+        } else {
+            format!("\n{block}")
+        }
+    };
     let stage = if state["threadId"].as_str().is_some_and(|id| !id.is_empty()) {
         "续做，沿用已确认的任务决定"
     } else {
@@ -1998,17 +2126,18 @@ fn common_instructions(
 ---
 ## 本轮协作手册（替换之前的手册）
 {handbook}
-{images_section}
+{role_section}{images_section}
 ## 码头运行说明
 - 你是协作者，与发起方是并肩同事，共同对用户的原始意图负责。本轮为{stage}。手册不改变用户授权、项目限制和任务目标。
 - 本轮动手前运行 {prefix}mt-foreman guide kickoff {argument} {round}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问或提出异议用下方 ask。
+- 有分歧先用 ask 讨论，双方都以用户原始意图为准；发起方答复后仍有实质分歧，暂停争议项并在 ask 里标明「请升级给用户」。方向分歧、原意核对、升级给用户的问题和需要用户授权的操作，等不到答复就停下结束本轮并说明在等什么，不按自己的倾向先做。
 {review}{transcript}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - 工具刚启动时未出现，等 30 秒再检查。
 - 写入仅限 {cwd}{extra} 和本任务材料目录。不执行 git push。仅在交代明确要求时提交到指定分支。
 - 协作材料放在 {} 下，按需建目录。要点放 notes/，草稿放 drafts/，原型放 mockups/，验证证据放 evidence/，临时文件放 temp/。除非用户另有指定，只有正式交付物才进入项目版本库。
 - 联系发起方（ask）：运行以下命令，从标准输入传入背景、可选做法、你的倾向和理由。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
   {question}
-  不影响后续工作的小问题可以加 --no-wait，边做边等。
+  不影响方向的小问题可以加 --no-wait，边做边等。
 - 每完成一步运行 {prefix}mt-foreman inbox {argument} 查看回答和留言，并向 {} 追加进度。
 - 长命令输出记入 {}。不影响外部行为与用户体验的内部实现取舍记入 {}；凡需改变外部行为、用户操作或验收口径的折中，须先阻塞 ask 等发起方确认，未获确认时保留干净现场、带回实测证据即算本轮合格交付，不自行降级凑成品。
 - 到交代规定的关卡就停下。交活前运行 {prefix}mt-foreman guide report {argument} {round} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。
@@ -2457,12 +2586,7 @@ fn publish_status(state: &Value) {
     } else {
         options["effort"].as_str()
     };
-    let effort = effort.map(|effort| {
-        format!(
-            "{}推理",
-            matou_native_core::dispatch_roles::effort_label_zh(effort)
-        )
-    });
+    let effort = effort.map(|effort| format!("推理 {effort}"));
     let tier = (agent_id(state) == "codex").then(|| codex_tier(options));
     let tier_label = speed_options("codex")
         .iter()
@@ -2903,7 +3027,7 @@ fn run_worker(
                 };
                 let should_wake = match watcher_status(dir) {
                     WatcherState::Attached => false,
-                    WatcherState::Detached => true,
+                    WatcherState::Detached => watcher_announced_question(dir) != Some(number),
                     WatcherState::NeverWatched => first_seen.elapsed() >= detached_ask_grace,
                 };
                 if should_wake && mark_mail(state, &format!("wakeup-q-{number}")) {
@@ -2912,7 +3036,7 @@ fn run_worker(
                     let msg = format!(
                         "任务 {task} 提问 #{number} 正在等你回答（当前无 watch 跟踪）：{preview}。请运行 mt-foreman watch {arg} 或 mt-foreman answer {arg} {number}"
                     );
-                    notify_owner_wakeup(dir, state, round, &msg);
+                    notify_owner_wakeup(dir, state, round, &msg, false);
                     updated = true;
                 }
             } else {

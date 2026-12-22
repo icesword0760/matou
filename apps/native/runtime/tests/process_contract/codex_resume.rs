@@ -779,7 +779,7 @@ fn codex_resume_cold_start_preserves_card_binding_and_legacy_material() -> Resul
     let roles = DispatchRolesStore::for_data_root(&child.data);
     let old = retire_and_check(child, &db, &session)?;
     let mut config = roles.snapshot()?.config;
-    config.agents[0].role = "重新打开后读取最新职责".into();
+    config.roles[0].role = "重新打开后读取最新职责".into();
     let expected_roles = format_roles_markdown(&roles.save(config)?.config);
     // Old binding and independent rollout predate later lineage metadata.
     fs::write(

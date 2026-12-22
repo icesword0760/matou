@@ -775,7 +775,7 @@ mod tests {
         items.extend((0..100).map(|_| json!({"type":"agentMessage","text":"answer"})));
         items.push(json!({"type":"userMessage","content":[
             {"type":"text","text":"字[图片]"}, photo, {"type":"image","url":"https://example.invalid/"},
-            {"type":"image","url":format!("data:image/jpeg;base64,{}", "a".repeat(1024*1024))},
+            {"type":"image","url":format!("data:image/jpeg;base64,{}", "a".repeat(6*1024*1024))},
             {"type":"localImage","path":"private"}
         ]}));
         let source = ReplaySource::codex(&json!([{"status":"completed","items":items}]));

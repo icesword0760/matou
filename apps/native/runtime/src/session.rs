@@ -47,8 +47,12 @@ pub enum InputOrigin {
     User,
     Agent,
     System,
-    /// A response from the provider startup monitor, before the first turn.
-    ProviderStartup,
+    /// A recognized startup prompt, never a submitted chat turn.
+    StartupConfirmation,
+    /// Navigation inside a verified Claude picker, never chat input.
+    PickerControl,
+    /// Native `/model ...` command for official Antigravity/Codex in-place switching.
+    OfficialModelCommand,
 }
 
 #[derive(Debug, Serialize)]
@@ -736,11 +740,29 @@ impl Session {
             .process
             .as_mut()
             .context("Shell process not available")?;
+        // Do not mutate the user's selection, line decoder, submission clock or
+        // draft reliability for menu navigation (including a failed write).
+        if origin == InputOrigin::PickerControl {
+            ensure!(matches!(bytes, b"\x1bp" | b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"s" | b"\x1b"),
+                "Invalid model picker input");
+            return process.write(bytes);
+        }
+        if origin == InputOrigin::OfficialModelCommand {
+            let valid = bytes == b"\r"
+                || (bytes.starts_with(b"/model ")
+                    && bytes.len() <= 160
+                    && bytes.iter().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b' ' | b'/' | b'-' | b'_' | b'.' | b'=')
+                    }));
+            ensure!(valid, "Invalid official model command input");
+            return process.write(bytes);
+        }
         self.display_terminal
             .selection_action(SelectionAction::Clear)?;
         // A startup dialog also accepts Enter. Reporting that as a user turn
         // leaves the card running forever because no turn will complete it.
-        if origin != InputOrigin::ProviderStartup
+        if origin != InputOrigin::StartupConfirmation
             && bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
         {
             self.events

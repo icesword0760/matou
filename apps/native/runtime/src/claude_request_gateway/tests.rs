@@ -1804,6 +1804,16 @@ fn gateway_effort_only_uses_the_source_and_rewrites_messages_not_counts() -> Res
     );
     assert_eq!(plan.launch.argv, ["--model", "literal"]);
 
+    gateway.set_direct_effort("literal",Some("max".into()));
+    let (live,workers)=record(a.try_clone()?,3,"200 OK","",b"ok");
+    for (headers,main) in [(MAIN_REQUEST_HEADERS,true),("",false),("x-claude-code-request-class: main\r\nx-claude-code-compaction: manual\r\n",false)] {
+        assert_eq!(exchange(&gateway,MESSAGES,br#"{"model":"literal","messages":[]}"#,headers)?.0,200);
+        let sent:Value=serde_json::from_slice(&live.recv_timeout(TIMEOUT)?.2)?;
+        assert_eq!(sent["model"],"literal");
+        assert_eq!(sent["output_config"]["effort"]=="max",main);
+    }
+    for worker in workers {worker.join().unwrap()?;}
+    gateway.reset_direct();
     let literal = br#"{"model":"unmatched","output_config":{"effort":"low"}}"#;
     let (requests, workers) = record(a.try_clone()?, 4, "200 OK", "", b"ok");
     for (path, payload, expected) in [
@@ -1910,6 +1920,8 @@ fn deferred_tool_cleanup_follows_the_resolved_route_and_model() -> Result<()> {
         });
         let state = State {
             prefix: String::new(),
+            direct_choice: Mutex::default(),
+            session_effort: Mutex::default(),
             opencode_session: "fixture-session".into(),
             projection: ProjectionSlot::new(Arc::new(plan), None, None),
             lazy_compaction: OnceCell::new(),
@@ -3395,10 +3407,149 @@ fn chat_only_claude_roles_do_not_forward_messages_or_original_headers() -> Resul
 
 #[test]
 fn opencode_session_header_applies_only_to_the_opencode_gateway() {
-    let ok = |url: &str| super::opencode_session_required(&url::Url::parse(url).unwrap());
+    let ok = crate::http_proxy::is_opencode_endpoint;
     assert!(ok("https://opencode.ai/inference/go/anthropic"));
     assert!(ok("https://api.opencode.ai/v1"));
     assert!(!ok("https://api.deepseek.com/anthropic"));
     assert!(!ok("https://notopencode.ai/v1"));
     assert!(!ok("http://127.0.0.1:1234/v1"));
+}
+
+#[test]
+fn claude_permission_restart_keeps_effort_only_for_the_same_receiver() -> Result<()> {
+    let main = listener()?;
+    let aux = listener()?;
+    let from = Arc::new(projection(main.local_addr()?,aux.local_addr()?)?);
+    let changed = projection(aux.local_addr()?,main.local_addr()?)?;
+    let before = Gateway::start(from.clone())?;
+    before.set_session_effort("opus",Some("low".into()))?;
+    before.set_session_effort("sonnet",None)?;
+    assert_eq!(before.effort_status("opus").unwrap().1.as_deref(), Some("low"));
+    let carry=before.permission_overrides()?.unwrap();
+    assert!(carry.validate(None).is_err());
+    assert!(carry.validate(Some(&changed)).is_err());
+    carry.validate(Some(&from))?;
+    let after=Gateway::start(from)?;
+    after.restore_permission_overrides(carry);
+    assert_eq!(after.effort_status("opus").unwrap().1.as_deref(),Some("low"));
+    assert_eq!(after.effort_status("sonnet").unwrap().1, None);
+    Ok(())
+}
+
+#[test]
+fn session_effort_only_changes_current_main_requests() -> Result<()> {
+    let main=listener()?;
+    let aux=listener()?;
+    let plan=Arc::new(projection(main.local_addr()?,aux.local_addr()?)?);
+    let gateway=Gateway::start(plan.clone())?;
+    let other=Gateway::start(plan)?;
+    let (rx,workers)=record(main,3,"200 OK","",b"ok");
+    gateway.set_session_effort("opus",Some("low".into()))?;
+    assert!(gateway.set_session_effort("sonnet",Some("low".into())).is_err());
+    for (g,headers,expected) in [(&gateway,MAIN_REQUEST_HEADERS,json!("low")),(&gateway,"",Value::Null),(&other,MAIN_REQUEST_HEADERS,Value::Null)] {
+        assert_eq!(exchange(g,MESSAGES,br#"{"model":"matou-role/opus","messages":[]}"#,headers)?.0,200);
+        let body:Value=serde_json::from_slice(&rx.recv_timeout(TIMEOUT)?.2)?;
+        assert_eq!(body["output_config"]["effort"],expected);
+    }
+    for w in workers {w.join().unwrap()?;}
+    Ok(())
+}
+
+#[test]
+fn explicit_thinking_replaces_stale_effort_without_losing_format() {
+    let mut body = json!({"model":"deepseek-v4-pro","thinking":{"type":"adaptive"},"output_config":{"format":"keep","effort":"high"}});
+    for level in ["none", "low", "high", "max"] {
+        apply_explicit(
+            body.as_object_mut().unwrap(),
+            "https://api.deepseek.com/anthropic",
+            Some(level),
+        );
+        assert_eq!(body["output_config"]["format"], "keep");
+        if level == "none" {
+            assert_eq!(body["thinking"]["type"], "disabled");
+            assert!(body["output_config"].get("effort").is_none());
+        } else {
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert_eq!(body["output_config"]["effort"], level);
+        }
+    }
+}
+
+#[test]
+fn direct_third_party_hot_override_rewrites_messages_and_count_tokens() -> Result<()> {
+    let main = listener()?;
+    let temp = within_workspace()?;
+    let config = json!({
+        "version": 1,
+        "activeProviderIds": {"claude-code": "ds"},
+        "providers": {"claude-code": [
+            {"id": "ds", "endpoint": format!("http://{}/anthropic", main.local_addr()?),
+             "model": "deepseek-flash", "apiKey": "synthetic-ds",
+             "modelMetadata": [
+                 {"id": "deepseek-flash", "contextWindow": 1_048_576, "supportedEfforts": ["low", "high", "max"]},
+                 {"id": "deepseek-v4-pro", "contextWindow": 1_048_576, "supportedEfforts": ["low", "high", "max"]}
+             ]}
+        ]}
+    });
+    std::fs::write(temp.path().join("provider-config.json"), config.to_string())?;
+    let plan = prepare_new_claude_launch(
+        temp.path(),
+        temp.path(),
+        &Value::Null,
+        None,
+        BTreeMap::from([(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        )]),
+        80,
+        24,
+    )?
+    .gateway
+    .context("expected direct gateway")?;
+    let gateway = Gateway::start(Arc::new(plan))?;
+    let (rx, workers) = record(main, 2, "200 OK", "", b"ok");
+    gateway.set_direct_override(
+        "deepseek-flash",
+        Some("deepseek-v4-pro".into()),
+        Some(1_048_576),
+        Some("low".into()),
+    );
+    assert_eq!(
+        gateway.direct_override("deepseek-flash"),
+        Some((Some("deepseek-v4-pro".into()), Some(1_048_576), Some("low".into())))
+    );
+    assert_eq!(
+        exchange(
+            &gateway,
+            MESSAGES,
+            br#"{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}"#,
+            MAIN_REQUEST_HEADERS
+        )?
+        .0,
+        200
+    );
+    let msg_body: Value = serde_json::from_slice(&rx.recv_timeout(TIMEOUT)?.2)?;
+    assert_eq!(msg_body["model"], "deepseek-v4-pro");
+    assert_eq!(msg_body["output_config"]["effort"], "low");
+
+    assert_eq!(
+        exchange(
+            &gateway,
+            "/v1/messages/count_tokens",
+            br#"{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}"#,
+            MAIN_REQUEST_HEADERS
+        )?
+        .0,
+        200
+    );
+    let count_body: Value = serde_json::from_slice(&rx.recv_timeout(TIMEOUT)?.2)?;
+    assert_eq!(count_body["model"], "deepseek-v4-pro");
+
+    // Resetting clears the override cleanly (e.g. when user runs manual /model).
+    gateway.reset_direct();
+    assert_eq!(gateway.direct_override("deepseek-flash"), None);
+    for w in workers {
+        w.join().unwrap()?;
+    }
+    Ok(())
 }

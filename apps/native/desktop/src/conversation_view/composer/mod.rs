@@ -210,6 +210,7 @@ pub(crate) struct Composer {
     material_wait: bool,
     material_missing: bool,
     material_pending: Option<u64>,
+    auto_confirm_material: Option<String>,
     preparing_files: Option<materials::FilePreparation>,
     file_retry: Option<u64>,
     // Current material request and whether it discloses only workspace paths.
@@ -607,6 +608,16 @@ impl Composer {
         if e.id == "agent-panel" {
             return if args.is_empty() { Ok(Plan::Open(key)) } else {
                 Err(locale.text("请在指令面板中填写参数，草稿已保留", "Use the command panel. Draft kept."))
+            };
+        }
+        if e.id == "local-terminal" {
+            return if args.is_empty() {
+                Ok(Plan::Open(key))
+            } else {
+                Err(locale.text(
+                    "请单独使用这条指令，草稿已保留",
+                    "Use this command on its own. Draft kept.",
+                ))
             };
         }
         let mut consume = if token.is_some() || use_body {

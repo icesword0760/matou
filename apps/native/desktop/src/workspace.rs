@@ -9570,6 +9570,9 @@ impl Workspace {
             ),
             AgentCardAction::Close => self.request_close_session_by_id(id, window, cx),
             AgentCardAction::New => self.open_agent_sibling(id, None, None, false, cx),
+            AgentCardAction::SwitchToTerminal => {
+                self.set_card_conversation_mode(id, ConversationMode::Terminal, window, cx)
+            }
             AgentCardAction::Branch(ticket, isolated) => {
                 if isolated {
                     self.show_toast(
@@ -9624,6 +9627,57 @@ impl Workspace {
                 cx,
             );
         }
+    }
+
+    fn toggle_card_conversation_mode(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match self.conversation.mode(id) {
+            ConversationMode::Conversation => ConversationMode::Terminal,
+            ConversationMode::Terminal => ConversationMode::Conversation,
+        };
+        self.set_card_conversation_mode(id, target, window, cx);
+    }
+
+    fn set_card_conversation_mode(
+        &mut self,
+        id: &str,
+        mode: ConversationMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() || self.agent_view_changing || self.dialog.is_some() {
+            return;
+        }
+        let Some(node) = self.hud_node(id) else {
+            return;
+        };
+        if !node["archivedAt"].is_null()
+            || node["currentMode"]
+                .as_str()
+                .is_none_or(|kind| ProviderProfile::for_card_kind(kind).is_err())
+            || self.conversation.mode(id) == mode
+        {
+            return;
+        }
+        if !self
+            .conversation
+            .change_mode(&self.commands, self.runtime_generation, id, mode)
+        {
+            self.show_error_toast(
+                self.locale.text(
+                    "未能连接码头，请稍后重试。",
+                    "Could not reach the runtime. Try again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.sync_terminal_input(window, cx);
+        cx.notify();
     }
 
     fn cancel_mode_request(&mut self, card: &str, _cx: &mut Context<Self>) -> bool {
@@ -10095,7 +10149,12 @@ impl Workspace {
                     cx,
                 );
             }
-            SurfaceEventKind::Input(_) if self.model_pending(&session_id) => return,
+            SurfaceEventKind::Input(bytes) if self.model_pending(&session_id) => {
+                if let Some(request_id)=self.setup_request(&session_id)
+                    && matches!(bytes.as_slice(), b"\r" | b"\n" | b"\x1b" | [0x1b,b'[' | b'O', b'A' | b'B']) {
+                    self.send(Command::AgentSetupInput{session_id,request_id,bytes:bytes.clone()},cx);
+                }
+            }
             SurfaceEventKind::Input(bytes) => self.send(
                 Command::Input {
                     session_id: session_id.clone(),
@@ -11634,7 +11693,7 @@ impl Workspace {
         for (id, terminal) in &self.terminals {
             let blocked = self.recovery_blocked(id);
             let blocked =
-                blocked || self.recovery_water_covers_terminal(id) || self.model_pending(id);
+                blocked || self.recovery_water_covers_terminal(id) || (self.model_pending(id) && self.setup_request(id).is_none());
             let restore_hidden = self.provider_restore_hides_terminal(id);
             if restore_hidden && terminal.read(cx).focus.is_focused(window) {
                 window.blur();
@@ -14913,6 +14972,7 @@ impl Workspace {
             object.remove("forkSessionResult")
         });
         self.receive_model_results(&mut graph, window, cx);
+        self.refresh_model_menu(&graph, window, cx);
         let permission_results = graph
             .as_object_mut()
             .and_then(|object| object.remove("providerPermissionModeResults"));
@@ -22785,6 +22845,7 @@ impl Workspace {
                         label.to_owned().into()
                     },
                     full_label,
+                    footer_menu.is_none() && model_card.is_none_or(|id| self.model_pending_label(id).is_none()),
                     locale,
                     FOOTER_NAME_MAX_WIDTH,
                     rgba(if fields.is_shell {

@@ -286,8 +286,8 @@ impl ConversationView {
                     view.composer.feedback = Some(if references {
                         view.strip_locale.text("一次最多引用 16 个项目文件", "Reference up to 16 project files at once.")
                     } else { view.strip_locale.text(
-                        "图片未加入。请选择最多 4 张 PNG、JPEG 或 WebP，合计不超过 768 KiB。",
-                        "Images not added. Choose up to 4 PNG, JPEG or WebP images totaling at most 768 KiB.")
+                        "图片未加入。请选择最多 4 张 PNG、JPEG 或 WebP（单张不超过 20 MB）。",
+                        "Images not added. Choose up to 4 PNG, JPEG or WebP images (up to 20 MB each).")
                     }.into());
                 }
                 cx.notify();
@@ -318,7 +318,27 @@ impl ConversationView {
         }).detach();
     }
 
+    pub(super) fn flush_auto_confirm_material(&mut self, cx: &mut Context<Self>) {
+        if self.composer.material_pending.is_some()
+            || self.input.composing(cx)
+            || self.composer.submitted.is_some()
+            || self.composer.pending.is_some()
+        {
+            return;
+        }
+        let Some(d) = &self.input.authority else {
+            return;
+        };
+        if self.input.draft.read(cx).text != d.text {
+            return;
+        }
+        if let Some(id) = self.composer.auto_confirm_material.take() {
+            self.material_request(MaterialEdit::Confirm(id), cx);
+        }
+    }
+
     pub(super) fn resume_file_preview(&mut self, cx: &mut Context<Self>) {
+        self.flush_auto_confirm_material(cx);
         let Some(job) = self.composer.preparing_files.take() else { return };
         let catalog = self.composer.catalog.as_ref();
         if !job.owner.matches(&self.composer) {
@@ -437,11 +457,16 @@ impl ConversationView {
         }
         self.composer.material_pending = None;
         self.composer.file_preview = None;
+        self.composer.auto_confirm_material = None;
+        let can_auto_confirm = v.preview && !v.blocked;
         if !self
             .input
             .authority
             .as_ref()
-            .is_some_and(|d| d.generation == v.generation && d.version == v.version)
+            .is_some_and(|d| {
+                d.generation == v.generation
+                    && (d.version == v.version || (can_auto_confirm && d.version >= v.version))
+            })
         {
             self.material_recovery(cx);
             return;
@@ -462,6 +487,16 @@ impl ConversationView {
             self.composer.viewer = None;
         }
         self.composer.thumbnails.reconcile(&v);
+        if v.preview && !v.blocked
+            && let Some(id) = v.rows.first().map(|r| r.id.clone()).filter(|s| !s.is_empty())
+        {
+            self.composer.material_recover = false;
+            self.composer.material_wait = true;
+            self.composer.auto_confirm_material = Some(id);
+            self.flush_auto_confirm_material(cx);
+            cx.notify();
+            return;
+        }
         self.composer.material_recover = false;
         self.composer.material_wait = v.preview || v.blocked;
         self.composer.material_missing = v.blocked && !v.preview

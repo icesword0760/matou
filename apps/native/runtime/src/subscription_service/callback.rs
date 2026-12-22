@@ -1,9 +1,11 @@
 use std::{
-    io,
+    fs::File,
+    io::{self, Write},
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
+    path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -174,7 +176,84 @@ fn bind_error(error: io::Error) -> anyhow::Error {
     }
 }
 
+// Only the latest attempt per provider. Never persist URLs, parameters, or raw errors.
+pub(super) struct LoginTrace {
+    file: Option<File>,
+    lines: AtomicUsize,
+}
+
+impl LoginTrace {
+    fn new(root: &Path, provider: SubscriptionProvider) -> Self {
+        let path = root
+            .join("model-router/logs")
+            .join(format!("login-{}.log", provider.router_provider()));
+        let _ = std::fs::remove_file(&path);
+        let trace = Self {
+            file: File::create_new(path).ok(),
+            lines: AtomicUsize::new(0),
+        };
+        trace.record("login", "started", None);
+        trace
+    }
+
+    pub fn record(&self, stage: &'static str, reason: &'static str, status: Option<StatusCode>) {
+        if let Some(mut file) = self.file.as_ref()
+            && self.lines.fetch_add(1, Ordering::Relaxed) < 32
+        {
+            let http = status
+                .map(|s| format!(" http={}", s.as_u16()))
+                .unwrap_or_default();
+            let _ = file.write_all(format!("{stage} {reason}{http}\n").as_bytes());
+        }
+    }
+
+    pub fn router_error(&self, stage: &'static str, error: &anyhow::Error) {
+        let status = error.downcast_ref::<StatusCode>().copied();
+        let reason = match status {
+            Some(StatusCode::NOT_FOUND) => "not_found",
+            Some(StatusCode::CONFLICT) => "conflict",
+            Some(_) => "rejected",
+            None => match error.to_string().as_str() {
+                "Model router management request timed out" => "timeout",
+                "Model router management connection failed" => "connection_failed",
+                "Invalid model router response" => "invalid_response",
+                _ => "request_failed",
+            },
+        };
+        self.record(stage, reason, status);
+    }
+
+    pub fn exchange_error(&self, error: &str) {
+        let mut status = None;
+        let reason = match error {
+            "unknown or expired state" => "unknown_or_expired",
+            "State code error" => "state_mismatch",
+            "Timeout waiting for OAuth callback" => "callback_timeout",
+            "Failed to save authentication tokens" => "save_failed",
+            "Authenticated account does not match target credential" => "account_mismatch",
+            e if e.starts_with("Failed to exchange authorization code for tokens") => {
+                status = e
+                    .split_once("token exchange failed with status ")
+                    .and_then(|(_, tail)| tail.split_once(':'))
+                    .and_then(|(code, _)| StatusCode::from_bytes(code.as_bytes()).ok());
+                if status.is_some() {
+                    "upstream_rejected"
+                } else if e.contains("timeout") || e.contains("deadline exceeded") {
+                    "timeout"
+                } else if e.contains("token exchange request failed") {
+                    "connection_failed"
+                } else {
+                    "token_exchange_failed"
+                }
+            }
+            _ => "unclassified",
+        };
+        self.record("exchange", reason, status);
+    }
+}
+
 pub(super) struct Callback {
+    pub trace: Arc<LoginTrace>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
     pub accepted: Arc<AtomicBool>,
@@ -194,6 +273,7 @@ impl Drop for Callback {
 
 impl Callback {
     pub fn start(
+        root: &Path,
         listeners: Vec<TcpListener>,
         provider: SubscriptionProvider,
         state: String,
@@ -213,7 +293,9 @@ impl Callback {
         let (stop, close) = oneshot::channel();
         let accepted = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
+        let trace = Arc::new(LoginTrace::new(root, provider));
         let flow = Arc::new(CallbackFlow {
+            trace: trace.clone(),
             provider,
             state,
             connection,
@@ -256,6 +338,7 @@ impl Callback {
             })
             .context("Start subscription callback listener")?;
         Ok(Self {
+            trace,
             stop: Some(stop),
             worker: Some(worker),
             accepted,
@@ -265,6 +348,7 @@ impl Callback {
 }
 
 struct CallbackFlow {
+    trace: Arc<LoginTrace>,
     provider: SubscriptionProvider,
     state: String,
     connection: RouterConnection,
@@ -287,15 +371,30 @@ impl CallbackFlow {
         if uri.path() != callback_endpoint(self.provider).1 {
             return page(StatusCode::NOT_FOUND, false);
         }
-        let Some((parameter, value)) = parse_query(uri.query().unwrap_or_default(), &self.state)
-        else {
-            return page(StatusCode::BAD_REQUEST, false);
+        let (parameter, value) = match parse_query(uri.query().unwrap_or_default(), &self.state) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.trace
+                    .record("callback", reason, Some(StatusCode::BAD_REQUEST));
+                return page(StatusCode::BAD_REQUEST, false);
+            }
         };
         if self.accepted.swap(true, Ordering::AcqRel) {
+            self.trace
+                .record("callback", "duplicate", Some(StatusCode::CONFLICT));
             return page(StatusCode::CONFLICT, false);
         }
+        self.trace.record(
+            "callback",
+            if parameter == "error" {
+                "provider_error"
+            } else {
+                "accepted"
+            },
+            None,
+        );
         let flow = self.clone();
-        let sent = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             ManagementClient::new(&flow.connection).oauth_callback(
                 flow.provider,
                 &flow.state,
@@ -303,8 +402,13 @@ impl CallbackFlow {
                 &value,
             )
         })
-        .await
-        .is_ok_and(|result| result.is_ok());
+        .await;
+        let sent = matches!(result, Ok(Ok(())));
+        match result {
+            Ok(Ok(())) => self.trace.record("forward", "accepted", None),
+            Ok(Err(error)) => self.trace.router_error("forward", &error),
+            Err(_) => self.trace.record("forward", "worker_failed", None),
+        }
         if !sent || parameter == "error" {
             self.failed.store(true, Ordering::Release);
         }
@@ -319,7 +423,7 @@ impl CallbackFlow {
     }
 }
 
-fn parse_query(query: &str, expected: &str) -> Option<(&'static str, String)> {
+fn parse_query(query: &str, expected: &str) -> Result<(&'static str, String), &'static str> {
     let (mut state, mut code, mut error) = (None, None, None);
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
         let slot = match key.as_ref() {
@@ -329,17 +433,22 @@ fn parse_query(query: &str, expected: &str) -> Option<(&'static str, String)> {
             _ => continue,
         };
         if slot.is_some() || value.is_empty() || value.chars().any(char::is_control) {
-            return None;
+            return Err("invalid_parameters");
         }
         *slot = Some(value.into_owned());
     }
-    if !bool::from(state?.as_bytes().ct_eq(expected.as_bytes())) {
-        return None;
+    if !bool::from(
+        state
+            .ok_or("missing_state")?
+            .as_bytes()
+            .ct_eq(expected.as_bytes()),
+    ) {
+        return Err("state_mismatch");
     }
     match (code, error) {
-        (Some(code), None) => Some(("code", code)),
-        (None, Some(error)) => Some(("error", error)),
-        _ => None,
+        (Some(code), None) => Ok(("code", code)),
+        (None, Some(error)) => Ok(("error", error)),
+        _ => Err("invalid_result"),
     }
 }
 

@@ -99,7 +99,7 @@ impl DispatchRolesPanel {
             None => vec![
                 (
                     0,
-                    self.text("执行者与模型", "Agents"),
+                    self.text("岗位与职责", "Roles"),
                     Page::Agents,
                     self.draft != self.saved,
                 ),

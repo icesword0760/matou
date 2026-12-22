@@ -416,7 +416,52 @@ fn start_passes_the_issuing_sessions_transcript_to_the_worker() -> Result<()> {
     control.finish()?;
     let prompt = fs::read_to_string(root.join("任务 Runs/核实/turn-1.prompt.md"))?;
     assert!(prompt.contains("/fixture/原始 会话.jsonl"));
+    // Implementation work checks the user's own words before starting, not only when in doubt.
+    assert!(prompt.contains("开工前先运行 `"));
+    assert!(prompt.contains("mt-foreman transcript 核实`"));
     Ok(())
+}
+
+#[test]
+fn send_from_the_owner_refreshes_its_transcript_path() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let task = root.join("任务 Runs/续做");
+    fs::create_dir_all(&task)?;
+    fs::create_dir(root.join("empty-path"))?;
+    // The first round started before the owner's conversation file was known.
+    fs::write(
+        task.join("state.json"),
+        serde_json::to_vec(&json!({
+            "task": "续做", "agent": "codex", "status": "completed",
+            "createdAt": "2026-11-25T03:00:00Z", "runStartedAt": "2026-11-25T03:00:00Z",
+            "threadId": "preserved-thread", "exitCode": 0,
+            "ownerSession": {"ref": "caller-reference", "title": "续跑卡片"},
+            "turns": [{"n": 1, "result": "completed"}],
+            "options": {"cd": root, "model": "gpt-fixture", "effort": "high", "fullAccess": false,
+                "addDirs": [], "retries": 0}
+        }))?,
+    )?;
+    let mut control = ControlFixture::start(root)?;
+    fs::write(root.join("补充.md"), "继续")?;
+    success(
+        command(root, &["send", "续做", "--no-watch", "--message"])
+            .arg(root.join("补充.md"))
+            .env("CODEX_BIN", fake_agent(root)?)
+            .env("MATOU_CONTROL_ENDPOINT", &control.endpoint)
+            .env("MATOU_CONTROL_TOKEN", "local-fixture-control-token")
+            .output()?,
+    );
+    let read_state =
+        || serde_json::from_slice::<Value>(&fs::read(task.join("state.json")).unwrap()).unwrap();
+    let state = read_state();
+    assert_eq!(
+        state["ownerSession"]["transcriptPath"],
+        "/fixture/原始 会话.jsonl"
+    );
+    assert!(state["pendingExternalSend"].is_null());
+    until(|| read_state()["turns"][1]["result"].is_string());
+    control.finish()
 }
 
 #[test]
@@ -610,7 +655,8 @@ echo '{"type":"turn.completed"}'
             .env("MATOU_CONTROL_TOKEN", "new")
             .env("CODEX_BIN", &agent)
             .env("TEST_RUNTIME", runtime_binary())
-            .env("FOREMAN_NOTIFY_RETRY_MS", "20");
+            .env("FOREMAN_NOTIFY_RETRY_MS", "20")
+            .env("FOREMAN_DONE_WAKE_GRACE_MS", "20");
         cmd
     };
 
@@ -653,5 +699,63 @@ echo '{"type":"turn.completed"}'
                 .is_some_and(|t| t.contains("已结束") && t.contains("detached"))
         })
     });
+    control.finish()
+}
+
+#[cfg(unix)]
+#[test]
+fn answering_without_watching_again_still_wakes_owner_on_completion() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut control = ControlFixture::start(root)?;
+    let agent = fake_agent(root)?;
+    fs::write(
+        &agent,
+        r#"#!/bin/sh
+if [ "$1" = debug ]; then echo '{"models":[]}'; exit 0; fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out=$1; fi
+  shift
+done
+echo '{"type":"thread.started","thread_id":"answer-thread"}'
+echo "按哪个方向做？" | "$TEST_RUNTIME" --mt-foreman ask answered --wait-min 0.5 > answer || exit 2
+/bin/cat answer > "$out"
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    let run = |args: &[&str]| {
+        let mut cmd = command(root, args);
+        cmd.env("MATOU_SESSION_ID", "card")
+            .env("MATOU_CONTROL_ENDPOINT", &control.endpoint)
+            .env("MATOU_CONTROL_TOKEN", "new")
+            .env("CODEX_BIN", &agent)
+            .env("TEST_RUNTIME", runtime_binary())
+            .env("FOREMAN_NOTIFY_RETRY_MS", "20")
+            .env("FOREMAN_DONE_WAKE_GRACE_MS", "20");
+        cmd
+    };
+    // Watch hands over the question with exit 7; the owner answers and does not watch again.
+    let mut start = run(&["start", "answered", "--model", "gpt-fixture", "--cd"]);
+    start.arg(root);
+    let out = with_text(start, "brief")?;
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    success(with_text(run(&["answer", "answered", "1"]), "按 A 方向")?);
+    until(|| {
+        control.sends.lock().unwrap().iter().any(|s| {
+            s["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("已结束") && t.contains("answered"))
+        })
+    });
+    // The owner already read the question through watch, so it is not announced again.
+    assert!(!control.sends.lock().unwrap().iter().any(|s| {
+        s["text"].as_str().is_some_and(|t| t.contains("提问 #1"))
+    }));
     control.finish()
 }

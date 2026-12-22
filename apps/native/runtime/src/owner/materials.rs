@@ -29,9 +29,17 @@ impl Workspace {
         if !target.valid() || user != target.user {
             return Err(Error::Denied);
         }
-        let (root,cwd,context,kind,task,task_context): (String,String,String,String,String,Option<String>) = db
+        let (workspace_root, context_cwd, session_cwd, context, kind, task, task_context): (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = db
             .query_row(
-                "SELECT w.root_directory,e.cwd,e.id,e.kind,t.id,t.execution_context_id FROM sessions s
+                "SELECT w.root_directory,e.cwd,s.cwd,e.id,e.kind,t.id,t.execution_context_id FROM sessions s
              JOIN tasks t ON t.id=s.task_id
              JOIN workspaces w ON w.id=t.workspace_id
              JOIN execution_contexts e ON e.id=s.execution_context_id AND e.workspace_id=w.id
@@ -44,10 +52,37 @@ impl Workspace {
                     super::provider_kind(target.provider),
                     target.workspace
                 ],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .map_err(|_| Error::Denied)?;
-        let root = PathBuf::from(root);
+        if !matches!(kind.as_str(), "plain-directory" | "git-worktree")
+            || (kind == "plain-directory" && context_cwd != workspace_root)
+        {
+            return Err(Error::Denied);
+        }
+        let root = PathBuf::from(if kind == "git-worktree" {
+            &context_cwd
+        } else {
+            &workspace_root
+        });
+        let cwd = PathBuf::from(
+            session_cwd
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| context_cwd.clone()),
+        );
+        if !cwd.starts_with(&context_cwd) {
+            return Err(Error::Denied);
+        }
         #[cfg(unix)]
         let (root, root_node) = {
             use std::os::unix::fs::MetadataExt;
@@ -66,7 +101,7 @@ impl Workspace {
             database,
             binding: None,
             root_node,
-            cwd: cwd.into(),
+            cwd,
             context,
             kind,
             task,
@@ -561,7 +596,9 @@ impl Tray {
             MaterialEdit::Inspect => true,
             MaterialEdit::Cancel(id) => self.pending.as_ref().is_some_and(|p| p.id == *id),
             MaterialEdit::Confirm(id) => self.pending.as_ref().is_some_and(|p| {
-                p.id == *id && p.generation == r.generation && p.version == r.version
+                p.id == *id
+                    && p.generation == r.generation
+                    && (p.version == r.version || (p.token.is_none() && r.version >= p.version))
             }),
             // Decode legacy requests, but never turn a conversation selection into a send.
             MaterialEdit::ReferenceFiles { .. } | MaterialEdit::Page { .. } | MaterialEdit::Toggle { .. } => false,
@@ -778,7 +815,11 @@ impl Tray {
             }
             MaterialEdit::Confirm(id) => {
                 let p = self.pending.take().ok_or(Error::Changed)?;
-                if p.id != id || p.generation != body.generation || p.version != body.version {
+                if p.id != id
+                    || p.generation != body.generation
+                    || !(p.version == body.version
+                        || (p.token.is_none() && body.version >= p.version))
+                {
                     return Err(Error::Changed);
                 }
                 p.draft.review(ctx, sources)?;
@@ -786,6 +827,11 @@ impl Tray {
                     return Err(Error::Changed);
                 }
                 let mut p = p;
+                if p.token.is_none() {
+                    for a in &mut p.anchors {
+                        *a = (*a).min(body.text.len());
+                    }
+                }
                 if let Some(range) = p.token {
                     if body.text.get(range.clone()).is_none() {
                         return Err(Error::Changed);

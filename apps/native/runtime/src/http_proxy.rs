@@ -33,10 +33,56 @@ use url::Url;
 
 type ConnectionError = Box<dyn Error + Send + Sync>;
 
+// Match the parsed provider host, never a child header, a path or a proxy host.
+fn opencode_session_required(host: &str) -> bool {
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
+pub(crate) fn is_opencode_endpoint(endpoint: &str) -> bool {
+    Url::parse(endpoint).is_ok_and(|url| url.host_str().is_some_and(opencode_session_required))
+}
+
+pub(crate) fn set_opencode_session(
+    headers: &mut hyper::HeaderMap,
+    host: Option<&str>,
+    session: &str,
+) -> Result<(), header::InvalidHeaderValue> {
+    if host.is_some_and(opencode_session_required) {
+        headers.insert("x-opencode-session", HeaderValue::from_str(session)?);
+    } else {
+        headers.remove("x-opencode-session");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct ProxyEnvironment(BTreeMap<&'static str, String>);
+pub(crate) struct ProxyEnvironment(
+    BTreeMap<&'static str, String>,
+    #[cfg(test)] Option<std::net::SocketAddr>,
+);
 
 impl ProxyEnvironment {
+    // Use the real URL, headers and routing decisions in tests, replacing
+    // only the final socket. This cannot be enabled by an environment variable.
+    #[cfg(test)]
+    pub(crate) fn loopback(address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        Self(BTreeMap::new(), Some(address))
+    }
+
+    pub(crate) async fn connect_https(
+        &self,
+        destination: Uri,
+    ) -> Result<ProxyStream, ConnectionError> {
+        #[cfg(test)]
+        if let Some(address) = self.1 {
+            return Ok(MaybeHttpsStream::Http(TokioIo::new(
+                TcpStream::connect(address).await?,
+            )));
+        }
+        direct_https(destination).await
+    }
+
     pub(crate) fn capture(
         inherited: &BTreeMap<OsString, OsString>,
         launch: &BTreeMap<OsString, OsString>,
@@ -58,6 +104,8 @@ impl ProxyEnvironment {
                     Some((key, value.to_string_lossy().into_owned()))
                 })
                 .collect(),
+            #[cfg(test)]
+            None,
         )
     }
 
@@ -599,6 +647,7 @@ mod tests {
             env.iter()
                 .map(|(key, value)| (*key, (*value).into()))
                 .collect(),
+            None,
         );
         env.resolve(&destination.parse().unwrap(), || None)
             .unwrap_or_else(|_| panic!("bad fixture proxy"))
@@ -721,10 +770,13 @@ mod tests {
             .unwrap();
         assert_eq!(proxy.host_str(), Some("system.invalid"));
 
-        let env = ProxyEnvironment(BTreeMap::from([
-            ("HTTPS_PROXY", "http://explicit.invalid:8080".into()),
-            ("NO_PROXY", "release.invalid".into()),
-        ]));
+        let env = ProxyEnvironment(
+            BTreeMap::from([
+                ("HTTPS_PROXY", "http://explicit.invalid:8080".into()),
+                ("NO_PROXY", "release.invalid".into()),
+            ]),
+            None,
+        );
         let no_system = || panic!("system proxy must not be read");
         assert!(env.resolve(&target, no_system).unwrap().is_none());
         let proxy = env

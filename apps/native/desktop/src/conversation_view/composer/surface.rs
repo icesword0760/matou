@@ -52,6 +52,7 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
             "dsh-feedback" | "codex-feedback" => "icons/send.svg",
             "compact" | "compact-task" => "icons/compact.svg",
             "codex-review" => "icons/search.svg",
+            "local-terminal" => "icons/provider-shell.svg",
             "agent-panel" | "card-action" => match entry.native.as_str() {
                 "theme" | "color" => "icons/palette.svg",
                 "keybindings" | "keymap" => "icons/keyboard.svg",

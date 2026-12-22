@@ -440,6 +440,7 @@ fn claude_switch_resumes_history_after_quota_and_keeps_auxiliary_receivers() -> 
             root,
             &json!({"providerConfigId":a.provider_id,"model":a.model,"assignedRole":role,"permissionMode":"plan"}),
             Some(ClaudeTarget::SwitchRole {
+                empty: false,
                 id: "original",
                 preferences: &prefs,
                 native_catalog: &official_catalog,

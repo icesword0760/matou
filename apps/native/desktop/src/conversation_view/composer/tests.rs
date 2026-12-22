@@ -1146,14 +1146,15 @@ fn retired_conversation_material_cannot_be_submitted_or_fall_back_to_text() {
 
 #[::core::prelude::v1::test]
 fn material_preview_blocks_plain_submit_then_pure_image_binds() {
-    use matou_native_runtime::protocol::{ComposerUpdate, MaterialRow, MaterialView};
+    use matou_native_runtime::protocol::{ComposerUpdate, MaterialEdit, MaterialRow, MaterialView};
     let mut h = Harness::new("");
     for preview in [true, false] {
         h.update(|v, _, cx| {
-            v.composer.material_pending = Some(42);
+            let request_id = v.composer.material_pending.unwrap_or(42);
+            v.composer.material_pending = Some(request_id);
             v.receive_composer(
                 ComposerUpdate::Materials(MaterialView {
-                    request_id: 42,
+                    request_id,
                     older: false,
                     newer: false,
                     choices: vec![],
@@ -1179,7 +1180,13 @@ fn material_preview_blocks_plain_submit_then_pure_image_binds() {
         h.click("conversation-send");
         assert!(h.actions.lock().unwrap().is_empty());
         if preview {
-            assert!(h.requests.lock().unwrap().is_empty());
+            let mut requests = h.requests.lock().unwrap();
+            assert!(matches!(
+                requests.as_slice(),
+                [ComposerRequest::EditMaterial(req)]
+                    if matches!(&req.edit, MaterialEdit::Confirm(id) if id == "image")
+            ));
+            requests.clear();
         }
     }
     let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
@@ -3541,8 +3548,8 @@ fn image_picker_describes_workspace_scope_and_size_before_selection() {
         if let ComposerUpdate::Catalog { files, .. } = &mut update { *files = true; }
         v.receive_composer(update, cx);
         let item = v.composer.catalog.as_ref().unwrap().entries.iter().find(|e| e.kind == Kind::File).unwrap();
-        assert_eq!(item.label, "Add project images");
-        assert!(item.detail.contains("768 KiB"));
+        assert_eq!(item.label, "Add images");
+        assert!(item.detail.contains("auto-compressed"));
     });
 }
 

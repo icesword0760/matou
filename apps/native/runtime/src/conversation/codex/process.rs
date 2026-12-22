@@ -23,6 +23,7 @@ pub struct CodexLaunch {
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, OsString>,
     pub inherit_env: bool,
+    pub(crate) transports: Option<std::sync::Arc<dyn Send + Sync>>,
 }
 
 impl Default for CodexLaunch {
@@ -32,6 +33,7 @@ impl Default for CodexLaunch {
             args: Vec::new(),
             env: BTreeMap::new(),
             inherit_env: true,
+            transports: None,
         }
     }
 }

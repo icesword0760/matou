@@ -89,7 +89,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def raw_response(self, status, data, headers=(), chunked=False):
         self.send_response(status)
-        self.send_header("x-cpa-version", "8.0.68" if mode == "wrong-version" else "8.0.69")
+        # The bundled router registers the callback outside the versioned middleware.
+        if self.path != "/v8/management/oauth/callback":
+            self.send_header("x-cpa-version", "8.0.68" if mode == "wrong-version" else "8.0.69")
         self.send_header("Content-Type", "text/event-stream" if self.path == "/v1/responses" and status == 200 else "application/json")
         if chunked:
             self.send_header("Transfer-Encoding", "chunked")
@@ -180,7 +182,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.response(409, {})
                 if "error" in body:
                     record.update(status="error", error=body["error"])
-                    return self.response(200, {})
+                    return self.response(200, {"status": "ok"})
                 provider = record["provider"]
                 code = body["code"]
                 if code not in ("first", "second", "ambiguous"):
@@ -197,7 +199,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 record.update(status="ok")
                 if provider == "codex":
                     record["auth_id"] = ref
-                return self.response(200, {})
+                return self.response(200, {"status": "ok"})
             if route == "requests/api-call":
                 account = next((read_credential(p.name) for p in credentials.glob("*.json")
                                 if read_credential(p.name)["auth_index"] == body["auth_index"]), None)
@@ -270,13 +272,74 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer " + client or self.headers.get("x-api-key"):
             audit("wrong-inference-bearer")
             return self.response(401, {})
+        shared_models = ("matou-chatgpt/gpt-6-astra", "matou-antigravity/gemini-flash")
+        if path.path == "/v1beta/models" and self.command == "GET":
+            return self.response(200, {"models": [{"name": "models/" + m, "displayName": m} for m in shared_models]})
+        if path.path.startswith("/v1beta/models/") and self.command == "POST":
+            model, operation = path.path.removeprefix("/v1beta/models/").rsplit(":", 1)
+            assert model in shared_models and not self.headers.get("Cookie")
+            if body.get("tools") == [{"googleSearch": {}}]:
+                audit("gemini-search", model=model, effort=body.get("generationConfig"))
+                q = body["contents"][0]["parts"][0]["text"]
+                return self.response(200, {
+                    "modelVersion": model,
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"role": "model", "parts": [{"text": "agy_search_answer"}]},
+                        "groundingMetadata": {
+                            "webSearchQueries": [q],
+                            "groundingChunks": [{"web": {"uri": "https://example.invalid/agy-search", "title": "AGY Search"}}],
+                        },
+                    }],
+                })
+            assert body["tools"][0]["functionDeclarations"][0]["parameters"] == {"type": "object", "minProperties": 1}
+            audit("gemini-request", model=model, effort=body["generationConfig"]["thinkingConfig"])
+            result = {"modelVersion": model, "candidates": [{"content": {"parts": [{"text": "gemini-answer"}]}}]}
+            if operation == "streamGenerateContent":
+                assert path.query == "alt=sse"
+                return self.raw_response(200, ("data: " + json.dumps(result) + "\n\n").encode(), chunked=True)
+            return self.response(200, result)
+        if path.path == "/v1/chat/completions" and self.command == "POST":
+            model = body["model"]
+            assert model in shared_models and not self.headers.get("Cookie")
+            audit("chat-request", model=model, effort=body.get("reasoning_effort"))
+            result = {"id": "chat-1", "model": model, "choices": [{"message": {"role":"assistant", "content":"chat-answer"}, "finish_reason":"stop"}], "usage":{"prompt_tokens":12,"completion_tokens":3}}
+            if body.get("stream"):
+                result["choices"][0]["delta"] = result["choices"][0].pop("message")
+                return self.raw_response(200, ("data: " + json.dumps(result) + "\n\ndata: [DONE]\n\n").encode(), chunked=True)
+            return self.response(200, result)
         if self.path == "/v1/responses" and self.command == "POST":
             assert not self.headers.get("Cookie") and not self.headers.get("x-api-key")
-            assert body["model"] == "matou-chatgpt/gpt-6-astra"
+            assert body["model"] in ("matou-chatgpt/gpt-6-astra", "matou-antigravity/gemini-flash")
+            if body.get("tools") == [{"type": "web_search"}]:
+                audit("responses-search", model=body["model"], effort=body.get("reasoning"))
+                return self.response(200, {
+                    "id": "resp_search",
+                    "model": body["model"],
+                    "status": "completed",
+                    "error": None,
+                    "output": [
+                        {"type": "web_search_call", "status": "completed"},
+                        {
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "chatgpt_search_answer",
+                                "annotations": [{
+                                    "type": "url_citation",
+                                    "title": "ChatGPT Search",
+                                    "url": "https://example.invalid/chatgpt-search",
+                                }],
+                            }],
+                        },
+                    ],
+                })
             audit("codex-response", model=body["model"], continued="summary" in str(body.get("input", "")))
             if (directory / "fixture-codex-limit").exists():
                 return self.response(429, {"error": "fixture-private"})
-            return self.raw_response(200, b'data: {"type":"response.created","response":{"id":"resp_test"}}\n\ndata: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"subscription_answer"}]}}\n\ndata: {"type":"response.completed","response":{"id":"resp_test","status":"completed"}}\n\ndata: [DONE]\n\n')
+            return self.raw_response(200, b'data: {"type":"response.created","response":{"id":"resp_test"}}\n\ndata: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"subscription_answer"}]}}\n\ndata: {"type":"response.completed","response":{"id":"resp_test","status":"completed"}}\n\ndata: [DONE]\n\n'.replace(b'"id":"resp_test"', ('"id":"resp_test","model":' + json.dumps(body["model"])).encode()))
         if path.path == "/v1/models" and self.command == "GET":
             audit("inference-models", query=path.query)
             return self.response(200, {"data": [{"id": "fixture-subscription-default"}]})

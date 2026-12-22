@@ -1642,10 +1642,32 @@ impl Adapter for AntigravityAdapter {
                 && model.len() + " · ".len() + host.len() <= 128
                 && model.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
         });
+        let oauth_images = receiver.is_none()
+            && worker.images
+            && self.catalog_root.is_some()
+            && !self
+                .launch
+                .environment()
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("GEMINI_API_KEY"))
+            && !self
+                .launch
+                .arguments()
+                .iter()
+                .any(|v| matches!(v.as_str(), "--app-data-dir" | "--settings" | "--agent"))
+            && {
+                let env: std::collections::BTreeMap<_, _> = self
+                    .launch
+                    .environment()
+                    .iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect();
+                super::handoff::native_profile(&env).is_some()
+            };
         Some(crate::conversation::WorkspaceInput {
             session: s.id().to_owned(),
             label: receiver.map_or_else(|| model.clone(), |host| format!("{model} · {host}")),
-            images: receiver.is_some(),
+            images: receiver.is_some() || oauth_images,
         })
     }
 

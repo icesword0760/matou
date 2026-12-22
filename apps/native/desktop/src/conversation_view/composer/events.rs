@@ -134,7 +134,7 @@ impl Composer {
         rows.sort_by_key(|&i| {
             let e = &c.entries[i];
             if slash && self.commands.ready() {
-                return (!e.matches(&q), 0, 0, self.commands.rank(&e.native));
+                return (!e.matches(&q), 0, self.commands.rank(&e.native));
             }
             let order = if q.is_empty() {
                 match e.id.as_str() {
@@ -145,7 +145,7 @@ impl Composer {
                     _ => 4,
                 }
             } else { 0 };
-            (!e.matches(&q), u8::from(e.id!="card-action"), e.group(), order)
+            (!e.matches(&q), e.group(), order)
         });
         rows
     }
@@ -864,6 +864,26 @@ impl ConversationView {
             }
             return;
         }
+        if e.id == "local-terminal" && (!tab || token.is_none()) {
+            if let Some(range) = &token
+                && (!editor.text[..range.start].trim().is_empty()
+                    || !editor.text[range.end..].trim().is_empty())
+            {
+                self.composer.feedback = Some(
+                    self.strip_locale
+                        .text(
+                            "请单独使用这条指令，草稿已保留",
+                            "Use this command on its own. Draft kept.",
+                        )
+                        .into(),
+                );
+            } else {
+                self.switch_this_card_to_terminal(cx);
+            }
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
         if matches!(e.kind, Kind::Export | Kind::Archive | Kind::Diff) && (!tab || token.is_none()) {
             if let Some(range) = &token && (!editor.text[..range.start].trim().is_empty()
                 || !editor.text[range.end..].trim().is_empty()) {
@@ -998,6 +1018,25 @@ impl ConversationView {
         }
         cx.notify();
     }
+    pub(super) fn switch_this_card_to_terminal(&mut self, cx: &mut Context<Self>) {
+        self.composer.close();
+        self.composer.selected = None;
+        self.composer.restored = None;
+        self.composer.feedback = None;
+        let current = self.input.draft.read(cx).text.clone();
+        if matches!(current.trim(), "/terminal" | "/cli") {
+            self.input
+                .draft
+                .update(cx, |e, cx| e.complete_word(0..current.len(), "", cx));
+            self.sync_composer_draft(cx);
+        }
+        if self.agent_card_action.is_some() {
+            self.composer.continuation.deferred =
+                Some(crate::conversation_view::AgentCardAction::SwitchToTerminal);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn route_composer(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.composer.feedback_form.is_some() { return true; }
         let Some(c) = &self.composer.catalog else {
@@ -1038,6 +1077,9 @@ impl ConversationView {
         match self.composer.plan(self.strip_locale, text) {
             Ok(Plan::Open(key)) if matches!(key.id.as_str(), "local-export" | "dsh-archive") => self.open_export(key, cx),
             Ok(Plan::Open(key)) if key.id == "local-diff" => self.open_diff(key, cx),
+            Ok(Plan::Open(key)) if key.id == "local-terminal" => {
+                self.switch_this_card_to_terminal(cx)
+            }
             Ok(Plan::Text) if self.composer.rich && expected_turn.is_none() => {
                 let Some(d) = &self.input.authority else {
                     return true;
@@ -2130,10 +2172,10 @@ impl ConversationView {
                         id: "file".into(),
                         source: "owner".into(),
                         version: "1".into(),
-                        label: locale.text("添加项目图片", "Add project images").into(),
+                        label: locale.text("添加图片", "Add images").into(),
                         native: "file".into(),
                         aliases: vec![],
-                        detail: locale.text("最多 4 张，共 768 KiB", "Up to 4, 768 KiB total").into(),
+                        detail: locale.text("最多 4 张，大图自动压缩", "Up to 4, large images auto-compressed").into(),
                         kind: Kind::File,
                         disabled: None,
                         exact_only: false,
@@ -2182,6 +2224,20 @@ impl ConversationView {
                     detail: locale.text("仅已跟踪文件", "Tracked files").into(),
                     kind: Kind::Diff, disabled: None, exact_only: false,
                 });
+                if self.agent_card_action.is_some() {
+                    entries.push(Entry {
+                        id: "local-terminal".into(),
+                        source: locale.text("本卡", "This card").into(),
+                        version: "1".into(),
+                        label: locale.text("此卡切换至终端", "Switch this card to terminal").into(),
+                        native: "terminal".into(),
+                        aliases: vec!["cli".into(), "切换终端".into(), "切回终端".into()],
+                        detail: locale.text("保留当前会话上下文", "Keep current session").into(),
+                        kind: Kind::Command(Args::None),
+                        disabled: None,
+                        exact_only: false,
+                    });
+                }
                 self.install_composer(
                     ComposerSnapshot {
                         connection: self.composer.connection,

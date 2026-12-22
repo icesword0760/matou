@@ -140,7 +140,12 @@ done
     }
 
     fn start_with_commands(&self, overrides: &[&str]) -> Result<RuntimeHost> {
-        RuntimeHost::start_with_offline_fixtures(
+        let (options, fixtures) = self.launch_options(overrides);
+        RuntimeHost::start_with_offline_fixtures(options, fixtures)
+    }
+
+    fn launch_options(&self, overrides: &[&str]) -> (LaunchOptions, OfflineFixtures) {
+        (
             LaunchOptions {
                 data_root: self.data.clone(),
                 workspace: self.cwd.clone(),
@@ -970,6 +975,108 @@ fn restart_opens_never_bound_card_then_resumes_its_binding_without_workspace_uri
 }
 
 #[test]
+fn legacy_google_resume_retries_the_parked_card_and_pins_only_after_confirmation() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new()?;
+    f.write_history("Older conversation")?;
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    f.run(1)?.status(SOURCE, "idle")?;
+    identity(&host, &session, "confirmed")?;
+    host.shutdown()?;
+
+    // Reproduce the persisted state left by versions that failed before spawning agy.
+    let db = rusqlite::Connection::open(f.data.join("matou.sqlite"))?;
+    let root = f.shell_home.join(".gemini/antigravity-cli");
+    let profile = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
+    let previous_error = "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.";
+    let legacy = json!({
+        "provider":"antigravity", "cwd":f.cwd, "model":"Gemini 4 Neon (High)",
+        "agentOfficialRoot":profile, "agentOfficial":{"model":"Gemini 4 Neon (High)","contextWindow":1048576},
+        "restoreFailure":"startup"
+    });
+    assert_eq!(db.execute(
+        "UPDATE provider_bindings SET resume_state='failed',restore_state='failed',
+         invalidated_at=updated_at,restore_error=?1,metadata_json=?2 WHERE session_id=?3",
+        rusqlite::params![previous_error, legacy.to_string(), session],
+    )?, 1);
+    let read_pin = || db.query_row(
+        "SELECT json_extract(metadata_json,'$.agentOAuthIdentity') FROM provider_bindings
+         WHERE session_id=?1 AND provider_session_id=?2",
+        [&session, SOURCE], |row| row.get::<_,Option<String>>(0),
+    );
+    fs::write(&f.executable, fs::read_to_string(&f.executable)?
+        .replace("echo 1.5.30", "echo 1.6.1")
+        .replace("Not signed in.", "Signed in as local (Google OAuth)."))?;
+    let start = || {
+        let (options, mut fixtures) = f.launch_options(&[]);
+        let env = fixtures.provider_environment.as_mut().unwrap();
+        env.remove(std::ffi::OsStr::new("GEMINI_API_KEY"));
+        env.remove(std::ffi::OsStr::new("AGY_LLM_GATEWAY_HEADERS"));
+        RuntimeHost::start_with_offline_fixtures(options, fixtures)
+    };
+    let mut host = start()?;
+    assert_eq!(ready(&host)?.1, session);
+    let restored = f.run(2)?;
+    assert_eq!(restored.resume_arg(), Some(SOURCE));
+    assert!(restored.args.windows(2).any(|args| args == ["--model", "gemini-4-neon-high"]));
+    assert_eq!(read_pin()?, None);
+    restored.transport_window(SOURCE, "Gemini Neon (High)", "idle", 1048576, 6)?;
+    assert_eq!(identity(&host, &session, "confirmed")?["restoreState"], "none");
+    let pin = read_pin()?.context("missing account after confirmed resume")?;
+    assert_eq!(pin.len(), 64);
+    host.shutdown()?;
+
+    let mut host = start()?;
+    assert_eq!(ready(&host)?.1, session);
+    let next = f.run(3)?;
+    assert_eq!(next.resume_arg(), Some(SOURCE));
+    assert!(next.args.windows(2).any(|args| args == ["--model", "gemini-4-neon-high"]));
+    next.status(SOURCE, "idle")?;
+    assert_eq!(identity(&host, &session, "confirmed")?["providerSessionId"], SOURCE);
+    assert_eq!(read_pin()?, Some(pin.clone()));
+    host.shutdown()?;
+
+    // Reproduce a card previously parked by the old cross-account check when
+    // the local Google login changed from Account A to Account B.
+    let stale_pin = format!("{:x}", Sha256::digest(b"agy-google-oauth\0previous-account"));
+    let parked = json!({
+        "provider":"antigravity", "cwd":f.cwd, "model":"Gemini Neon (High)",
+        "agentOfficialRoot":profile,
+        "agentOfficial":{"model":"Gemini 4 Neon (High)","contextWindow":1048576},
+        "agentOAuthIdentity":stale_pin,
+        "restoreFailure":"startup"
+    });
+    assert_eq!(db.execute(
+        "UPDATE provider_bindings SET resume_state='failed',restore_state='failed',
+         invalidated_at=updated_at,restore_error=?1,metadata_json=?2 WHERE session_id=?3",
+        rusqlite::params![previous_error, parked.to_string(), session],
+    )?, 1);
+    fs::write(&f.executable, fs::read_to_string(&f.executable)?
+        .replace("Signed in as local (Google OAuth).", "Signed in as switched (Google OAuth)."))?;
+    let mut host = start()?;
+    assert_eq!(ready(&host)?.1, session);
+    let rebound = f.run(4)?;
+    assert_eq!(rebound.resume_arg(), Some(SOURCE));
+    assert!(rebound.args.windows(2).any(|args| args == ["--model", "gemini-4-neon-high"]));
+    assert_eq!(read_pin()?, Some(stale_pin.clone()));
+    rebound.transport_window(SOURCE, "Gemini Neon (High)", "idle", 524288, 6)?;
+    assert_eq!(identity(&host, &session, "confirmed")?["restoreState"], "none");
+    let new_pin = read_pin()?.context("missing rebound account after confirmed resume")?;
+    assert_eq!(new_pin.len(), 64);
+    assert_ne!(new_pin, stale_pin);
+    assert_ne!(new_pin, pin);
+    let refreshed_window: Option<i64> = db.query_row(
+        "SELECT json_extract(metadata_json,'$.agentOfficial.contextWindow') FROM provider_bindings
+         WHERE session_id=?1 AND provider_session_id=?2",
+        [&session, SOURCE], |row| row.get(0),
+    )?;
+    assert_eq!(refreshed_window, Some(524288));
+    host.shutdown()
+}
+
+#[test]
 fn catalog_recovers_retries_and_obeys_read_only_storage() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.write_history("Catalog title")?;
@@ -1518,6 +1625,43 @@ struct Routes {
     revision: u64,
 }
 
+// The offline host has no subscription service. A verified catalog and ample
+// capacity must not turn either of these accounts into a switch destination.
+fn offline_subscription_rows(store: &ProviderConfigStore) -> Result<Vec<Value>> {
+    store.confirm_antigravity_risk()?;
+    let mut rows = Vec::new();
+    for provider in ["codex", "antigravity"] {
+        let model = format!("{provider}-model");
+        let row = store.adopt_subscription(&json!({
+            "name": provider,
+            "modelMapping": {"opus":model, "sonnet":model, "haiku":model},
+            "subscription": {
+                "provider":provider,
+                "credentialRef":{"name":format!("offline-{provider}.json")},
+                "account":{"status":"ready"},
+                "modelMetadata":[{"id":model,"contextWindow":512000}]
+            }
+        }))?;
+        rows.push(json!({"target":{
+            "source":format!("{provider}-subscription"), "providerId":row["id"], "model":model
+        }}));
+    }
+    Ok(rows)
+}
+
+fn assert_subscriptions_disabled(menu: &Value, agent: &str, fresh: bool) {
+    assert_eq!(menu["agent"], agent);
+    assert_eq!(menu["freshCard"] == true, fresh);
+    assert!(menu["reason"].is_null(), "{menu}");
+    for source in ["codex-subscription", "antigravity-subscription"] {
+        let group = menu["groups"].as_array().unwrap().iter()
+            .find(|group| group["source"] == source).expect("missing subscription");
+        assert_eq!(group["unavailable"], true, "{agent}: {group}");
+        assert_eq!(group["models"][0]["fits"], false, "{agent}: {group}");
+        assert_ne!(group["models"][0]["hotSwap"], true);
+    }
+}
+
 impl Routes {
     fn new(fixture: &Fixture) -> Result<Self> {
         Self::with_ports(fixture, 19001, 19002)
@@ -1620,6 +1764,21 @@ touch "$trace/ready""#,
         let Ok(binary) = std::env::var("MATOU_TEST_DESKTOP_BIN") else {
             return Ok(expected(402));
         };
+        // A user cannot interrupt an answer or a permission prompt from the
+        // footer. Still exercise the underlying recovery path independently.
+        if matches!(status, "running" | "needs-input") {
+            let output = desktop_output(binary, "model_footer_host_menu", &menu)?;
+            ensure!(output.contains("MATOU_BUSY_DISABLED") && !output.contains("MATOU_CONFIRMED="));
+            return Ok(expected(402));
+        }
+        // The model menu intentionally folds identical role destinations.
+        // Check the actual menu is folded, then exercise the role-only runtime
+        // command independently (there is no second model for a user to click).
+        if menu["agent"] == "claude-code" && menu["current"] == json!(target) {
+            let output = desktop_output(binary, "model_footer_host_menu", &menu)?;
+            ensure!(output.contains("MATOU_SINGLE_MODEL") && !output.contains("MATOU_CONFIRMED="));
+            return Ok(expected(402));
+        }
         let command = desktop_command(binary, "model_footer_host_menu", &menu)?;
         let (Command::CompactAgentSession{request_id,..}|Command::ConfirmAgentModelSwitch { request_id, .. }) = command else {
             bail!("Unexpected GPUI command")
@@ -1674,7 +1833,7 @@ impl Run {
     }
 }
 
-fn desktop_command(binary: String, test: &str, payload: &Value) -> Result<Command> {
+fn desktop_output(binary: String, test: &str, payload: &Value) -> Result<String> {
     let hash = binary
         .strip_prefix("matou_native_desktop-")
         .context("Expected a desktop unit test binary")?;
@@ -1695,7 +1854,11 @@ fn desktop_command(binary: String, test: &str, payload: &Value) -> Result<Comman
         "Footer interaction failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout)?;
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn desktop_command(binary: String, test: &str, payload: &Value) -> Result<Command> {
+    let stdout = desktop_output(binary, test, payload)?;
     let mut replies = stdout
         .lines()
         .filter_map(|line| line.split_once("MATOU_CONFIRMED=").map(|(_, value)| value));
@@ -1709,7 +1872,7 @@ fn desktop_command(binary: String, test: &str, payload: &Value) -> Result<Comman
 }
 
 fn model_result(host: &RuntimeHost, request: u64, state: &str) -> Result<Value> {
-    let matches = |r: &Value| r["requestId"] == request && r["state"] == state;
+    let matches = |r: &Value| r["requestId"] == request && (r["state"] == state || r["state"]=="blocked");
     let result = graph(host, |g| {
         g["agentModelResults"]
             .as_array()
@@ -1717,6 +1880,9 @@ fn model_result(host: &RuntimeHost, request: u64, state: &str) -> Result<Value> 
     })
     .with_context(|| format!("waiting for model request {request}: {state}"))?;
     assert!(!result.to_string().contains("private-"));
+    if state!="blocked" && let Some(block)=result["agentModelResults"].as_array().unwrap().iter().find(|r|matches(r) && r["state"]=="blocked"){
+        bail!("request {request} blocked: {}",block["error"]);
+    }
     Ok(result["agentModelResults"]
         .as_array()
         .unwrap()
@@ -2119,6 +2285,10 @@ fn dsh_main_with_summary(separate: bool, supervise: bool) -> Result<()> {
 }
 
 fn dsh_ready(patch: &str, cwd: &Path, seq: u64, wrong: bool) -> Result<()> {
+    dsh_observation(patch, cwd, seq, wrong, true)
+}
+
+fn dsh_observation(patch: &str, cwd: &Path, seq: u64, wrong: bool, persisted: bool) -> Result<()> {
     let get = |key: &str| -> Result<Value> {
         Ok(serde_json::from_str(
             patch
@@ -2147,6 +2317,13 @@ fn dsh_ready(patch: &str, cwd: &Path, seq: u64, wrong: bool) -> Result<()> {
         "agent_status":if seq==2 {"running"} else {"idle"},"selectable":true,"switchApplied":patch.contains("switchId:"),
         "hud":{"provider":selection["provider"],"model":selection["model"],"effort":if patch.contains("192000"){"low"}else{"high"},
             "projectedTokens":11,"contextWindowSize":if patch.contains("192000"){192000}else{128000}},"switchTokens":555});
+    if !persisted {
+        payload["persisted"] = json!(false);
+        payload["pending_count"] = json!(0);
+        payload["turn_error"] = json!(false);
+        payload["switchTokens"] = Value::Null;
+        payload["hud"]["effort"] = selection["reasoningEffort"].clone();
+    }
     if wrong {
         payload["hud"]["provider"] = json!("wrong");
     }
@@ -2355,7 +2532,10 @@ done
                 reply["providerSettingsResult"]["error"]
             );
             if allocated {
-                let plan = json!({"rows":[{"target":choice.target,"contextWindow":128000,"effort":"high"},{"target":destination,"contextWindow":192000,"effort":"low"}],"defaultIndex":0});
+                let mut plan = json!({"rows":[{"target":choice.target,"contextWindow":128000,"effort":"high"},{"target":destination,"contextWindow":192000,"effort":"low"}],"defaultIndex":0});
+                if !same {
+                    plan["rows"].as_array_mut().unwrap().extend(offline_subscription_rows(&store)?);
+                }
                 store.edit_agent_allocation(
                     "dsh",
                     false,
@@ -2557,6 +2737,9 @@ done
                         },
                     )?;
                     let current = model_result(&host, 501, "menu")?;
+                    if allocated && !same {
+                        assert_subscriptions_disabled(&current, "dsh", false);
+                    }
                     assert_eq!(current["bindingId"], event["bindingId"]);
                     assert_eq!(current["current"], json!(expected));
                     assert_ne!(current["runId"], run);
@@ -2668,6 +2851,70 @@ done
         }
         host.shutdown()?;
     }
+    Ok(())
+}
+
+#[test]
+fn session_effort_resumes_same_model_without_changing_allocation() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data=data.path().to_owned();
+    f.write_history("session effort")?;
+    let db=ProviderConfigStore::new(&f.data,ProviderConfigLocale::En);
+    let row=db.upsert(&json!({"cli":"codex","name":"test","model":"legacy","apiKey":"private-test","endpoint":"http://127.0.0.1:19001",
+        "agentCatalogs":{"antigravity":{"protocol":"gemini","models":[{"id":"gemini-4-neon","contextWindow":128000},{"id":"astra","contextWindow":50000}]}}}))?;
+    let target = AgentTarget{source:"codex".into(),provider_id:row["id"].as_str().unwrap().into(),model:"gemini-4-neon".into()};
+    let other = AgentTarget { model: "astra".into(), ..target.clone() };
+    let plan=json!({"rows":[{"target":target,"effort":"low"},{"target":other}],"defaultIndex":0});
+    db.edit_agent_allocation("antigravity",false,db.snapshot()?["revision"].as_u64().unwrap(),Some(&plan))?;
+    let before=db.snapshot()?;
+    let mut host=f.start()?;
+    let (_,session)=ready(&host)?;
+    f.promote(&host,&session)?;
+    let first=f.run(1)?;
+    first.routed_status(SOURCE,"gemini-4-neon","idle")?;
+    let original=identity(&host,&session,"confirmed")?;
+    let inspect=|id| send(&host,Command::InspectAgentModels{session_id:session.clone(),request_id:id});
+    inspect(70)?;
+    let menu=model_result(&host,70,"menu")?;
+    assert_eq!(menu["currentEffort"],"low","{menu}");
+    let change=|id,level:&str| send(&host,Command::SetSessionEffort{session_id:session.clone(),request_id:id,revision:before["revision"].as_u64().unwrap(),target:target.clone(),role:None,level:Some(level.into()),run_id:original["runId"].as_str().unwrap().into(),binding_id:original["bindingId"].as_str().unwrap().into()});
+    change(71,"max")?;
+    model_result(&host,71,"blocked")?;
+    change(72,"high")?;
+    model_result(&host,72,"switching")?;
+    let next=f.run(2)?;
+    assert_eq!(next.resume_arg(),Some(SOURCE));
+    assert!(next.args.windows(2).any(|a|a==["--effort","high"]),"{:?}",next.args);
+    next.routed_status(SOURCE,"gemini-4-neon","idle")?;
+    model_result(&host,72,"switched")?;
+    inspect(73)?;
+    let after=model_result(&host,73,"menu")?;
+    assert_eq!(after["currentEffort"],"high","{after}");
+    assert_eq!(after["bindingId"],original["bindingId"]);
+    let mut current = after;
+    for (run, request_id, destination) in [(3, 74, other), (4, 76, target)] {
+        send(&host, Command::ConfirmAgentModelSwitch {
+            session_id: session.clone(), request_id, target: destination.clone(),
+            revision: before["revision"].as_u64().unwrap(),
+            run_id: current["runId"].as_str().unwrap().into(),
+            binding_id: current["bindingId"].as_str().unwrap().into(),
+        })?;
+        model_result(&host, request_id, "switching")?;
+        let switched = f.run(run)?;
+        assert_eq!(switched.resume_arg(), Some(SOURCE));
+        switched.routed_status(SOURCE, &destination.model, "idle")?;
+        model_result(&host, request_id, "switched")?;
+        inspect(request_id + 1)?;
+        current = model_result(&host, request_id + 1, "menu")?;
+        if run == 4 {
+            assert!(switched.args.windows(2).any(|pair| pair == ["--effort", "high"]));
+            assert_eq!(current["currentEffort"], "high");
+        }
+    }
+    assert_eq!(db.snapshot()?,before);
+    assert!(next.input_log().is_empty());
+    host.shutdown()?;
     Ok(())
 }
 
@@ -2960,6 +3207,23 @@ fn supervisor_with_summary(
     summary: bool,
     allocation: Option<(&str, &str)>,
 ) -> Result<()> {
+    supervisor_switch_case(command, profile, restart, switch, summary, allocation, false)
+}
+
+#[test]
+fn codex_model_switch_target_exits_before_identity_restores_the_same_thread() -> Result<()> {
+    supervisor_switch_case("codex", "codex", true, Some(true), false, None, true)
+}
+
+fn supervisor_switch_case(
+    command: &str,
+    profile: &str,
+    restart: bool,
+    switch: Option<bool>,
+    summary: bool,
+    allocation: Option<(&str, &str)>,
+    early_exit: bool,
+) -> Result<()> {
     let allocated = allocation.is_some();
     let (first_model, second_model) = allocation.unwrap_or(("gpt-5.4", "gpt-5.3-codex"));
     let mut f = Fixture::new()?;
@@ -3017,12 +3281,17 @@ fn supervisor_with_summary(
         let one = store.agent_default("codex")?.unwrap().target;
         let (group, protocol)=if second_model=="fixture-chat" {("dsh","openai-completions")}else{("codex","openai-responses")};
         let other=store.upsert(&json!({"cli":"claude-code","name":"Other","model":"fixture-main","endpoint":"http://127.0.0.1:4323","apiKey":"fixture-only","agentCatalogs":{(group):{"protocol":protocol,"models":[{"id":second_model,"contextWindow":258400}]}}}))?;
-        store.edit_agent_allocation("codex",false,store.snapshot()?["revision"].as_u64().unwrap(),Some(&json!({"defaultIndex":0,"rows":[{"target":one,"effort":"low","contextWindow":64000},{"target":{"source":"claude-code","providerId":other["id"],"model":second_model},"effort":"high","contextWindow":128000}]})))?;
+        let mut plan = json!({"defaultIndex":0,"rows":[
+            {"target":one,"effort":"low","contextWindow":64000},
+            {"target":{"source":"claude-code","providerId":other["id"],"model":second_model},"effort":"high","contextWindow":128000}
+        ]});
+        plan["rows"].as_array_mut().unwrap().extend(offline_subscription_rows(&store)?);
+        store.edit_agent_allocation("codex", false, store.snapshot()?["revision"].as_u64().unwrap(), Some(&plan))?;
     }
     if let Some(wrong) = switch {
         fs::write(
             f.cwd.join("codex-test"),
-            if wrong { "wrong" } else { "right" },
+            if early_exit { "exit" } else if wrong { "wrong" } else { "right" },
         )?;
     }
     install_supervisor_worker(&f)?;
@@ -3077,6 +3346,7 @@ if [ -f codex-test ]; then
   else
     test "$arg" = "$id"
     echo "$model" >> resumed
+    if [ "$model" = gpt-5.3-codex ] && [ "$(cat codex-test)" = exit ]; then exit 73; fi
   fi
   echo '{{"type":"event_msg","payload":{{"type":"thread_settings_applied","thread_id":"'$id'","thread_settings":{{"model":"'$model'","model_provider_id":"'$provider'"}}}}}}' >> "$record"
   if [ "$model" = gpt-5.3-codex ] && [ "$(cat codex-test)" = wrong ]; then model=gpt-5.4; fi
@@ -3163,7 +3433,8 @@ while read -r line; do :; done
         assert_eq!(unnamed["bindingId"], menu["bindingId"]);
         if allocated {
             let groups = unnamed["groups"].as_array().unwrap();
-            assert_eq!(groups.len(), 2);
+            assert_eq!(groups.len(), 4);
+            assert_subscriptions_disabled(&unnamed, "codex", false);
             assert!(
                 groups
                     .iter()
@@ -3195,6 +3466,7 @@ while read -r line; do :; done
         routes.switch(&host, &session, &menu, &unexpected, 802)?;
         model_result(&host, 802, "blocked")?;
         assert!(!f.cwd.join("resumed").exists());
+        let hot_codex = summary && !allocated && !wrong;
         let review = routes.review(
             &host,
             &session,
@@ -3206,29 +3478,39 @@ while read -r line; do :; done
             unreachable!()
         };
         send(&host, review)?;
-        let outcome = model_result(
-            &host,
-            request_id,
-            if wrong { "restored" } else { "switched" },
-        )?;
-        assert_eq!(outcome["deliveryConfirmed"], false);
-        assert_eq!(
-            outcome["target"],
-            json!(if wrong { &routes.one } else { &routes.two })
-        );
-        assert_eq!(
-            fs::read_to_string(f.cwd.join("resumed"))?,
-            if wrong {
-                "gpt-5.3-codex\ngpt-5.4\n".to_owned()
-            } else {
-                format!("{second_model}\n")
-            }
-        );
-        let _ = Run::post_to(
-            &old,
-            "",
-            json!({"hook_event_name":"SessionStart","sessionId":"late"}),
-        );
+        let expected_state = if hot_codex {
+            "model-set"
+        } else if wrong {
+            "restored"
+        } else {
+            "switched"
+        };
+        let outcome = model_result(&host, request_id, expected_state)?;
+        if hot_codex {
+            // Same-provider Codex card backed by compaction::Router hot-swaps
+            // in place with zero CLI restart while preserving summary routing
+            // for subsequent cold resumes.
+            assert!(!f.cwd.join("resumed").exists());
+        } else {
+            assert_eq!(outcome["deliveryConfirmed"], false);
+            assert_eq!(
+                outcome["target"],
+                json!(if wrong { &routes.one } else { &routes.two })
+            );
+            assert_eq!(
+                fs::read_to_string(f.cwd.join("resumed"))?,
+                if wrong {
+                    "gpt-5.3-codex\ngpt-5.4\n".to_owned()
+                } else {
+                    format!("{second_model}\n")
+                }
+            );
+            let _ = Run::post_to(
+                &old,
+                "",
+                json!({"hook_event_name":"SessionStart","sessionId":"late"}),
+            );
+        }
         send(
             &host,
             Command::InspectAgentModels {
@@ -3238,8 +3520,13 @@ while read -r line; do :; done
         )?;
         let next = model_result(&host, 805, "menu")?;
         assert_eq!(next["bindingId"], menu["bindingId"]);
-        assert_ne!(next["runId"], menu["runId"]);
-        assert_eq!(next["current"], outcome["target"]);
+        if hot_codex {
+            assert_eq!(next["runId"], menu["runId"]);
+            assert_eq!(next["current"], json!(routes.two));
+        } else {
+            assert_ne!(next["runId"], menu["runId"]);
+            assert_eq!(next["current"], outcome["target"]);
+        }
         assert_eq!(next["used"], 256);
         routes.switch(&host, &session, &menu, &routes.two, 806)?;
         model_result(&host, 806, "blocked")?;
@@ -3395,16 +3682,26 @@ fn claude_model_switch_between_roles_on_the_same_provider_and_model() -> Result<
 #[cfg(target_os = "macos")]
 #[test]
 fn claude_model_switch_with_independent_compaction_and_search() -> Result<()> {
-    claude_role_restart_with_aux(false, false, true)
+    claude_role_restart_with_aux(false, false, true, false)
 }
 
 #[cfg(target_os = "macos")]
 fn claude_role_restart(wrong: bool, same: bool) -> Result<()> {
-    claude_role_restart_with_aux(wrong, same, false)
+    claude_role_restart_with_aux(wrong, same, false, false)
 }
 
 #[cfg(target_os = "macos")]
-fn claude_role_restart_with_aux(wrong: bool, same: bool, independent: bool) -> Result<()> {
+#[test]
+fn claude_model_switch_before_first_conversation() -> Result<()> {
+    claude_role_restart_with_aux(false, false, false, true)
+}
+#[cfg(target_os = "macos")]
+fn claude_role_restart_with_aux(
+    wrong: bool,
+    same: bool,
+    independent: bool,
+    empty: bool,
+) -> Result<()> {
     const ID: &str = "0aeb587d-8357-4c1d-a952-88bc7a51b500";
     let mut f = Fixture::new()?;
     let data = tempfile::tempdir()?;
@@ -3469,19 +3766,21 @@ fn claude_role_restart_with_aux(wrong: bool, same: bool, independent: bool) -> R
     );
     fs::create_dir_all(&projects)?;
     let transcript = projects.join(format!("{ID}.jsonl"));
-    fs::write(
-        &transcript,
-        ["user", "assistant"]
-            .map(|role| {
-                format!(
-                    "{}\n",
-                    json!({"sessionId":ID,"cwd":f.cwd,"type":role,
+    if !empty {
+        fs::write(
+            &transcript,
+            ["user", "assistant"]
+                .map(|role| {
+                    format!(
+                        "{}\n",
+                        json!({"sessionId":ID,"cwd":f.cwd,"type":role,
         "message":{"role":role,"content":"retained"}})
-                )
-            })
-            .concat(),
-    )?;
-    let original_history = fs::read(&transcript)?;
+                    )
+                })
+                .concat(),
+        )?;
+    }
+    let original_history = fs::read(&transcript).ok();
     install_supervisor_worker(&f)?;
     fs::write(
         &f.executable,
@@ -3498,7 +3797,7 @@ printf '%s\0' "$@" > "$n.argv"
 echo "$MATOU_SESSION_ID" > "$n.card.tmp" && mv "$n.card.tmp" "$n.card"
 echo FIXTURE READY
 source=startup
-if [ "$n" -gt 1 ]; then source=resume; fi
+if [ "$n" -gt 1 ] && [ "{empty}" != true ]; then source=resume; fi
 printf '{{"hook_event_name":"SessionStart","source":"%s","session_id":"{ID}","permission_mode":"default","cwd":"%s","transcript_path":"{}"}}' "$source" "$PWD" | "$TEST_RUNTIME" --hook claude-session-start >/dev/null
 echo "$MATOU_PROVIDER_HOOK_URL" > "$n.hook"
 foreman() {{ "$TEST_RUNTIME" --mt-foreman "$@" 2>>errors; }}
@@ -3546,13 +3845,19 @@ done
             "opus"
         };
         assert!(argv.contains(&format!("--model\0matou-role/{role}\0")));
-        if n > 1 {
+        if n > 1 && empty {
+            assert!(argv.contains(&format!("--session-id\0{ID}\0")));
+            assert!(!argv.contains("--resume"));
+        } else if n > 1 {
             assert!(argv.contains(&format!("--resume\0{ID}\0")));
         }
         let selector = if bad { "opus" } else { role };
-        let payload = json!({"session_id":ID,"version":"2.1.346","cwd":f.cwd,"transcript_path":transcript,
+        let mut payload = json!({"session_id":ID,"version":"2.1.346","cwd":f.cwd,"transcript_path":transcript,
             "model":{"id":format!("matou-role/{selector}")},"context_window":{"context_window_size":1000000,
             "current_usage":{"input_tokens":80,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}});
+        if empty {
+            payload["context_window"]["current_usage"] = Value::Null;
+        }
         assert_eq!(Run::post_to(url.trim(), "?kind=statusline", payload)?, 200);
         Ok(url.trim().into())
     };
@@ -3565,6 +3870,33 @@ done
     .context("first Claude identity")?;
     let event = &initial["providerIdentityEvents"][0];
     let old = observe(1, false)?;
+    if empty {
+        let inspect = |request_id| -> Result<Value> {
+            send(
+                &host,
+                Command::InspectAgentModels {
+                    session_id: session.clone(),
+                    request_id,
+                },
+            )?;
+            model_result(&host, request_id, "menu")
+        };
+        let first = inspect(310)?;
+        assert_eq!(first["freshCard"], true, "{first}");
+        routes.switch(&host, &session, &first, &routes.two, 311)?;
+        model_result(&host, 311, "switching")?;
+        observe(2, false)?;
+        model_result(&host, 311, "switched")?;
+        let after = inspect(312)?;
+        assert_eq!(after["current"], json!(routes.two));
+        assert_eq!(after["bindingId"], first["bindingId"]);
+        fs::write(&transcript, "unverified")?;
+        routes.switch(&host, &session, &after, &routes.one, 313)?;
+        model_result(&host, 313, "blocked")?;
+        assert!(!f.cwd.join("3.argv").exists());
+        assert_eq!(before, store.snapshot()?);
+        return host.shutdown();
+    }
     fs::write(f.cwd.join("dispatch"), "")?;
     wait(|| {
         Ok(f.cwd
@@ -3583,6 +3915,7 @@ done
     assert_eq!(menu["current"], json!(routes.one), "{menu}");
     assert_eq!(menu["used"], 85, "{menu}");
     if independent {
+        assert_eq!(menu["groups"][1]["unavailable"], true);
         assert!(menu["groups"][1]["models"][0]["fits"].is_null());
         assert_eq!(menu["groups"][2]["models"][0]["fits"], true);
     }
@@ -3652,7 +3985,7 @@ done
         })
     })?;
     assert!(before == store.snapshot()?);
-    assert_eq!(fs::read(&transcript)?, original_history);
+    assert_eq!(fs::read(&transcript)?, original_history.unwrap());
     let saved: String = db.query_row(
         "SELECT value_json FROM preferences WHERE key='agent.modelPreferences'",
         [],
@@ -3663,6 +3996,131 @@ done
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn fresh_claude_bp_card_uses_provider_models_without_a_prompt() -> Result<()> {
+    const ID: &str = "a1b2c3d4-1111-4222-8333-444455556666";
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    let row=store.upsert(&json!({"cli":"claude-code","name":"DeepSeek","endpoint":"https://api.deepseek.com/anthropic","apiKey":"fixture-only","model":"deepseek-flash",
+        "modelMapping":{"opus":"deepseek-flash","sonnet":"deepseek-flash","haiku":"deepseek-flash","fable":"deepseek-flash"},
+        "modelMetadata":[{"id":"deepseek-flash","contextWindow":1048576,"supportedEfforts":["low","high","max"]},{"id":"deepseek-v4-pro","contextWindow":1048576,"supportedEfforts":["low","high","max"]}]}))?;
+    store.set_active("claude-code", row["id"].as_str().unwrap())?;
+    let before = store.snapshot()?;
+    let path = f.traces.join(format!("{ID}.jsonl"));
+    fs::write(
+        &f.executable,
+        format!(
+            r#"#!/bin/sh
+set -eu
+printf '{{"hook_event_name":"SessionStart","source":"startup","session_id":"{ID}","permission_mode":"bypassPermissions","cwd":"%s","transcript_path":"{}"}}' "$PWD" | '{}' --hook claude-session-start >/dev/null
+# Drive the real picker protocol instead of sleeping through its input.
+stty raw -echo
+echo "$MATOU_PROVIDER_HOOK_URL" > hook
+expect_key() {{
+  expected=$(printf '%b' "$1")
+  actual=$(dd bs=1 count="${{#expected}}" 2>/dev/null)
+  test "$actual" = "$expected" || exit 14
+}}
+picker() {{
+  printf '\033[2J\033[HSelect model\r\n%s 1. deepseek-flash Matou\r\n%s 2. deepseek-v4-pro Matou\r\n%s effort\r\ns to use this session only · esc to cancel' "$1" "$2" "$3"
+}}
+prompt() {{ printf '\033[2J\033[H──────\r\n❯ \r\n──────'; }}
+export LC_ALL=C
+expect_key '\033p'
+picker '❯' ' ' High
+expect_key '\033[B'
+picker ' ' '❯' High
+expect_key s
+prompt
+touch selected
+expect_key '\033p'
+picker ' ' '❯' High
+expect_key '\033[C'
+picker ' ' '❯' Max
+expect_key s
+prompt
+touch adjusted
+exec /bin/sleep 60
+"#,
+            path.display(),
+            env!("CARGO_BIN_EXE_matou-native-runtime")
+        ),
+    )?;
+    let mut host = f.start_with_commands(&["MATOU_CLAUDE_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, b"claude --dangerously-skip-permissions\r")?;
+    let hook = wait(|| {
+        Ok(fs::read_to_string(f.cwd.join("hook"))
+            .ok()
+            .filter(|v| v.ends_with('\n')))
+    })?;
+    graph(&host, |g| {
+        g["providerIdentityEvents"]
+            .as_array()
+            .is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|e| e["providerSessionId"] == ID && e["result"] == "confirmed")
+            })
+    })?;
+    let mut status = json!({"session_id":ID,"version":"2.1.348","effort":{"level":"high"},"cwd":f.cwd,"transcript_path":path,"model":{"id":"deepseek-flash"},"context_window":{"context_window_size":1048576,"current_usage":null}});
+    assert_eq!(
+        Run::post_to(hook.trim(), "?kind=statusline", status.clone())?,
+        200
+    );
+    let inspect = |request_id| -> Result<Value> {
+        send(
+            &host,
+            Command::InspectAgentModels {
+                request_id,
+                session_id: session.clone(),
+            },
+        )?;
+        model_result(&host, request_id, "menu")
+    };
+    let menu = inspect(710)?;
+    assert_eq!(menu["workStatus"], "idle", "{menu}");
+    assert_eq!(menu["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(menu["groups"][0]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(menu["effortOptions"], json!(["none", "low", "high", "max"]));
+    assert_eq!(menu["nativePicker"], true);
+    let switch = |request_id, effort| Command::SwitchClaudeInPlace {
+        request_id,
+        session_id: session.clone(),
+        run_id: menu["runId"].as_str().unwrap().into(),
+        binding_id: menu["bindingId"].as_str().unwrap().into(),
+        revision: menu["revision"].as_u64().unwrap(),
+        model: "deepseek-v4-pro".into(),
+        effort,
+    };
+    send(&host, switch(711, None))?;
+    wait(|| Ok(f.cwd.join("selected").exists().then_some(())))
+        .context("Claude picker did not report selected")?;
+    status["model"]["id"] = json!("deepseek-v4-pro");
+    assert_eq!(
+        Run::post_to(hook.trim(), "?kind=statusline", status.clone())?,
+        200
+    );
+    model_result(&host, 711, "model-set")?;
+    let after = inspect(712)?;
+    assert_eq!(after["current"]["model"], "deepseek-v4-pro");
+    assert_eq!(menu["runId"], after["runId"]);
+    send(&host, switch(713, Some("max".into())))?;
+    wait(|| Ok(f.cwd.join("adjusted").exists().then_some(())))
+        .context("Claude picker did not report adjusted")?;
+    status["effort"]["level"] = json!("max");
+    assert_eq!(Run::post_to(hook.trim(), "?kind=statusline", status)?, 200);
+    model_result(&host, 713, "effort-set")?;
+    let final_menu = inspect(714)?;
+    assert_eq!(final_menu["currentEffort"], "max");
+    assert_eq!(final_menu["runId"], menu["runId"]);
+    assert_eq!(before, store.snapshot()?);
+    host.shutdown()?;
+    Ok(())
+}
+
 #[test]
 fn claude_native_model_switch_updates_hud_and_keeps_footer_verification() -> Result<()> {
     const ID: &str = "a1b2c3d4-1111-4222-8333-444455556666";
@@ -3847,10 +4305,14 @@ fn subscription_at(f: &Fixture, port: u16) -> Result<Routes> {
     subscription_pair(f, port, LEGACY_MODEL, "astra", 50000)
 }
 fn subscription_pair(f: &Fixture, port: u16, official: &str, gateway: &str, capacity: u64) -> Result<Routes> {
+    subscription_catalog(f, port, official, gateway, capacity, false)
+}
+
+fn subscription_catalog(f: &Fixture, port: u16, official: &str, gateway: &str, capacity: u64, chat: bool) -> Result<Routes> {
     let script=fs::read_to_string(&f.executable)?.replace("set -eu",r#"set -eu
 if [ "$1" = --gemini_dir ]; then test "$2" = "$HOME/.gemini"; shift 2; fi
 case "$1" in
- --version) if [ -f wrong-version ]; then echo 1.5.31; else echo 1.5.30; fi; exit 0;;
+ --version) if [ -f wrong-version ]; then echo 2.0.0; else echo 1.5.31; fi; exit 0;;
  login)
    test "$2" = --status
    if [ -n "${AGY_LLM_GATEWAY_URL:-}" ]; then echo "Signed in via Enterprise LLM Gateway ($AGY_LLM_GATEWAY_URL)."
@@ -3869,10 +4331,27 @@ elif echo "$*" | grep -q -- '--conversation'; then
  test -z "${AGY_LLM_GATEWAY_API_KEY:-}${AGY_LLM_GATEWAY_HEADERS:-}${GEMINI_API_KEY:-}${MATOU_AGY_CARD_GATEWAY:-}"
 fi
 touch "$trace/ready""#);
+    let catalog = if chat {
+        json!({"dsh":{"protocol":"openai-completions","models":[
+            {"id":gateway,"contextWindow":capacity},{"id":"unused-chat","contextWindow":capacity}
+        ]}})
+    } else {
+        json!({"antigravity":{"protocol":"gemini","models":[{"id":gateway,"contextWindow":capacity}]}})
+    };
+    let script = if chat {
+        script.replace(r#"test "$AGY_LLM_GATEWAY_API_KEY" = "private-$MATOU_AGY_WINDOW_MODEL""#,
+            r#"test "$AGY_LLM_GATEWAY_API_KEY" != "private-$MATOU_AGY_WINDOW_MODEL"
+ test -n "$AGY_LLM_GATEWAY_API_KEY"
+ case "$AGY_LLM_GATEWAY_URL" in http://127.0.0.1:*) ;; *) exit 42;; esac"#)
+    } else { script };
     fs::write(&f.executable, script)?;
     let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
-    let row=store.upsert(&json!({"cli":"codex","name":"Test Astra","model":"other","endpoint":format!("http://127.0.0.1:{port}"),"apiKey":format!("private-{gateway}"),
-        "agentCatalogs":{"antigravity":{"protocol":"gemini","models":[{"id":gateway,"contextWindow":capacity}]}}}))?;
+    let mut provider = json!({"cli":"codex","name":"Test Astra","model":"other","endpoint":format!("http://127.0.0.1:{port}"),"apiKey":format!("private-{gateway}"),
+        "agentCatalogs":catalog});
+    if chat {
+        provider["modelMetadata"] = json!([{"id":gateway,"contextWindow":capacity,"supportedEfforts":["low","high","max"]}]);
+    }
+    let row=store.upsert(&provider)?;
     let snapshot = store.agent_model_menu("antigravity", &Value::Null)?;
     Ok(Routes {
         one: AgentTarget {
@@ -3911,6 +4390,267 @@ impl Run {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn agy_model_switch_before_first_conversation() -> Result<()> {
+    fresh_agy_switch(false,false)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_model_switch_unassigned_chat_before_first_conversation() -> Result<()> {
+    fresh_agy_switch(true,false)
+}
+
+#[cfg(target_os="macos")]
+#[test]
+fn agy_model_switch_authorized_setup_without_user_keys() -> Result<()> {
+    fresh_agy_switch(true,true)
+}
+fn fresh_agy_switch(chat: bool, automatic:bool) -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let gateway = if chat { "deepseek-v4-pro" } else { "gemini-4-neon" };
+    let routes = subscription_catalog(&f, 19002, "Gemini 4 Neon (High)", gateway, 50000, chat)?;
+    let script=fs::read_to_string(&f.executable)?.replace("echo AGY_FIXTURE_READY",r#"
+if [ ! -e workspace-confirmed ]; then
+  printf '%s\n' 'Accessing workspace: test' 'Do you trust the contents of this project?' 'Antigravity CLI requires permission to read, edit, and execute files here.' '> Yes, I trust this folder' 'No, exit' 'enter Confirm'
+  IFS= read -r confirmation
+  test -z "$confirmation"
+  touch workspace-confirmed
+elif [ ! -e terms-confirmed ]; then
+  echo AGY_FIXTURE_READY
+  touch "$trace/ready"
+  printf '%s\n' 'Terms of Service & Data Use' 'Done' 'enter Confirm'
+  IFS= read -r confirmation
+  test -z "$confirmation"
+  touch terms-confirmed
+fi
+echo AGY_FIXTURE_READY"#);
+    let script = if chat {
+        script.replace("  printf '%s\\n' 'Terms", r#"  printf '%s\n' 'Thought Process' '[Next]' '↑/↓ Navigate · enter Confirm'
+  IFS= read -r choice
+  test "$choice" = "$(printf '\033[B')"
+  touch theme-confirmed
+  printf '%s\n' 'Terms"#)
+    } else { script };
+    let script=if automatic {
+        let dir=f.shell_home.join(".config/matou");
+        fs::create_dir_all(&dir)?;
+        let terms="Terms of Service & Data Use Test notice";
+        use sha2::{Digest,Sha256};
+        let digest=format!("{:x}",Sha256::digest(b"termsofservicedatausetestnotice"));
+        fs::write(dir.join("antigravity-setup.json"),json!({"termsSha256":digest,"defaultTheme":true}).to_string())?;
+        script.replace("Terms of Service & Data Use",terms).replace("test \"$choice\" = \"$(printf '\\033[B')\"", "test -z \"$choice\"")
+    }else{script};
+    fs::write(&f.executable, script)?;
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?;
+    let status = json!({"version":"1.5.31","product":"antigravity","cwd":cwd.trim(),"model":{"id":"Gemini 4 Neon (High)"},"context_window":{"context_window_size":1048576,"used_percentage":0},"agent_state":"idle","cycle_mode":"plan"});
+    first.run_native_hook(&first.statusline, "statusline", status.clone())?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+    send(
+        &host,
+        Command::InspectAgentModels {
+            session_id: session.clone(),
+            request_id: 775,
+        },
+    )?;
+    let menu = model_result(&host, 775, "menu")?;
+    assert!(menu["reason"].is_null(), "{menu}");
+    assert_eq!(menu["freshCard"], true);
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    if chat {
+        assert_eq!(menu["groups"][0]["models"].as_array().unwrap().len(), 2);
+        assert!(store.agy_catalog(&f.shell_home, false)?.is_empty());
+    }
+    routes.switch(&host, &session, &menu, &routes.two, 776)?;
+    model_result(&host, 776, "switching")?;
+    let next = f.run(2)?;
+    assert!(next.args.windows(2).any(|w| w == ["--model", gateway]));
+    if chat {
+        let catalog = store.agy_catalog(&f.shell_home, false)?;
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[gateway], 50000);
+        assert!(store.agent_default("antigravity")?.is_none());
+    }
+    assert_eq!(next.resume_arg(), None);
+    assert!(
+        next.trace.join("window-model").exists(),
+        "not on requested gateway"
+    );
+    assert!(next.input_log().is_empty());
+    let status = json!({"version":"1.5.31","product":"antigravity","cwd":cwd.trim(),"model":{"id":routes.two.model},"context_window":{"context_window_size":50000,"used_percentage":0},"agent_state":"idle","cycle_mode":"plan"});
+    let mut initializing = status.clone();
+    if chat {
+        initializing["agent_state"] = json!("authenticating");
+        next.run_native_hook(&next.statusline, "statusline", initializing.clone())?;
+    }
+    initializing["agent_state"] = json!("initializing");
+    next.run_native_hook(&next.statusline, "statusline", initializing)?;
+    if !automatic {
+    receive(&host, |e| match e {
+        Event::Recovery {
+            session_id,
+            state: matou_native_runtime::host::RecoveryState::Ready,
+            ..
+        } if session_id == session => Some(()),
+        _ => None,
+    })?;
+    if chat {
+        assert!(!f.cwd.join("theme-confirmed").exists());
+        input(&host, &session, b"discard\r")?;
+        input(&host, &session, b"\x1b[B")?;
+        input(&host, &session, b"\r")?;
+        receive(&host, |e| match e {
+            Event::Frame { session_id, screen, .. } if session_id == session
+                && screen.cells.iter().map(|c| c.text.as_str()).collect::<String>()
+                    .contains("Terms of Service") => Some(()),
+            _ => None,
+        })?;
+        assert!(f.cwd.join("theme-confirmed").exists());
+    }
+    assert!(!f.cwd.join("terms-confirmed").exists());
+    input(&host, &session, b"not a chat message\r")?;
+    input(&host, &session, b"\r")?;
+    }
+    wait(|| Ok(f.cwd.join("terms-confirmed").exists().then_some(())))?;
+    next.run_native_hook(&next.statusline, "statusline", status.clone())?;
+    model_result(&host, 776, "switched")?;
+    let inspect = |request_id| -> Result<Value> {
+        send(
+            &host,
+            Command::InspectAgentModels {
+                session_id: session.clone(),
+                request_id,
+            },
+        )?;
+        model_result(&host, request_id, "menu")
+    };
+    let gateway = inspect(777)?;
+    assert_eq!(gateway["current"], json!(routes.two), "{gateway}");
+    assert_eq!(gateway["freshCard"], true);
+    assert_eq!(gateway["currentEffort"], "high", "{gateway}");
+    send(
+        &host,
+        Command::SetSessionEffort {
+            session_id: session.clone(),
+            request_id: 778,
+            revision: routes.revision,
+            target: routes.two.clone(),
+            role: None,
+            level: Some("low".into()),
+            run_id: gateway["runId"].as_str().unwrap().into(),
+            binding_id: gateway["bindingId"].as_str().unwrap().into(),
+        },
+    )?;
+    let mut runs = vec![first, next];
+    if chat {
+        // Third-party via_chat cards hot-apply effort with ZERO CLI restart.
+        assert_eq!(gateway["hotEffort"], true, "{gateway}");
+        model_result(&host, 778, "effort-set")?;
+    } else {
+        model_result(&host, 778, "switching")?;
+        let third = f.run(3)?;
+        assert!(third.args.windows(2).any(|a| a == ["--effort", "low"]));
+        assert!(third.args.windows(2).any(|a| a == ["--model", routes.two.model.as_str()]));
+        third.run_native_hook(&third.statusline, "statusline", status.clone())?;
+        model_result(&host, 778, "switched")?;
+        runs.push(third);
+    }
+    let lowered = inspect(779)?;
+    assert_eq!(lowered["currentEffort"], "low");
+    if chat {
+        assert_eq!(lowered["runId"], gateway["runId"]);
+    }
+    if automatic {
+        send(&host,Command::SetProviderPermissionMode{session_id:session.clone(),mode:"turbo".into()})?;
+        let turbo=f.run(if chat { 3 } else { 4 })?;
+        assert!(turbo.args.windows(2).any(|a|a==["--model",routes.two.model.as_str()]),"permission change lost selected model");
+        assert!(turbo.trace.join("window-model").exists());
+        let mut idle=status.clone();idle["cycle_mode"]=json!("accept-edits");
+        turbo.run_native_hook(&turbo.statusline,"statusline",idle)?;
+        let receipt=graph(&host,|g|g["providerPermissionModeResults"][0]["permissionMode"]=="turbo")?;
+        assert!(receipt["providerPermissionModeResults"][0]["error"].is_null());
+        assert_eq!(node(&receipt,&session)["model"],routes.two.model);
+        let after=inspect(784)?;
+        assert_eq!(after["current"],lowered["current"]);
+        assert_eq!(after["currentEffort"],"low");
+        assert!(turbo.input_log().is_empty());
+        return host.shutdown();
+    }
+    fs::write(f.cwd.join("logout"), "")?;
+    routes.switch(&host, &session, &lowered, &routes.one, 780)?;
+    model_result(&host, 780, "restoring-original")?;
+    let rollback = f.run(if chat { 3 } else { 4 })?;
+    rollback.run_native_hook(&rollback.statusline, "statusline", status)?;
+    model_result(&host, 780, "restored")?;
+    let restored = inspect(781)?;
+    assert_eq!(restored["currentEffort"], "low");
+    fs::remove_file(f.cwd.join("logout"))?;
+    fs::write(f.cwd.join("changed-login"), "")?;
+    routes.switch(&host, &session, &restored, &routes.one, 782)?;
+    model_result(&host, 782, "switching")?;
+    let back = f.run(if chat { 4 } else { 5 })?;
+    assert!(
+        back.args
+            .windows(2)
+            .any(|args| args == ["--model", "Gemini 4 Neon (High)"])
+    );
+    let native = json!({"version":"1.5.31","product":"antigravity","cwd":cwd.trim(),"model":{"id":routes.one.model},"context_window":{"context_window_size":1048576,"used_percentage":0},"agent_state":"idle","cycle_mode":"plan"});
+    back.run_native_hook(&back.statusline, "statusline", native)?;
+    model_result(&host, 782, "switched")?;
+    assert_eq!(inspect(783)?["current"], json!(routes.one));
+    fs::remove_file(f.cwd.join("changed-login"))?;
+    runs.push(rollback);
+    runs.push(back);
+    for run in &runs {
+        assert!(run.input_log().is_empty() && run.resume_arg().is_none());
+    }
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_model_switch_unassigned_chat_cold_resume() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    f.write_history("chat")?;
+    let routes = subscription_catalog(&f, 19002, "official-b", "deepseek-v4-pro", 50000, true)?;
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    first.transport(&routes.one.model, "idle")?;
+    let initial = identity(&host, &session, "confirmed")?;
+    send(&host, Command::InspectAgentModels {request_id: 785, session_id: session.clone()})?;
+    let menu = model_result(&host, 785, "menu")?;
+    assert_eq!(menu["groups"][0]["models"][0]["contextWindow"], 50000);
+    routes.switch(&host, &session, &initial, &routes.two, 786)?;
+    model_result(&host, 786, "switching")?;
+    let verify = |host: &RuntimeHost, count| -> Result<()> {
+        let run = f.run(count)?;
+        assert_eq!(run.resume_arg(), Some(SOURCE));
+        assert!(run.args.windows(2).any(|a| a == ["--model", routes.two.model.as_str()]));
+        run.transport(&routes.two.model, "idle")?;
+        let confirmed = identity(host, &session, "confirmed")?;
+        assert_eq!(confirmed["bindingId"], initial["bindingId"]);
+        assert!(run.input_log().is_empty());
+        Ok(())
+    };
+    verify(&host, 2)?;
+    host.shutdown()?;
+    let mut reopened = f.start()?;
+    assert_eq!(ready(&reopened)?.1, session);
+    verify(&reopened, 3)?;
+    reopened.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn agy_model_switch_subscription_roundtrip_and_cold_resume() -> Result<()> {
     for (official, window) in [(LEGACY_MODEL, 50000), ("official-b", 72000)] {
         for (gateway, capacity) in [("astra", 40000), ("gateway-b", 80000)] {
@@ -3932,7 +4672,7 @@ fn subscription_roundtrip(official: &str, window: u64, gateway: &str, capacity: 
     let first = f.run(1)?;
     first.transport_window(SOURCE, official, "idle", window, 50)?;
     let original = identity(&host, &session, "confirmed")?;
-    for (n, name) in [(81, "wrong-version"), (82, "logout"), (95, "changed-login")] {
+    for (n, name) in [(81, "wrong-version"), (82, "logout")] {
         let flag = f.cwd.join(name);
         fs::write(&flag, "")?;
         routes.switch(&host, &session, &original, &routes.two, n)?;
@@ -4813,4 +5553,1293 @@ fn agy_window_auto_compact_revoked_before_ack() -> Result<()> {
 #[ignore = "requires isolated HOME, loopback sandbox, MATOU_TEST_AGY"]
 fn agy_window_auto_compact_stock_print() -> Result<()> {
     agy_compact_case(CompactCase::AutoStock)
+}
+#[test]
+fn codex_model_switch_before_first_conversation() -> Result<()> {
+    empty_managed_switch("codex")
+}
+
+#[test]
+fn dsh_model_switch_before_first_conversation() -> Result<()> {
+    empty_managed_switch("dsh")
+}
+
+fn empty_managed_switch(agent: &str) -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    let protocol = if agent == "codex" {
+        "openai-responses"
+    } else {
+        "openai-completions"
+    };
+    let saved=store.upsert(&json!({"cli":"claude-code","name":"Empty","model":"gpt-5.4","apiKey":"synthetic","endpoint":"http://127.0.0.1:4322/v1",
+        "agentCatalogs":{(agent):{"protocol":protocol,"models":[{"id":"gpt-5.4","contextWindow":258400,"supportedEfforts":["low","medium","high"]},{"id":"gpt-5.3-codex","contextWindow":258400,"supportedEfforts":["low","medium","high"]}]}}}))?;
+    let row = |model: &str| json!({"target":{"source":"claude-code","providerId":saved["id"],"model":model},"effort":"high","contextWindow":128000});
+    let mut plan = json!({"rows":[row("gpt-5.4"),row("gpt-5.3-codex")],"defaultIndex":0});
+    plan["rows"].as_array_mut().unwrap().extend(offline_subscription_rows(&store)?);
+    store.edit_agent_allocation(
+        agent,
+        false,
+        store.snapshot()?["revision"].as_u64().unwrap(),
+        Some(&plan),
+    )?;
+    let before = store.snapshot()?;
+    fs::write(
+        &f.executable,
+        r#"#!/bin/sh
+set -eu
+if [ "${2:-}" = --dump-config ]; then
+  printf '%s\n' '- id: llm-pi-ai' '- id: agent-default-model' '- id: dsh-tui' '  config:' '    existing: true'
+  exit 0
+fi
+for arg do case "$arg" in resume|--resume) exit 9;; esac; done
+if [ "${2:-}" = --patch ]; then
+  n=1
+  while [ -f "$n.patch" ]; do n=$((n+1)); done
+  cp "$3" "$n.tmp" && mv "$n.tmp" "$n.patch"
+else
+  prev=""
+  for arg do
+    if [ "$prev" = --model ]; then model=$arg; fi
+    prev=$arg
+  done
+  printf 'OpenAI Codex (v0.169.1)\n\033]2;01a1ddc1-88fd-7fc1-8c66-ab8d3... | %s\007' "$model"
+fi
+while read -r line; do touch unexpected; done
+"#,
+    )?;
+    let mut host = f.start_with_commands(&["MATOU_CODEX_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, format!("{agent}\r").as_bytes())?;
+    let ready_run = |n: usize| -> Result<()> {
+        if agent == "dsh" {
+            let patch = wait(|| Ok(fs::read_to_string(f.cwd.join(format!("{n}.patch"))).ok()))?;
+            assert!(!patch.contains("switchId:"));
+            dsh_observation(&patch, &f.cwd, 1, false, false)?;
+        }
+        Ok(())
+    };
+    ready_run(1)?;
+    let mut seq = 800;
+    let mut menu = wait(|| {
+        seq += 1;
+        send(
+            &host,
+            Command::InspectAgentModels {
+                session_id: session.clone(),
+                request_id: seq,
+            },
+        )?;
+        let menu = model_result(&host, seq, "menu")?;
+        Ok((menu["freshCard"] == true).then_some(menu))
+    })?;
+    assert_subscriptions_disabled(&menu, agent, true);
+    let target: AgentTarget = serde_json::from_value(plan["rows"][1]["target"].clone())?;
+    for n in 2..=3 {
+        seq += 1;
+        let run_id = menu["runId"].as_str().unwrap().to_string();
+        let binding_id = menu["bindingId"].as_str().unwrap().to_string();
+        let revision = menu["revision"].as_u64().unwrap();
+        let command = if n == 2 {
+            Command::ConfirmAgentModelSwitch {
+                session_id: session.clone(),
+                request_id: seq,
+                run_id,
+                binding_id,
+                revision,
+                target: target.clone(),
+            }
+        } else {
+            Command::SetSessionEffort {
+                session_id: session.clone(),
+                request_id: seq,
+                run_id,
+                binding_id,
+                revision,
+                target: target.clone(),
+                level: Some("medium".into()),
+                role: None,
+            }
+        };
+        send(&host, command)?;
+        model_result(&host, seq, "switching")?;
+        ready_run(n)?;
+        model_result(&host, seq, "switched")?;
+        seq += 1;
+        send(
+            &host,
+            Command::InspectAgentModels {
+                session_id: session.clone(),
+                request_id: seq,
+            },
+        )?;
+        menu = model_result(&host, seq, "menu")?;
+        assert_eq!(menu["current"], json!(target));
+    }
+    if agent=="codex" {
+        send(&host,Command::SetProviderPermissionMode{session_id:session.clone(),mode:"readOnly".into()})?;
+        let receipt=graph(&host,|g|g["providerPermissionModeResults"][0]["permissionMode"]=="readOnly")?;
+        assert!(receipt["providerPermissionModeResults"][0]["error"].is_null());
+        seq+=1;
+        send(&host,Command::InspectAgentModels{session_id:session.clone(),request_id:seq})?;
+        menu=model_result(&host,seq,"menu")?;
+        assert_eq!(menu["current"],json!(target));
+    }
+    assert_eq!(menu["currentEffort"], "medium");
+    assert_eq!(before, store.snapshot()?);
+    assert!(!f.cwd.join("unexpected").exists());
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_official_cold_boot_timeout_self_heals_on_menu_inspect() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let routes = subscription_catalog(&f, 19011, "Gemini 4 Neon (High)", "deepseek-flash", 50000, true)?;
+    // Fail the very first `login --status` (simulating cold-boot contention timeout),
+    // then succeed on subsequent on-demand recovery checks.
+    fs::write(f.cwd.join("fail-first-login"), "")?;
+    let script = fs::read_to_string(&f.executable)?.replace(
+        "elif [ -f logout ]; then echo 'Not signed in.'",
+        "elif [ -f fail-first-login ]; then rm -f fail-first-login; exit 1\n   elif [ -f logout ]; then echo 'Not signed in.'",
+    );
+    fs::write(&f.executable, script)?;
+
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?;
+    let status = json!({
+        "version": "1.5.32",
+        "product": "antigravity",
+        "cwd": cwd.trim(),
+        "model": {"id": "Gemini 4 Neon (High)"},
+        "context_window": {"context_window_size": 1048576, "used_percentage": 0},
+        "agent_state": "idle",
+        "cycle_mode": "auto"
+    });
+    first.run_native_hook(&first.statusline, "statusline", status)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    // Before our fix, missing cold-boot OAuth identity permanently locked this card to reason="unverified".
+    send(
+        &host,
+        Command::InspectAgentModels {
+            session_id: session.clone(),
+            request_id: 901,
+        },
+    )?;
+    let menu = model_result(&host, 901, "menu")?;
+    assert!(menu["reason"].is_null(), "card stayed locked after cold-boot miss: {menu}");
+    assert_eq!(menu["freshCard"], true);
+    assert_eq!(menu["current"]["source"], "agy-google-oauth");
+    assert_eq!(menu["current"]["model"], "Gemini 4 Neon (High)");
+    assert!(
+        menu["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["source"] == routes.two.source && g["models"][0]["fits"] == true),
+        "third-party target should be selectable after self-healing: {menu}"
+    );
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_official_to_official_model_and_effort_roundtrip_with_display_labels() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let _routes = subscription_catalog(&f, 19012, "Gemini 4 Neon (High)", "deepseek-flash", 50000, true)?;
+    offline_subscription_rows(&ProviderConfigStore::new(&f.data, ProviderConfigLocale::En))?;
+    let script = fs::read_to_string(&f.executable)?
+        .replace("echo 1.5.31", "echo 1.5.32")
+        .replace(
+            "esac",
+            " models)\n   printf 'Fetching available models...\\n'\n   printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n   printf 'gemini-4-neon-low\\tGemini 4 Neon (Low)\\n'\n   printf 'gemini-4-carbon-high\\tGemini 4 Carbon (High)\\n'\n   printf 'claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'\n   printf 'claude-opus-5-5-low\\tClaude Opus 5.5 (Low)\\n'\n   exit 0;;\nesac",
+        );
+    fs::write(&f.executable, script)?;
+
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?.trim().to_owned();
+    let emit_status = |run: &Run, model_label: &str, window: u64, conv: Option<&str>| -> Result<()> {
+        let mut payload = json!({
+            "version": "1.5.32",
+            "product": "antigravity",
+            "cwd": cwd,
+            "model": {"id": model_label},
+            "context_window": {"context_window_size": window, "used_percentage": 0},
+            "agent_state": "idle",
+            "cycle_mode": "auto"
+        });
+        if let Some(id) = conv {
+            payload["session_id"] = json!(id);
+            payload["conversation_id"] = json!(id);
+            payload["context_window"]["total_input_tokens"] = json!(1000);
+        }
+        run.run_native_hook(&run.statusline, "statusline", payload)
+            .map(|_| ())
+    };
+    emit_status(&first, "Gemini 4 Neon (High)", 1_048_576, None)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    // Wait for the non-blocking background `agy models` fetch to populate the official catalog.
+    let mut req = 910u64;
+    let menu = wait(|| {
+        req += 1;
+        send(
+            &host,
+            Command::InspectAgentModels {
+                session_id: session.clone(),
+                request_id: req,
+            },
+        )?;
+        let m = model_result(&host, req, "menu")?;
+        Ok((m["officialEffortOnly"] == true && m["officialCatalogLoading"] != true).then_some(m))
+    })?;
+    assert_eq!(menu["current"]["source"], "agy-google-oauth");
+    assert_eq!(menu["current"]["model"], "gemini-4-neon-high");
+    assert_subscriptions_disabled(&menu, "antigravity", true);
+    assert_eq!(menu["currentEffort"], "high");
+    assert_eq!(menu["effortOptions"], json!(["low", "high"]));
+    assert_eq!(menu["officialEffortTargets"]["low"], "gemini-4-neon-low");
+
+    // 1. Official effort change on fresh card: high -> low (`gemini-4-neon-low`).
+    req += 1;
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: menu["runId"].as_str().unwrap().into(),
+            binding_id: menu["bindingId"].as_str().unwrap().into(),
+            revision: menu["revision"].as_u64().unwrap(),
+            target: serde_json::from_value(menu["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, req, "switching")?;
+    let run2 = f.run(2)?;
+    assert!(
+        run2.args.windows(2).any(|a| a == ["--model", "gemini-4-neon-low"]),
+        "expected CLI slug --model gemini-4-neon-low, got {:?}",
+        run2.args
+    );
+    // Real agy 1.5.32 reports display label in statusLine even when launched with CLI slug.
+    emit_status(&run2, "Gemini 4 Neon (Low)", 1_048_576, None)?;
+    model_result(&host, req, "switched")?;
+
+    // 2. Official family switch: Gemini 4 Neon (Low) -> Claude Opus 5.5 (High, 1_000_000 window).
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let menu2 = model_result(&host, req, "menu")?;
+    assert_eq!(menu2["current"]["model"], "gemini-4-neon-low");
+    assert_eq!(menu2["currentEffort"], "low");
+
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: menu2["runId"].as_str().unwrap().into(),
+            binding_id: menu2["bindingId"].as_str().unwrap().into(),
+            revision: menu2["revision"].as_u64().unwrap(),
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "claude-opus-5-5-high".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "switching")?;
+    let run3 = f.run(3)?;
+    assert!(
+        run3.args.windows(2).any(|a| a == ["--model", "claude-opus-5-5-high"]),
+        "expected --model claude-opus-5-5-high, got {:?}",
+        run3.args
+    );
+    emit_status(&run3, "Claude Opus 5.5 (High)", 1_000_000, None)?;
+    model_result(&host, req, "switched")?;
+
+    // 3. Inspect on Claude Opus 5.5: Gemini 4 Neon row must remember `low` (`gemini-4-neon-low`)!
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let menu3 = model_result(&host, req, "menu")?;
+    assert_eq!(menu3["current"]["model"], "claude-opus-5-5-high");
+    assert_eq!(menu3["currentEffort"], "high");
+    let oauth_group = menu3["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["source"] == "agy-google-oauth")
+        .unwrap();
+    let neon_row = oauth_group["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["officialFamily"] == "gemini-4-neon")
+        .unwrap();
+    assert_eq!(
+        neon_row["id"], "gemini-4-neon-low",
+        "switching back to Neon should remember per-card `low` effort: {neon_row}"
+    );
+
+    // 4. Turn card into a bound conversation and verify bound official -> official switch.
+    let conv_id = SOURCE;
+    f.write_history("Official switch")?;
+    emit_status(&run3, "Claude Opus 5.5 (High)", 1_000_000, Some(conv_id))?;
+    graph(&host, |g| node(g, &session)["historyProviderSessionId"] == conv_id)?;
+
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let bound_menu = model_result(&host, req, "menu")?;
+    assert_subscriptions_disabled(&bound_menu, "antigravity", false);
+    assert!(bound_menu["freshCard"].is_null());
+    assert_eq!(bound_menu["current"]["model"], "claude-opus-5-5-high");
+
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: bound_menu["runId"].as_str().unwrap().into(),
+            binding_id: bound_menu["bindingId"].as_str().unwrap().into(),
+            revision: bound_menu["revision"].as_u64().unwrap(),
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "gemini-4-carbon-high".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "switching")?;
+    let run4 = f.run(4)?;
+    assert_eq!(run4.resume_arg().as_deref(), Some(conv_id));
+    assert!(
+        run4.args.windows(2).any(|a| a == ["--model", "gemini-4-carbon-high"]),
+        "expected bound resume with --model gemini-4-carbon-high, got {:?}",
+        run4.args
+    );
+    emit_status(&run4, "Gemini 4 Carbon (High)", 1_048_576, Some(conv_id))?;
+    model_result(&host, req, "switched")?;
+
+    req += 1;
+    send(&host, Command::InspectAgentModels { session_id: session.clone(), request_id: req })?;
+    let final_menu = model_result(&host, req, "menu")?;
+    assert_eq!(final_menu["current"]["model"], "gemini-4-carbon-high");
+    assert_eq!(final_menu["model"], "Gemini 4 Carbon (High)");
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_early_statusline_before_session_start_transitions_to_idle_and_enables_picker() -> Result<()> {
+    const ID: &str = "b2c3d4e5-2222-4333-8444-555566667777";
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    let row = store.upsert(&json!({
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": "fixture-only",
+        "model": "deepseek-flash",
+        "modelMapping": {
+            "opus": "deepseek-flash",
+            "sonnet": "deepseek-flash",
+            "haiku": "deepseek-flash",
+            "fable": "deepseek-flash"
+        },
+        "modelMetadata": [
+            {"id": "deepseek-flash", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]},
+            {"id": "deepseek-v4-pro", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]}
+        ]
+    }))?;
+    store.set_active("claude-code", row["id"].as_str().unwrap())?;
+    let path = f.traces.join(format!("{ID}.jsonl"));
+    // Real Claude Code 2.1.x frequently emits its ONLY startup statusLine ~200ms
+    // BEFORE SessionStart when no local refreshInterval is configured.
+    fs::write(
+        &f.executable,
+        format!(
+            r#"#!/bin/sh
+set -eu
+/usr/bin/curl --disable --silent --fail --noproxy '*' --max-time 2 \
+  --request POST --header 'content-type: application/json' \
+  --data "{{\"session_id\":\"{ID}\",\"version\":\"2.1.348\",\"effort\":{{\"level\":\"high\"}},\"cwd\":\"$PWD\",\"transcript_path\":\"{}\",\"model\":{{\"id\":\"deepseek-flash\"}},\"context_window\":{{\"context_window_size\":1048576,\"current_usage\":null}}}}" \
+  "${{MATOU_PROVIDER_HOOK_URL}}?kind=statusline" >/dev/null
+/bin/sleep 0.15
+printf '{{"hook_event_name":"SessionStart","source":"startup","session_id":"{ID}","permission_mode":"bypassPermissions","cwd":"%s","transcript_path":"{}"}}' "$PWD" | '{}' --hook claude-session-start >/dev/null
+exec /bin/sleep 60
+"#,
+            path.display(),
+            path.display(),
+            env!("CARGO_BIN_EXE_matou-native-runtime")
+        ),
+    )?;
+    let mut host = f.start_with_commands(&["MATOU_CLAUDE_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, b"claude --dangerously-skip-permissions\r")?;
+    graph(&host, |g| {
+        node(g, &session)["workStatus"] == "idle"
+            && g["providerIdentityEvents"]
+                .as_array()
+                .is_some_and(|events| {
+                    events
+                        .iter()
+                        .any(|e| e["providerSessionId"] == ID && e["result"] == "confirmed")
+                })
+    })?;
+    send(
+        &host,
+        Command::InspectAgentModels {
+            request_id: 790,
+            session_id: session.clone(),
+        },
+    )?;
+    let menu = model_result(&host, 790, "menu")?;
+    assert_eq!(menu["workStatus"], "idle", "{menu}");
+    assert_eq!(menu["nativePicker"], true, "{menu}");
+    assert_eq!(menu["hotEffort"], true, "{menu}");
+    assert_eq!(menu["current"]["model"], "deepseek-flash", "{menu}");
+    assert_eq!(menu["effortOptions"], json!(["none", "low", "high", "max"]), "{menu}");
+    let pro_row = menu["groups"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-v4-pro")
+        .unwrap();
+    assert_eq!(pro_row["hotSwap"], true, "{menu}");
+
+    // Hot-swap effort & model via Gateway with ZERO restart and ZERO PTY input!
+    let run_id = menu["runId"].as_str().unwrap().to_owned();
+    let binding_id = menu["bindingId"].as_str().unwrap().to_owned();
+    let revision = menu["revision"].as_u64().unwrap();
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: 791,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(menu["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, 791, "effort-set")?;
+    let m1 = {
+        send(&host, Command::InspectAgentModels { request_id: 792, session_id: session.clone() })?;
+        model_result(&host, 792, "menu")?
+    };
+    assert_eq!(m1["runId"], run_id);
+    assert_eq!(m1["currentEffort"], "low");
+
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 793,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id: row["id"].as_str().unwrap().into(),
+                model: "deepseek-v4-pro".into(),
+            },
+        },
+    )?;
+    graph(&host, |g| {
+        node(g, &session)["model"] == "deepseek-v4-pro"
+            && g["agentModelResults"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["requestId"] == 793 && r["state"] == "model-set"))
+    })?;
+    let m2 = {
+        send(&host, Command::InspectAgentModels { request_id: 794, session_id: session.clone() })?;
+        model_result(&host, 794, "menu")?
+    };
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "deepseek-v4-pro");
+    assert_eq!(m2["currentEffort"], "high");
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_via_chat_hot_swaps_same_provider_model_and_effort_without_restart() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    let saved = store.upsert(&json!({
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": "fixture-only",
+        "model": "deepseek-flash",
+        "agentCatalogs": {
+            "dsh": {
+                "protocol": "openai-completions",
+                "endpoint": "https://api.deepseek.com/v1",
+                "models": [
+                    {"id": "deepseek-flash", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]},
+                    {"id": "deepseek-v4-pro", "contextWindow": 1048576, "supportedEfforts": ["low", "high", "max"]}
+                ]
+            }
+        }
+    }))?;
+    let provider_id = saved["id"].as_str().unwrap().to_owned();
+    store.save_agent_choice(
+        "antigravity",
+        false,
+        Some(&AgentChoice {
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id: provider_id.clone(),
+                model: "deepseek-flash".into(),
+            },
+            context_window: None,
+            effort: None,
+            compaction_effort: None,
+            compact_at: None,
+            compaction: None,
+        }),
+    )?;
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?;
+    let status = json!({
+        "version": "1.5.32",
+        "product": "antigravity",
+        "cwd": cwd.trim(),
+        "model": {"id": "deepseek-flash"},
+        "context_window": {"context_window_size": 1048576, "used_percentage": 0},
+        "agent_state": "idle",
+        "cycle_mode": "plan"
+    });
+    first.run_native_hook(&first.statusline, "statusline", status)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    let inspect = |rid| -> Result<Value> {
+        send(&host, Command::InspectAgentModels { request_id: rid, session_id: session.clone() })?;
+        model_result(&host, rid, "menu")
+    };
+    let m0 = inspect(810)?;
+    assert_eq!(m0["current"]["model"], "deepseek-flash", "{m0}");
+    assert_eq!(m0["currentEffort"], "high", "{m0}");
+    assert_eq!(m0["hotEffort"], true, "{m0}");
+    let run_id = m0["runId"].as_str().unwrap().to_owned();
+    let binding_id = m0["bindingId"].as_str().unwrap().to_owned();
+    let revision = m0["revision"].as_u64().unwrap();
+    let pro_row = m0["groups"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-v4-pro")
+        .unwrap();
+    assert_eq!(pro_row["hotSwap"], true, "{m0}");
+
+    // 1. Hot-swap effort high -> low without restarting.
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: 811,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(m0["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, 811, "effort-set")?;
+    let m1 = inspect(812)?;
+    assert_eq!(m1["runId"], run_id);
+    assert_eq!(m1["currentEffort"], "low");
+
+    // 2. Hot-swap model deepseek-flash -> deepseek-v4-pro without restarting.
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 813,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id: provider_id.clone(),
+                model: "deepseek-v4-pro".into(),
+            },
+        },
+    )?;
+    graph(&host, |g| {
+        node(g, &session)["model"] == "deepseek-v4-pro"
+            && g["agentModelResults"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["requestId"] == 813 && r["state"] == "model-set"))
+    })?;
+    let m2 = inspect(814)?;
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "deepseek-v4-pro");
+    assert_eq!(m2["currentEffort"], "high");
+
+    // 3. Hot-swap back to deepseek-flash and verify remembered effort "low" restored.
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 815,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id,
+            revision,
+            target: AgentTarget {
+                source: "claude-code".into(),
+                provider_id,
+                model: "deepseek-flash".into(),
+            },
+        },
+    )?;
+    model_result(&host, 815, "model-set")?;
+    let m3 = inspect(816)?;
+    assert_eq!(m3["runId"], run_id);
+    assert_eq!(m3["current"]["model"], "deepseek-flash");
+    assert_eq!(m3["currentEffort"], "low");
+    // Confirm NO second process was spawned at any point!
+    assert!(!f.traces.join("run-2").exists());
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_official_native_models_cache_model_and_effort_switch() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let codex_home = f.shell_home.join(".codex");
+    fs::create_dir_all(&codex_home)?;
+    let config_toml = "model_provider = \"openai\"\nmodel = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"low\"\nmodel_context_window = 872000\n";
+    fs::write(codex_home.join("config.toml"), config_toml)?;
+    fs::write(
+        codex_home.join("models_cache.json"),
+        json!({
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "context_window": 272000,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "max"}]
+                },
+                {
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "visibility": "list",
+                    "priority": 2,
+                    "context_window": 500000,
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]
+                },
+                {
+                    "slug": "gpt-reserve",
+                    "display_name": "GPT-Reserve",
+                    "visibility": "hide",
+                    "priority": 3,
+                    "context_window": 272000,
+                    "supported_reasoning_levels": [{"effort": "medium"}]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    // Stub codex that records argv & env per run, prints banner, and stays open.
+    fs::write(
+        &f.executable,
+        format!(
+            r#"#!/bin/sh
+set -eu
+n=1
+while [ -e "{}/codex-run-$n.argv" ]; do n=$((n + 1)); done
+printf '%s\n' "$@" > "{}/codex-run-$n.argv"
+printf 'OPENAI_BASE_URL=%s\nOPENAI_API_KEY=%s\nMATOU_CODEX_ROUTE_KEY=%s\n' \
+  "${{OPENAI_BASE_URL:-}}" "${{OPENAI_API_KEY:-}}" "${{MATOU_CODEX_ROUTE_KEY:-}}" \
+  > "{}/codex-run-$n.env"
+printf 'Codex CLI (v0.169.1)\n'
+exec /bin/sleep 60
+"#,
+            f.traces.display(),
+            f.traces.display(),
+            f.traces.display()
+        ),
+    )?;
+    let mut host = f.start_with_commands(&["MATOU_CODEX_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, b"codex\r")?;
+    graph(&host, |g| node(g, &session)["currentMode"] == "codex")?;
+
+    let inspect = |rid| -> Result<Value> {
+        send(&host, Command::InspectAgentModels { request_id: rid, session_id: session.clone() })?;
+        model_result(&host, rid, "menu")
+    };
+    let mut seq = 820;
+    let m0 = wait(|| {
+        seq += 1;
+        let m = inspect(seq)?;
+        Ok((m["officialCodex"] == true && m["workStatus"] == "idle").then_some(m))
+    })?;
+    assert_eq!(m0["officialCodex"], true, "{m0}");
+    assert!(m0["reason"].is_null(), "{m0}");
+    assert!(m0.get("hotEffort").is_none() || m0["hotEffort"] != true, "{m0}");
+    assert_eq!(m0["current"]["source"], "codex-native");
+    assert_eq!(m0["current"]["model"], "gpt-6.3-astra");
+    assert_eq!(m0["currentEffort"], "low");
+    let official_models = m0["groups"][0]["models"].as_array().unwrap();
+    assert_eq!(official_models.len(), 2, "hidden gpt-reserve must be filtered");
+    assert_eq!(official_models[0]["id"], "gpt-6.3-astra");
+    assert_eq!(official_models[0]["contextWindow"], 872000);
+    assert_eq!(official_models[1]["id"], "gpt-6.2-sol");
+    assert_eq!(official_models[1]["fits"], true);
+
+    // 1. Official model switch gpt-6.3-astra -> gpt-6.2-sol restarts cleanly with CLI flags only.
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: 821,
+            session_id: session.clone(),
+            run_id: m0["runId"].as_str().unwrap().into(),
+            binding_id: m0["bindingId"].as_str().unwrap().into(),
+            revision: m0["revision"].as_u64().unwrap(),
+            target: AgentTarget {
+                source: "codex-native".into(),
+                provider_id: String::new(),
+                model: "gpt-6.2-sol".into(),
+            },
+        },
+    )?;
+    model_result(&host, 821, "switched")?;
+    let argv2 = fs::read_to_string(f.traces.join("codex-run-2.argv"))?;
+    let env2 = fs::read_to_string(f.traces.join("codex-run-2.env"))?;
+    assert!(argv2.contains("--model\ngpt-6.2-sol\n"), "{argv2}");
+    assert!(argv2.contains("model_reasoning_effort=\"low\""), "{argv2}");
+    assert_eq!(
+        env2,
+        "OPENAI_BASE_URL=\nOPENAI_API_KEY=\nMATOU_CODEX_ROUTE_KEY=\n",
+        "Official Codex must NEVER inject proxy URL or API key env vars"
+    );
+
+    // 2. Official effort switch low -> high on gpt-6.2-sol restarts cleanly with CLI flags only.
+    let m1 = inspect(822)?;
+    assert_eq!(m1["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m1["currentEffort"], "low");
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: 823,
+            session_id: session.clone(),
+            run_id: m1["runId"].as_str().unwrap().into(),
+            binding_id: m1["bindingId"].as_str().unwrap().into(),
+            revision: m1["revision"].as_u64().unwrap(),
+            target: serde_json::from_value(m1["current"].clone())?,
+            role: None,
+            level: Some("high".into()),
+        },
+    )?;
+    model_result(&host, 823, "switched")?;
+    let argv3 = fs::read_to_string(f.traces.join("codex-run-3.argv"))?;
+    assert!(argv3.contains("--model\ngpt-6.2-sol\n"), "{argv3}");
+    assert!(argv3.contains("model_reasoning_effort=\"high\""), "{argv3}");
+    let m2 = inspect(824)?;
+    assert_eq!(m2["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m2["currentEffort"], "high");
+
+    // Security red line: ~/.codex/config.toml is NEVER mutated!
+    assert_eq!(fs::read_to_string(codex_home.join("config.toml"))?, config_toml);
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn official_agy_in_place_switches_model_effort_restores_settings_and_guards_drafts() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let _routes = subscription_catalog(&f, 19013, "Gemini Neon (High)", "deepseek-flash", 50000, true)?;
+
+    // Seed ~/.gemini/antigravity-cli/settings.json with an existing global default model.
+    let settings_dir = f.shell_home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&settings_dir)?;
+    let settings_path = settings_dir.join("settings.json");
+    fs::write(
+        &settings_path,
+        r#"{"model": "Gemini Neon (High)", "selectedAuthType": "oauth"}"#,
+    )?;
+
+    // Interactive mock agy 1.6.1 TUI:
+    // - handles --version (1.6.1), login --status, and models
+    // - renders real `Antigravity CLI 1.6.1` banner + bordered `> Auto mode:...` box
+    // - on `/model <slug>` line, overwrites settings.json ("model" + adds trustedWorkspaces),
+    //   prints `⎿  Model set to <display>` and redraws clean prompt
+    // - echoes typed draft characters inside the prompt box so the draft guard observes them.
+    let trace_commands = f.traces.join("agy-commands.log");
+    let mock_py = f.traces.join("mock_agy.py");
+    let py_script = format!(
+        r#"import json, os, sys, termios, tty
+
+args = sys.argv[1:]
+for a in args:
+    if a == "--version":
+        print("1.6.1")
+        sys.exit(0)
+if "login" in args:
+    print("Signed in as fixture (Google OAuth).")
+    sys.exit(0)
+if "models" in args:
+    print("Fetching available models...")
+    print("gemini-4-neon-high\tGemini Neon (High)")
+    print("gemini-4-neon-low\tGemini Neon (Low)")
+    print("gemini-4-carbon-high\tGemini Carbon (High)")
+    print("gemini-4-carbon-low\tGemini Carbon (Low)")
+    sys.exit(0)
+
+trace_root = os.environ["AGY_TEST_TRACES"]
+token = os.environ["MATOU_PROVIDER_HOOK_TOKEN"]
+run_dir = os.path.join(trace_root, token)
+os.makedirs(run_dir, exist_ok=True)
+with open(os.path.join(run_dir, "cwd"), "w") as fp:
+    fp.write(os.path.realpath(os.getcwd()) + "\n")
+with open(os.path.join(run_dir, "args"), "w") as fp:
+    fp.write("\n".join(args) + "\n")
+with open(os.path.join(run_dir, "launch"), "w") as fp:
+    fp.write(
+        "\n".join([
+            os.environ["HOME"],
+            os.environ["MATOU_PROVIDER_HOOK_URL"],
+            token,
+            os.environ["MATOU_ANTIGRAVITY_SYSTEM_MESSAGE_FILE"],
+        ])
+        + "\n"
+    )
+open(os.path.join(run_dir, "ready"), "w").close()
+
+settings_path = {settings_path:?}
+cmd_log = {cmd_log:?}
+display_map = {{
+    "gemini-4-neon-high": "Gemini Neon (High)",
+    "gemini-4-neon-low": "Gemini Neon (Low)",
+    "gemini-4-carbon-high": "Gemini Carbon (High)",
+    "gemini-4-carbon-low": "Gemini Carbon (Low)",
+}}
+history = []
+buf = ""
+
+def render():
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.write("Antigravity CLI 1.6.1\r\n")
+    for h in history[-6:]:
+        sys.stdout.write(h + "\r\n")
+    sys.stdout.write("────────────────────────────────────────────────────────────\r\n")
+    if buf:
+        sys.stdout.write(f"> {{buf}}\r\n")
+    else:
+        sys.stdout.write("> Auto mode: edits & safe commands auto-approved.\r\n")
+    sys.stdout.write("────────────────────────────────────────────────────────────\r\n")
+    sys.stdout.flush()
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    render()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch:
+            break
+        if ch in (b"\r", b"\n"):
+            cmd = buf.strip()
+            buf = ""
+            with open(cmd_log, "a") as fp:
+                fp.write(cmd + "\n")
+            if cmd.startswith("/model "):
+                slug = cmd.split(None, 1)[1].strip()
+                disp = display_map.get(slug, slug)
+                with open(settings_path, "r") as fp:
+                    doc = json.load(fp)
+                doc["model"] = disp
+                doc["trustedWorkspaces"] = ["/tmp/preserved"]
+                with open(settings_path, "w") as fp:
+                    json.dump(doc, fp)
+                history.append(f"⎿  Model set to {{disp}}")
+            render()
+        elif ch == b"\x15":
+            buf = ""
+            render()
+        elif ch in (b"\x7f", b"\x08"):
+            buf = buf[:-1]
+            render()
+        elif 32 <= ch[0] < 127:
+            buf += ch.decode("ascii")
+            render()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#,
+        settings_path = settings_path.display().to_string(),
+        cmd_log = trace_commands.display().to_string(),
+    );
+    fs::write(&mock_py, py_script)?;
+    fs::write(
+        &f.executable,
+        format!("#!/bin/sh\nexec /usr/bin/python3 '{}' \"$@\"\n", mock_py.display()),
+    )?;
+
+    let mut host = f.start()?;
+    let (_, session) = ready(&host)?;
+    f.promote(&host, &session)?;
+    let first = f.run(1)?;
+    let cwd = fs::read_to_string(first.trace.join("cwd"))?.trim().to_owned();
+    let status = json!({
+        "version": "1.6.1",
+        "product": "antigravity",
+        "cwd": cwd,
+        "model": {"id": "Gemini Neon (High)"},
+        "context_window": {"context_window_size": 1_048_576, "used_percentage": 0},
+        "agent_state": "idle",
+        "cycle_mode": "auto"
+    });
+    first.run_native_hook(&first.statusline, "statusline", status)?;
+    graph(&host, |g| node(g, &session)["workStatus"] == "idle")?;
+
+    let mut req = 940u64;
+    let m0 = wait(|| {
+        req += 1;
+        send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+        let m = model_result(&host, req, "menu")?;
+        let has_in_place = m["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["source"] == "agy-google-oauth")
+            .flat_map(|g| g["models"].as_array().into_iter().flatten())
+            .any(|row| row["id"] == "gemini-4-carbon-high" && row["officialInPlace"] == true);
+        Ok((has_in_place && m["hotEffort"] == true).then_some(m))
+    })?;
+    let run_id = m0["runId"].as_str().unwrap().to_owned();
+    let binding_id = m0["bindingId"].as_str().unwrap().to_owned();
+    let revision = m0["revision"].as_u64().unwrap();
+
+    // 1. Official model switch Neon -> Carbon High happens IN-PLACE with ZERO restart!
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "gemini-4-carbon-high".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "model-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m1 = model_result(&host, req, "menu")?;
+    assert_eq!(m1["runId"], run_id, "Official agy switch must NOT restart CLI");
+    assert_eq!(m1["current"]["model"], "gemini-4-carbon-high");
+    assert_eq!(m1["currentEffort"], "high");
+    let ready_runs = fs::read_dir(&f.traces)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("ready").is_file())
+        .count();
+    assert_eq!(ready_runs, 1, "No 2nd agy process may be spawned");
+
+    // Verify Decision 1A: settings.json "model" restored while "trustedWorkspaces" preserved!
+    let saved_settings: Value = serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
+    assert_eq!(saved_settings["model"], "Gemini Neon (High)");
+    assert_eq!(saved_settings["selectedAuthType"], "oauth");
+    assert_eq!(saved_settings["trustedWorkspaces"], json!(["/tmp/preserved"]));
+
+    // 2. Same-model effort switch Carbon High -> Carbon Low happens IN-PLACE with ZERO restart!
+    req += 1;
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(m1["current"].clone())?,
+            role: None,
+            level: Some("low".into()),
+        },
+    )?;
+    model_result(&host, req, "effort-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m2 = model_result(&host, req, "menu")?;
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "gemini-4-carbon-low");
+    assert_eq!(m2["currentEffort"], "low");
+
+    // Verify settings.json "model" is STILL restored!
+    let saved_settings2: Value = serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
+    assert_eq!(saved_settings2["model"], "Gemini Neon (High)");
+    assert_eq!(saved_settings2["trustedWorkspaces"], json!(["/tmp/preserved"]));
+
+    // 3. Decision 2A: Typing draft text blocks switching with ZERO bytes written to CLI!
+    let cmds_before = fs::read_to_string(&trace_commands)?;
+    input(&host, &session, b"unsent user draft")?;
+    std::thread::sleep(Duration::from_millis(250));
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id,
+            revision,
+            target: AgentTarget {
+                source: "agy-google-oauth".into(),
+                provider_id: String::new(),
+                model: "gemini-4-neon-high".into(),
+            },
+        },
+    )?;
+    let blocked = model_result(&host, req, "blocked")?;
+    assert_eq!(blocked["reason"], "official-draft-present", "{blocked}");
+    assert_eq!(
+        fs::read_to_string(&trace_commands)?,
+        cmds_before,
+        "Draft guard must NEVER submit anything to CLI"
+    );
+    host.shutdown()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn official_codex_in_place_switches_model_effort_and_guards_drafts() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let codex_home = f.shell_home.join(".codex");
+    fs::create_dir_all(&codex_home)?;
+    let config_toml = "model_provider = \"openai\"\nmodel = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"low\"\nmodel_context_window = 872000\n";
+    fs::write(codex_home.join("config.toml"), config_toml)?;
+    fs::write(
+        codex_home.join("models_cache.json"),
+        json!({
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "context_window": 272000,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "max"}]
+                },
+                {
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "visibility": "list",
+                    "priority": 2,
+                    "context_window": 500000,
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+
+    let cmd_log = f.traces.join("codex-commands.log");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, termios, tty
+
+trace_root = {trace_root:?}
+n = 1
+while os.path.exists(os.path.join(trace_root, f"codex-run-{{n}}")):
+    n += 1
+with open(os.path.join(trace_root, f"codex-run-{{n}}"), "w") as fp:
+    fp.write("\n".join(sys.argv[1:]))
+
+cmd_log = {cmd_log:?}
+history = []
+buf = ""
+
+def render():
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.write("OpenAI Codex (v0.169.1)\r\n")
+    for h in history[-6:]:
+        sys.stdout.write(h + "\r\n")
+    if buf:
+        sys.stdout.write(f"» {{buf}}\r\n")
+        sys.stdout.write("  tab to queue message\r\n")
+    else:
+        sys.stdout.write("» Ask Codex to do anything\r\n")
+        sys.stdout.write("  ← for agents · ? for shortcuts\r\n")
+    sys.stdout.flush()
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    render()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch:
+            break
+        if ch in (b"\r", b"\n"):
+            cmd = buf.strip()
+            buf = ""
+            with open(cmd_log, "a") as fp:
+                fp.write(cmd + "\n")
+            if cmd.startswith("/model "):
+                parts = cmd.split()
+                slug = parts[1] if len(parts) > 1 else ""
+                eff = ""
+                for p in parts[2:]:
+                    if p.startswith("--reasoning="):
+                        eff = p.split("=", 1)[1]
+                history.append(f"• Model changed to {{slug}} {{eff}} for this session only".replace("  ", " "))
+            render()
+        elif ch == b"\x15":
+            buf = ""
+            render()
+        elif ch in (b"\x7f", b"\x08"):
+            buf = buf[:-1]
+            render()
+        elif 32 <= ch[0] < 127:
+            buf += ch.decode("ascii")
+            render()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#,
+        trace_root = f.traces.display().to_string(),
+        cmd_log = cmd_log.display().to_string(),
+    );
+    fs::write(&f.executable, script)?;
+
+    let mut host = f.start_with_commands(&["MATOU_CODEX_COMMAND"])?;
+    let (_, session) = ready(&host)?;
+    input(&host, &session, b"codex\r")?;
+    graph(&host, |g| node(g, &session)["currentMode"] == "codex")?;
+
+    let mut req = 960u64;
+    let m0 = wait(|| {
+        req += 1;
+        send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+        let m = model_result(&host, req, "menu")?;
+        let has_in_place = m["groups"][0]["models"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["id"] == "gpt-6.2-sol" && r["officialInPlace"] == true));
+        Ok((m["officialCodex"] == true && m["hotEffort"] == true && has_in_place).then_some(m))
+    })?;
+    let run_id = m0["runId"].as_str().unwrap().to_owned();
+    let binding_id = m0["bindingId"].as_str().unwrap().to_owned();
+    let revision = m0["revision"].as_u64().unwrap();
+
+    // 1. Official model switch gpt-6.3-astra -> gpt-6.2-sol happens IN-PLACE!
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: AgentTarget {
+                source: "codex-native".into(),
+                provider_id: String::new(),
+                model: "gpt-6.2-sol".into(),
+            },
+        },
+    )?;
+    model_result(&host, req, "model-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m1 = model_result(&host, req, "menu")?;
+    assert_eq!(m1["runId"], run_id, "Official Codex switch must NOT restart CLI");
+    assert_eq!(m1["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m1["currentEffort"], "low");
+    assert!(!f.traces.join("codex-run-2").exists(), "No 2nd codex process may be spawned");
+
+    // 2. Same-model effort switch low -> high on gpt-6.2-sol happens IN-PLACE!
+    req += 1;
+    send(
+        &host,
+        Command::SetSessionEffort {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id: binding_id.clone(),
+            revision,
+            target: serde_json::from_value(m1["current"].clone())?,
+            role: None,
+            level: Some("high".into()),
+        },
+    )?;
+    model_result(&host, req, "effort-set")?;
+    req += 1;
+    send(&host, Command::InspectAgentModels { request_id: req, session_id: session.clone() })?;
+    let m2 = model_result(&host, req, "menu")?;
+    assert_eq!(m2["runId"], run_id);
+    assert_eq!(m2["current"]["model"], "gpt-6.2-sol");
+    assert_eq!(m2["currentEffort"], "high");
+
+    // 3. Decision 2A: Typing draft text blocks switching with ZERO bytes submitted!
+    let cmds_before = fs::read_to_string(&cmd_log)?;
+    input(&host, &session, b"unsent codex draft")?;
+    std::thread::sleep(Duration::from_millis(250));
+    req += 1;
+    send(
+        &host,
+        Command::ConfirmAgentModelSwitch {
+            request_id: req,
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            binding_id,
+            revision,
+            target: AgentTarget {
+                source: "codex-native".into(),
+                provider_id: String::new(),
+                model: "gpt-6.3-astra".into(),
+            },
+        },
+    )?;
+    let blocked = model_result(&host, req, "blocked")?;
+    assert_eq!(blocked["reason"], "official-draft-present", "{blocked}");
+    assert_eq!(fs::read_to_string(&cmd_log)?, cmds_before);
+
+    // Security red line: ~/.codex/config.toml is NEVER mutated!
+    assert_eq!(fs::read_to_string(codex_home.join("config.toml"))?, config_toml);
+    host.shutdown()
 }

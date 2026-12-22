@@ -309,7 +309,7 @@ impl DispatchRolesPanel {
                 self.text("← 返回工作模板", "← Back to Templates")
             }
             Page::Document(_) => self.text("← 返回协作手册", "← Back to Handbook"),
-            _ => self.text("← 返回执行者与模型", "← Back to Agents"),
+            _ => self.text("← 返回岗位与职责", "← Back to Roles"),
         };
         let (next, label) = if topic.is_reference() {
             (First, self.text("查看运行约定 ↗", "View instructions ↗"))

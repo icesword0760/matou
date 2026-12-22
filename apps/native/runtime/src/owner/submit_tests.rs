@@ -1342,6 +1342,7 @@ fn start_codex_scenario(card: &mut ConversationCard, root: &Path, id: &str, scen
         ]
         .into(),
         inherit_env: false,
+        ..Default::default()
     };
     (card.worker, card.events) = conversation::ConversationWorker::spawn(
         id.to_owned(),

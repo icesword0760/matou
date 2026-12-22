@@ -239,11 +239,12 @@ fn guide_and_roles_use_the_configured_matou_role_document() {
         )
     };
     let role_text = invoke(&["roles"]);
-    assert!(role_text.contains("**DSH**（默认兜底主力"));
-    assert!(role_text.contains("补产品文案"));
-    assert!(role_text.contains("速度: 快速"));
-    assert!(role_text.contains("已停用（禁止派活）"));
-    assert!(role_text.contains("二次转包策略**：已关闭"));
+    assert!(role_text.contains("**界面设计**（`--role 界面设计` | 默认兜底主力"), "{role_text}");
+    assert!(role_text.contains("工具: DSH"), "{role_text}");
+    assert!(role_text.contains("补产品文案"), "{role_text}");
+    assert!(role_text.contains("速度: 快速"), "{role_text}");
+    assert!(role_text.contains("已停用岗位（禁止派发）**：点名攻坚"), "{role_text}");
+    assert!(role_text.contains("二次转包策略**：已关闭"), "{role_text}");
     assert!(invoke(&["guide"]).ends_with(&role_text));
     assert!(!invoke(&["guide", "brief"]).contains("默认兜底主力"));
 }

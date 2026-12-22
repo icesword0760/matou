@@ -864,10 +864,9 @@ impl Features {
             restore_verification_v1: true,
             context_usage_v1: true,
             response_retry_v1: true,
-            composer_v1: cfg!(feature = "composer-preview")
-                || (cfg!(debug_assertions)
-                    && std::env::var_os("MATOU_COMPOSER_V1").as_deref()
-                        == Some(std::ffi::OsStr::new("1"))),
+            composer_v1: !(cfg!(debug_assertions)
+                && std::env::var_os("MATOU_COMPOSER_V1").as_deref()
+                    == Some(std::ffi::OsStr::new("0"))),
         }
     }
     pub fn permits_event(&self, event: &Event) -> bool {

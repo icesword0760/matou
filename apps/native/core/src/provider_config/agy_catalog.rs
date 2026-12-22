@@ -16,8 +16,13 @@ pub(super) fn inputs(state: &Value) -> Value {
     ];
     for source in CLIS {
         for row in state["providers"][source].as_array().into_iter().flatten() {
+            let managed = managed_subscription_catalog(row,"antigravity");
+            let source = managed.as_ref().and_then(|r|r["cli"].as_str()).unwrap_or(source);
+            let row = managed.as_ref().unwrap_or(row);
+            let effective = agents::effective_provider(row);
+            let row = effective.as_ref();
             let catalog =
-                chat_fallback(row, "antigravity").unwrap_or(&row["agentCatalogs"]["antigravity"]);
+                chat_fallback(row, "antigravity").or_else(|| upstream_fallback(row,"antigravity")).unwrap_or(&row["agentCatalogs"]["antigravity"]);
             if !catalog.is_null() {
                 rows.push(json!([source, row["id"], catalog]));
             }
@@ -35,12 +40,25 @@ fn assignments(state: &Value) -> &[Value] {
 }
 
 pub(super) fn declarations(state: &Value) -> Result<Windows> {
+    declarations_for(state, None, &Windows::new())
+}
+
+fn declarations_for(
+    state: &Value,
+    requested: Option<&AgentTarget>,
+    owned: &Windows,
+) -> Result<Windows> {
     let selected = assignments(state);
     let mut out = Windows::new();
     let mut limits = Windows::new();
     for source in CLIS {
         for row in state["providers"][source].as_array().into_iter().flatten() {
-            let chat = chat_fallback(row, "antigravity");
+            let managed = managed_subscription_catalog(row,"antigravity");
+            let source = managed.as_ref().and_then(|r|r["cli"].as_str()).unwrap_or(source);
+            let row = managed.as_ref().unwrap_or(row);
+            let effective = agents::effective_provider(row);
+            let row = effective.as_ref();
+            let chat = chat_fallback(row, "antigravity").or_else(|| upstream_fallback(row,"antigravity"));
             let cat = chat.unwrap_or(&row["agentCatalogs"]["antigravity"]);
             if cat.is_null() {
                 continue;
@@ -49,13 +67,18 @@ pub(super) fn declarations(state: &Value) -> Result<Windows> {
                 chat.is_some() || cat["protocol"] == "gemini",
                 "Invalid agy protocol"
             );
-            for model in cat["models"].as_array().context("Missing agy catalog")? {
+            for model in cat["models"].as_array().context("Missing agy catalog")?.iter().filter(|m| is_chat_model(m)) {
                 let id = model["id"]
                     .as_str()
                     .filter(|id| agents::valid_model(id))
                     .context("Invalid agy model")?;
-                // Don't publish every Chat model in the shared Gemini namespace.
-                if chat.is_some()
+                // Fresh cards have no binding yet. Keep previously published Chat
+                // rows while still declared, so another launch cannot evict them.
+                if (chat.is_some() || managed.is_some())
+                    && !requested.is_some_and(|t| {
+                        t.source == source && t.provider_id == row["id"] && t.model == id
+                    })
+                    && !owned.get(id).is_some_and(|n| model["contextWindow"] == *n)
                     && !selected
                         .iter()
                         .map(|r| &r["target"])
@@ -317,14 +340,27 @@ impl ProviderConfigStore {
             !write || Self::AGY_MANAGED,
             "Unverified Antigravity platform"
         );
-        self.merge_catalog(&home.join(".gemini"), None, write)
+        self.merge_catalog(&home.join(".gemini"), None, None, write)
+    }
+
+    pub fn agy_catalog_for(
+        &self,
+        home: &Path,
+        target: &AgentTarget,
+        write: bool,
+    ) -> Result<Windows> {
+        ensure!(
+            !write || Self::AGY_MANAGED,
+            "Unverified Antigravity platform"
+        );
+        self.merge_catalog(&home.join(".gemini"), None, Some(target), write)
     }
 
     pub(super) fn check_catalog_change(&self, before: &Value, after: &Value) -> Result<()> {
         if let Some(profile) = &self.agy_profile
             && *before != inputs(after)
         {
-            self.merge_catalog(profile, Some(after), false)?;
+            self.merge_catalog(profile, Some(after), None, false)?;
         }
         Ok(())
     }
@@ -333,6 +369,7 @@ impl ProviderConfigStore {
         &self,
         profile: &Path,
         proposed: Option<&Value>,
+        requested: Option<&AgentTarget>,
         write: bool,
     ) -> Result<Windows> {
         check_tree(profile)?;
@@ -379,7 +416,41 @@ impl ProviderConfigStore {
                 &loaded
             }
         };
-        let mut desired = declarations(state)?;
+        let path = folder.join("config.json");
+        let manifest = self.root.join("agy-model-ownership.json");
+        let record = if checked(&manifest, false)? {
+            parse_config(&read_regular(&manifest)?)?
+        } else {
+            json!({})
+        };
+        let read = || -> Result<Vec<u8>> {
+            if checked(&path, false)? {
+                read_regular(&path)
+            } else {
+                Ok(b"{}".to_vec())
+            }
+        };
+        let bytes = read()?;
+        // The files may be on different volumes. Never infer ownership just
+        // because an external row happens to match. An interrupted publication
+        // is recoverable only if the whole file matches one recorded state.
+        let interrupted = record["pending"].is_object();
+        let owned: Windows = if interrupted {
+            let pending = &record["pending"];
+            let actual = digest(&bytes);
+            if pending["after"] == actual {
+                serde_json::from_value(pending["next"].clone())?
+            } else {
+                ensure!(
+                    pending["before"] == actual,
+                    "共享目录写入中断后又被修改，请先核对配置。"
+                );
+                serde_json::from_value(pending["previous"].clone())?
+            }
+        } else {
+            serde_json::from_value(record)?
+        };
+        let mut desired = declarations_for(state, requested, &owned)?;
         let selected = assignments(state);
         let mut pinned = Windows::new();
         let db = self.root.join("matou.sqlite");
@@ -411,48 +482,14 @@ impl ProviderConfigStore {
                 }
             }
         }
-        let path = folder.join("config.json");
-        let manifest = self.root.join("agy-model-ownership.json");
-        let record = if checked(&manifest, false)? {
-            parse_config(&read_regular(&manifest)?)?
-        } else {
-            json!({})
-        };
-        if desired.is_empty() && record == json!({}) {
+        if desired.is_empty() && owned.is_empty() && !interrupted {
             return Ok(desired);
         }
-        let read = || -> Result<Vec<u8>> {
-            if checked(&path, false)? {
-                read_regular(&path)
-            } else {
-                Ok(b"{}".to_vec())
-            }
-        };
-        let bytes = read()?;
         let mut config = parse_config(&bytes)?;
         ensure!(
             !contains_private(&config),
             "配置含独立网关或认证字段，拒绝重写。"
         );
-        // The files may be on different volumes. Never infer ownership just
-        // because an external row happens to match. An interrupted publication
-        // is recoverable only if the whole file matches one recorded state.
-        let interrupted = record["pending"].is_object();
-        let owned: Windows = if interrupted {
-            let pending = &record["pending"];
-            let actual = digest(&bytes);
-            if pending["after"] == actual {
-                serde_json::from_value(pending["next"].clone())?
-            } else {
-                ensure!(
-                    pending["before"] == actual,
-                    "共享目录写入中断后又被修改，请先核对配置。"
-                );
-                serde_json::from_value(pending["previous"].clone())?
-            }
-        } else {
-            serde_json::from_value(record)?
-        };
         let list = config
             .as_object_mut()
             .context("Invalid config")?
@@ -544,10 +581,59 @@ mod tests {
         let store = ProviderConfigStore::new(&root, ProviderConfigLocale::En);
         assert!(
             store
-                .merge_catalog(&root.join("alias/home/.gemini"), Some(&json!({})), true)
+                .merge_catalog(
+                    &root.join("alias/home/.gemini"),
+                    Some(&json!({})),
+                    None,
+                    true
+                )
                 .is_err()
         );
         assert!(!root.join("outside/home/.gemini").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn agy_catalog_retains_only_selected_chat_rows_across_launches() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root_path = root.path().canonicalize()?;
+        let profile = root_path.join(".gemini");
+        let store = ProviderConfigStore::new(&root_path, ProviderConfigLocale::En);
+        let path = profile.join("config/config.json");
+        fs::create_dir_all(path.parent().unwrap())?;
+        let external = json!({"modelId":"external","custom":true});
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"models":{"list":[external]}}))?,
+        )?;
+        let state = json!({"providers":{"codex":[
+            {"id":"chat","agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[
+                {"id":"a","contextWindow":30000},{"id":"b","contextWindow":60000},
+                {"id":"unused","contextWindow":10000},{"id":"external","contextWindow":20000}
+            ]}}},
+            {"id":"other","agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[{"id":"a","contextWindow":90000}]}}}
+        ]}});
+        let select = |provider: &str, model: &str| AgentTarget {
+            source: "codex".into(),
+            provider_id: provider.into(),
+            model: model.into(),
+        };
+        let publish = |target| store.merge_catalog(&profile, Some(&state), target, true);
+        assert!(publish(None)?.is_empty());
+        let a = select("chat", "a");
+        let b = select("chat", "b");
+        assert_eq!(publish(Some(&a))?.len(), 1);
+        assert_eq!(publish(Some(&b))?.len(), 2);
+        assert_eq!(publish(None)?.len(), 2);
+        let before = fs::read(&path)?;
+        assert_eq!(
+            parse_config(&before)?["models"]["list"],
+            json!([external, declaration("a", 30000), declaration("b", 60000)])
+        );
+        let other = select("other", "a");
+        assert!(publish(Some(&other)).is_err());
+        assert!(publish(Some(&select("chat", "external"))).is_err());
+        assert_eq!(fs::read(&path)?, before);
         Ok(())
     }
 
@@ -564,13 +650,17 @@ mod tests {
             assert!(!profile.exists());
         }
         assert_eq!(
-            store.merge_catalog(&profile, Some(&state), false)?["fixture"],
+            store.merge_catalog(&profile, Some(&state), None, false)?["fixture"],
             128000
         );
         assert!(!profile.exists());
         std::thread::scope(|scope| {
             for _ in 0..4 {
-                scope.spawn(|| store.merge_catalog(&profile, Some(&state), true).unwrap());
+                scope.spawn(|| {
+                    store
+                        .merge_catalog(&profile, Some(&state), None, true)
+                        .unwrap()
+                });
             }
         });
         let bytes = fs::read(&config)?;
@@ -581,7 +671,7 @@ mod tests {
         fs::hard_link(&config, root.join("outside"))?;
         assert!(
             store
-                .merge_catalog(&profile, Some(&json!({})), true)
+                .merge_catalog(&profile, Some(&json!({})), None, true)
                 .is_err()
         );
         assert_eq!(fs::read(&config)?, bytes);

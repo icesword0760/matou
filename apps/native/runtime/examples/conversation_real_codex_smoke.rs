@@ -149,6 +149,7 @@ fn smoke(root: &Path, wire: &Path) -> Check<()> {
         ],
         env: Default::default(),
         inherit_env: true,
+        ..Default::default()
     };
     let mut adapter = CodexAdapter::new(launch, spec.clone())
         .with_timeouts(Duration::from_secs(30), Duration::from_secs(5));

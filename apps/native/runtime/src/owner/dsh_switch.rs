@@ -35,6 +35,7 @@ fn prepare(
         // writer is released. No hook is registered for this dry run.
         dsh_launch::observation_profile(&config_dump, "./dsh/bridge.mjs", "", "", Some(&settings))?;
         Some(DshLaunch {
+            bridges: crate::dsh_bridges::Bridges::default(),
             route: None,
             search: None,
             switch: false,

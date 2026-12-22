@@ -190,16 +190,16 @@ impl MaterialTray {
     /// text paste (including a copied path) with the existing editor.
     pub fn paste(item: &ClipboardItem) -> Option<Intent> {
         use matou_native_runtime::protocol::DesktopImage;
-        let mut remaining = DesktopImage::MAX_BYTES;
         let mut images = Vec::new();
         for entry in item.entries() {
             let ClipboardEntry::Image(image) = entry else { continue };
             // Consume image paste even on refusal: a second text representation
             // must not appear in the editor as a fallback.
-            if images.len() == DesktopImage::MAX_COUNT || image.bytes.len() > remaining {
+            if images.len() == DesktopImage::MAX_COUNT
+                || image.bytes.len() > DesktopImage::MAX_SOURCE_BYTES
+            {
                 return Some(Intent::Images(Vec::new()));
             }
-            remaining -= image.bytes.len();
             images.push(image.clone());
         }
         (!images.is_empty()).then_some(Intent::Images(images))

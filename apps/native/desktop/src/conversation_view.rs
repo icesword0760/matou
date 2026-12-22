@@ -141,6 +141,7 @@ pub enum AgentCardAction {
     Fork,
     Worktree,
     New,
+    SwitchToTerminal,
     Close,
 }
 

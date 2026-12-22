@@ -139,7 +139,7 @@ fn desktop_image_batch_is_all_or_nothing_and_preview_only() {
 
 #[::core::prelude::v1::test]
 fn oversized_clipboard_image_is_consumed_without_copying_payload_or_pasting_text() {
-    let data = vec![0; matou_native_runtime::protocol::DesktopImage::MAX_BYTES + 1];
+    let data = vec![0; matou_native_runtime::protocol::DesktopImage::MAX_SOURCE_BYTES + 1];
     let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, data);
     let intent = MaterialTray::paste(&gpui::ClipboardItem::new_image(&image));
     assert!(matches!(intent, Some(Intent::Images(batch)) if batch.is_empty()));

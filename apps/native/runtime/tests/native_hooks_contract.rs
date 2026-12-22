@@ -44,8 +44,8 @@ fn claude_session_start_runs_with_an_empty_path_on_all_lifecycle_sources() -> Re
     let root = temp.path().join("空格 码头");
     fs::create_dir(&root)?;
     let mut roles = DispatchRolesConfig::default();
-    roles.default_agent = "agy".into();
-    roles.agents[0].role = "用户保存的角色".into();
+    roles.default_role = "agy".into();
+    roles.roles[0].role = "用户保存的角色".into();
     DispatchRolesStore::for_data_root(&root).save(roles)?;
     for source in ["startup", "resume", "clear", "compact"] {
         let output = hook(
@@ -63,7 +63,8 @@ fn claude_session_start_runs_with_an_empty_path_on_all_lifecycle_sources() -> Re
         assert!(context.contains("mt-foreman roles"));
         assert!(context.contains("mt-foreman owned"));
         assert!(context.contains("用户保存的角色"));
-        assert!(context.contains("反重力）**（默认兜底主力"));
+        assert!(context.contains("**点名攻坚**（`--role 点名攻坚` | 默认兜底主力"));
+        assert!(context.contains("工具: Antigravity（反重力）"));
     }
 
     let output = hook(&root, b"{}", true)?;

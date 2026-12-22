@@ -6,7 +6,9 @@ fn fixture() -> (AgentRoute, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     (
         AgentRoute {
+            thinking_switch: false,
             via_chat: true,
+            upstream_protocol: None,
             target: AgentTarget {
                 source: "codex".into(),
                 provider_id: "fixture".into(),
@@ -44,6 +46,28 @@ fn refuses_unknown_tools_and_modalities() {
 }
 
 fn mock(listener: TcpListener, reply: String) -> thread::JoinHandle<Value> {
+    mock_model(listener, reply, "deepseek-chat".into())
+}
+fn mock_model(
+    listener: TcpListener,
+    reply: String,
+    expected_model: String,
+) -> thread::JoinHandle<Value> {
+    mock_wire(
+        listener,
+        reply,
+        expected_model,
+        "/v1/chat/completions".into(),
+        "Bearer synthetic-provider-key".into(),
+    )
+}
+fn mock_wire(
+    listener: TcpListener,
+    reply: String,
+    expected_model: String,
+    path: String,
+    auth: String,
+) -> thread::JoinHandle<Value> {
     thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -58,8 +82,11 @@ fn mock(listener: TcpListener, reply: String) -> thread::JoinHandle<Value> {
                 while !headers.ends_with("\r\n\r\n") {
                     assert!(reader.read_line(&mut headers).unwrap() > 0)
                 }
-                assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
-                assert!(headers.contains("Bearer synthetic-provider-key"));
+                assert!(
+                    headers.starts_with(&format!("POST {path} HTTP/1.1")),
+                    "{headers}"
+                );
+                assert!(headers.contains(&auth));
                 let mut data = vec![
                     0;
                     headers
@@ -71,8 +98,10 @@ fn mock(listener: TcpListener, reply: String) -> thread::JoinHandle<Value> {
                 ];
                 reader.read_exact(&mut data).unwrap();
                 let body: Value = serde_json::from_slice(&data).unwrap();
-                assert_eq!(body["model"], "deepseek-chat");
-                assert!(body["messages"].to_string().contains("MARKER"));
+                if !path.contains("/models/") {
+                    assert_eq!(body["model"], expected_model);
+                }
+                assert!(body.to_string().contains("MARKER"));
                 assert!(!headers.contains("private-header"));
                 assert!(!body.to_string().contains("private-metadata"));
                 let content_type = if body["stream"] == true {
@@ -107,6 +136,78 @@ fn send(url: &str, path: &str, auth: &str, body: Value) -> String {
     socket.read_to_string(&mut reply).unwrap();
     reply
 }
+#[test]
+fn opencode_session_is_host_scoped_and_stable_only_for_the_run() {
+    use crate::codex_launch::compaction::tests::exchange_body;
+    const ANSWER: &str =
+        r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+    let mut sessions = std::collections::HashSet::new();
+    for (agent, host, required) in [
+        ("antigravity", "opencode.ai", true),
+        ("codex", "gateway.opencode.ai", true),
+        ("dsh", "opencode.ai", true),
+        ("dsh", "opencode.ai", true),
+        ("codex", "notopencode.ai", false),
+        ("antigravity", "opencode.ai.example.org", false),
+    ] {
+        let (mut route, listener) = fixture();
+        route.endpoint = format!("https://{host}/inference/go/v1");
+        route.via_chat = agent != "dsh";
+        let adapter = ChatAdapter::start_with_proxy(
+            agent,
+            &route,
+            ProxyEnvironment::loopback(listener.local_addr().unwrap()),
+            None,
+        )
+        .unwrap();
+        let (path, body) = match agent {
+            "antigravity" => (
+                "/v1beta/models/deepseek-chat:generateContent",
+                json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
+            ),
+            "codex" => (
+                "/v1/responses",
+                json!({"model":"deepseek-chat","input":"hello"}),
+            ),
+            _ => (
+                "/v1/chat/completions",
+                json!({"model":"deepseek-chat","messages":[{"role":"user","content":"hello"}]}),
+            ),
+        };
+        let mut previous = None;
+        for _ in 0..2 {
+            let server = exchange_body(&listener, "200 OK", ANSWER);
+            let headers = format!(
+                "Authorization: Bearer {}\r\nx-opencode-session: child-controlled",
+                adapter.token
+            );
+            let reply = send(&adapter.base_url, path, &headers, body.clone());
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            let (request, _) = server.join().unwrap();
+            assert!(request.starts_with("post /inference/go/v1/chat/completions "));
+            assert!(request.contains(&format!("host: {host}\r\n")));
+            assert!(!request.contains("child-controlled"));
+            let mut ids = request
+                .lines()
+                .filter_map(|line| line.strip_prefix("x-opencode-session: "));
+            if required {
+                let text = ids.next().expect("missing OpenCode session");
+                let id = uuid::Uuid::parse_str(text).unwrap();
+                assert_eq!(id.get_version_num(), 4);
+                assert_eq!(id.to_string(), text);
+                assert_ne!(id.simple().to_string(), adapter.token);
+                if let Some(previous) = previous {
+                    assert_eq!(id, previous);
+                } else {
+                    assert!(sessions.insert(id), "session reused across runs");
+                    previous = Some(id);
+                }
+            }
+            assert!(ids.next().is_none(), "unexpected session header for {host}");
+        }
+    }
+}
+
 #[test]
 fn token_host_path_and_lifetime_are_run_scoped() {
     let (mut route, listener) = fixture();
@@ -260,10 +361,43 @@ fn non_streaming_and_incomplete_tool_rejection() {
 }
 
 fn stock(agent: &str, bin: &str) {
+    stock_level(agent, bin, None)
+}
+
+fn stock_level(agent: &str, bin: &str, level: Option<&str>) {
     let root = tempfile::tempdir().unwrap();
-    let (route, listener) = fixture();
+    let (mut route, listener) = fixture();
+    if let Some(level) = level {
+        use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::En);
+        let provider=store.upsert(&json!({"cli":"claude-code","name":"fixture","model":"deepseek-flash","apiKey":route.api_key,"endpoint":"https://api.deepseek.com/anthropic",
+            "modelMetadata":[{"id":"deepseek-flash","contextWindow":1048576,"supportedEfforts":["low","high","max"]}]})).unwrap();
+        let plan = json!({"rows":[{"target":{"source":"claude-code","providerId":provider["id"],"model":"deepseek-flash"},"effort":"none"}],"defaultIndex":0});
+        store
+            .edit_agent_allocation(
+                agent,
+                false,
+                store.snapshot().unwrap()["revision"].as_u64().unwrap(),
+                Some(&plan),
+            )
+            .unwrap();
+        let mut card = store.agent_default(agent).unwrap().unwrap().binding();
+        assert!(
+            store
+                .session_efforts(agent, &card)
+                .unwrap()
+                .iter()
+                .any(|v| v == level)
+        );
+        card["agentEffort"] = json!(level);
+        let local = route.endpoint;
+        route = store.agent_launch(agent, Some(&card)).unwrap().unwrap();
+        assert!(route.thinking_switch);
+        // The sole network destination in this test is the loopback fixture.
+        route.endpoint = local;
+    }
     let adapter = ChatAdapter::start(agent, &route, &Default::default()).unwrap();
-    let server = mock(listener,"data: {\"choices\":[{\"delta\":{\"content\":\"FIXTURE_OK\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+    let server = mock_model(listener,"data: {\"choices\":[{\"delta\":{\"content\":\"FIXTURE_OK\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into(),route.target.model.clone());
     let mut cmd = std::process::Command::new(std::env::var_os(bin).unwrap());
     cmd.env_clear()
         .env("HOME", root.path())
@@ -286,6 +420,22 @@ fn stock(agent: &str, bin: &str) {
                 "10s",
                 "-p",
             ]),
+        "dsh" => {
+            let patch = root.path().join("fixture.yml");
+            let dump = "- id: llm-pi-ai\n- id: agent-default-model\n";
+            let content = crate::dsh_launch::model_patch_at(
+                dump,
+                &route,
+                &format!("{}/v1", adapter.base_url),
+            )
+            .unwrap();
+            assert!(!content.contains("reasoningEffort"));
+            std::fs::write(&patch, content).unwrap();
+            cmd.env("DSH_HOME", root.path().join("dsh"))
+                .env("MATOU_DSH_ROUTE_KEY", &adapter.token)
+                .args(["headless", "--patch"])
+                .arg(patch)
+        }
         "codex" => cmd
             .env("CODEX_HOME", root.path())
             .env("DEMO_KEY", &adapter.token)
@@ -300,7 +450,7 @@ fn stock(agent: &str, bin: &str) {
                 "-c",
                 "model_provider=\"fixture\"",
                 "-c",
-                "model=\"deepseek-chat\"",
+                &format!("model={}", json!(route.target.model)),
                 "-c",
                 "model_providers.fixture.name=\"fixture\"",
                 "-c",
@@ -323,13 +473,49 @@ fn stock(agent: &str, bin: &str) {
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .args(["--bare", "--model", "deepseek-chat", "-p"]),
     };
+    if agent == "codex"
+        && let Some(value) =
+            level.filter(|v| matou_native_core::provider_config::CODEX_EFFORTS.contains(v))
+    {
+        cmd.arg("-c")
+            .arg(format!("model_reasoning_effort={}", json!(value)));
+    }
     let out = cmd.arg("MARKER").output().unwrap();
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("FIXTURE_OK"),
         "{out:?}"
     );
-    server.join().unwrap();
+    let body = server.join().unwrap();
+    if let Some(level) = level {
+        assert_eq!(
+            body["thinking"]["type"],
+            if level == "none" {
+                "disabled"
+            } else {
+                "enabled"
+            }
+        );
+        if level == "none" {
+            assert!(body.get("reasoning_effort").is_none())
+        } else {
+            assert_eq!(body["reasoning_effort"], level)
+        }
+        println!(
+            "{agent} {level}: thinking={} reasoning_effort={}",
+            body["thinking"], body["reasoning_effort"]
+        );
+    }
 }
+#[test]
+#[ignore = "requires loopback-only sandbox and isolated CLI executables"]
+fn stock_effort_matrix() {
+    for (agent, bin) in [("codex", "MATOU_TEST_CODEX"), ("dsh", "MATOU_TEST_DSH")] {
+        for level in ["none", "low", "high", "max"] {
+            stock_level(agent, bin, Some(level))
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires isolated HOME, loopback-only sandbox and MATOU_TEST_CODEX"]
 fn stock_codex() {
@@ -554,7 +740,9 @@ fn real_third_party_interop_across_client_protocols() {
     let key = std::env::var("MATOU_REAL_CHAT_KEY").unwrap();
     let model = std::env::var("MATOU_REAL_CHAT_MODEL").unwrap();
     let route = AgentRoute {
+        thinking_switch: false,
         via_chat: true,
+        upstream_protocol: None,
         target: AgentTarget {
             source: "codex".into(),
             provider_id: "real-provider".into(),
@@ -629,4 +817,418 @@ fn real_third_party_interop_across_client_protocols() {
         res.starts_with("HTTP/1.1 200") && res.contains("tool_use") && res.contains("lookup_code"),
         "real tool call: {res}"
     );
+}
+
+#[test]
+fn agy_session_effort_reaches_chat_even_if_cli_omits_thinking() {
+    let (mut route, listener) = fixture();
+    route.effort = Some("max".into());
+    let adapter = ChatAdapter::start("antigravity", &route, &Default::default()).unwrap();
+    let server = mock(
+        listener,
+        json!({"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}).to_string(),
+    );
+    let res = send(
+        &adapter.base_url,
+        "/v1beta/models/deepseek-chat:generateContent",
+        &format!("Authorization: Bearer {}", adapter.token),
+        json!({"contents":[{"role":"user","parts":[{"text":"MARKER"}]}]}),
+    );
+    assert!(res.contains("hello"), "{res}");
+    assert_eq!(server.join().unwrap()["reasoning_effort"], "max");
+}
+
+#[test]
+fn hot_target_rewrites_model_and_effort_without_restarting_adapter() {
+    let (mut route, listener) = fixture();
+    route.effort = Some("high".into());
+    route.thinking_switch = true;
+    let adapter = ChatAdapter::start("antigravity", &route, &Default::default()).unwrap();
+    assert_eq!(adapter.current_target().model, "deepseek-chat");
+    assert_eq!(adapter.current_target().effort.as_deref(), Some("high"));
+
+    // Hot-swap model AND effort without restarting the adapter; child CLI still sends launch_model!
+    adapter.update_target(HotTarget {
+        model: "deepseek-v4-pro".into(),
+        capacity: 1_048_576,
+        effort: Some("low".into()),
+        thinking_switch: true,
+    });
+    assert_eq!(adapter.current_target().model, "deepseek-v4-pro");
+    assert_eq!(adapter.current_target().effort.as_deref(), Some("low"));
+
+    let server = mock_model(
+        listener,
+        json!({"choices":[{"message":{"content":"hot-ok"},"finish_reason":"stop"}]}).to_string(),
+        "deepseek-v4-pro".into(),
+    );
+    let res = send(
+        &adapter.base_url,
+        "/v1beta/models/deepseek-chat:generateContent",
+        &format!("Authorization: Bearer {}", adapter.token),
+        json!({"contents":[{"role":"user","parts":[{"text":"MARKER"}]}]}),
+    );
+    assert!(res.contains("hot-ok"), "{res}");
+    let upstream_req = server.join().unwrap();
+    assert_eq!(upstream_req["model"], "deepseek-v4-pro");
+    assert_eq!(upstream_req["reasoning_effort"], "low");
+    assert_eq!(upstream_req["thinking"]["type"], "enabled");
+
+    // Also verify DSH passthrough mode hot-swaps model + effort when child still sends launch_model.
+    let (mut dsh_route, dsh_listener) = fixture();
+    dsh_route.via_chat = false;
+    dsh_route.effort = Some("high".into());
+    dsh_route.thinking_switch = true;
+    let dsh = ChatAdapter::start("dsh", &dsh_route, &Default::default()).unwrap();
+    dsh.update_target(HotTarget {
+        model: "deepseek-v4-pro".into(),
+        capacity: 1_048_576,
+        effort: Some("none".into()),
+        thinking_switch: true,
+    });
+    let dsh_server = mock_model(
+        dsh_listener,
+        json!({"choices":[{"message":{"content":"dsh-hot"},"finish_reason":"stop"}]}).to_string(),
+        "deepseek-v4-pro".into(),
+    );
+    let dsh_res = send(
+        &dsh.base_url,
+        "/v1/chat/completions",
+        &format!("Authorization: Bearer {}", dsh.token),
+        json!({"model":"deepseek-chat","messages":[{"role":"user","content":"MARKER"}]}),
+    );
+    assert!(dsh_res.contains("dsh-hot"), "{dsh_res}");
+    let dsh_req = dsh_server.join().unwrap();
+    assert_eq!(dsh_req["model"], "deepseek-v4-pro");
+    assert_eq!(dsh_req["thinking"]["type"], "disabled");
+    assert!(dsh_req.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn agy_1_6_gemini_protobuf_tool_schema_normalizes_for_strict_chat_providers() {
+    let (route, listener) = fixture();
+    let adapter = ChatAdapter::start("antigravity", &route, &Default::default()).unwrap();
+    let server = mock(
+        listener,
+        json!({"choices":[{"message":{"content":"schema-ok"},"finish_reason":"stop"}]}).to_string(),
+    );
+    let body = json!({
+        "contents": [{"role": "user", "parts": [{"text": "MARKER"}]}],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "update_steps",
+                "description": "Update task checklist",
+                "parameters": {
+                    "type": "OBJECT",
+                    "propertyOrdering": ["steps", "ByteOffset", "type"],
+                    "properties": {
+                        "ByteOffset": {
+                            "type": "INTEGER",
+                            "nullable": true,
+                            "minimum": "0"
+                        },
+                        "type": {
+                            "type": "STRING",
+                            "minLength": "1"
+                        },
+                        "steps": {
+                            "type": "ARRAY",
+                            "minItems": "1",
+                            "maxItems": "12",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "done": {"type": "BOOLEAN"}
+                                }
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }
+            }]
+        }]
+    });
+    let res = send(
+        &adapter.base_url,
+        "/v1beta/models/deepseek-chat:generateContent",
+        &format!("Authorization: Bearer {}", adapter.token),
+        body,
+    );
+    assert!(res.contains("schema-ok"), "{res}");
+    let upstream = server.join().unwrap();
+    let params = &upstream["tools"][0]["function"]["parameters"];
+    assert_eq!(params["type"], "object");
+    assert!(params.get("propertyOrdering").is_none());
+    assert_eq!(
+        params["properties"]["ByteOffset"]["type"],
+        json!(["integer", "null"])
+    );
+    assert!(params["properties"]["ByteOffset"].get("nullable").is_none());
+    assert_eq!(params["properties"]["ByteOffset"]["minimum"], json!(0.0));
+    // A property literally named "type" must remain an object schema, not get lowercased into a string.
+    assert_eq!(params["properties"]["type"]["type"], "string");
+    assert_eq!(params["properties"]["type"]["minLength"], json!(1));
+    assert_eq!(params["properties"]["steps"]["type"], "array");
+    assert_eq!(params["properties"]["steps"]["minItems"], json!(1));
+    assert_eq!(params["properties"]["steps"]["maxItems"], json!(12));
+    assert_eq!(params["properties"]["steps"]["items"]["type"], "object");
+    assert_eq!(
+        params["properties"]["steps"]["items"]["properties"]["done"]["type"],
+        "boolean"
+    );
+}
+
+#[test]
+fn single_protocol_upstreams_serve_all_four_clients_without_exposing_keys() {
+    for upstream in ["anthropic-messages", "gemini", "openai-responses"] {
+        for agent in ["antigravity", "codex", "dsh", "claude-code"] {
+            let (mut route, listener) = fixture();
+            route.via_chat = false;
+            route.upstream_protocol = Some(upstream.into());
+            if upstream != "openai-responses" {
+                route.endpoint = route.endpoint.trim_end_matches("/v1").to_owned();
+            }
+            let (path, auth, response) = match upstream {
+                "anthropic-messages" => (
+                    "/v1/messages",
+                    "x-api-key: synthetic-provider-key",
+                    json!({"content":[{"type":"text","text":"native-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}),
+                ),
+                "gemini" => (
+                    "/v1beta/models/deepseek-chat:generateContent",
+                    "x-goog-api-key: synthetic-provider-key",
+                    json!({"candidates":[{"content":{"parts":[{"text":"native-ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}),
+                ),
+                _ => (
+                    "/v1/responses",
+                    "Bearer synthetic-provider-key",
+                    json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"native-ok"}]}],"usage":{"input_tokens":3,"output_tokens":1}}),
+                ),
+            };
+            let server = mock_wire(
+                listener,
+                response.to_string(),
+                "deepseek-chat".into(),
+                path.into(),
+                auth.into(),
+            );
+            let adapter = ChatAdapter::start(agent, &route, &Default::default()).unwrap();
+            let (path, body) = match agent {
+                "antigravity" => (
+                    "/v1beta/models/deepseek-chat:generateContent",
+                    json!({"contents":[{"role":"user","parts":[{"text":"MARKER"}]}]}),
+                ),
+                "codex" => (
+                    "/v1/responses",
+                    json!({"model":"deepseek-chat","input":"MARKER"}),
+                ),
+                "dsh" => (
+                    "/v1/chat/completions",
+                    json!({"model":"deepseek-chat","messages":[{"role":"user","content":"MARKER"}]}),
+                ),
+                _ => (
+                    "/v1/messages",
+                    json!({"model":"deepseek-chat","messages":[{"role":"user","content":"MARKER"}],"max_tokens":4096}),
+                ),
+            };
+            let reply = send(
+                &adapter.base_url,
+                path,
+                &format!("Authorization: Bearer {}", adapter.token),
+                body,
+            );
+            assert!(
+                reply.starts_with("HTTP/1.1 200"),
+                "{agent} {upstream} {reply}"
+            );
+            assert!(reply.contains("native-ok"), "{reply}");
+            assert!(!reply.contains("synthetic-provider-key"));
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn single_protocol_streams_translate_text_and_finish_for_every_client() {
+    for upstream in ["anthropic-messages", "gemini", "openai-responses"] {
+        for agent in ["antigravity", "codex", "dsh", "claude-code"] {
+            let (mut route, listener) = fixture();
+            route.via_chat = false;
+            route.upstream_protocol = Some(upstream.into());
+            if upstream != "openai-responses" {
+                route.endpoint = route.endpoint.trim_end_matches("/v1").to_owned();
+            }
+            let (path, auth, response) = match upstream {
+                "anthropic-messages" => (
+                    "/v1/messages",
+                    "x-api-key: synthetic-provider-key",
+                    vec![
+                        json!({"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":7,"cache_creation_input_tokens":5}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"stream-ok"}}),
+                        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_fixture","name":"read","input":{}}}),
+                        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file\":\"a\"}"}}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+                        json!({"type":"message_stop"}),
+                    ],
+                ),
+                "gemini" => (
+                    "/v1beta/models/deepseek-chat:streamGenerateContent?alt=sse",
+                    "x-goog-api-key: synthetic-provider-key",
+                    vec![
+                        json!({"candidates":[{"content":{"parts":[{"text":"stream-ok"}]}}]}),
+                        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"file":"a"}}}]}}]}),
+                        json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"thoughtsTokenCount":5}}),
+                    ],
+                ),
+                _ => (
+                    "/v1/responses",
+                    "Bearer synthetic-provider-key",
+                    vec![
+                        json!({"type":"response.output_text.delta","delta":"stream-ok"}),
+                        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_fixture","name":"read"}}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"file\":\"a\"}"}),
+                        json!({"type":"response.completed","response":{"usage":{"input_tokens":13,"output_tokens":12,"input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":5}}}}),
+                    ],
+                ),
+            };
+            let wire = response
+                .into_iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>();
+            let server = mock_wire(
+                listener,
+                wire,
+                "deepseek-chat".into(),
+                path.into(),
+                auth.into(),
+            );
+            let adapter = ChatAdapter::start(agent, &route, &Default::default()).unwrap();
+            let (path, mut body) = match agent {
+                "antigravity" => (
+                    "/v1beta/models/deepseek-chat:streamGenerateContent",
+                    json!({"contents":[{"role":"user","parts":[{"text":"MARKER"}]}]}),
+                ),
+                "codex" => (
+                    "/v1/responses",
+                    json!({"model":"deepseek-chat","input":"MARKER","stream":true}),
+                ),
+                "dsh" => (
+                    "/v1/chat/completions",
+                    json!({"model":"deepseek-chat","messages":[{"role":"user","content":"MARKER"}],"stream":true}),
+                ),
+                _ => (
+                    "/v1/messages",
+                    json!({"model":"deepseek-chat","messages":[{"role":"user","content":"MARKER"}],"max_tokens":4096,"stream":true}),
+                ),
+            };
+            body["tools"] = match agent {
+                "antigravity" => {
+                    json!([{"functionDeclarations":[{"name":"read","parameters":{"type":"OBJECT"}}]}])
+                }
+                "claude-code" => json!([{"name":"read","input_schema":{"type":"object"}}]),
+                "codex" => {
+                    json!([{"type":"function","name":"read","parameters":{"type":"object"}}])
+                }
+                _ => {
+                    json!([{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}])
+                }
+            };
+            let reply = send(
+                &adapter.base_url,
+                path,
+                &format!("Authorization: Bearer {}", adapter.token),
+                body,
+            );
+            assert!(
+                reply.starts_with("HTTP/1.1 200"),
+                "{agent} {upstream} {reply}"
+            );
+            if agent == "codex" && upstream == "anthropic-messages" {
+                assert!(reply.contains(r#""input_tokens":15"#) && reply.contains(r#""cached_tokens":7"#));
+            }
+            if agent == "codex" && upstream == "gemini" {
+                assert!(reply.contains(r#""output_tokens":7"#) && reply.contains(r#""reasoning_tokens":5"#));
+            }
+            if agent == "codex" && upstream == "openai-responses" {
+                assert!(reply.contains(r#""input_tokens":13"#) && reply.contains(r#""output_tokens":12"#));
+                assert!(reply.contains(r#""cached_tokens":8"#) && reply.contains(r#""reasoning_tokens":5"#));
+            }
+            assert!(reply.contains("stream-ok"), "{agent} {upstream} {reply}");
+            assert!(
+                !reply.contains("stream failed"),
+                "{agent} {upstream} {reply}"
+            );
+            assert!(reply.contains("read"), "{agent} {upstream} {reply}");
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn parallel_tool_results_reach_messages_and_gemini_as_one_user_turn() {
+    for upstream in ["anthropic-messages", "gemini"] {
+        let (mut route, listener) = fixture();
+        route.via_chat = false;
+        route.upstream_protocol = Some(upstream.into());
+        route.endpoint = route.endpoint.trim_end_matches("/v1").to_owned();
+        let gemini = upstream == "gemini";
+        let path = if gemini {
+            "/v1beta/models/deepseek-chat:generateContent"
+        } else {
+            "/v1/messages"
+        };
+        let auth = if gemini {
+            "x-goog-api-key: synthetic-provider-key"
+        } else {
+            "x-api-key: synthetic-provider-key"
+        };
+        let response = if gemini {
+            json!({"candidates":[{"content":{"parts":[{"text":"parallel-ok"}]},"finishReason":"STOP"}]})
+        } else {
+            json!({"content":[{"type":"text","text":"parallel-ok"}],"stop_reason":"end_turn"})
+        };
+        let server = mock_wire(
+            listener,
+            response.to_string(),
+            "deepseek-chat".into(),
+            path.into(),
+            auth.into(),
+        );
+        let adapter = ChatAdapter::start("dsh", &route, &Default::default()).unwrap();
+        let body = upstream::parallel_regression_tests::conversation();
+        let result = send(
+            &adapter.base_url,
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {}", adapter.token),
+            body,
+        );
+        assert!(result.starts_with("HTTP/1.1 200"), "{result}");
+        assert!(result.contains("parallel-ok"));
+        let wire = server.join().unwrap();
+        let rows = wire[if gemini { "contents" } else { "messages" }]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0]["role"] != pair[1]["role"])
+        );
+        let parts = rows[2][if gemini { "parts" } else { "content" }]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), 4);
+        if gemini {
+            assert_eq!(parts[0]["functionResponse"]["name"], "read_first");
+            assert_eq!(parts[1]["functionResponse"]["name"], "read_second");
+            assert_eq!(
+                parts[0]["functionResponse"]["response"]["result"],
+                r#"{"value":42}"#
+            );
+        } else {
+            assert_eq!(parts[0]["tool_use_id"], "a");
+            assert_eq!(parts[1]["tool_use_id"], "b");
+            assert_eq!(parts[0]["content"], r#"{"value":42}"#);
+        }
+    }
 }

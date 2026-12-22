@@ -15,6 +15,8 @@ pub struct DesktopImage {
     #[serde(serialize_with = "encode", deserialize_with = "decode")]
     data: ImageBytes,
     file: Option<(PathBuf, Stamp)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compressed: bool,
     #[cfg(windows)]
     selected_proof: Option<[u8; 32]>,
     pub(crate) revision: u64,
@@ -56,7 +58,7 @@ fn stamp(m: fs::Metadata) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
-    if !m.is_file() || m.len() == 0 || m.len() > DesktopImage::MAX_BYTES as u64 {
+    if !m.is_file() || m.len() == 0 || m.len() > DesktopImage::MAX_SOURCE_BYTES as u64 {
         return None;
     }
     Some(Stamp {
@@ -88,7 +90,9 @@ impl ImagePreview {
 }
 
 impl DesktopImage {
-    pub const MAX_BYTES: usize = 768 * 1024;
+    pub const MAX_SOURCE_BYTES: usize = 20 * 1024 * 1024;
+    pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+    pub const SINGLE_IMAGE_TARGET_BYTES: usize = 960 * 1024;
     pub const MAX_COUNT: usize = 4;
     pub fn at_revision(mut self, revision: u64) -> Self {
         self.revision = revision;
@@ -107,10 +111,11 @@ impl DesktopImage {
         Self::clipboard_preview(data).map(|(image, _)| image)
     }
     pub fn clipboard_preview(data: Vec<u8>) -> Option<(Self, image::RgbaImage)> {
-        let (data, thumbnail) = ImageBytes::with_thumbnail(data)?;
+        let (data, thumbnail, compressed) = ImageBytes::with_thumbnail_and_compression(data)?;
         Some((Self {
             data,
             file: None,
+            compressed,
             revision: 0,
             #[cfg(windows)]
             selected_proof: None,
@@ -123,6 +128,13 @@ impl DesktopImage {
         if !path.is_absolute() || path.to_str()?.len() > 4096 {
             return None;
         }
+        #[cfg(unix)]
+        let path = {
+            if !path.symlink_metadata().ok()?.is_file() {
+                return None;
+            }
+            path.parent()?.canonicalize().ok()?.join(path.file_name()?)
+        };
         // Also rejects aliases, special files and Windows reparse points. Do not
         // compare Windows picker spelling to canonicalize's verbatim prefix.
         let local = Grant {
@@ -184,15 +196,22 @@ impl DesktopImage {
     }
     pub(crate) fn verify(&self, root: &Path) -> Result<(&str, Vec<u8>), Error> {
         let (path, expected) = self.file.as_ref().ok_or(Error::Denied)?;
+        let parent = path.parent().ok_or(Error::Denied)?;
+        let size_mismatch = if self.compressed {
+            self.data.len() > Self::MAX_BYTES
+        } else {
+            self.data.len() as u64 != expected.len
+        };
         if !root.is_absolute()
-            || !path.starts_with(root)
+            || !path.is_absolute()
             || path.as_os_str().len() > 4096
-            || self.data.len() as u64 != expected.len
+            || size_mismatch
         {
             return Err(Error::Denied);
         }
+        let proof_root = if path.starts_with(root) { root } else { parent };
         let proof = Grant {
-            root: root.into(),
+            root: proof_root.into(),
             path: path.clone(),
             selected: None,
             reference: true,
@@ -245,4 +264,46 @@ pub(super) fn preview<'de, D: serde::Deserializer<'de>>(
         }
     }
     d.deserialize_seq(Batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_retina_png_auto_compresses_and_allows_outside_workspace_pick() {
+        let width = 1200u32;
+        let height = 900u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..(width * height) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            rgba.push((seed & 0xff) as u8);
+            rgba.push(((seed >> 8) & 0xff) as u8);
+            rgba.push(((seed >> 16) & 0xff) as u8);
+            rgba.push(255);
+        }
+        let img = image::RgbaImage::from_raw(width, height, rgba).unwrap();
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png_bytes.len() > 768 * 1024);
+
+        let pasted = DesktopImage::clipboard(png_bytes.clone()).expect("large screenshot compressed");
+        assert!(pasted.compressed);
+        assert!(pasted.bytes().checked().unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(pasted.len_bytes() <= 960 * 1024);
+
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let screenshot = outside.path().join("DesktopScreenshot.png");
+        std::fs::write(&screenshot, &png_bytes).unwrap();
+        let picked = DesktopImage::selected(screenshot).expect("external screenshot picked");
+        assert!(picked.compressed);
+        assert!(picked.bytes().checked().unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+        let (name, proof) = picked.verify(workspace.path()).expect("external pick verified");
+        assert_eq!(name, "DesktopScreenshot.png");
+        assert_eq!(proof.len(), 32);
+    }
 }

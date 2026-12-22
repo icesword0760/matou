@@ -194,10 +194,10 @@ fn codex_launch_promotes_exact_commands_on_the_same_card() -> Result<()> {
         )?;
         let roles = DispatchRolesStore::for_data_root(&child.data);
         let mut config = DispatchRolesConfig {
-            default_agent: "dsh".into(),
+            default_role: "ui".into(),
             ..Default::default()
         };
-        config.agents[1].role = "离线启动职责夹具".into();
+        config.roles[1].role = "离线启动职责夹具".into();
         let saved = roles.save(config)?;
         let db = Connection::open(child.data.join("matou.sqlite"))?;
         db.busy_timeout(TIMEOUT)?;

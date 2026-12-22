@@ -4,7 +4,7 @@
 
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use matou_native_desktop::{
-    assets, macos, recovery_water_view, rename_input, tab_dialog_style, workspace_drag,
+    assets, macos, recovery_water_view, skin_engine, tab_dialog_style, workspace_drag,
 };
 
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -17,6 +17,9 @@ mod carousel_motion;
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "../src/history_view.rs"]
 mod history_view;
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[path = "../src/rename_input.rs"]
+mod rename_input;
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "../src/provider_settings.rs"]
 mod provider_settings;
@@ -49,6 +52,28 @@ mod workspace {
     use matou_native_runtime::protocol::ClaudeRoleAssignmentsReply;
 
     include!("../src/workspace.rs");
+
+    pub(super) struct FooterSample(pub Entity<Workspace>);
+    impl Render for FooterSample {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |workspace, cx| {
+                div().flex().flex_col().size_full().justify_end().bg(rgb(0xf5f6f8))
+                    .child(workspace.terminal_hud(Some("fixture"), false, window, cx))
+            })
+        }
+    }
+
+    impl Workspace {
+        pub(super) fn open_sample_footer(&mut self, locale: InterfaceLocale, window: &mut Window, cx: &mut Context<Self>) {
+            self.expose_settings_fixture(false);
+            self.locale = locale;
+            self.order.push("fixture".into());
+            self.focused = Some("fixture".into());
+            self.graph = serde_json::json!({"nodes":[{"sessionId":"fixture","currentMode":"antigravity",
+                "model":"gpt-5.5","workStatus":"idle"}]});
+            self.toggle_footer_popover(FooterMenu::Model, window, cx);
+        }
+    }
 
     impl Workspace {
         pub(super) fn new_for_settings_probe(
@@ -857,7 +882,7 @@ mod probe {
         let saved = config.snapshot().unwrap().config;
         assert_eq!((saved.idle_min, saved.max_min), (13., 49.));
         update_shell(window, cx, |shell, window, cx| {
-            shell.probe_dispatch_model_focus(2, window, cx)
+            shell.probe_dispatch_model_focus(3, window, cx)
         });
         draw(window, cx);
         press(window, "enter", cx);
@@ -875,8 +900,8 @@ mod probe {
         draw(window, cx);
         save(cx);
         let saved = config.snapshot().unwrap().config;
-        assert_eq!(saved.agents[2].model, "gpt-oss-120b-medium");
-        assert_eq!(saved.agents[2].effort, "medium");
+        assert_eq!(saved.roles[3].model, "gpt-oss-120b-medium");
+        assert_eq!(saved.roles[3].effort, "medium");
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
@@ -3971,6 +3996,46 @@ mod probe {
         }).detach();
     }
 
+    fn footer_capture(name: String, cx: &mut App) {
+        let (commands, sink) = runtime_bridge::probe_channel();
+        let (_tx, rx) = async_channel::unbounded();
+        let locale = if name.ends_with("-en") { InterfaceLocale::English } else { InterfaceLocale::Chinese };
+        let bounds = Bounds::centered(None, size(px(900.), px(640.)), cx);
+        let window = cx.open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            |window, cx| cx.new(|cx| crate::workspace::FooterSample(cx.new(|cx|
+                Workspace::new_for_settings_probe(commands, rx, window, cx)))),
+        ).unwrap();
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            window.update(cx, |sample, window, cx| {
+                sample.0.update(cx, |workspace, cx| {
+                    workspace.open_sample_footer(locale, window, cx);
+                    let request = std::iter::from_fn(|| sink.try_recv().ok()).find_map(|cmd| match cmd {
+                        Command::InspectAgentModels { request_id, .. } => Some(request_id),
+                        _ => None,
+                    }).expect("menu request");
+                    let mut menu = json!({"state":"menu","requestId":request,"sessionId":"fixture","runId":"test","bindingId":"thread",
+                        "revision":1, "workStatus":"idle","agent":"antigravity","used":100,"currentName":"ChatGPT",
+                        "current":{"source":"codex-subscription","providerId":"chatgpt","model":"gpt-5.5"},
+                        "model":"gpt-5.5","currentEffort":"high","effortOptions":["low","high"],
+                        "groups":[
+                            {"name":"ChatGPT","source":"codex-subscription","providerId":"chatgpt","endpoint":"","models":[{"id":"gpt-5.5","contextWindow":272000,"fits":true}]},
+                            {"name":"Antigravity","source":"antigravity-subscription","providerId":"agy","endpoint":"","models":[{"id":"gemini-pro","contextWindow":512000,"fits":true}]},
+                            {"name":"OpenCode","source":"claude-code","providerId":"api","viaChat":true,"endpoint":"https://example.invalid/v1","models":[{"id":"chat-demo","contextWindow":200000,"fits":true}]}
+                        ]});
+                    if name.contains("-blocked-") {
+                        menu["groups"][1]["unavailable"] = json!(true);
+                        menu["groups"][1]["models"][0]["fits"] = json!(false);
+                    }
+                    workspace.receive_model_results(&mut json!({"agentModelResults":[menu]}),window,cx);
+                });
+                window.refresh();
+            }).unwrap();
+            capture_visible_window(window.into(), &name, cx).await;
+        }).detach();
+    }
+
     fn scheme2_capture(state: &str, cx: &mut App) {
         let root = probe_root(state);
         let dark = state.ends_with("-dark");
@@ -3984,9 +4049,14 @@ mod probe {
         )
         .unwrap();
         let english = state.ends_with("-en");
+        let unified_agent = state.strip_prefix("scheme2-unified-")
+            .and_then(|value| value.strip_suffix("-en").or_else(|| value.strip_suffix("-zh")))
+            .filter(|agent| matches!(*agent, "claude-code" | "antigravity" | "codex" | "dsh"))
+            .map(str::to_owned);
         let narrow = state.contains("-narrow-");
         let width = if narrow { 640. } else { 1260. };
-        let (window, sink) = open_window_sized(Some(state), size(px(width), px(1120.)), cx);
+        let height = if unified_agent.is_some() { 1380. } else { 1120. };
+        let (window, sink) = open_window_sized(Some(state), size(px(width), px(height)), cx);
         window
             .update(cx, |view, window, cx| {
                 let preference = if english {
@@ -4059,9 +4129,43 @@ mod probe {
                     "haiku":{"providerId":"deepseek","model":"deepseek-v4-flash"}
                 })
             };
-            let rows = if fresh { vec![official] } else { vec![official, antigravity, chatgpt, deepseek] };
+            let mut rows = if fresh { vec![official] } else { vec![official, antigravity, chatgpt, deepseek] };
+            let mut agent_settings = json!({});
+            if unified_agent.is_some() {
+                // Synthetic discovery results. The recording transport never makes
+                // HTTP requests, launches an agent or reads local login state.
+                for row in rows.iter_mut().filter(|row| row["id"] == "deepseek") {
+                    row["agentCatalogs"] = json!({
+                        "claude-code":{"protocol":"anthropic-messages","endpoint":"https://api.deepseek.com/anthropic","models":[{"id":"deepseek-v4-pro","contextWindow":512000}]},
+                        "dsh":{"protocol":"openai-completions","endpoint":"https://api.deepseek.com/v1","models":[{"id":"deepseek-v4-pro","contextWindow":512000}]}
+                    });
+                }
+                rows.push(json!({"id":"opencode","cli":"claude-code","name":"OpenCode",
+                    "endpoint":"https://opencode.ai/inference/go/anthropic","hasApiKey":true,
+                    "model":"chat-demo","modelMetadata":[{"id":"chat-demo","contextWindow":200000}],
+                    "agentCatalogs":{
+                        "claude-code":{"protocol":"anthropic-messages","endpoint":"https://opencode.ai/inference/go/anthropic","models":[{"id":"chat-demo","contextWindow":200000}]},
+                        "dsh":{"protocol":"openai-completions","endpoint":"https://opencode.ai/inference/go/v1","models":[{"id":"chat-demo","contextWindow":200000}]}
+                    }}));
+                for agent in ["claude-code","antigravity","codex","dsh"] {
+                    agent_settings[agent]["allocation"] = json!({
+                        "defaultIndex":1,
+                        "rows":[
+                            {"target":{"source":if agent == "antigravity" {"agy-native"} else if agent == "codex" {"codex-native"} else if agent == "dsh" {"dsh-native"} else {"claude-native"},"providerId":"","model":""}},
+                            {"target":{"source":"codex-subscription","providerId":"chatgpt","model":"gpt-5.5"},"effort":"high"},
+                            {"target":{"source":"antigravity-subscription","providerId":"antigravity","model":"gemini-pro"}},
+                            {"target":{"source":"claude-code","providerId":"opencode","model":"chat-demo"}}
+                        ]});
+                }
+            }
+            let response = if unified_agent.is_some() {
+                ProviderSettingsResult::Snapshot(json!({"revision":1,
+                    "providers":{"claude-code":rows,"codex":[],"antigravity":[],"dsh":[]},
+                    "activeProviderIds":{"claude-code":"deepseek"},
+                    "agentSettings":agent_settings}))
+            } else { snapshot(rows, if fresh {"anthropic-official"} else {"deepseek"}) };
             window.update(cx, |view, window, cx| {
-                view.provider_reply(result(read, snapshot(rows, if fresh {"anthropic-official"} else {"deepseek"})), window, cx);
+                view.provider_reply(result(read, response), window, cx);
             }).unwrap();
             allocation_reply(window, cx, allocation, Some(saved));
             let Command::GetClaudeModelCatalog { request_id } = business(&sink).unwrap() else {
@@ -4071,6 +4175,13 @@ mod probe {
                 view.model_catalog_reply(json!({"requestId": request_id, "models": []}), window, cx);
             }).unwrap();
             draw(window, cx);
+            if let Some(agent) = unified_agent.as_deref() {
+                update_shell(window, cx, |shell, window, cx| {
+                    shell.configure_agent_readiness(Some(vec![]));
+                    shell.select_agent_tab(agent, window, cx);
+                });
+                draw(window, cx);
+            }
             if state.contains("-expanded-") || state.contains("-menu-") {
                 let control = if state.contains("-expanded-") {"expand"} else {"all"};
                 check_shell(window, cx, |shell, _| {
@@ -4199,7 +4310,11 @@ mod probe {
             if let Some(state) = state.as_deref().filter(|state| state.starts_with("notifications-")) {
                 notification_settings_capture(state, cx);
             } else if let Some(state) = state.as_deref().filter(|state| state.starts_with("scheme2-")) {
-                scheme2_capture(state, cx);
+                if state.starts_with("scheme2-unified-footer-") {
+                    footer_capture(state.to_owned(), cx);
+                } else {
+                    scheme2_capture(state, cx);
+                }
             } else if let Some(state) = state.as_deref().filter(|state| {
                 state.starts_with("provider-") && *state != "provider-editor-official-light"
             }) {

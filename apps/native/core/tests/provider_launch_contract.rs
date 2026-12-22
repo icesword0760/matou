@@ -1974,8 +1974,12 @@ fn projects_model_effort_and_permissions_in_order() -> Result<()> {
                 .collect::<Vec<_>>()
         );
     }
-    let launch = prepare(temp.path(), json!({"model": "custom-small[1M]"}), &[])?;
-    assert_eq!(launch.argv, ["--model", "custom-small[1M]"]);
+    // A literal model that also appears in a role mapping follows the provider
+    // level when that role is set to follow. A context suffix does not change it.
+    for literal in ["custom-small", "custom-small[1M]"] {
+        let launch = prepare(temp.path(), json!({"model": literal}), &[])?;
+        assert_eq!(launch.argv, ["--model", literal, "--effort", "medium"]);
+    }
     let launch = prepare(temp.path(), json!({"model": ""}), &[])?;
     assert_eq!(launch.argv, ["--effort", "medium"]);
     Ok(())
@@ -2913,5 +2917,19 @@ fn shared_chat_requires_gateway_for_claude() -> Result<()> {
     validate_claude_role_assignments(root,&assignments)?;
     let launch=prepare_new(root,&assignments)?;
     assert!(launch.gateway.is_some(),"Messages must never go directly to Chat Completions");
+    Ok(())
+}
+
+#[test]
+fn declared_controls_can_be_changed_after_launching_with_follow() -> Result<()> {
+    let root=tempfile::tempdir()?;
+    let mut p=json!({"id":"new","cli":"claude-code","model":"new-model","endpoint":"https://example.invalid/anthropic","apiKey":"fixture","modelMetadata":[{"id":"new-model","contextWindow":128000,"supportedEfforts":["low","high"]}]});
+    let launch=|provider:&Value|->Result<bool>{
+        std::fs::write(root.path().join("provider-config.json"),config(json!([provider]),"new").to_string())?;
+        Ok(prepare_new(root.path(),&json!({}))?.gateway.is_some())
+    };
+    assert!(launch(&p)?,"a declared model needs a route to change effort before turn one");
+    p["modelMetadata"][0]["supportedEfforts"]=json!([]);
+    assert!(!launch(&p)?);
     Ok(())
 }

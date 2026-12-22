@@ -26,6 +26,12 @@ pub struct OfficialClaudeOAuth {
     pub provider_name: String,
 }
 
+impl OfficialClaudeOAuth {
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct OfficialClaudeEnvironment {
     config_dir: Option<PathBuf>,

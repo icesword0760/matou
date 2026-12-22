@@ -123,7 +123,12 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
                 Some(owner) if caller["ref"] != owner => {
                     state["pendingExternalSend"] = json!({"caller": caller, "at": timestamp()});
                 }
-                _ => {}
+                // The owner's conversation file can appear or change after the first round.
+                _ => {
+                    if caller["transcriptPath"].is_string() {
+                        state["ownerSession"]["transcriptPath"] = caller["transcriptPath"].clone();
+                    }
+                }
             }
         }
         super::process::launch_turn_locked(
@@ -445,7 +450,7 @@ fn wait_for_answer(directory: &Path, files: &Path, n: u64, minutes: f64) -> Resu
             if started.elapsed() >= until {
                 write_json(&outcome, &json!({"status": "timedout"}))?;
                 println!(
-                    "等了 {minutes} 分钟没有收到回答。\n需要授权的操作请停下等待。其他问题按本轮「开工与沟通」处理，未明确时暂停相关工作并说明在等什么。用 inbox 查看迟到的回答。"
+                    "等了 {minutes} 分钟没有收到回答。\n方向分歧、原意核对、要求升级给用户的问题，以及需要用户授权的操作：停下结束本轮，在交活报告里写明在等什么，不要按自己的倾向先做。其他不影响方向的小问题按提问时写的暂定做法继续，之后用 inbox 查看迟到的回答。"
                 );
                 return Ok(true);
             }
@@ -571,7 +576,13 @@ pub(super) fn notify_started(directory: &Path, state: &mut Value, round: u64) {
     }
 }
 
-pub(super) fn notify_owner_wakeup(directory: &Path, state: &Value, round: u64, message: &str) {
+pub(super) fn notify_owner_wakeup(
+    directory: &Path,
+    state: &Value,
+    round: u64,
+    message: &str,
+    completed: bool,
+) {
     let Some(owner) = state["ownerSession"]["ref"].as_str() else {
         return;
     };
@@ -584,6 +595,7 @@ pub(super) fn notify_owner_wakeup(directory: &Path, state: &Value, round: u64, m
             "round": round,
             "task": task,
             "wakeupMessage": message,
+            "completed": completed,
             "at": timestamp(),
         });
         let log = OpenOptions::new()
@@ -620,6 +632,22 @@ fn notify_owner(directory: &Path) -> Result<i32> {
     let owner = body["ownerRef"].as_str().context("缺少发起会话")?;
     let round = body["round"].as_u64().context("缺少任务轮次")?;
     let wakeup_message = body["wakeupMessage"].as_str();
+    // After answering a question the owner often runs watch again and reads the
+    // result there. Give it a moment so the session is not interrupted twice.
+    if wakeup_message.is_some() && body["completed"] == true {
+        let grace = std::env::var("FOREMAN_DONE_WAKE_GRACE_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(8_000);
+        thread::sleep(Duration::from_millis(grace));
+        if super::final_seen(directory, round) {
+            eprintln!(
+                "{} 第 {round} 轮结果已由 watch 送达，不再唤醒发起会话",
+                timestamp()
+            );
+            return Ok(0);
+        }
+    }
     let query = || -> Option<String> {
         let data: Value = serde_json::from_slice(&mt(&["list", "--all", "--json"]).ok()?).ok()?;
         Some(

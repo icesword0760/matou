@@ -474,6 +474,16 @@ impl Run {
         })
     }
 
+    pub(super) fn take_interruption(&mut self, reply:&HudReply)->bool {
+        if !self.ended && self.turn.as_ref().and_then(|t|t.id.as_ref()).is_some_and(|turn|
+            reply.updates.iter().any(|v|matches!(v,HudUpdate::Aborted(id) if id==turn))) {
+            self.turn=None;
+            self.hud.clear_running();
+            return true;
+        }
+        false
+    }
+
     pub fn accept_hud(&mut self, reply: HudReply) {
         if !self.ended {
             self.hud.accept(reply);
@@ -783,6 +793,8 @@ impl Hud {
         let caught_up_now = !self.caught_up && !reply.more;
         for update in reply.updates {
             match update {
+                HudUpdate::Settings { .. } => self.dirty = true,
+                HudUpdate::Aborted(_) => {}
                 HudUpdate::Turn { model, effort } => {
                     if let Some(model) = model {
                         self.dirty |= self.model.as_ref() != Some(&model);
@@ -1163,6 +1175,8 @@ enum AgentOutcome {
 }
 
 enum HudUpdate {
+    Settings { thread: String, model: String, effort: Option<String>, at: f64 },
+    Aborted(String),
     Call {
         id: String,
         name: String,
@@ -1201,6 +1215,14 @@ fn hud_update(line: &[u8]) -> Option<HudUpdate> {
     let time = timestamp_ms(&row["timestamp"]);
     let text = |key: &str| nonempty(&payload[key]).map(str::to_owned);
     let update = match (row["type"].as_str()?, payload["type"].as_str()) {
+        ("event_msg", Some("thread_settings_applied"))
+            if payload["thread_settings"]["model_provider_id"]==crate::codex_launch::STABLE_PROVIDER => {
+            let settings=&payload["thread_settings"];
+            HudUpdate::Settings {thread:text("thread_id")?,model:nonempty(&settings["model"])?.into(),
+                effort:nonempty(&settings["reasoning_effort"]).map(str::to_owned), at:time?}
+        }
+        ("event_msg", Some("turn_aborted")) if payload["reason"]=="interrupted"
+            && payload["root_turn_id"]==payload["turn_id"] => HudUpdate::Aborted(text("turn_id")?),
         ("response_item", Some("function_call" | "custom_tool_call")) => {
             let name = text("name")?;
             // Shell command completion already comes from item_completed on
@@ -1388,6 +1410,15 @@ pub(crate) struct HudReply {
     reset: bool,
     more: bool,
     updates: Vec<HudUpdate>,
+}
+
+impl HudReply {
+    pub(super) fn last_selection(&self) -> Option<(&str,&str,Option<&str>,f64)> {
+        self.updates.iter().rev().find_map(|event|match event {
+            HudUpdate::Settings{thread,model,effort,at} =>Some((thread.as_str(),model.as_str(),effort.as_deref(),*at)),
+            _=>None,
+        })
+    }
 }
 
 impl HudRequest {

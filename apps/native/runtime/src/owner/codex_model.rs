@@ -4,13 +4,33 @@ use super::*;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-#[derive(Default)]
+mod permission;
+
 pub(super) struct Live {
+    started: i64,
+    permission: Option<permission::Expected>,
     tail: String,
     version: Option<bool>,
     title: Option<(String, String)>,
     pub(super) pending: bool,
+    pub(super) outside: Option<(String,Option<String>)>,
     next: Option<Instant>,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        // Constructed before the PTY worker is spawned.
+        Self {
+            started: now(),
+            permission: None,
+            tail: String::new(),
+            version: None,
+            title: None,
+            pending: false,
+            outside:None,
+            next: None,
+        }
+    }
 }
 
 // 0.169.1 shortens ASCII components exceeding 32 columns to 29 + "...".
@@ -21,11 +41,47 @@ fn title_matches(display: &str, model: &str) -> bool {
         && if model.len() > 32 {
             display.strip_suffix("...") == model.get(..29)
         } else {
+            // Built-in GPT entries use a display name in the title (e.g. "GPT-6.3-Astra"
+            // or "GPT-6.1 Terra"). The bound settings row below still requires the exact slug.
             display == model
+                || (model.starts_with("gpt-")
+                    && display.len() == model.len()
+                    && display
+                        .bytes()
+                        .zip(model.bytes())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (a == b' ' && b == b'-')))
         }
 }
 
+fn compatible_version(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut parts = core.split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let parse = |s: &str| s.parse::<u32>().ok().filter(|n| n.to_string() == s);
+    let (Some(maj), Some(min), Some(pat)) = (parse(maj), parse(min), parse(pat)) else {
+        return false;
+    };
+    (maj, min, pat) >= (0, 169, 1)
+}
+
 impl Live {
+    pub(super) fn current(&self, thread:&str, at:f64)->bool {
+        !self.pending && self.version==Some(true) && at>=self.started as f64
+            && self.title.as_ref().is_some_and(|(prefix,_)|thread.starts_with(prefix))
+    }
+    pub(super) fn empty_model(&self,model:&str)->bool {
+        self.version==Some(true) && self.title.as_ref().is_some_and(|(_,display)|title_matches(display,model))
+    }
+    pub(super) fn title_matches_or_absent(&self, model: &str) -> bool {
+        match &self.title {
+            Some((_, display)) => title_matches(display, model),
+            None => true,
+        }
+    }
     pub(super) fn ingest(&mut self, data: &str) {
         static TITLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\x1b\](?:0|2);([^\x07\x1b]*)(?:\x07|\x1b\\)").unwrap()
@@ -41,7 +97,10 @@ impl Live {
             static BANNER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
                 regex::Regex::new(r"\(v([0-9]+\.[0-9]+\.[^)]{1,24})\)").unwrap()
             });
-            self.version = BANNER.captures(&self.tail).map(|m| &m[1] == "0.169.1");
+            self.version = BANNER.captures(&self.tail).map(|m| compatible_version(&m[1]));
+            if self.version == Some(false) && self.permission.take().is_some() {
+                self.pending = false;
+            }
         }
         if let Some(cap) = TITLE.captures_iter(&self.tail).last() {
             self.title = PAIR
@@ -64,12 +123,21 @@ impl Live {
 
 // Ignore neither unreadable subtrees nor ambiguous prefixes. Only open the
 // matched thread, and only inspect a bounded tail of completed turn metadata.
-fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(PathBuf, u64)> {
+fn verify(
+    shell: &RunningShell,
+    id: &str,
+    require_failure: bool,
+    allow_failed_native: bool,
+) -> Option<(PathBuf, u64)> {
     let hook = shell.hook.as_ref()?;
     let live = hook.codex_model.as_ref()?;
     let (prefix, display) = live.title.as_ref()?;
     let meta = &hook.launch_metadata;
-    let model = meta["model"].as_str()?;
+    let model = hook
+        .hot_override
+        .as_ref()
+        .map(|o| o.launch_model.as_str())
+        .or_else(|| meta["model"].as_str())?;
     if live.version != Some(true) || !id.starts_with(prefix) || !title_matches(display, model) {
         return None;
     }
@@ -82,11 +150,13 @@ fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(Path
     let header = codex_fork_header(&file)?;
     let provider = if meta["agentCodexStable"] == true {
         crate::codex_launch::STABLE_PROVIDER.to_owned()
+    } else if crate::host::agent_switch::official_codex::is_native_meta(meta) {
+        header["model_provider"].as_str()?.to_owned()
     } else {
         format!("matou_{}", meta["agentEndpointHash"].as_str()?.get(..16)?)
     };
     if header["id"] != id
-        || header["cli_version"] != "0.169.1"
+        || !compatible_version(header["cli_version"].as_str()?)
         || header["model_provider"] != provider
         || Path::new(header["cwd"].as_str()?).canonicalize().ok()?
             != Path::new(&shell.cwd).canonicalize().ok()?
@@ -101,10 +171,22 @@ fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(Path
     if tail.len() as u64 != len - start || file.metadata().ok()?.len() != len {
         return None;
     }
-    let used = verified_usage(&tail, start != 0, id, model, &provider, require_failure)?;
+    let used = verified_usage_with_settings(
+        &tail,
+        start != 0,
+        id,
+        model,
+        &provider,
+        require_failure,
+        allow_failed_native && crate::host::agent_switch::official_codex::is_native_meta(meta),
+        |row| live.permission.as_ref().is_none_or(|expected| {
+            expected.matches(row, live.started, &shell.cwd, &meta["reasoningEffort"])
+        }),
+    )?;
     Some((path, used))
 }
 
+#[cfg(test)]
 fn verified_usage(
     tail: &[u8],
     partial: bool,
@@ -112,6 +194,19 @@ fn verified_usage(
     model: &str,
     provider: &str,
     require_failure: bool,
+) -> Option<u64> {
+    verified_usage_with_settings(tail, partial, id, model, provider, require_failure, false, |_| true)
+}
+
+fn verified_usage_with_settings(
+    tail: &[u8],
+    partial: bool,
+    id: &str,
+    model: &str,
+    provider: &str,
+    require_failure: bool,
+    allow_failed_native: bool,
+    check: impl Fn(&Value) -> bool,
 ) -> Option<u64> {
     if !tail.ends_with(b"\n") {
         return None;
@@ -131,15 +226,23 @@ fn verified_usage(
             ("event_msg", "thread_settings_applied") => {
                 settings = p["thread_id"] == id
                     && p["thread_settings"]["model"] == model
-                    && p["thread_settings"]["model_provider_id"] == provider;
+                    && p["thread_settings"]["model_provider_id"] == provider
+                    && check(&row);
             }
             (
                 "event_msg",
-                "task_started" | "turn_aborted" | "user_message" | "context_compacted",
+                "task_started" | "user_message" | "context_compacted",
             )
             | ("turn_context" | "compacted", _) => {
                 used = None;
                 complete = false;
+            }
+            ("event_msg","turn_aborted") => {
+                // A rejected approval has no task_complete. Only accept a final
+                // count from this turn and never treat it as a provider failure.
+                complete = p["reason"] == "interrupted" && p["turn_id"].is_string()
+                    && p["turn_id"]==p["root_turn_id"] && used.is_some();
+                failed = false;
             }
             ("event_msg", "token_count") => {
                 used = p["info"]["last_token_usage"]["total_tokens"].as_u64()
@@ -161,6 +264,9 @@ fn verified_usage(
         return None;
     }
     if failed {
+        if allow_failed_native {
+            return Some(used.unwrap_or(0));
+        }
         return if !partial && provider == crate::codex_launch::STABLE_PROVIDER {
             failed_turn::budget(tail, id, model, provider)
         } else {
@@ -214,7 +320,7 @@ impl ShellOwner {
         {
             return None;
         }
-        let (path, used) = verify(shell, &b.provider_session_id, require_failure)?;
+        let (path, used) = verify(shell, &b.provider_session_id, require_failure, false)?;
         (h.codex.as_ref()?.transcript_path()?.canonicalize().ok()? == path).then_some(used)
     }
 
@@ -232,8 +338,14 @@ impl ShellOwner {
             let Some(hook) = shell.hook.as_mut() else {
                 continue;
             };
+            // Cold resumes may not emit SessionStart until the next request.
+            // Use the same verified rollout as a switch while still accepting
+            // the normal hook if the title is absent or incompatible.
+            let cold = hook.codex_resume.is_some()
+                && hook.launch_metadata["agentCodexStable"] == true
+                && hook.last_submission.is_none();
             let Some(live) = hook.codex_model.as_mut().filter(|v| {
-                v.pending
+                (v.pending || cold)
                     && v.version == Some(true)
                     && v.title.is_some()
                     && v.next.is_none_or(|at| at <= now)
@@ -248,11 +360,13 @@ impl ShellOwner {
             let (prefix, display) = live.title.as_ref().unwrap();
             let model = hook.launch_metadata["model"].as_str().unwrap_or_default();
             if !id.starts_with(prefix) || !title_matches(display, model) {
-                hook.permission_identity_error = Some("Codex title changed".into());
+                if live.pending {
+                    hook.permission_identity_error = Some("Codex title changed".into());
+                }
                 continue;
             }
             let model = model.to_owned();
-            let Some((path, _)) = verify(shell, &id, false) else {
+            let Some((path, _)) = verify(shell, &id, false, true) else {
                 continue;
             };
             let payload = json!({"transcript_path":path});
@@ -289,6 +403,7 @@ impl ShellOwner {
                 .and_then(|h| h.codex_model.as_mut())
             {
                 live.pending = false;
+                live.permission = None;
             }
             self.apply_hook_at(scope, obs, now, events);
         }
@@ -309,6 +424,9 @@ mod tests {
     use super::*;
     #[test]
     fn codex_title_matches_only_a_complete_safe_managed_slug() {
+        assert!(title_matches("GPT-5.5", "gpt-5.5"));
+        assert!(!title_matches("GPT-5.5", "gpt-5.4"));
+        assert!(!title_matches("Other", "other"));
         let mut live = Live::default();
         let prefix = "01a1ddc1-88fd-7fc1-8c66-ab8d3";
         for model in [
@@ -375,6 +493,16 @@ mod tests {
     }
 
     #[test]
+    fn codex_compatible_patch_still_requires_the_live_title() {
+        let mut live=Live::default();
+        live.ingest("OpenAI Codex (v0.169.2)");
+        assert!(!live.empty_model("gpt-5.4"));
+        live.ingest("\x1b]2;01a1ddc1-88fd-7fc1-8c66-ab8d3... | gpt-5.4\x07");
+        assert!(live.empty_model("gpt-5.4"));
+        assert!(!live.empty_model("another-model"));
+    }
+
+    #[test]
     fn codex_title_requires_one_rollout_and_a_supported_banner() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("sessions");
@@ -387,8 +515,15 @@ mod tests {
         assert_eq!(live.version, Some(true));
         live.ingest("\x1b]2;other\x07");
         assert!(live.title.is_none());
+        let mut newer = Live::default();
+        newer.ingest("OpenAI Codex (v0.179.0)\x1b]0;01a1ddc1-88fd-7fc1-8c66-ab8d3... | deepseek-flash\x07");
+        assert_eq!(newer.version, Some(true));
+        assert!(newer.empty_model("deepseek-flash"));
+        assert!(compatible_version("0.180.0-beta.1"));
+        assert!(compatible_version("1.0.0"));
+        assert!(!compatible_version("0.169.0"));
         let mut wrong = Live::default();
-        wrong.ingest("OpenAI Codex (v0.170.0) old message (v0.169.1)");
+        wrong.ingest("OpenAI Codex (v0.168.9) old message (v0.169.1)");
         assert_eq!(wrong.version, Some(false));
         let file = |suffix| root.join(format!("rollout-test-{prefix}{suffix}.jsonl"));
         std::fs::write(file("8719da8"), "")?;

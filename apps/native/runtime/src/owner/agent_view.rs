@@ -38,6 +38,12 @@ impl ShellOwner {
         self.starting_agent_terminals.contains_key(id)
     }
 
+    pub(crate) fn card_conversation_mode(&self, root: &Path, id: &str) -> ConversationMode {
+        ConversationModeRecord::load(root, id)
+            .map(|record| record.conversation_mode)
+            .unwrap_or_else(|_| ConversationMode::agent_launch_mode(root))
+    }
+
     pub(crate) fn unified_agent_view(&self) -> bool {
         self.composer_v1 && self.restore_verification_v1 && !self.conversation_fixtures
     }
@@ -137,19 +143,24 @@ impl ShellOwner {
         {
             return Ok(());
         }
-        let desired = ConversationMode::agent_launch_mode(root);
+        let mut record = ConversationModeRecord::load(root, id)?;
+        let desired = if record.manual_override {
+            record.conversation_mode
+        } else {
+            ConversationMode::agent_launch_mode(root)
+        };
         if desired == ConversationMode::Conversation && self.fresh_sibling_session(id)? {
             return self.open_promoted_agent_in_conversation(root, id, "default");
         }
         if !self.unified_agent_view() {
             return Ok(());
         }
-        let mut record = ConversationModeRecord::load(root, id)?;
         let reserved =
             record.identity.is_none() && record.unused.as_ref().is_some_and(|u| u.terminal);
         if record.switching
             || record.switch_error().is_some()
-            || !reserved
+            || !record.manual_override
+                && !reserved
                 && !root
                     .join(ConversationMode::AGENT_LAUNCH_PREFERENCE)
                     .is_file()
@@ -475,6 +486,7 @@ impl ShellOwner {
         } else if target.save_agent_launch_mode(root).is_err() {
             "未能保存 Agent 界面设置，请重试。".into()
         } else {
+            ConversationModeRecord::clear_manual_overrides(root);
             return Some((target, None));
         };
         if switched.is_empty() {
@@ -928,5 +940,38 @@ mod tests {
         assert_eq!(ConversationMode::agent_launch_mode(root), Conversation);
         assert_eq!(owner.conversation_cards.len(), 2);
         owner.shutdown_conversations(false)
+    }
+
+    #[test]
+    fn single_card_manual_override_survives_align_launch_and_resets_on_global_clear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut owner = open_owner_with_card(root, "card-override")?;
+        owner.conversation_fixtures = false;
+        owner.composer_v1 = true;
+        owner.restore_verification_v1 = true;
+        Conversation.save_agent_launch_mode(root)?;
+        owner.connection.execute(
+            "UPDATE sessions SET kind='claude-code',title='OverrideCard' WHERE id='card-override'",
+            [],
+        )?;
+        let record = ConversationModeRecord {
+            conversation_mode: Terminal,
+            manual_override: true,
+            ..Default::default()
+        };
+        record.save(root, "card-override")?;
+
+        owner.align_agent_launch(root, "card-override")?;
+        let after_align = ConversationModeRecord::load(root, "card-override")?;
+        assert_eq!(after_align.conversation_mode, Terminal);
+        assert!(after_align.manual_override);
+
+        ConversationModeRecord::clear_manual_overrides(root);
+        owner.align_agent_launch(root, "card-override")?;
+        let after_global = ConversationModeRecord::load(root, "card-override")?;
+        assert_eq!(after_global.conversation_mode, Conversation);
+        assert!(!after_global.manual_override);
+        Ok(())
     }
 }

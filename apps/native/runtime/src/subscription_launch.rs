@@ -96,8 +96,8 @@ pub struct CatalogModel {
     pub max_context_window: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub supported_efforts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_efforts: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -501,10 +501,10 @@ pub fn project_catalog(
                 }
                 _ => preferred.owned_by.clone(),
             };
-            let supported_efforts = [preferred, model, definition]
-                .into_iter()
-                .find(|source| !source.supported_efforts.is_empty())
-                .map_or_else(Vec::new, |source| source.supported_efforts.clone());
+            let supported_efforts = model
+                .supported_efforts
+                .clone()
+                .or_else(|| definition.supported_efforts.clone());
             CatalogModel {
                 id: model.id.clone(),
                 display_name: preferred
@@ -613,20 +613,19 @@ fn catalog_entry(entry: &Value, fallback: Option<&str>, prefix: &str) -> Option<
         (count > 0.0 && count <= MAX_SAFE_INTEGER as f64 && count.fract() == 0.0)
             .then_some(count as u64)
     };
-    let supported_efforts = [
-        &entry["supported_reasoning_levels"],
-        &entry["supportedEfforts"],
-        &entry["thinking"]["levels"],
-    ]
-    .into_iter()
-    .find(|value| !value.is_null())
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-    .filter_map(|value| value.as_str().or_else(|| value["effort"].as_str()))
-    .filter(|effort| EFFORTS[1..].contains(effort))
-    .map(str::to_owned)
-    .collect();
+    let supported_efforts = matou_native_core::provider_config::declared_efforts(entry)
+        .or_else(|| {
+            entry["thinking"]["levels"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+        })
+        .map(|levels| {
+            levels
+                .into_iter()
+                .filter(|v| EFFORTS[1..].contains(v))
+                .map(str::to_owned)
+                .collect()
+        });
     Some(CatalogModel {
         id: id.into(),
         display_name: fields(&["display_name", "displayName", "name"]).map(str::to_owned),
@@ -1086,6 +1085,14 @@ mod tests {
     }
 
     #[test]
+    fn explicit_empty_account_levels_override_the_definition() {
+        let account=json!({"data":[{"id":"fixture","supportedEfforts":[]}]});
+        let definitions=[json!({"id":"matou-chatgpt/fixture","supportedEfforts":["high"]})];
+        let catalog=project_catalog(ChatGpt,Some(&account),&definitions,true).unwrap();
+        assert_eq!(json!(catalog)[0]["supportedEfforts"],json!([]));
+    }
+
+    #[test]
     fn catalog_filters_non_chat_and_keeps_account_availability_with_frozen_metadata_priority() {
         let account = json!({"data": [
             {"slug":"fixture-main", "displayName":"Live name", "contextWindow":272000, "maxContextWindow":800000,
@@ -1113,7 +1120,7 @@ mod tests {
         assert_eq!(main.context_window, Some(512_000));
         assert_eq!(main.max_context_window, Some(800_000));
         assert_eq!(main.max_output_tokens, Some(64_000));
-        assert_eq!(main.supported_efforts, ["high"]);
+        assert_eq!(main.supported_efforts, Some(vec!["high".to_owned()]));
 
         let registered = [
             json!({"id":"matou-antigravity/fixture-main", "contextWindow":512000, "maxOutputTokens":64000}),

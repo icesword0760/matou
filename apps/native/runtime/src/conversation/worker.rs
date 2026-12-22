@@ -1548,6 +1548,7 @@ mod checked_send_tests {
                         args,
                         inherit_env: false,
                         env: Default::default(),
+                        ..Default::default()
                     };
                     Box::new(
                         CodexAdapter::new(launch, spec.clone()).with_timeouts(timeout, timeout),
@@ -1611,6 +1612,7 @@ mod checked_send_tests {
             args: vec!["-c".into(), script.into()],
             inherit_env: false,
             env: Default::default(),
+            ..Default::default()
         };
         let adapter = CodexAdapter::new(launch, spec.clone())
             .with_timeouts(Duration::from_secs(2), Duration::from_secs(4));

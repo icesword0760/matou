@@ -30,7 +30,7 @@ pub(crate) struct State {
     sheet: Option<Sheet>,
     aside: Option<Aside>,
     focus: bool,
-    deferred: Option<AgentCardAction>,
+    pub(super) deferred: Option<AgentCardAction>,
     note: Option<String>,
 }
 
@@ -71,40 +71,25 @@ enum Sheet {
 pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
     for (name, label, detail) in [
         (
-            "drafts",
-            l.text("草稿与队列", "Drafts and queue"),
-            l.text("仅此卡片", "This card"),
-        ),
-        (
             "side",
             l.text("临时旁聊", "Side chat"),
             l.text("不打断当前任务", "Keep main task running"),
+        ),
+        (
+            "drafts",
+            l.text("草稿与队列", "Drafts and queue"),
+            l.text("仅此卡片", "This card"),
         ),
         (
             "clear",
             l.text("清空上下文", "Clear context"),
             l.text("留在本卡", "Stay on this card"),
         ),
-        (
-            "files",
-            l.text("项目文件","Project files"),
-            l.text("预览或引用","Preview or attach"),
-        ),
-        (
-            "details",
-            l.text("会话详情", "Session details"),
-            l.text("用量、活动与重连", "Usage and reconnect"),
-        ),
         #[cfg(target_os = "macos")]
         (
             "dictate",
             l.text("语音草稿", "Dictate"),
             l.text("仅在本机识别", "On this Mac"),
-        ),
-        (
-            "new",
-            l.text("新建同类会话", "New with same agent"),
-            l.text("另开空白卡", "Open a blank card"),
         ),
     ] {
         entries.push(Entry {
@@ -692,8 +677,8 @@ impl ConversationView {
             .text_size(px(13.))
             .line_height(px(19.))
             .text_color(rgba(st.secondary))
-            .px(px(11.))
-            .py(px(7.))
+            .px(px(12.))
+            .py(px(9.))
             .rounded(px(12.))
             .border(px(1.))
             .border_color(rgba(st.border_l1))
@@ -752,15 +737,19 @@ impl ConversationView {
             } else {
                 title.to_owned()
             };
-            let caption = if preview.native && isolated.is_none() {
-                l.text("原生历史", "Native history")
+            let native_context = preview.native && isolated.is_none();
+            let caption = if native_context {
+                l.text("原生上下文接续", "Native context")
             } else if preview.partial {
                 l.text(
-                    "文字节选，不含工具记录和附件",
-                    "Text excerpt, without tools or files",
+                    "文字交接 · 节选对话，不含此前读文件与工具缓存",
+                    "Text handoff · Excerpt only, without prior file/tool cache",
                 )
             } else {
-                l.text("仅交接对话文字", "Text handoff")
+                l.text(
+                    "文字交接 · 新起上下文，不含此前读文件与工具缓存",
+                    "Text handoff · Fresh context, without prior file/tool cache",
+                )
             };
             let files = s.restore_files && !preview.files.is_empty();
             let ok = if files {
@@ -771,17 +760,51 @@ impl ConversationView {
             let mut panel = bar
                 .debug_selector(|| "context-confirmation".into())
                 .child(
-                    div()
-                        .text_color(rgba(st.text))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
+                    row()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgba(st.text))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(6.))
+                                .bg(rgba(st.selector_bg))
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(rgba(if native_context {
+                                    st.secondary
+                                } else {
+                                    st.warning
+                                }))
+                                .child(if native_context {
+                                    l.text("原生接续", "Native")
+                                } else {
+                                    l.text("文字交接", "Text handoff")
+                                }),
+                        ),
                 )
                 .child(detail)
-                .when(!preview.last.is_empty(), |p| {
+                .when(!native_context || !preview.last.is_empty(), |p| {
                     p.child(
                         div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgba(st.tertiary))
                             .truncate()
-                            .child(format!("{caption} · {}", preview.last)),
+                            .child(if preview.last.is_empty() {
+                                caption.to_owned()
+                            } else {
+                                format!("{caption} · {}", preview.last)
+                            }),
                     )
                 })
                 .when(preview.attachments, |p| {
@@ -1112,6 +1135,9 @@ impl ConversationView {
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .pb(px(10.))
+                .border_b_1()
+                .border_color(rgba(st.border_l1))
                 .flex_none()
                 .child(
                     div()

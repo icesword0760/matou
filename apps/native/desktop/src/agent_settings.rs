@@ -4,7 +4,7 @@ use super::*;
 #[path = "agent_allocation.rs"]
 mod allocation;
 use allocation::*;
-use matou_native_core::provider_config::{CODEX_SUBSCRIPTION, ProviderConfigStore, codex_subscription_catalog};
+use matou_native_core::provider_config::{preset_chat_endpoint, chat_fallback, ANTIGRAVITY_SUBSCRIPTION, CODEX_SUBSCRIPTION, ProviderConfigStore, managed_subscription_catalog};
 use matou_native_desktop::provider_context_editor::compact_tokens;
 
 const AGY_MANAGED: bool = ProviderConfigStore::AGY_MANAGED;
@@ -87,7 +87,11 @@ fn window_options(
     l: InterfaceLocale,
 ) -> Vec<(String, Value)> {
     if agent == "antigravity" {
-        let mut options = vec![(l.text("模型默认", "Model default").into(), Value::Null)];
+        let max_label = compact_tokens(limit);
+        let mut options = vec![(
+            format!("{} · {max_label}", l.text("默认", "Default")),
+            Value::Null,
+        )];
         for (label, n) in [
             ("128K", 128_000),
             ("256K", 256_000),
@@ -97,6 +101,16 @@ fn window_options(
             if n <= limit {
                 options.push((label.into(), json!(n)));
             }
+        }
+        if !options.iter().any(|(lbl, v)| *v == limit || *lbl == max_label) {
+            options.push((max_label, json!(limit)));
+        }
+        if let Some(n) = current
+            && n > 0
+            && n <= limit
+            && !options.iter().any(|(_, v)| *v == n)
+        {
+            options.push((compact_tokens(n), json!(n)));
         }
         return options;
     }
@@ -187,8 +201,26 @@ fn saved_source(agent: &str, slots: &Value, rows: &[Value], l: InterfaceLocale) 
     )
 }
 
+pub(super) fn automatic_main(row: &Value, agent: &str) -> bool {
+    let catalog = &row["agentCatalogs"][agent];
+    if catalog["searchModels"].is_array() || catalog["searchEndpoint"].is_string() {
+        return false;
+    }
+    match agent {
+        "dsh" => row["automaticChat"] == true,
+        "claude-code" if row["cli"] == agent => row["automaticChat"] == true && catalog.is_null(),
+        _ => chat_fallback(row, agent).is_some(),
+    }
+}
+
+fn automatic_limit(draft: &ProviderDraft) -> Option<u64> {
+    let id = draft.model.trim();
+    draft.model_metadata(id).and_then(|m| m["contextWindow"].as_u64())
+        .or_else(|| matou_native_core::provider_config::preset_limit(&draft.endpoint, id))
+}
+
 fn catalog_models<'a>(row: &'a Value, agent: &str, protocol: &str) -> Option<&'a Vec<Value>> {
-    let fallback = matou_native_core::provider_config::chat_fallback(row, agent);
+    let fallback = matou_native_core::provider_config::chat_fallback(row, agent).or_else(|| matou_native_core::provider_config::upstream_fallback(row, agent));
     let catalog = fallback.unwrap_or(&row["agentCatalogs"][agent]);
     (fallback.is_some() || catalog["protocol"] == protocol)
         .then(|| catalog["models"].as_array())
@@ -196,27 +228,45 @@ fn catalog_models<'a>(row: &'a Value, agent: &str, protocol: &str) -> Option<&'a
         .filter(|m| !m.is_empty())
 }
 
-// Subscription models are scoped to the corresponding agent. They are
-// neither editable API connections nor search or compaction destinations.
+// Account entitlements are projected independently for each receiving agent.
+// Own-brand managed subscriptions stay out of their home agent tab so the user
+// never sees duplicate native + managed entries for the same service.
 fn main_sources<'a>(
     agent: &str,
     providers: &'a super::ProviderSettings,
 ) -> std::borrow::Cow<'a, [Value]> {
     let mut rows = std::borrow::Cow::Borrowed(providers.shared.as_slice());
-    if agent == "codex" {
-        for mut row in providers
-            .providers()
-            .iter()
-            .filter_map(codex_subscription_catalog)
-        {
-            row["name"] = json!(format!(
-                "ChatGPT · {}",
-                row["name"].as_str().unwrap_or("ChatGPT")
-            ));
+    for account in providers.providers() {
+        if account["subscription"]["provider"].as_str() == Some(agent) {
+            continue;
+        }
+        if let Some(mut row) = managed_subscription_catalog(account, agent) {
+            let home = if account["subscription"]["provider"] == "codex" { "ChatGPT" } else { "Antigravity" };
+            let name = row["name"].as_str().unwrap_or(home);
+            if !name.to_ascii_lowercase().starts_with(&home.to_ascii_lowercase()) {
+                row["name"] = json!(format!("{home} · {name}"));
+            }
             rows.to_mut().push(row);
         }
     }
     rows
+}
+
+pub(crate) fn route_badge(row: &Value, agent: &str, locale: InterfaceLocale) -> &'static str {
+    let source = row["source"].as_str().or_else(|| row["cli"].as_str()).unwrap_or_default();
+    let home = match source {
+        "codex-subscription" => Some("codex"),
+        "antigravity-subscription" => Some("antigravity"),
+        _ if row["kind"] == "subscription" => row["subscription"]["provider"].as_str(),
+        _ => None,
+    };
+    if let Some(home) = home {
+        return if home == agent { locale.text("受管订阅", "Subscription") }
+            else { locale.text("跨端订阅", "Cross-agent sub") };
+    }
+    if row["viaChat"] == true || row["upstreamProtocol"].is_string() || chat_fallback(row, agent).is_some() || matou_native_core::provider_config::upstream_fallback(row, agent).is_some() {
+        locale.text("协议转换", "Converted")
+    } else { locale.text("直连", "Direct") }
 }
 
 fn targeted_efforts(
@@ -225,45 +275,19 @@ fn targeted_efforts(
     sources: &[Value],
     locale: InterfaceLocale,
 ) -> Vec<(String, Value)> {
-    let mut levels = effort_levels(agent, &target["model"], locale);
-    let Some(provider) = sources
-        .iter()
+    let declared = sources.iter()
         .find(|p| p["cli"] == target["source"] && p["id"] == target["providerId"])
-    else {
-        return levels;
+        .and_then(|provider| matou_native_core::provider_config::effort_options(provider,agent,target["model"].as_str()?));
+    let label = match &declared {
+        None if target["model"].is_string() => locale.text("档位未确认", "Unverified"),
+        Some(levels) if levels.is_empty() => locale.text("模型默认", "Model default"),
+        _ => locale.text("跟随原生", "Native"),
     };
-    let metadata = if target["source"] == CODEX_SUBSCRIPTION {
-        &provider["agentCatalogs"][agent]["models"]
-    } else {
-        &provider["modelMetadata"]
-    };
-    if let Some(allowed) = metadata
-        .as_array()
-        .and_then(|ms| ms.iter().find(|m| m["id"] == target["model"]))
-        .and_then(|m| m["supportedEfforts"].as_array())
-    {
-        levels.retain(|(_, v)| v.is_null() || allowed.contains(v));
-    }
-    levels
+    let mut choices = vec![(label.to_string(),Value::Null)];
+    choices.extend(declared.unwrap_or_default().into_iter().map(|level| (editor_effort_name(level,locale).to_owned(),json!(level))));
+    choices
 }
-fn effort_levels(agent: &str, model: &Value, locale: InterfaceLocale) -> Vec<(String, Value)> {
-    use matou_native_core::provider_config::{CODEX_EFFORTS, antigravity_efforts};
-    let choices = match agent {
-        "antigravity" => antigravity_efforts(model.as_str().unwrap_or_default()),
-        "codex" => CODEX_EFFORTS,
-        _ => &["low", "medium", "high"][..],
-    };
-    let mut values = vec![(locale.text("跟随原生", "Native").to_owned(), Value::Null)];
-    values.extend(choices.iter().map(|level| {
-        let title = match *level {
-            "none" => locale.text("关闭", "None"),
-            "minimal" => locale.text("最低", "Minimal"),
-            _ => editor_effort_name(level, locale),
-        };
-        (title.to_owned(), json!(level))
-    }));
-    values
-}
+
 fn group() -> Div {
     div().flex().items_center().flex_wrap().gap(px(6.))
 }
@@ -395,23 +419,47 @@ impl SettingsShell {
         work: &ProviderDraft,
         cx: &App,
     ) {
-        if self.agents.tab == 0 {
-            if work.id.as_deref() == Some("anthropic-official") && !work.is_codex() {
-                if let Some(handle) = self.agents.buttons.get("agent-account") {
-                    order.push(handle.clone());
-                }
-                return;
-            }
-            if let Some(handle) = self.agents.buttons.get("catalog-toggle")
-                && self.providers.shared.iter().any(|r| {
-                    r["cli"] == work.cli && r["id"] == work.id.as_deref().unwrap_or_default()
-                })
-            {
+        if self.agents.tab == 0
+            && work.id.as_deref() == Some("anthropic-official")
+            && !work.is_codex()
+        {
+            if let Some(handle) = self.agents.buttons.get("agent-account") {
                 order.push(handle.clone());
             }
-            if !self.agents.catalog_open {
-                return;
+            return;
+        }
+        if work.id.is_none() && self.agents.tab != 0 && preset_chat_endpoint(&work.endpoint).is_some() {
+            if !work.model.trim().is_empty() && automatic_limit(work).is_none()
+                && let Some(inputs) = &self.agents.new_fields {
+                order.push(inputs[0].read(cx).focus.clone());
             }
+            return;
+        }
+        if work.id.is_none() && self.agents.tab != 0 {
+            if let Some(fields) = &self.agents.new_fields {
+                if automatic_limit(work).is_none() || !fields[0].read(cx).text.is_empty() {
+                    order.push(fields[0].read(cx).focus.clone());
+                }
+                if let Some(handle) = self.agents.buttons.get("catalog-toggle") { order.push(handle.clone()); }
+                if !self.agents.catalog_open { return; }
+            }
+        }
+        if self.providers.shared.iter().any(|row| row["cli"] == work.cli
+            && row["id"] == work.id.as_deref().unwrap_or_default()
+            && automatic_main(row, TABS[self.agents.tab].0)) {
+            return;
+        }
+        let has_catalog = work.id.as_deref().is_some_and(|id| {
+            self.providers
+                .shared
+                .iter()
+                .any(|r| r["cli"] == work.cli && r["id"] == id)
+        });
+        if has_catalog && let Some(handle) = self.agents.buttons.get("catalog-toggle") {
+            order.push(handle.clone());
+        }
+        if has_catalog && !self.agents.catalog_open {
+            return;
         }
         if let Some(inputs) = &self.agents.endpoints {
             for input in inputs.iter().take(if self.agents.tab == 0 { 1 } else { 2 }) {
@@ -419,7 +467,7 @@ impl SettingsShell {
             }
         }
         if let Some(inputs) = &self.agents.new_fields {
-            for input in inputs {
+            for input in &inputs[1..] {
                 order.push(input.read(cx).focus.clone());
             }
         }
@@ -624,14 +672,18 @@ impl SettingsShell {
             if row["builtIn"] == true {
                 target.is_null() || *target == native_target(agent)
             } else {
-                target["source"] == row["cli"] && target["providerId"] == row["id"]
+                let source_matches = target["source"] == row["cli"]
+                    || row["kind"] == "subscription"
+                        && matches!(target["source"].as_str(), Some("codex-subscription" | "antigravity-subscription"));
+                source_matches && target["providerId"] == row["id"]
             }
         };
         let mut used = Vec::new();
-        if plan["rows"].as_array().map_or_else(
-            || matches(&slots["default"]["target"]),
-            |rows| rows.iter().any(|r| matches(&r["target"])),
-        ) {
+        if matches(plan["defaultIndex"].as_u64()
+            .and_then(|i| plan["rows"].get(i as usize))
+            .map(|row| &row["target"])
+            .unwrap_or(&slots["default"]["target"]))
+        {
             used.push(self.locale.text("主模型", "Main model"));
         }
         let saved = if plan.is_object() {
@@ -653,11 +705,9 @@ impl SettingsShell {
     pub(super) fn agent_capacity(&self, row: &Value) -> String {
         let (agent, _, protocol) = TABS[self.agents.tab];
         let saved = &self.providers.agents[agent]["default"];
-        let label = if matou_native_core::provider_config::chat_fallback(row, agent).is_some() {
-            self.locale.text("Chat 自动转换", "Chat adapter")
-        } else {
-            PROTOCOL_LABELS[self.agents.tab]
-        };
+        let label = route_badge(row, agent, self.locale);
+        let projected = managed_subscription_catalog(row, agent);
+        let row = projected.as_ref().unwrap_or(row);
         if row["builtIn"] == true {
             return native_source(agent, self.locale).into();
         }
@@ -1069,7 +1119,7 @@ impl SettingsShell {
                 .providers()
                 .iter()
                 .filter(|r| r.get("sharedProviderId").is_none())
-                .chain(self.providers.shared.iter().filter(|r| r["cli"] == "codex"))
+                .chain(self.providers.shared.iter().filter(|r| r["cli"] != "claude-code"))
                 .cloned()
                 .collect();
         }
@@ -1082,6 +1132,16 @@ impl SettingsShell {
         };
         let mut rows = vec![json!({"builtIn":true,"id":agent,"name":name})];
         rows.extend(self.providers.shared.iter().cloned());
+        rows.extend(
+            self.providers
+                .providers()
+                .iter()
+                .filter(|row| {
+                    row["kind"] == "subscription"
+                        && row["subscription"]["provider"].as_str() != Some(agent)
+                })
+                .cloned(),
+        );
         rows
     }
 
@@ -1106,8 +1166,8 @@ impl SettingsShell {
                             let data = &self.providers.agents[key][slot];
                             references(data, source, id)
                                 || (source == "claude-code"
-                                    && key == "codex"
-                                    && references(data, CODEX_SUBSCRIPTION, id))
+                                    && (references(data, CODEX_SUBSCRIPTION, id)
+                                        || references(data, "antigravity-subscription", id)))
                         })
                 };
                 used.then_some(label)
@@ -1301,6 +1361,21 @@ impl SettingsShell {
                 )
                 .into());
         }
+        if draft.id.is_none() && self.agents.tab != 0 && preset_chat_endpoint(&draft.endpoint).is_some() {
+            let model = draft.model.trim();
+            if model.is_empty() { return Ok(()); }
+            let limit = automatic_limit(draft).or_else(|| {
+                self.agents.new_fields.as_ref()?[0].read(cx).text.trim().parse::<u64>().ok().filter(|n| *n > 0 && *n <= i64::MAX as u64)
+            }).ok_or_else(|| self.locale.text("未获取到上下文窗口，请补充模型上限。", "Enter the missing context limit.").to_owned())?;
+            let metadata = draft.fetched_metadata.get_or_insert_with(|| json!([]));
+            let models = metadata.as_array_mut().ok_or_else(|| "Invalid model catalog".to_owned())?;
+            if let Some(item) = models.iter_mut().find(|m| m["id"] == model) {
+                item["contextWindow"] = json!(limit);
+            } else {
+                models.push(json!({"id":model,"contextWindow":limit}));
+            }
+            return Ok(());
+        }
         let Some(paths) = &self.agents.endpoints else {
             return Ok(());
         };
@@ -1314,6 +1389,20 @@ impl SettingsShell {
             // A row stored in claude-code is already trusted by all four Claude tiers.
             // Use the other shared directory until Messages is explicitly confirmed.
             draft.cli = "codex".into();
+            // A successful probe supplies the protocol. The tab that opened the
+            // editor alone cannot attest to a native endpoint.
+            if main.is_empty() && search.is_empty()
+                && fields.iter().all(|field| text(field).is_empty())
+                && draft.catalog_patch.as_ref().is_some_and(|catalogs| {
+                    catalogs.as_object().is_some_and(|map| map.values().any(|catalog| {
+                        catalog["models"].as_array().is_some_and(|models| {
+                            models.iter().any(|model| model["id"] == draft.model.trim())
+                        })
+                    }))
+                })
+            {
+                return Ok(());
+            }
             let limit = |field: &Entity<RenameInput>| {
                 text(field)
                     .parse::<u64>()
@@ -1334,7 +1423,19 @@ impl SettingsShell {
                     .text("请填写默认模型 ID。", "Enter the default model ID.")
                     .into());
             }
-            cat["models"] = json!([{"id":draft.model.trim(),"contextWindow":limit(&fields[0])?}]);
+            let capacity = if text(&fields[0]).is_empty() {
+                automatic_limit(draft).map(Ok).unwrap_or_else(|| limit(&fields[0]))?
+            } else { limit(&fields[0])? };
+            let mut models = vec![json!({"id":draft.model.trim(),"contextWindow":capacity})];
+            if main.is_empty() {
+                for item in draft.available_models() {
+                    if let (Some(id),Some(n)) = (item["id"].as_str(),item["contextWindow"].as_u64())
+                        && id != draft.model.trim() && n > 0 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b)) && !id.starts_with('-') {
+                        models.push(json!({"id":id,"contextWindow":n}));
+                    }
+                }
+            }
+            cat["models"] = Value::Array(models);
             let id = text(&fields[1]);
             if !id.is_empty() {
                 item = Some(json!({"id":id,"contextWindow":limit(&fields[2])?}));
@@ -1382,7 +1483,8 @@ impl SettingsShell {
             &search
         };
         set_catalog_fields(&mut cat, agent, &main, search, item);
-        draft.catalog_patch = Some(json!({agent:cat}));
+        let patch = draft.catalog_patch.get_or_insert_with(|| json!({}));
+        patch[agent] = cat;
         Ok(())
     }
     fn catalog_paths(&mut self, cat: &Value, host: &Window, cx: &mut Context<Self>) -> Div {
@@ -1438,7 +1540,12 @@ impl SettingsShell {
         if draft.id.is_none() && self.agents.tab != 0 {
             let l = self.locale;
             let colors = EditorColors::new(&self.skin);
-            let paths = self.catalog_paths(&Value::Null, host, cx);
+            let work = edit.working_draft(cx);
+            let preset = preset_chat_endpoint(&work.endpoint).is_some();
+            if preset && (work.model.trim().is_empty() || automatic_limit(&work).is_some()) {
+                return None;
+            }
+            let paths = (!preset).then(|| self.catalog_paths(&Value::Null, host, cx));
             let fields = self.agents.new_fields.get_or_insert_with(|| {
                 [
                     input_entity("", l.text("最大窗口（tokens）", "Max tokens"), cx),
@@ -1450,23 +1557,28 @@ impl SettingsShell {
                     input_entity("", l.text("搜索窗口（tokens）", "Search max tokens"), cx),
                 ]
             });
+            let fields = fields.clone();
+            if preset {
+                return Some(field_label(l.text("上下文窗口（未获取到，请补充）", "Missing context limit"), &colors)
+                    .child(field_box(fields[0].clone(), host, &colors, cx)));
+            }
             return Some(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .mt(px(12.))
-                    .child(l.text(
-                        "将默认模型加入本端目录，确认支持上述协议后填写窗口。",
-                        "Confirm protocol support and enter the default model capacity.",
-                    ))
-                    .child(field_box(fields[0].clone(), host, &colors, cx))
-                    .child(paths)
-                    .child(
+                    .when(automatic_limit(&work).is_none() || !fields[0].read(cx).text.is_empty(), |body| {
+                        body.child(l.text("未获取到窗口时，请填写默认模型的上限。", "Enter the limit if the provider did not supply one."))
+                            .child(field_box(fields[0].clone(), host, &colors, cx))
+                    })
+                    .child(self.agent_button("catalog-toggle".into(), l.text("高级设置", "Advanced").into(),
+                        self.agents.catalog_open, |this, _| this.agents.catalog_open = !this.agents.catalog_open, cx))
+                    .when(self.agents.catalog_open, |body| body.children(paths).child(
                         group()
                             .child(field_box(fields[1].clone(), host, &colors, cx))
                             .child(field_box(fields[2].clone(), host, &colors, cx)),
-                    ),
+                    )),
             );
         }
         if self.agents.tab == 0
@@ -1482,17 +1594,18 @@ impl SettingsShell {
             .find(|r| r["cli"] == draft.cli && r["id"] == draft.id.as_deref().unwrap_or_default())?
             .clone();
         let (agent, name, protocol) = TABS[self.agents.tab];
-        let toggle = (self.agents.tab == 0).then(|| {
-            self.agent_button(
-                "catalog-toggle".into(),
-                self.locale.text("型号目录", "Model catalog").into(),
-                self.agents.catalog_open,
-                |this, _| this.agents.catalog_open = !this.agents.catalog_open,
-                cx,
-            )
-        });
-        let section = div().flex().flex_col().gap(px(8.)).children(toggle);
-        if self.agents.tab == 0 && !self.agents.catalog_open {
+        if automatic_main(&row, agent) {
+            return None;
+        }
+        let toggle = self.agent_button(
+            "catalog-toggle".into(),
+            self.locale.text("型号目录", "Model catalog").into(),
+            self.agents.catalog_open,
+            |this, _| this.agents.catalog_open = !this.agents.catalog_open,
+            cx,
+        );
+        let section = div().flex().flex_col().gap(px(8.)).child(toggle);
+        if !self.agents.catalog_open {
             return Some(section);
         }
         let source = row["cli"].as_str()?;
@@ -1515,11 +1628,7 @@ impl SettingsShell {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{name} · {}", PROTOCOL_LABELS[self.agents.tab])),
-            )
-            .child(locale.text(
-                "添加型号即确认协议兼容。地址用下方「保存」提交。",
-                "Add only compatible models. Use Save for URL changes.",
-            ));
+            );
         if !refs.is_empty() {
             body = body.child(format!(
                 "{} · {}",
@@ -1528,7 +1637,6 @@ impl SettingsShell {
             ));
         }
         let catalog = &row["agentCatalogs"][agent];
-        let paths = self.catalog_paths(catalog, host, cx);
         if self.agents.tab != 0 {
             body = body.child(
                 group()
@@ -1548,6 +1656,11 @@ impl SettingsShell {
                     )),
             );
         }
+        body = body.child(locale.text(
+            "仅在无法自动识别时补充。地址修改后请保存。",
+            "Only needed when detection fails. Save any URL changes.",
+        ));
+        let paths = self.catalog_paths(catalog, host, cx);
         let models = catalog[field].as_array().cloned().unwrap_or_default();
         if self
             .agents
@@ -1739,7 +1852,7 @@ impl SettingsShell {
 
         let agy = agent == "antigravity";
         let codex = agent == "codex";
-        let levels = |model: &Value| effort_levels(agent, model, locale);
+        let levels = |target: &Value| targeted_efforts(agent, target, &primary_sources, locale);
         let label = locale.text("跟随原生", "Native");
         let reason = locale.text("推理强度", "Reasoning");
         let window_label = locale.text("上下文窗口", "Context window");
@@ -1771,8 +1884,8 @@ impl SettingsShell {
         let title = heading(
             locale.text("模型分配", "Model allocation"),
             locale.text(
-                "保存后，底栏只列出这里的模型。默认模型只用于新会话。",
-                "Only saved models appear in the footer. The default applies to new sessions.",
+                "底栏只列出已保存的模型。默认模型和推理强度用于新卡片，卡片里手动改过的强度会保留。",
+                "The footer lists saved models. New cards use these defaults. Each card keeps your manual effort changes.",
             ),
         );
         body = body.child(group().justify_between().child(title).child(add));
@@ -1861,7 +1974,7 @@ impl SettingsShell {
                     continue;
                 };
                 let channel = json!({"source":source,"providerId":id});
-                sources.push((channel_name(row, &primary_sources), channel.clone()));
+                sources.push((format!("{} · {}", channel_name(row, &primary_sources), route_badge(row, agent, locale)), channel.clone()));
                 if channel != source_choice {
                     continue;
                 }
@@ -1885,14 +1998,14 @@ impl SettingsShell {
             }
             let native = source_choice.is_null();
             let unavailable_subscription = !changed_source
-                && source_choice["source"] == CODEX_SUBSCRIPTION
+                && matches!(source_choice["source"].as_str(), Some("codex-subscription" | "antigravity-subscription"))
                 && capacity.is_none();
             if unavailable_subscription {
                 incomplete_source = true;
                 if !sources.iter().any(|(_, source)| *source == source_choice) {
                     sources.push((
                         locale
-                            .text("ChatGPT · 需重新登录", "ChatGPT · Sign in again")
+                            .text("订阅 · 需重新登录", "Subscription · Sign in again")
                             .into(),
                         source_choice.clone(),
                     ));
@@ -1938,7 +2051,7 @@ impl SettingsShell {
             let (effort, win) = if let Some(limit) = capacity {
                 let opts = targeted_efforts(agent, &current["target"], &primary_sources, locale);
                 let effort = if opts.len() == 1 {
-                    self.inactive_field(reason, locale.text("模型默认", "Model default"))
+                    self.inactive_field(reason, &opts[0].0)
                 } else {
                     self.agent_picker(
                         Field::Effort,
@@ -2053,10 +2166,10 @@ impl SettingsShell {
             .and_then(|ms| ms.iter().find(|m| m["id"] == current["target"]["model"]))
             .is_some();
         let codex_supports_summary = codex
-            && provider.is_some_and(|p| p["cli"] == CODEX_SUBSCRIPTION || eligible_endpoint(p));
+            && provider.is_some_and(|p| matches!(p["cli"].as_str(), Some(CODEX_SUBSCRIPTION | "antigravity-subscription")) || eligible_endpoint(p));
         let summary = &plan["compaction"];
         allocation = allocation
-            .child(self.search_row_for_agent(agent, protocol, &plan, !native, &levels, window, cx));
+            .child(self.search_row_for_agent(agent, &plan, !native || codex, &levels, window, cx));
         body = body.child(allocation);
         let dsh = agent == "dsh" && capacity;
         let checked = self.providers.dsh_checked.as_ref() == Some(current);
@@ -2078,19 +2191,28 @@ impl SettingsShell {
         let mut models = Vec::new();
         let mut selected = Value::Null;
         let mut selected_name = follow.to_string();
-        for provider in &self.providers.shared {
-            if codex && !eligible_endpoint(provider) {
+        for provider in &primary_sources {
+            let is_sub = matches!(
+                provider["cli"].as_str(),
+                Some(CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION)
+            );
+            if codex && !is_sub && !eligible_endpoint(provider) {
                 continue;
             }
             let Some(items) = catalog_models(provider, agent, protocol) else {
                 continue;
             };
             let target = |m: &Value| json!({"source":provider["cli"],"providerId":provider["id"],"model":m["id"]});
-            let title = channel_name(provider, &self.providers.shared);
-            options.push((title.to_string(), target(&items[0])));
+            let title = channel_name(provider, &primary_sources);
+            let label = if is_sub {
+                format!("{title} · {}", route_badge(provider, agent, locale))
+            } else {
+                title.clone()
+            };
+            options.push((label, target(&items[0])));
             if provider["cli"] == summary["source"] && provider["id"] == summary["providerId"] {
                 selected = target(&items[0]);
-                selected_name = title.to_string();
+                selected_name = title;
                 models.extend(
                     items
                         .iter()
@@ -2175,7 +2297,7 @@ impl SettingsShell {
                 }),
             )
         };
-        let opts = levels(&summary["model"]);
+        let opts = levels(summary);
         let effort = if enabled && (agy || codex) && summary.is_object() && opts.len() > 1 {
             self.agent_picker(
                 Field::SummaryEffort,
@@ -2561,6 +2683,17 @@ impl SettingsShell {
             .map(|i| options[i].0.clone())
             .unwrap_or_else(|| self.locale.text("请选择", "Select").into());
         let bounds = self.agents.bounds.clone();
+        let label = if matches!(field, Field::Source | Field::AddSource)
+            && let Some((name, badge)) = label.rsplit_once(" · ")
+        {
+            div().flex().flex_col()
+                .child(div().truncate().line_height(px(15.)).child(name.to_owned()))
+                .child(div().truncate().line_height(px(12.)).text_size(px(10.))
+                    .text_color(rgba(colors.muted)).child(badge.to_owned()))
+                .into_any_element()
+        } else {
+            label.into_any_element()
+        };
         let mut trigger = claude_role_assignments::agent_trigger(
             key,
             label,
@@ -2733,6 +2866,21 @@ mod tests {
     use super::{AGY_MANAGED, Command, RuntimeCommands, SettingsShell, SourceDrafts, Value, json};
     use gpui::{Modifiers, TestAppContext, px, size};
     use matou_native_runtime::protocol::{ProviderSettingsReply, ProviderSettingsResult};
+    #[test]
+    fn effort_catalog_new_vendor_does_not_inherit_a_model_name() {
+        let target=json!({"source":"claude-code","providerId":"api","model":"deepseek-flash"});
+        let mut p=json!({"id":"api","cli":"claude-code","name":"DeepSeek","endpoint":"https://custom.invalid/v1","modelMetadata":[{"id":"deepseek-flash"}],"agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[{"id":"deepseek-flash","contextWindow":128000}]}}});
+        for agent in ["codex","antigravity","dsh"] {
+            let levels=|provider:&Value| super::targeted_efforts(agent,&target,std::slice::from_ref(provider),super::InterfaceLocale::Chinese).into_iter().map(|(_,v)|v).collect::<Vec<_>>();
+            p["modelMetadata"][0].as_object_mut().unwrap().remove("supportedEfforts");
+            assert_eq!(levels(&p),[Value::Null],"{agent}");
+            p["modelMetadata"][0]["supportedEfforts"]=json!(["low","high"]);
+            assert_eq!(levels(&p),[Value::Null,json!("low"),json!("high")],"{agent}");
+            p["modelMetadata"][0]["supportedEfforts"]=json!([]);
+            assert_eq!(levels(&p),[Value::Null],"{agent}");
+        }
+    }
+
     #[test]
     fn picker_names_only_disambiguate_duplicates_without_showing_urls() {
         let rows = vec![
@@ -3063,6 +3211,29 @@ mod tests {
             cx,
             format!("channel-edit-codex-{}", row["id"].as_str().unwrap()),
         );
+        cx.update(|window, app| {
+            view.update(app, |s, _| {
+                s.editor
+                    .as_ref()
+                    .unwrap()
+                    .body_scroll
+                    .scroll_to_bottom()
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
+        click(cx, "catalog-toggle".into());
+        cx.update(|window, app| {
+            view.update(app, |s, _| {
+                s.editor
+                    .as_ref()
+                    .unwrap()
+                    .body_scroll
+                    .scroll_to_bottom()
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
         click(cx, format!("edit-{key}-0"));
         cx.update(|_, app| {
             let (model, limit) = view.read(app).agents.catalogs[&key].clone();
@@ -3404,7 +3575,7 @@ mod tests {
                     s.providers.agents["antigravity"]["autoCompaction"] = Value::Null;
                     let row = &s.providers.shared[0];
                     assert_eq!(s.agent_usage(row), vec!["主模型", "对话压缩"]);
-                    assert_eq!(s.agent_capacity(row), "Gemini · 128K");
+                    assert_eq!(s.agent_capacity(row), "直连 · 128K");
                 });
                 win.refresh();
                 win.draw(app).clear();
@@ -3550,8 +3721,8 @@ mod tests {
             view.update(app, |s, cx| {
                 for (tab, endpoint) in [
                     (0, "https://api.deepseek.com/anthropic"),
-                    (1, ""),
-                    (2, ""),
+                    (1, "https://api.deepseek.com/v1"),
+                    (2, "https://api.deepseek.com/v1"),
                     (3, "https://api.deepseek.com/v1"),
                 ] {
                     s.agents.tab = tab;
@@ -3560,7 +3731,14 @@ mod tests {
                         Some(super::PickChoice::Preset("deepseek"));
                     s.editor_next(w, cx);
                     let editor = s.editor.as_ref().unwrap();
-                    assert_eq!(editor.working_draft(cx).endpoint, endpoint);
+                    let mut work = editor.working_draft(cx);
+                    assert_eq!(work.endpoint, endpoint);
+                    if tab != 0 {
+                        work.model = "deepseek-flash".into();
+                        s.apply_catalog_form(&mut work, cx).unwrap();
+                        assert_eq!(work.fetched_metadata.unwrap()[0]["contextWindow"], 1048576);
+                        assert!(work.catalog_patch.is_none());
+                    }
                     s.close_editor(w, cx);
                 }
             });
@@ -3694,7 +3872,12 @@ mod tests {
                     cx,
                 );
                 assert!(s.providers.shared.is_empty());
+                // Own-brand ChatGPT managed subscription does not duplicate native Codex.
                 s.add_model("codex", "openai-responses", None);
+                assert!(s.agents.model_dialog.is_none());
+                // On Antigravity it is offered as a cross-agent subscription.
+                s.agents.tab = 1;
+                s.add_model("antigravity", "gemini", None);
                 assert!(s.agents.model_dialog.is_some());
             });
             w.refresh();
@@ -3709,7 +3892,7 @@ mod tests {
         });
         drain();
         for key in [
-            "agent-select-2-12",
+            "agent-select-1-12",
             "agent-choice-12-1",
             "new-default",
             "model-confirm",
@@ -3720,7 +3903,7 @@ mod tests {
                 w.refresh();
                 w.draw(app).clear();
             });
-            if key == "agent-select-2-12" {
+            if key == "agent-select-1-12" {
                 assert!(cx.debug_bounds("agent-choice-12-2").is_none());
             }
         }
@@ -3734,7 +3917,7 @@ mod tests {
             },
         ] = sent.as_slice()
         else {
-            panic!("Expected a Codex draft")
+            panic!("Expected an Antigravity draft")
         };
         assert_eq!(plan["defaultIndex"], 1);
         assert_eq!(
@@ -3747,13 +3930,13 @@ mod tests {
         };
         cx.update(|w,app|{
             view.update(app,|s,cx|{
-                let mut snapshot = json!({"revision":5,"agentSettings":{"codex":{"allocationDraft":plan}},"providers":{"claude-code":[account],"codex":[]}});
+                let mut snapshot = json!({"revision":5,"agentSettings":{"antigravity":{"allocationDraft":plan}},"providers":{"claude-code":[account],"codex":[]}});
                 snapshot["providers"]["claude-code"][0]["subscription"]["account"]["status"]=json!("needs-sign-in");
                 s.receive(ProviderSettingsReply{request_id:*request_id,result:ProviderSettingsResult::Snapshot(snapshot)},w,cx);
             });w.refresh();w.draw(app).clear();
         });
         assert!(cx.debug_bounds("unavailable-codex-row-1").is_some());
-        assert!(cx.debug_bounds("agent-select-2-16").is_some());
+        assert!(cx.debug_bounds("agent-select-1-16").is_some());
     }
 
     #[test]
@@ -4107,19 +4290,18 @@ mod tests {
             assert!(form.labels.contains_key("delete"));
             assert!(form.labels.contains_key("codex-effort"));
             assert!(!form.labels.contains_key("add-all"));
-            if claude {
-                cx.update(|_, app| {
-                    view.read(app)
-                        .editor
-                        .as_ref()
-                        .unwrap()
-                        .body_scroll
-                        .scroll_to_bottom()
-                });
-                inspect(cx);
-                click!("catalog-toggle");
-                cx.update(|_, app| assert!(view.read(app).agents.catalog_open));
-            }
+            cx.update(|_, app| {
+                view.read(app)
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .body_scroll
+                    .scroll_to_bottom()
+            });
+            inspect(cx);
+            assert!(cx.debug_bounds("catalog-toggle").is_some());
+            click!("catalog-toggle");
+            cx.update(|_, app| assert!(view.read(app).agents.catalog_open));
             click!("provider-setup-close");
             cx.update(|_, app| assert!(view.read(app).editor.is_none()));
             assert!(drain().is_empty());
@@ -4370,7 +4552,7 @@ mod tests {
         cx.update(|_, app| {
             let shell = view.read(app);
             let row = &shell.providers.shared[0];
-            assert_eq!(shell.agent_capacity(row), "OpenAI Responses · 16K");
+            assert_eq!(shell.agent_capacity(row), "直连 · 16K");
             assert_eq!(shell.agent_usage(row), vec!["主模型"]);
         });
         click!("agent-select-2-4");
@@ -4518,8 +4700,25 @@ mod tests {
         for cap in [1_000_000, 1_048_576] {
             let options =
                 super::window_options("antigravity", cap, None, super::InterfaceLocale::Chinese);
+            assert_eq!(options[0], ("默认 · 1M".into(), Value::Null));
             assert_eq!(options.last().unwrap(), &("1M".into(), json!(1_000_000)));
         }
+        let astra = super::window_options(
+            "antigravity",
+            872_000,
+            None,
+            super::InterfaceLocale::Chinese,
+        );
+        assert_eq!(
+            astra,
+            vec![
+                ("默认 · 872K".into(), Value::Null),
+                ("128K".into(), json!(128_000)),
+                ("256K".into(), json!(256_000)),
+                ("512K".into(), json!(512_000)),
+                ("872K".into(), json!(872_000)),
+            ]
+        );
         let choices = super::window_options(
             "codex",
             200_000,
@@ -4531,6 +4730,150 @@ mod tests {
             json!(values),
             json!([null, 128000, 200000, 96000, "custom"])
         );
+    }
+
+    #[test]
+    fn known_preset_provider_models_are_applied_automatically_in_other_agents() {
+        use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+        let root = std::env::temp_dir().join(format!("agent-auto-{}", uuid::Uuid::new_v4()));
+        let store = ProviderConfigStore::new(&root, ProviderConfigLocale::ZhCn);
+        let row = store
+            .upsert(&json!({
+                "cli":"claude-code","name":"DeepSeek","model":"deepseek-flash",
+                "endpoint":"https://api.deepseek.com/anthropic","apiKey":"fixture-only",
+                "modelMetadata":[{"id":"deepseek-flash","contextWindow":1048576}]
+            }))
+            .unwrap();
+        let id = row["id"].as_str().unwrap().to_owned();
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot["providers"]["claude-code"][1]["agentCatalogs"]["dsh"]["protocol"], "openai-completions");
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|window, cx| SettingsShell::new(commands, window, cx));
+        let requests = drain();
+        let summary_load = requests
+            .iter()
+            .find_map(|cmd| match cmd {
+                Command::GetClaudeModelPreferences { request_id } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        let roles_load = requests
+            .iter()
+            .find_map(|cmd| match cmd {
+                Command::GetClaudeRoleAssignments { request_id } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        let settings_load = requests
+            .iter()
+            .find_map(|cmd| match cmd {
+                Command::GetProviderSettings { request_id } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        cx.update(|window, app| {
+            view.update(app, |s, cx| {
+                assert!(s.receive_model_preferences(
+                    &super::ClaudeModelPreferencesReply {
+                        roles: super::ClaudeRoleAssignmentsReply {
+                            request_id: summary_load,
+                            assignments: Some(Default::default()),
+                            web_search: None,
+                            error: None,
+                        },
+                        compaction: Some(json!({"mode":"follow"})),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    s.assignments.receive(super::ClaudeRoleAssignmentsReply {
+                        request_id: roles_load,
+                        assignments: Some(Default::default()),
+                        web_search: None,
+                        error: None,
+                    }),
+                    None
+                );
+                s.receive(
+                    ProviderSettingsReply {
+                        request_id: settings_load,
+                        result: ProviderSettingsResult::Snapshot(snapshot.clone()),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(
+            super::SETTINGS_ANIMATION_MS + 10,
+        ));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            });
+        };
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let rect = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+            cx.simulate_click(rect.center(), Modifiers::none());
+            cx.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            });
+        };
+        let scroll_bottom = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| {
+                view.update(app, |s, _| {
+                    s.editor
+                        .as_ref()
+                        .unwrap()
+                        .body_scroll
+                        .scroll_to_bottom()
+                });
+                window.refresh();
+                window.draw(app).clear();
+            });
+        };
+        let inspect = |cx: &mut gpui::VisualTestContext| {
+            super::super::probe_provider_editor(|| {
+                cx.update(|window, app| {
+                    window.refresh();
+                    window.draw(app).clear();
+                });
+            })
+        };
+        cx.simulate_resize(size(px(1200.), px(950.)));
+        draw(cx);
+        for tab in ["agent-tab-antigravity", "agent-tab-codex", "agent-tab-dsh"] {
+            click(cx, tab);
+            let selector: &'static str = Box::leak(format!("channel-edit-claude-code-{id}").into_boxed_str());
+            click(cx, selector);
+            scroll_bottom(cx);
+            let form = inspect(cx);
+            assert!(form.labels.contains_key("model-label"));
+            assert!(cx.debug_bounds("catalog-toggle").is_none(), "{tab}");
+            assert!(cx.debug_bounds("catalog-search").is_none());
+            cx.update(|_, app| {
+                let shell = view.read(app);
+                let (agent, _, protocol) = super::TABS[shell.agents.tab];
+                assert!(shell.agents.endpoints.is_none());
+                let models = super::catalog_models(&shell.providers.shared[0], agent, protocol).unwrap();
+                assert_eq!(models[0]["id"], "deepseek-flash");
+                assert_eq!(models[0]["contextWindow"], 1048576);
+                let shared=&shell.providers.shared;
+                let target=json!({"source":shared[0]["cli"],"providerId":shared[0]["id"],"model":"deepseek-flash"});
+                let levels=super::targeted_efforts(agent,&target,shared,super::InterfaceLocale::Chinese);
+                let values:Vec<_>=levels.into_iter().map(|(_,v)|v).collect();
+                assert_eq!(json!(values),json!([null,"none","low","high","max"]),"{agent}");
+                assert!(values.contains(&json!("high")));
+                assert!(matou_native_core::provider_config::search_catalog(&shared[0],agent).is_some());
+            });
+            click(cx, "provider-setup-close");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -4547,6 +4890,213 @@ mod chat_catalog_tests {
                 Some(1),
                 "{agent}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod unified_route_tests {
+    use super::{Command, RuntimeCommands, SettingsShell, TABS, catalog_models, route_badge, managed_subscription_catalog, InterfaceLocale, json, SETTINGS_ANIMATION_MS};
+    use gpui::px;
+    use matou_native_runtime::protocol::{ProviderSettingsReply, ProviderSettingsResult};
+    #[test]
+    fn four_agent_channel_cards_render_subscription_badges_and_account_actions() {
+        use gpui::{TestAppContext, size};
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|window, cx| SettingsShell::new(commands, window, cx));
+        let request = drain().into_iter().find_map(|command| match command {
+            Command::GetProviderSettings { request_id } => Some(request_id), _ => None,
+        }).unwrap();
+        let account = |id: &str, provider: &str| json!({
+            "cli":"claude-code","id":id,"name":id,"kind":"subscription",
+            "subscription":{"provider":provider,"account":{"status":"ready","email":"fixture@example.invalid"},
+            "modelMetadata":[{"id":"gemini-demo","contextWindow":200000}]}
+        });
+        let snapshot = json!({"revision":1,"providers":{"claude-code":[
+            {"id":"official","builtIn":true,"cli":"claude-code","name":"Official"},
+            account("ChatGPT fixture", "codex"), account("Antigravity fixture", "antigravity")], "codex":[]}});
+        cx.simulate_resize(size(px(1200.), px(1400.)));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.receive(ProviderSettingsReply { request_id:request,
+                    result:ProviderSettingsResult::Snapshot(snapshot) }, window, cx);
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(SETTINGS_ANIMATION_MS + 10));
+        for (tab, (agent, _, _)) in TABS.into_iter().enumerate() {
+            cx.update(|window, app| {
+                view.update(app, |shell, _| shell.agents.tab = tab);
+                window.refresh();
+                window.draw(app).clear();
+            });
+            let probe = super::super::probe_provider_editor(|| cx.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            }));
+            for id in ["ChatGPT fixture", "Antigravity fixture"] {
+                let home = if id == "ChatGPT fixture" { "codex" } else { "antigravity" };
+                if home == agent {
+                    assert!(
+                        !probe.bounds.contains_key(&format!("provider-row-{id}")),
+                        "own-brand managed subscription should not duplicate native {agent}"
+                    );
+                    continue;
+                }
+                let row = &probe.bounds[&format!("provider-row-{id}")];
+                let actions = &probe.bounds[&format!("provider-actions-{id}")];
+                assert!(actions.left() >= row.left() && actions.right() <= row.right(), "{agent} {id}");
+                let badge = &probe.labels[&format!("provider-route-{id}")];
+                assert!(badge.contains("跨端订阅"), "{agent} {badge}");
+                let edit = if home == "codex" {
+                    "channel-edit-claude-code-ChatGPT fixture"
+                } else {
+                    "channel-edit-claude-code-Antigravity fixture"
+                };
+                assert!(cx.debug_bounds(edit).is_some());
+            }
+            assert_eq!(probe.labels["refresh-models"], "刷新模型");
+            assert!(probe.enabled["refresh-models"]);
+        }
+    }
+
+    #[test]
+    fn subscription_badges_follow_receiving_agent_and_never_show_transport_identity() {
+        for (source, home) in [("codex-subscription", "codex"), ("antigravity-subscription", "antigravity")] {
+            for (agent, _, _) in TABS {
+                let row = json!({"source":source});
+                assert_eq!(route_badge(&row, agent, InterfaceLocale::English),
+                    if home == agent { "Subscription" } else { "Cross-agent sub" });
+                assert_eq!(route_badge(&row, agent, InterfaceLocale::Chinese),
+                    if home == agent { "受管订阅" } else { "跨端订阅" });
+            }
+        }
+        assert_eq!(route_badge(&json!({"viaChat":true}), "codex", InterfaceLocale::English), "Converted");
+        assert_eq!(route_badge(&json!({}), "codex", InterfaceLocale::English), "Direct");
+    }
+
+    #[test]
+    fn both_ready_managed_accounts_are_available_to_every_agent() {
+        for provider in ["codex", "antigravity"] {
+            let account = json!({"cli":"claude-code","id":"account","kind":"subscription","name":"Work",
+                "subscription":{"provider":provider,"account":{"status":"ready"},"modelMetadata":[
+                    {"id":"gemini-demo","contextWindow":272000,"maxContextWindow":872000}
+                ]}});
+            for (agent, _, protocol) in TABS {
+                let row = managed_subscription_catalog(&account, agent).unwrap();
+                let models = catalog_models(&row, agent, protocol).unwrap();
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0]["contextWindow"], 872000);
+            }
+        }
+    }
+
+    #[test]
+    fn non_claude_search_and_compaction_pickers_include_managed_subscriptions() {
+        use gpui::{TestAppContext, size};
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|window, cx| SettingsShell::new(commands, window, cx));
+        let request = drain()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::GetProviderSettings { request_id } => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        let snapshot = json!({
+            "revision": 1,
+            "providers": {
+                "claude-code": [
+                    {"id": "anthropic-official", "builtIn": true, "cli": "claude-code", "name": "Anthropic 官方"},
+                    {
+                        "id": "chatgpt-sub", "cli": "claude-code", "kind": "subscription", "name": "ChatGPT",
+                        "subscription": {
+                            "provider": "codex",
+                            "account": {"status": "ready", "email": "fixture@example.invalid"},
+                            "modelMetadata": [{
+                                "id": "gpt-6.3-astra",
+                                "contextWindow": 272000,
+                                "maxContextWindow": 872000,
+                                "supportedEfforts": ["low", "medium", "high", "xhigh"]
+                            }]
+                        }
+                    },
+                    {
+                        "id": "ds", "cli": "claude-code", "name": "DeepSeek",
+                        "endpoint": "https://api.deepseek.com/anthropic", "hasApiKey": true,
+                        "model": "deepseek-flash",
+                        "agentCatalogs": {"dsh": {"protocol": "openai-completions", "endpoint": "https://api.deepseek.com/v1", "models": [{"id": "deepseek-flash", "contextWindow": 1048576}]}}
+                    },
+                    {
+                        "id": "oc", "cli": "claude-code", "name": "opencode",
+                        "endpoint": "https://opencode.ai/inference/go/anthropic", "hasApiKey": true,
+                        "model": "deepseek-v4.1-flash",
+                        "agentCatalogs": {"dsh": {"protocol": "openai-completions", "endpoint": "https://opencode.ai/inference/go/v1", "models": [{"id": "deepseek-v4.1-flash", "contextWindow": 1048576}]}}
+                    }
+                ],
+                "codex": []
+            },
+            "agentSettings": {
+                "antigravity": {
+                    "allocation": {
+                        "defaultIndex": 0,
+                        "rows": [{"target": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}}],
+                        "webSearch": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"},
+                        "compaction": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}
+                    }
+                },
+                "codex": {
+                    "allocation": {
+                        "defaultIndex": 0,
+                        "rows": [{"target": {"source": "codex-native", "providerId": "", "model": ""}}],
+                        "webSearch": {"source": "claude-code", "providerId": "ds", "model": "deepseek-flash"}
+                    }
+                },
+                "dsh": {
+                    "allocation": {
+                        "defaultIndex": 0,
+                        "rows": [{"target": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}}],
+                        "webSearch": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"},
+                        "compaction": {"source": "codex-subscription", "providerId": "chatgpt-sub", "model": "gpt-6.3-astra"}
+                    }
+                }
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(1400.)));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.receive(
+                    ProviderSettingsReply {
+                        request_id: request,
+                        result: ProviderSettingsResult::Snapshot(snapshot),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(SETTINGS_ANIMATION_MS + 10));
+        for tab in 1..4 {
+            cx.update(|window, app| {
+                view.update(app, |shell, _| shell.agents.tab = tab);
+                window.refresh();
+                window.draw(app).clear();
+            });
+            // Trigger rendering of search & compaction pickers with saved subscription targets.
+            assert!(cx.debug_bounds("agent-search").is_some(), "tab {tab}");
+            assert!(cx.debug_bounds("agent-summary").is_some(), "tab {tab}");
+            cx.update(|_, app| {
+                let shell = view.read(app);
+                let agent = TABS[tab].0;
+                let sources = super::main_sources(agent, &shell.providers);
+                let has_chatgpt = sources.iter().any(|r| r["cli"] == "codex-subscription");
+                assert_eq!(has_chatgpt, agent != "codex", "tab {tab} ({agent})");
+            });
         }
     }
 }

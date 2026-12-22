@@ -44,6 +44,7 @@ impl Fixture {
                 ),
             ]),
             inherit_env: false,
+            ..Default::default()
         };
         Self {
             spec: StartSpec {

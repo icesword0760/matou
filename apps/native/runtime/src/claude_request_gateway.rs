@@ -92,7 +92,55 @@ pub(crate) struct Gateway {
     stop: Option<(oneshot::Sender<()>, thread::JoinHandle<()>)>,
 }
 
+type RoleEfforts = HashMap<usize, (String, Option<String>)>;
+
+fn selected_effort(choices: &RoleEfforts, index: usize, target: &ClaudeGatewayRole) -> Option<Option<String>> {
+    choices.get(&index)
+        .filter(|(digest, level)| *digest == target.effort_receiver_digest()
+            && level.as_deref().is_none_or(|v| supports_effort(target, v)))
+        .map(|(_, level)| level.clone())
+}
+
+// Only carried in memory across a permission-only respawn. Never persist
+// a card override as the user's default or install it on another receiver.
+pub(crate) struct PermissionOverrides {
+    direct: Option<DirectChoice>,
+    source: Arc<ClaudeGatewayProjection>,
+    role_effort: RoleEfforts,
+}
+
+impl PermissionOverrides {
+    pub(crate) fn validate(&self, projection: Option<&ClaudeGatewayProjection>) -> Result<()> {
+        let p=projection.context("切换权限时找不到原会话的模型连接")?;
+        if let Some(choice)=&self.direct {
+            let from=self.source.source.as_ref().context("原连接不可用")?;
+            let to=p.source.as_ref().context("目标连接不可用")?;
+            anyhow::ensure!(from.endpoint==to.endpoint && from.via_chat==to.via_chat && from.upstream_protocol==to.upstream_protocol && from.api_key==to.api_key
+                && to.subscription.is_none() && to.official_oauth.is_none() && p.role_assignments().is_empty()
+                && p.literal_context_window(&choice.selector).is_some()
+                && choice.model_override.as_deref().is_none_or(|m| p.literal_context_window(m).is_some()), "切换权限时原模型连接已变更");
+        }
+        for (i,(digest,level)) in &self.role_effort {
+            anyhow::ensure!(p.role_target(*i).is_some_and(|r|r.effort_receiver_digest()==*digest && level.as_deref().is_none_or(|v| supports_effort(r,v))),"切换权限时原模型分配已变更");
+        }
+        Ok(())
+    }
+}
+
 impl Gateway {
+    pub(crate) fn permission_overrides(&self) -> Result<Option<PermissionOverrides>> {
+        let direct=self.state.direct_choice.lock().unwrap().clone();
+        let role_effort=self.state.session_effort.lock().unwrap().clone();
+        if direct.is_none() && role_effort.is_empty(){return Ok(None);}
+        let source=self.switch_projection().context("模型连接刷新中")?;
+        let carry=PermissionOverrides{direct,source:source.clone(),role_effort};
+        carry.validate(Some(&source))?;
+        Ok(Some(carry))
+    }
+    pub(crate) fn restore_permission_overrides(&self, carry:PermissionOverrides){
+        *self.state.direct_choice.lock().unwrap()=carry.direct;
+        *self.state.session_effort.lock().unwrap()=carry.role_effort;
+    }
     #[cfg(test)]
     pub(crate) fn start(projection: Arc<ClaudeGatewayProjection>) -> Result<Self> {
         Self::start_inner(
@@ -170,6 +218,8 @@ impl Gateway {
         }
         let state = Arc::new(State {
             prefix,
+            direct_choice: Mutex::default(),
+            session_effort: Mutex::default(),
             opencode_session: uuid::Uuid::new_v4().to_string(),
             projection,
             lazy_compaction: OnceCell::new(),
@@ -366,6 +416,66 @@ impl Gateway {
         Some((role.provider_id().into(), role.catalog_model().into()))
     }
 
+    pub(crate) fn direct_effort(&self, selector:&str) -> Option<Option<String>> {
+        let choice=self.state.direct_choice.lock().ok()?;
+        let choice=choice.as_ref().filter(|v|v.selector==selector)?;
+        Some(choice.effort.clone())
+    }
+
+    pub(crate) fn direct_override(&self, selector: &str) -> Option<(Option<String>, Option<u64>, Option<String>)> {
+        let choice = self.state.direct_choice.lock().ok()?;
+        let choice = choice.as_ref().filter(|v| v.selector == selector)?;
+        Some((choice.model_override.clone(), choice.context_window, choice.effort.clone()))
+    }
+
+    pub(crate) fn set_direct_effort(&self,selector:&str,effort:Option<String>) {
+        let mut guard = self.state.direct_choice.lock().unwrap();
+        let (model_override, context_window) = guard
+            .as_ref()
+            .filter(|v| v.selector == selector)
+            .map(|v| (v.model_override.clone(), v.context_window))
+            .unwrap_or((None, None));
+        *guard = Some(DirectChoice { selector: selector.into(), model_override, context_window, effort });
+    }
+
+    pub(crate) fn set_direct_override(
+        &self,
+        selector: &str,
+        model_override: Option<String>,
+        context_window: Option<u64>,
+        effort: Option<String>,
+    ) {
+        *self.state.direct_choice.lock().unwrap() = Some(DirectChoice {
+            selector: selector.into(),
+            model_override,
+            context_window,
+            effort,
+        });
+    }
+
+    pub(crate) fn reset_direct(&self) {
+        self.state.direct_choice.lock().unwrap().take();
+    }
+
+    pub(crate) fn effort_status(&self, role: &str) -> Option<(Vec<String>, Option<String>)> {
+        let projection = self.switch_projection()?;
+        let index = projection.request_role(&format!("matou-role/{role}"))?;
+        let target = projection.role_target(index)?;
+        let levels = target.supported_efforts.clone().unwrap_or_default();
+        let current = selected_effort(&*self.state.session_effort.lock().ok()?, index, target)
+            .unwrap_or_else(|| target.effort.clone());
+        Some((levels,current))
+    }
+
+    pub(crate) fn set_session_effort(&self, role:&str, level:Option<String>) -> Result<()> {
+        let projection = self.switch_projection().context("Claude assignment changed")?;
+        let index = projection.request_role(&format!("matou-role/{role}")).context("Missing role")?;
+        let target = projection.role_target(index).context("Unknown role")?;
+        anyhow::ensure!(level.as_deref().is_none_or(|v| v != "follow" && EFFORTS.contains(&v) && supports_effort(target,v)), "Unsupported effort");
+        self.state.session_effort.lock().unwrap().insert(index, (target.effort_receiver_digest(), level));
+        Ok(())
+    }
+
     pub(crate) fn switch_projection(&self) -> Option<Arc<ClaudeGatewayProjection>> {
         self.settle_projection();
         let (revision, routes) = self.state.projection.snapshot();
@@ -527,10 +637,20 @@ impl ProjectionSlot {
     }
 }
 
+#[derive(Clone)]
+struct DirectChoice {
+    selector: String,
+    model_override: Option<String>,
+    context_window: Option<u64>,
+    effort: Option<String>,
+}
+
 struct State {
+    direct_choice: Mutex<Option<DirectChoice>>,
     prefix: String,
     // Opencode's gateway requires a session identifier on every request.
     opencode_session: String,
+    session_effort: Mutex<RoleEfforts>,
     projection: ProjectionSlot,
     lazy_compaction: OnceCell<ClaudeGatewayRole>,
     locale: InterfaceLocale,
@@ -744,8 +864,15 @@ impl State {
         }
         // Only after normal role resolution and the real destination's egress
         // checks. Never forward the CLI headers or any subscription state.
+        if is_message && message_response.authentication_label == Some("webSearch")
+            && connection.subscription.is_none() && connection.official_oauth.is_none()
+            && let Some(api) = matou_native_core::provider_config::SearchService::for_provider(connection.endpoint.as_str()) {
+            let data:Value=serde_json::from_slice(buffered.as_ref().ok_or_else(||Fault::bad_gateway(CONNECTION_ERROR))?)
+                .map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
+            return Ok(crate::agent_search::services::claude(api,&connection.api_key,&self.proxy_env,&data).await);
+        }
         let mut bridge = None;
-        let destination = if connection.via_chat {
+        let destination = if connection.via_chat || connection.upstream_protocol.is_some() {
             if !is_message || connection.subscription.is_some() || connection.official_oauth.is_some() {
                 return Err(Fault::bad_gateway("This Chat provider only supports Messages requests."));
             }
@@ -753,15 +880,23 @@ impl State {
                 .map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
             let model=message["model"].as_str().ok_or_else(||Fault::bad_gateway(CONNECTION_ERROR))?;
             let target = matou_native_core::provider_config::AgentRoute {
-                via_chat:true,
+                thinking_switch: false,
+                via_chat: connection.via_chat,
+                upstream_protocol: connection.upstream_protocol.clone(),
                 target:matou_native_core::provider_config::AgentTarget{
                     source:"codex".into(),provider_id:"role".into(),model:model.into(),
                 },
                 endpoint:connection.endpoint.as_str().into(),api_key:connection.api_key.clone(),
                 capacity:0,compaction:None,effort:None,context_window:None,
             };
-            let adapter=crate::chat_adapter::ChatAdapter::start_with_proxy("claude-code",&target,self.proxy_env.clone())
-                .map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
+            // This adapter lives for one request. Keep the gateway's run identity.
+            let adapter = crate::chat_adapter::ChatAdapter::start_with_proxy(
+                "claude-code",
+                &target,
+                self.proxy_env.clone(),
+                Some(&self.opencode_session),
+            )
+            .map_err(|_| Fault::bad_gateway(CONNECTION_ERROR))?;
             parts.headers.clear();
             parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             let mut key=HeaderValue::from_str(&adapter.token).map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
@@ -969,15 +1104,12 @@ impl State {
                         HeaderValue::from_static("context-1m-2025-08-07"),
                     ))),
             );
-            if opencode_session_required(&connection.endpoint) {
-                let session = HeaderValue::from_str(&self.opencode_session).map_err(|_| {
-                    Fault::bad_gateway("Claude model target session is unavailable.")
-                })?;
-                headers.insert(
-                    header::HeaderName::from_static("x-opencode-session"),
-                    session,
-                );
-            }
+            crate::http_proxy::set_opencode_session(
+                headers,
+                connection.endpoint.host_str(),
+                &self.opencode_session,
+            )
+            .map_err(|_| Fault::bad_gateway("Claude model target session is unavailable."))?;
         }
         Ok(())
     }
@@ -1307,17 +1439,28 @@ impl State {
         let keep_alive = target.is_some_and(|target| target.stream_keep_alive)
             || target.is_none()
                 && model.is_some_and(|model| projection.literal_stream_keep_alive(model));
-        let target_window = target.and_then(|target| target.context_window).or_else(|| {
-            target
-                .is_none()
-                .then(|| model.and_then(|model| projection.literal_context_window(model)))
-                .flatten()
-        });
+        let direct = if target.is_none() && !marked && main_line_request(headers) && projection.role_assignments().is_empty()
+            && connection.subscription.is_none() && connection.official_oauth.is_none()
+            && !message.as_ref().is_some_and(pure_web_search) {
+            self.direct_choice.lock().unwrap().clone().filter(|v|Some(v.selector.as_str())==model)
+        } else {None};
+        let target_window = target
+            .and_then(|target| target.context_window)
+            .or_else(|| direct.as_ref().and_then(|choice| choice.context_window))
+            .or_else(|| {
+                target
+                    .is_none()
+                    .then(|| model.and_then(|model| projection.literal_context_window(model)))
+                    .flatten()
+            });
         let mut rewritten = false;
         if let (Some(target), Some(message)) = (target, message.as_mut()) {
             message.insert("model".into(), json!(target.model));
             if is_message {
-                let effort = target.effort.as_deref();
+                let local = if !marked && search.is_none() && main_line_request(headers) {
+                    role.and_then(|index| selected_effort(&self.session_effort.lock().unwrap(), index, target))
+                } else {None};
+                let effort = local.as_ref().unwrap_or(&target.effort).as_deref();
                 let result = match compaction {
                     Some(ClaudeGatewayCompaction::OnFirstRequest(_)) => {
                         let effort = effort
@@ -1327,8 +1470,11 @@ impl State {
                             if !supports_effort(target, effort) {
                                 return Err(Fault::bad_gateway(CONNECTION_ERROR));
                             }
-                            set_effort(message, Some(effort));
-                            message.insert("thinking".into(), json!({"type": "adaptive"}));
+                            // Preserve legacy adaptive compaction unless the selected
+                            // setting explicitly controls the provider's thinking mode.
+                            if !apply_explicit(message, connection.endpoint.as_str(), Some(effort)) {
+                                message.insert("thinking".into(), json!({"type":"adaptive"}));
+                            }
                         }
                         Ok(())
                     }
@@ -1375,12 +1521,26 @@ impl State {
                 message.insert("model".into(), json!(model));
                 rewritten = true;
             }
-            if is_message
+            if let Some(choice) = direct {
+                if let Some(overridden) = choice.model_override.as_deref() {
+                    let rewritten_model = if connection.endpoint.host_str() != Some("api.anthropic.com") {
+                        matou_native_core::model_windows::without_context_suffix(overridden)
+                    } else {
+                        overridden
+                    };
+                    message.insert("model".into(), json!(rewritten_model));
+                    rewritten = true;
+                }
+                if is_message {
+                    apply_explicit(message, connection.endpoint.as_str(), choice.effort.as_deref());
+                    rewritten = true;
+                }
+            } else if is_message
                 && let Some(effort) = literal_effort
                 && EFFORTS.contains(&effort)
                 && effort != "follow"
             {
-                set_effort(message, Some(effort));
+                apply_explicit(message,connection.endpoint.as_str(),Some(effort));
                 rewritten = true;
             }
         }
@@ -1626,11 +1786,12 @@ fn apply_role_generation(
             "Claude model target reasoning effort is unavailable.",
         ));
     }
-    set_effort(message, effort);
-    if effort.is_some() && target.model.starts_with("claude-") {
-        message.insert("thinking".into(), json!({ "type": "adaptive" }));
-    } else {
-        message.remove("thinking");
+    if !apply_explicit(message, target.connection.endpoint.as_str(), effort) {
+        if effort.is_some() && target.model.starts_with("claude-") {
+            message.insert("thinking".into(), json!({ "type": "adaptive" }));
+        } else {
+            message.remove("thinking");
+        }
     }
     if let Some(cap) = target.max_output_tokens
         && message
@@ -1643,11 +1804,36 @@ fn apply_role_generation(
     Ok(())
 }
 
-fn supports_effort(target: &ClaudeGatewayRole, effort: &str) -> bool {
-    target
-        .supported_efforts
-        .as_ref()
-        .is_none_or(|levels| levels.iter().any(|level| level == effort))
+pub(crate) fn supports_effort(target: &ClaudeGatewayRole, effort: &str) -> bool {
+    target.supported_efforts.as_ref().map_or_else(
+        || matou_native_core::provider_config::CHAT_EFFORTS.contains(&effort),
+        |levels| levels.iter().any(|level| level == effort),
+    )
+}
+
+// True means that the requested setting also wrote a thinking switch.
+fn apply_explicit(message: &mut Map<String, Value>, endpoint: &str, effort: Option<&str>) -> bool {
+    use matou_native_core::provider_config::{canonical_effort, deepseek_model};
+    let model = message
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let deepseek = deepseek_model(endpoint, model);
+    let effort = effort.map(|v| canonical_effort(endpoint, model, v));
+    set_effort(
+        message,
+        effort.filter(|v| !matches!(*v, "none" | "enabled")),
+    );
+    if let Some(level) = effort
+        && (deepseek || matches!(level, "none" | "enabled"))
+    {
+        message.insert(
+            "thinking".into(),
+            json!({"type":if level=="none" {"disabled"}else{"enabled"}}),
+        );
+        return true;
+    }
+    false
 }
 
 fn set_effort(message: &mut Map<String, Value>, effort: Option<&str>) {
@@ -1690,12 +1876,6 @@ fn filter_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-fn opencode_session_required(endpoint: &url::Url) -> bool {
-    endpoint
-        .host_str()
-        .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
-}
-
 fn request_headers(
     headers: &mut HeaderMap,
     target: impl IntoIterator<Item = (header::HeaderName, HeaderValue)>,
@@ -1709,7 +1889,8 @@ fn request_headers(
     let sensitive = headers
         .keys()
         .filter(|name| {
-            matches!(name.as_str(), "host" | "expect" | "cookie") || auth.is_match(name.as_str())
+            matches!(name.as_str(), "host" | "expect" | "cookie" | "x-opencode-session")
+                || auth.is_match(name.as_str())
         })
         .cloned()
         .collect::<Vec<_>>();

@@ -213,6 +213,7 @@ fn installed_settings_from_desktop() -> Result<()> {
             )]
             .into(),
             inherit_env: false,
+            ..Default::default()
         };
         let mut adapter = CodexAdapter::new(launch, spec.clone());
         ensure!(adapter.start(spec).is_ok(), "direct start rejected");

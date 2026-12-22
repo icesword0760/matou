@@ -16,9 +16,9 @@
 | 命令 | 谁用 | 作用 |
 |---|---|---|
 | `guide [kickoff\|brief\|report\|review\|parallel\|reference]` | 发起方 | 查看当前手册和角色，或按需查看交代书、交活报告、验收流程和并行说明 |
-| `roles` | 发起方 | 打印用户在 Matou 派活设置中自定义的最新 Agent 生态位与启用状态 |
+| `roles` | 发起方 | 打印用户在 Matou 派活设置中自定义的最新岗位清单与启用状态 |
 | `config` | 发起方 | 打印生效的运行默认值及 Matou 配置路径（如存在） |
-| `start <task> --cd <dir> [--brief f] [--image img]...` | 发起方 | 新任务；不带 `--brief` 时从 stdin 读交代书；可用 `--image` 附多张截图/参考图 |
+| `start <task> [--role 岗位] --cd <dir> [--brief f] [--image img]...` | 发起方 | 新任务；不带 `--brief` 时从 stdin 读交代书；可用 `--role` 指定岗位、`--image` 附多张截图/参考图 |
 | `send <task> [--message f] [--image img]...` | 发起方 | 在同一会话里继续（返工、下一关、转达用户决定）；`resume` 是别名 |
 | `transcript <task> [--last N\|--all]` | 双方 | 只读提取发起方主会话的用户原话、附图路径和关键回复（自动过滤工具输出噪音与敏感信息） |
 | `review <task> <轮次> accept/rework/decision [--message 文件]` | 发起方 | 记录已交付轮次的验收依据或待决问题。不指定文件时从标准输入读取 |
@@ -36,7 +36,8 @@
 
 | 选项 | 默认 | 说明 |
 |---|---|---|
-| `--agent` | `codex` | `dsh` 把任务派给 DSH CLI，`agy` 派给 Antigravity CLI（只在 `start` 时指定，之后的 `send` 沿用）。DSH 的 `--model` 可写 `flash`、`pro` 或完整型号，`--effort` 为 `off`/`low`/`high`/`max`。Antigravity 的 `--model` 默认 `gemini-pro-orchestrator`（Orchestrator，固定型号，没有推理档位，底栏和 ▶ 行不显示档位），也可写系列关键字 `hydrogen` / `argon` / `carbon` / `neon` / `flash`（用 `agy models` 解析该系列最新版）、家族名 `claude-opus-5-5` / `claude-sonnet-5-5` 或完整型号。Gemini 系列和 Claude 家族支持 `--effort low\|medium\|high\|xhigh`，默认 `high`。直接指定完整型号时无需查询目录，显式附加 `--effort` 会报错。用动态系列或 Claude 家族启动的任务可以通过 `send --effort` 重新解析档位。型号写错时 agy 直接拒绝，任务判失败、不重试；型号名含 `orchestrator` 时协作约定允许它派子代理（子代理先读原始交代、每步往 progress.log 记一行，因为子代理干活时主事件流是静默的），其他型号仍禁止；找不到模型或额度用完时直接失败，不重试、不换模型 |
+| `--role 岗位` | 默认兜底岗位 | 按岗位名称或 ID 指定本轮担任的岗位（仅 `start` 时指定，之后的 `send` 沿用）。自动带入该岗位在「设置 → 派活」里配置的执行工具、模型、推理档位、速度与岗位职责；不传 `--role` 且不传 `--agent` 时走默认兜底岗位 |
+| `--agent` | `codex` | 兼容写法：未传 `--role` 时按执行工具匹配对应岗位，或直接派给 `codex` / `dsh` / `agy`（只在 `start` 时指定，之后的 `send` 沿用）。DSH 的 `--model` 可写 `flash`、`pro` 或完整型号，`--effort` 为 `off`/`low`/`high`/`max`。Antigravity 的 `--model` 默认 `gemini-pro-orchestrator`（Orchestrator，固定型号，没有推理档位，底栏和 ▶ 行不显示档位），也可写系列关键字 `hydrogen` / `argon` / `carbon` / `neon` / `flash`（用 `agy models` 解析该系列最新版）、家族名 `claude-opus-5-5` / `claude-sonnet-5-5` 或完整型号。Gemini 系列和 Claude 家族支持 `--effort low\|medium\|high\|xhigh`，默认 `high`。直接指定完整型号时无需查询目录，显式附加 `--effort` 会报错。用动态系列或 Claude 家族启动的任务可以通过 `send --effort` 重新解析档位。型号写错时 agy 直接拒绝，任务判失败、不重试；型号名含 `orchestrator` 时协作约定允许它派子代理（子代理先读原始交代、每步往 progress.log 记一行，因为子代理干活时主事件流是静默的），其他型号仍禁止；找不到模型或额度用完时直接失败，不重试、不换模型 |
 | `--model` / `--effort` | `sol` / `high` | Codex 默认 = 主力 sol 系列里版本最新的可用型号 + 高档推理。系列关键字 `astra`（前沿）、`sol`（主力）、`terra`（均衡）、`luna`（快速）都按「该系列最新版本」解析；`best` = 跨系列最高档（astra > sol > terra > luna，再比版本），不按目录排序。操作电脑界面的部分（computer use，含 Blender 建模）不换主模型，由脚本在协作约定里要求主 Codex 用 `spawn_agent` 派 terra 最新版子代理完成（必须带 `fork_turns="none"`，否则模型设置不生效）。`start` 和续跑时按所选系列解析；出现不认识的系列会 ⚠ 提醒确认；该系列没有可用型号时直接报错，不自动换系列。`codex debug models` 偶尔返回过时的内置目录，脚本会记住 7 天内见过的型号，不会因此降级。显式写型号名则直接用。模型繁忙时脚本会退避重试，持续失败就报告用户 |
 | `--speed` | `default` | 有 Codex 角色配置时，`start` / `send` / `resume` 均使用码头派活设置。否则可传 `default\|fast\|ultrafast`，显式速度优先于非默认的 `CODEX_SERVICE_TIER` |
 | `--idle-min` | 10 | 多久没动静判定卡住，结束本轮并重试 |

@@ -458,6 +458,7 @@ mod tests {
                         ),
                     ]),
                     inherit_env: false,
+                    ..Default::default()
                 },
                 resume_id,
                 reservation: None,

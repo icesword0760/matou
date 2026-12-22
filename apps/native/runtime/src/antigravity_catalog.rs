@@ -179,10 +179,7 @@ struct Conversation {
 
 impl Conversation {
     fn matches_workspace(&self, cwd: &Path) -> bool {
-        self.workspace_uris
-            .iter()
-            .filter_map(|uri| workspace_path(uri))
-            .any(|path| canonical_path(&path).is_ok_and(|path| path == cwd))
+        workspace_uris_match(&self.workspace_uris, cwd)
     }
 
     fn project_origin(&self, cwd: &Path, scope: &ProjectScope) -> Option<PathBuf> {
@@ -505,9 +502,48 @@ impl Catalog {
     pub fn recovery_candidate(&mut self, cwd: &Path, id: &str) -> Result<RecoveryCandidate> {
         ensure!(valid_conversation_id(id), INVALID_ID);
         let cwd = canonical_path(cwd)?;
-        let belongs = self.metadata()?.iter().any(|entry| {
-            entry.id == id && (entry.workspace_uris.is_empty() || entry.matches_workspace(&cwd))
-        });
+        if self.metadata_version.is_some() {
+            let belongs = self.metadata()?.iter().any(|entry| {
+                entry.id == id
+                    && (entry.workspace_uris.is_empty() || entry.matches_workspace(&cwd))
+            });
+            return Ok(if belongs {
+                RecoveryCandidate::AwaitingIdentity(LaunchMode::Resume(id.to_owned()))
+            } else {
+                RecoveryCandidate::Unavailable
+            });
+        }
+        let legacy = open_contained(&self.root, Path::new(METADATA))?;
+        if let Some((file, _)) = legacy {
+            let parsed = serde_json::from_reader::<_, Value>(BufReader::new(file))
+                .unwrap_or(Value::Null);
+            if let Some(entry) = parsed["conversations"]
+                .as_object()
+                .and_then(|conversations| conversations.get(id))
+            {
+                let data = &entry["summary"];
+                if is_internal(entry) || data["AppDataDir"] != "antigravity-cli" {
+                    return Ok(RecoveryCandidate::Unavailable);
+                }
+                let uris: Vec<String> = data["WorkspaceURIs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|uri| uri.as_str().map(str::to_owned))
+                    .collect();
+                let belongs = uris.is_empty() || workspace_uris_match(&uris, &cwd);
+                return Ok(if belongs {
+                    RecoveryCandidate::AwaitingIdentity(LaunchMode::Resume(id.to_owned()))
+                } else {
+                    RecoveryCandidate::Unavailable
+                });
+            }
+        }
+        let belongs = summaries_file(&self.root)
+            .ok()
+            .flatten()
+            .and_then(|(path, _)| database_workspace_uris(&path, id).ok().flatten())
+            .is_some_and(|uris| uris.is_empty() || workspace_uris_match(&uris, &cwd));
         Ok(if belongs {
             RecoveryCandidate::AwaitingIdentity(LaunchMode::Resume(id.to_owned()))
         } else {
@@ -731,6 +767,23 @@ fn summary(entry: Conversation, cwd: PathBuf, match_count: usize, hits: Vec<Hit>
     }
 }
 
+fn workspace_uris_match(uris: &[String], cwd: &Path) -> bool {
+    uris.iter()
+        .filter_map(|uri| workspace_path(uri))
+        .any(|path| canonical_path(&path).is_ok_and(|path| path == cwd))
+}
+
+fn parse_workspace_uris(uris: &str) -> Vec<String> {
+    match serde_json::from_str(uris).unwrap_or_else(|_| Value::String(uris.to_owned())) {
+        Value::Array(values) => values
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect(),
+        Value::String(uri) => vec![uri],
+        _ => Vec::new(),
+    }
+}
+
 fn workspace_path(input: &str) -> Option<PathBuf> {
     let input = input.trim_matches(js_whitespace);
     if input.is_empty() {
@@ -932,15 +985,7 @@ fn database_conversations(
             _ => Value::Null,
         };
         let uris: String = row.get(4)?;
-        let uris = serde_json::from_str(&uris).unwrap_or(Value::String(uris));
-        let workspace_uris = match uris {
-            Value::Array(values) => values
-                .iter()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .collect(),
-            Value::String(uri) => vec![uri],
-            _ => Vec::new(),
-        };
+        let workspace_uris = parse_workspace_uris(&uris);
         entries.push(Conversation {
             id,
             title: compact(raw_title.unwrap_or(fallback), 72),
@@ -951,6 +996,22 @@ fn database_conversations(
         });
     }
     Ok(entries)
+}
+
+fn database_workspace_uris(path: &Path, id: &str) -> rusqlite::Result<Option<Vec<String>>> {
+    let connection = open_summaries(path)?;
+    let mut statement = connection.prepare(
+        "SELECT workspace_uris FROM conversation_summaries
+         WHERE conversation_id = ?1
+           AND (app_data_dir = '' OR app_data_dir = 'antigravity-cli')
+           AND parent_conversation_id = '' AND nesting_depth <= 0
+         LIMIT 1",
+    )?;
+    match statement.query_row([id], |row| row.get::<_, String>(0)) {
+        Ok(uris) => Ok(Some(parse_workspace_uris(&uris))),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn database_title(path: &Path, id: &str) -> Option<String> {
@@ -1345,6 +1406,97 @@ mod project_tests {
         assert_eq!(filtered.sessions[0].provider_session_id, "agy-child");
         let from_child = catalog.list_in_project(&child, &scope, ListOptions::default())?;
         assert_eq!(from_child.sessions[0].cwd, std::cmp::min(main, linked));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_candidate_uses_targeted_sqlite_lookup_and_honors_legacy_precedence() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let work = fixture.path().join("work");
+        let other = fixture.path().join("other");
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&other)?;
+        let work = canonical_path(&work)?;
+        let other = canonical_path(&other)?;
+        let root = fixture.path().join("catalog");
+        fs::create_dir_all(root.join("cache"))?;
+
+        let db = Connection::open(root.join(SUMMARIES))?;
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                app_data_dir TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+        let work_json = json!([Url::from_file_path(&work).unwrap().as_str()]).to_string();
+        let other_json = json!([Url::from_file_path(&other).unwrap().as_str()]).to_string();
+        db.execute(
+            "INSERT INTO conversation_summaries (conversation_id, workspace_uris, app_data_dir)
+             VALUES (?1, ?2, 'antigravity-cli'), (?3, '[]', ''), (?4, ?5, 'antigravity-cli'),
+                    (?6, ?2, 'antigravity-cli'), (?7, ?2, 'antigravity-cli')",
+            rusqlite::params![
+                "sql-match",
+                work_json,
+                "sql-empty",
+                "sql-other",
+                other_json,
+                "sql-legacy-shadowed",
+                "sql-child"
+            ],
+        )?;
+        db.execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = 'parent', nesting_depth = 1
+             WHERE conversation_id = 'sql-child'",
+            [],
+        )?;
+        drop(db);
+
+        // Legacy metadata marks `sql-legacy-shadowed` as internal so it must stay unavailable
+        // even though SQLite has a matching workspace row.
+        fs::write(
+            root.join(METADATA),
+            json!({"conversations": {
+                "sql-legacy-shadowed": {"is_internal": true, "summary": {"AppDataDir": "antigravity-cli", "WorkspaceURIs": [work]}},
+                "legacy-only": {"summary": {"AppDataDir": "antigravity-cli", "WorkspaceURIs": [work]}}
+            }})
+            .to_string(),
+        )?;
+
+        let mut catalog = Catalog::new(root);
+        assert_eq!(
+            catalog.recovery_candidate(&work, "sql-match")?,
+            RecoveryCandidate::AwaitingIdentity(LaunchMode::Resume("sql-match".into()))
+        );
+        assert_eq!(
+            catalog.recovery_candidate(&work, "sql-empty")?,
+            RecoveryCandidate::AwaitingIdentity(LaunchMode::Resume("sql-empty".into()))
+        );
+        assert_eq!(
+            catalog.recovery_candidate(&work, "legacy-only")?,
+            RecoveryCandidate::AwaitingIdentity(LaunchMode::Resume("legacy-only".into()))
+        );
+        assert_eq!(
+            catalog.recovery_candidate(&work, "sql-other")?,
+            RecoveryCandidate::Unavailable
+        );
+        assert_eq!(
+            catalog.recovery_candidate(&work, "sql-child")?,
+            RecoveryCandidate::Unavailable
+        );
+        assert_eq!(
+            catalog.recovery_candidate(&work, "sql-legacy-shadowed")?,
+            RecoveryCandidate::Unavailable
+        );
+        assert_eq!(
+            catalog.recovery_candidate(&work, "missing")?,
+            RecoveryCandidate::Unavailable
+        );
         Ok(())
     }
 }

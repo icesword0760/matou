@@ -1720,6 +1720,12 @@ impl AgentHudProjection {
         self.publish_transcript_context();
     }
 
+    pub(crate) fn finish_claude_turn(&mut self) {
+        self.hud.task_status = TaskStatus::Idle;
+        self.active_tools.clear();
+        self.publish_running_tools();
+    }
+
     pub(crate) fn ingest_live_claude_history(&mut self, row: Option<&Value>) {
         if let Some(row) = row {
             if is_compact_boundary(row)

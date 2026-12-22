@@ -108,6 +108,74 @@ pub(crate) fn fork_rebuild_blocker(
 }
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgySetupPrompt {
+    Theme,
+    Terms,
+    Workspace,
+}
+
+// A user's approval belongs to this local OS profile, not a project or
+// provider. Only compare the notice, not terminal padding, colors or wrapping.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub(crate) struct AgySetupApproval {
+    default_theme:bool,
+    terms_sha256:Option<String>,
+}
+impl AgySetupApproval {
+    pub(crate) fn load(home:&Path)->Self {
+        let path=home.join(".config/matou/antigravity-setup.json");
+        if !home.is_absolute() || !path.symlink_metadata().is_ok_and(|m|m.is_file() && m.len()<=1024){return Self::default();}
+        fs::read(path).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+    pub(crate) fn consume(&mut self,prompt:AgySetupPrompt,tail:&str)->bool {
+        use sha2::{Digest,Sha256};
+        match prompt {
+            AgySetupPrompt::Workspace=>false,
+            AgySetupPrompt::Theme=>std::mem::take(&mut self.default_theme),
+            AgySetupPrompt::Terms=>{
+                let Some(expected)=self.terms_sha256.take() else {return false};
+                let plain=ANSI.replace_all(tail, "");
+                let normalized=plain.chars().filter(|c|c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+                let Some(start)=normalized.rfind("termsofservicedatause") else{return false};
+                let Some((notice,_))=normalized[start..].rsplit_once("done") else{return false};
+                let notice=notice.strip_suffix("previous").unwrap_or(notice);
+                format!("{:x}",Sha256::digest(notice.as_bytes()))==expected
+            }
+        }
+    }
+}
+
+#[test]
+fn agy_setup_approval_is_local_one_shot_and_notice_specific(){
+    let mut approval=AgySetupApproval{default_theme:true,terms_sha256:Some("ce9b5aa385d357f207ba51e4607d3cd09c7e44fb8fbe80fc6bd8c36a338e9930".into())};
+    assert!(!approval.consume(AgySetupPrompt::Workspace,""));
+    assert!(approval.consume(AgySetupPrompt::Theme,""));
+    assert!(!approval.consume(AgySetupPrompt::Theme,""));
+    assert!(!approval.consume(AgySetupPrompt::Terms,"Terms of Service & Data Use changed Done enter Confirm"));
+    assert!(!AgySetupApproval::default().consume(AgySetupPrompt::Terms,"Terms of Service & Data Use Done enter Confirm"));
+}
+
+pub(crate) fn agy_setup_prompt(tail: &str) -> Option<AgySetupPrompt> {
+    let plain = ANSI.replace_all(tail, "");
+    let compact = plain.split_whitespace().collect::<String>().to_ascii_lowercase();
+    if ANTIGRAVITY_WORKSPACE_TRUST_PROMPT_MARKERS.iter().all(|text| compact.contains(&text.replace(' ',""))) {
+        Some(AgySetupPrompt::Workspace)
+    } else if compact.split_once("termsofservice&datause")
+        .is_some_and(|(_, body)| body.contains("done") && body.contains("enterconfirm"))
+    {
+        Some(AgySetupPrompt::Terms)
+    } else if ["thoughtprocess", "[next]", "navigate", "enterconfirm"]
+        .iter().all(|marker| compact.contains(marker))
+    {
+        Some(AgySetupPrompt::Theme)
+    } else {
+        None
+    }
+}
+
 static MISSING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"nosession.{0,96}found|session.{0,96}notfound|noconversation.{0,96}found|invalidsession|failedtoresume").unwrap()
 });
@@ -774,4 +842,11 @@ mod tests {
             .find_map(|(index, chunk)| monitor.ingest(chunk).0.map(|error| (index + 1, error)));
         assert_eq!(first_error, Some((2, "provider session not found")));
     }
+}
+
+#[test]
+fn agy_setup_requires_a_complete_workspace_confirmation() {
+    let prompt=ANTIGRAVITY_WORKSPACE_TRUST_PROMPT_MARKERS.join("\n");
+    assert_eq!(agy_setup_prompt(&prompt),Some(AgySetupPrompt::Workspace));
+    assert_eq!(agy_setup_prompt("Yes, I trust this folder\nenter Confirm"),None);
 }

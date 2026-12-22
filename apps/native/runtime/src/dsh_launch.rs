@@ -444,6 +444,41 @@ pub(crate) fn model_patch(
     dump: &str,
     route: &matou_native_core::provider_config::AgentRoute,
 ) -> Result<String> {
+    // Profile probes must never put a logical account pin in a child patch.
+    let base = if needs_adapter(route) { "http://127.0.0.1:1/v1" } else { &route.endpoint };
+    model_patch_at(dump, route, base)
+}
+
+pub(crate) fn needs_adapter(route: &matou_native_core::provider_config::AgentRoute) -> bool {
+    route.is_managed_subscription()
+        || route.needs_adapter()
+        || crate::http_proxy::is_opencode_endpoint(&route.endpoint)
+        || route.thinking_switch
+        || route
+            .effort
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "low" | "medium" | "high"))
+}
+
+pub(crate) fn model_patch_at(
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+    base: &str,
+) -> Result<String> {
+    let summary = route.compaction.as_deref().filter(|r| needs_adapter(r))
+        .map(|_| "http://127.0.0.1:1/v1");
+    model_patch_with_choices(dump, route, base, &[], summary)
+}
+
+// DSH reads the last selection from history before it applies the run's
+// selection. Both must exist in that process's provider catalog.
+pub(crate) fn model_patch_with_choices(
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+    base: &str,
+    choices: &[serde_json::Value],
+    summary_base: Option<&str>,
+) -> Result<String> {
     for id in ["llm-pi-ai", "agent-default-model"] {
         // Cordis replaces the entire config mapping. Refuse custom entries
         // rather than dropping options or copying private provider settings.
@@ -487,19 +522,27 @@ pub(crate) fn model_patch(
     let mut model = json!({"id":route.target.model,"name":route.target.model,
         "contextWindow":route.context_window.unwrap_or(route.capacity)});
     let mut selection = json!({"provider":provider,"model":route.target.model});
-    if let Some(effort) = &route.effort {
+    if let Some(effort) = &route.effort
+        && !needs_adapter(route)
+    {
         model["reasoningEfforts"] = json!({effort:effort});
         selection["reasoningEffort"] = json!(effort);
     }
+    let models = if choices.is_empty() { vec![model] } else { choices.to_vec() };
     let mut providers = json!({(provider.clone()):{"api":"openai-completions","apiKeyEnv":"MATOU_DSH_ROUTE_KEY",
-        "baseURL":route.endpoint,"models":[model]}});
+        "baseURL":base,"models":models}});
+    if !choices.is_empty() && let Some(level)=route.effort.as_deref()
+        && choices.iter().all(|m|m["reasoningEfforts"][level].is_string()) && route.compaction.is_none() {
+        providers[&provider]["reasoning"] = json!(level);
+    }
     let mut summary_patch = String::new();
     if let Some(summary) = &route.compaction {
         let model = json!({"id":summary.target.model,"name":summary.target.model,"contextWindow":summary.capacity});
-        let same = summary.target.source == route.target.source
+        let same = !needs_adapter(route) && summary_base.is_none()
+            && summary.target.source == route.target.source
             && summary.target.provider_id == route.target.provider_id;
         let summary_provider = if same {
-            if summary.target.model != route.target.model {
+            if summary.target.model != route.target.model && !choices.iter().any(|m|m["id"]==summary.target.model) {
                 providers[&provider]["models"]
                     .as_array_mut()
                     .unwrap()
@@ -509,7 +552,7 @@ pub(crate) fn model_patch(
         } else {
             let key = format!("matou-summary-{}", &summary.endpoint_hash()[..16]);
             providers[&key] = json!({"api":"openai-completions","apiKeyEnv":"MATOU_DSH_SUMMARY_KEY",
-                "baseURL":summary.endpoint,"models":[model]});
+                "baseURL":summary_base.unwrap_or(&summary.endpoint),"models":[model]});
             key
         };
         let window = route.context_window.unwrap_or(route.capacity);
@@ -557,7 +600,7 @@ pub(crate) fn model_patch(
 // endpoint-derived adapter identifier used by model_patch, never a URL or key.
 pub(crate) fn require_standard(patch: &str, metadata: &serde_json::Value) -> Result<String> {
     let target = &metadata["agentCompaction"];
-    let same = target["source"] == metadata["providerSource"]
+    let same = metadata["dshEffortAdapter"]!=true && target["source"] == metadata["providerSource"]
         && target["providerId"] == metadata["providerConfigId"];
     let main = switch_selection(metadata).context("Missing DSH main selection")?;
     let hash = metadata["agentCompactionHash"]
@@ -582,7 +625,7 @@ fn switch_selection(metadata: &serde_json::Value) -> Option<serde_json::Value> {
     let hash = metadata["agentEndpointHash"].as_str()?.get(..16)?;
     let mut choice =
         json!({"provider":format!("matou-{hash}"),"model":metadata["model"].as_str()?});
-    if let Some(level) = metadata["agentEffort"].as_str() {
+    if let Some(level) = metadata["agentEffort"].as_str() && metadata["dshEffortAdapter"]!=true {
         choice["reasoningEffort"] = json!(level);
     }
     Some(choice)
@@ -594,6 +637,12 @@ pub(crate) fn matches_selection(metadata: &serde_json::Value, hud: &serde_json::
             && choice["model"] == hud["model"]
             && choice["reasoningEffort"] == hud["effort"]
     })
+}
+
+pub(crate) fn initial_selection_patch(patch: &str, metadata: &serde_json::Value) -> Result<String> {
+    let choice = switch_selection(metadata).context("Incomplete DSH selection")?;
+    let (observer, tui) = patch.split_once("- id: dsh-tui\n").context("Missing TUI patch")?;
+    Ok(format!("{observer}        initialChoice: {choice}\n- id: dsh-tui\n{tui}"))
 }
 
 pub(crate) fn switch_patch(patch: &str, id: &str, metadata: &serde_json::Value) -> Result<String> {
@@ -625,7 +674,7 @@ pub(crate) fn silent_resume(environment: &BTreeMap<OsString, OsString>) -> bool 
         values: Values,
     }
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase")]
     struct Values {
         recap_on_open: bool,
     }
@@ -827,8 +876,109 @@ pub fn choose_profile(
 }
 
 #[cfg(test)]
+mod opencode_transport_tests {
+    use super::*;
+    use matou_native_core::provider_config::{AgentRoute, AgentTarget};
+
+    fn route(endpoint: &str) -> AgentRoute {
+        AgentRoute {
+            via_chat: false,
+            upstream_protocol: None,
+            thinking_switch: false,
+            target: AgentTarget {
+                source: "codex".into(),
+                provider_id: "fixture".into(),
+                model: "chat-model".into(),
+            },
+            endpoint: endpoint.into(),
+            api_key: "synthetic-provider-key".into(),
+            capacity: 128000,
+            compaction: None,
+            effort: None,
+            context_window: None,
+        }
+    }
+
+    #[test]
+    fn opencode_chat_requires_adapter_only_for_the_provider_hostname() {
+        for endpoint in [
+            "https://opencode.ai/inference/go/v1",
+            "https://gateway.opencode.ai/custom/v1",
+            "https://OPENCODE.AI/inference/go/v1",
+        ] {
+            assert!(needs_adapter(&route(endpoint)), "{endpoint}");
+        }
+        for endpoint in [
+            "https://notopencode.ai/v1",
+            "https://opencode.ai.example.com/v1",
+            "https://example.com/opencode.ai/v1",
+            "https://example.com/v1?host=opencode.ai",
+            "https://127.0.0.1/v1",
+            "invalid-opencode.ai",
+        ] {
+            assert!(!needs_adapter(&route(endpoint)), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn opencode_patch_uses_loopback_chat_and_runtime_key_reference() -> Result<()> {
+        let route = route("https://opencode.ai/inference/go/v1");
+        let dump = "- id: llm-pi-ai\n- id: agent-default-model\n";
+        let mut environment = BTreeMap::new();
+        let bridges = crate::dsh_bridges::Bridges::prepare(Some(&route), &environment, None)?;
+        let patch = bridges.apply(
+            &route,
+            dump,
+            &mut environment,
+            &mut route.binding(),
+            &mut Vec::new(),
+            &[],
+        )?;
+        let providers: serde_json::Value = serde_json::from_str(
+            patch
+                .lines()
+                .find_map(|line| line.strip_prefix("    providers: "))
+                .context("Missing run provider")?,
+        )?;
+        let provider = providers.as_object().unwrap().values().next().unwrap();
+        assert_eq!(provider["api"], "openai-completions");
+        let bridge = bridges
+            .hot()
+            .expect("OpenCode requires a passthrough adapter");
+        assert_eq!(provider["baseURL"], format!("{}/v1", bridge.base_url));
+        assert_eq!(provider["apiKeyEnv"], "MATOU_DSH_ROUTE_KEY");
+        assert_eq!(
+            environment[OsStr::new("MATOU_DSH_ROUTE_KEY")],
+            OsStr::new(&bridge.token)
+        );
+        assert!(!environment.values().any(|v| v == "synthetic-provider-key"));
+        assert!(!patch.contains(&bridge.token));
+        assert!(!patch.contains("synthetic-provider-key"));
+        assert!(!patch.contains("https://opencode.ai"));
+        assert!(model_patch(dump, &route)?.contains("http://127.0.0.1:1/v1"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod native_profiles {
     use super::*;
+    #[test]
+    fn silent_resume_checks_recap_not_other_tui_preferences() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let env = BTreeMap::from([("HOME".into(),home.as_os_str().to_owned())]);
+        let folder = home.join(".dsh-tui");
+        std::fs::create_dir(&folder)?;
+        for (values,expected) in [(json!({"scrollGutter":false,"recapOnOpen":false}),true),
+            (json!({"scrollGutter":true}),false), (json!({"recapOnOpen":true}),false),
+            (json!({"recapOnOpen":"false"}),false)] {
+            std::fs::write(folder.join("settings.json"),json!({"version":1,"values":values}).to_string())?;
+            assert_eq!(silent_resume(&env),expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn cold_restore_uses_bound_profile_even_after_default_changes() {
         let root = tempfile::tempdir().unwrap();

@@ -415,12 +415,16 @@ fn prepare_codex(
     )
     .map_err(|error| classify_provider_error("Codex", error))?
     .0;
+    let transports: Option<Arc<dyn Send + Sync>> =
+        (launch.router.is_some() || launch.search.is_some())
+            .then(|| Arc::new((launch.router, launch.search)) as Arc<dyn Send + Sync>);
     Ok(ConversationLaunchPlan::Codex {
         launch: CodexLaunch {
             executable: launch.launch.executable,
             args: launch.launch.argv.into_iter().map(OsString::from).collect(),
             env: launch.launch.env,
             inherit_env: true,
+            transports,
         },
         resume_id,
         reservation: None,

@@ -241,9 +241,11 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(prompt.contains("mt-foreman inbox 示例-codex"));
     assert!(prompt.contains("mt-foreman ask 示例-codex"));
     assert!(prompt.contains("验证旧工作区"));
-    // A fresh session aligns before starting; without a Matou owner there is no transcript to cite.
+    // Escalation and waiting rules reach the worker even if it skips the kickoff guide;
+    // without a Matou owner there is no transcript to cite.
     assert!(prompt.contains("guide kickoff 示例-codex 1"));
-    assert!(!prompt.contains("请升级给用户"));
+    assert!(prompt.contains("请升级给用户"));
+    assert!(prompt.contains("等不到答复就停下结束本轮"));
     assert!(!prompt.contains("原始记录："));
     assert_eq!(read(fixture.cwd.join("child-env.txt")), "1/codex\n");
     assert!(
@@ -360,8 +362,8 @@ fn codex_dispatch_uses_current_roles_over_start_flags_and_environment() {
     let fixture = codex_dispatch_roles_fixture();
     let roles = fixture.base.join("dispatch-roles.json");
     let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
-    config.agents[0].model = "sol".into();
-    config.agents[0].effort = "high".into();
+    config.roles[0].model = "sol".into();
+    config.roles[0].effort = "high".into();
     fs::write(
         fixture.base.join("config.json"),
         json!({"version": 1, "defaults": {"model": "best", "effort": "low"}}).to_string(),
@@ -403,7 +405,7 @@ fn codex_dispatch_uses_current_roles_over_start_flags_and_environment() {
         ),
         ("missing-speed", None, "ultrafast", &[], "default", "标准"),
     ] {
-        config.agents[0].speed = speed.map(str::to_owned);
+        config.roles[0].speed = speed.map(str::to_owned);
         fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
         let watch = check(
             fixture
@@ -435,7 +437,7 @@ fn codex_dispatch_uses_current_roles_over_start_flags_and_environment() {
             assert_eq!(launch["options"]["model"], "sol");
             assert_eq!(notices.len(), 1, "{watch}");
             assert!(notices[0].contains(
-                "已忽略 --model/--effort/--speed：以码头派活设置为准（模型 sol · 推理 高 · 速度 标准）"
+                "已忽略 --model/--effort/--speed：以码头派活设置为准（模型 sol · 推理 high · 速度 标准）"
             ));
         } else {
             assert!(notices.is_empty(), "{watch}");
@@ -459,8 +461,8 @@ fn codex_send_and_resume_reload_role_speed_but_keep_intentional_model_and_effort
     assert_eq!(fixture.state(task)["options"]["speedOverride"], "fast");
 
     let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
-    config.agents[0].model = "terra".into();
-    config.agents[0].effort = "medium".into();
+    config.roles[0].model = "terra".into();
+    config.roles[0].effort = "medium".into();
     fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
     let watch = check(
         fixture
@@ -496,7 +498,7 @@ fn codex_send_and_resume_reload_role_speed_but_keep_intentional_model_and_effort
     assert_eq!(state["options"]["effort"], "low");
     assert_codex_speed(&fixture, task, "default", "标准");
 
-    config.agents[0].speed = Some("ultrafast".into());
+    config.roles[0].speed = Some("ultrafast".into());
     fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
     check(
         fixture
@@ -623,9 +625,9 @@ printf '%s\n' '{"type":"final","reason":{"kind":"completed"},"text":"ok"}'
     fs::write(profile.join("cordis.patch.yml"),
         "- id: llm-pi-ai\n  config:\n    providers:\n      opencode-go: {apiKeyEnv: OPENCODE_GO_API_KEY}\n").unwrap();
     let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
-    config.agents[1].enabled = true;
-    config.agents[1].model = "opencode-go/example-model".into();
-    config.agents[1].effort = "medium".into();
+    config.roles[1].enabled = true;
+    config.roles[1].model = "opencode-go/example-model".into();
+    config.roles[1].effort = "medium".into();
     let roles = fixture.base.join("dispatch-roles.json");
     fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
     check(
@@ -645,7 +647,7 @@ printf '%s\n' '{"type":"final","reason":{"kind":"completed"},"text":"ok"}'
     assert!(!patch.contains("private-fixture-value"));
     assert_eq!(
         fixture.state("go-task")["options"]["model"],
-        config.agents[1].model
+        config.roles[1].model
     );
 
     fs::write(profile.join("cordis.patch.yml"), "[]").unwrap();
@@ -1182,7 +1184,7 @@ fn disabled_and_nested_dispatch_stop_before_any_cli_probe_or_turn_write() {
     ] {
         let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
         config.allow_sub_dispatch = true;
-        for role in &mut config.agents {
+        for role in &mut config.roles {
             role.enabled = !disabled;
         }
         fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
@@ -1323,4 +1325,149 @@ printf '%s\n' '{"type":"turn.completed"}'
     let prompt3 = read(fixture.cwd.join("prompt-3.txt"));
     assert!(!argv3.contains("\n-i\n"), "{argv3}");
     assert!(!prompt3.contains("## 本轮附图"), "{prompt3}");
+}
+
+#[test]
+fn role_flag_dispatches_shared_agent_roles_independently_and_injects_role_prompt() {
+    let fixture = Fixture::new(
+        r#"
+if [ "$1" = debug ]; then
+  printf '%s\n' '{"models":[{"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["medium","high"]},{"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high","xhigh"]}]}'
+  exit 0
+fi
+printf '%s\n' "$@" > actual-argv.txt
+/bin/cat > actual-prompt.txt
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out=$1; fi
+  shift
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"role-thread-1"}'
+if [ -n "$out" ]; then printf '角色验收完成\n' > "$out"; fi
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+    );
+    let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+    // Two roles sharing codex with completely distinct models, efforts, speeds and role texts.
+    config.roles[0].model = "sol".into();
+    config.roles[0].effort = "medium".into();
+    config.roles[0].speed = Some("default".into());
+    config.roles[0].role = "后端架构与核心功能开发。".into();
+    config.roles[2].model = "astra".into();
+    config.roles[2].effort = "xhigh".into();
+    config.roles[2].speed = Some("fast".into());
+    config.roles[2].role = "只读独立审查，专挑边界反例，不改业务代码。".into();
+    config.roles[3].enabled = false;
+    let roles = fixture.base.join("dispatch-roles.json");
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    // 1. Dispatch by Chinese role name -> resolves to astra + xhigh + fast and injects role prompt.
+    check(
+        fixture
+            .start("审-按名称", &["--role", "独立审核"])
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv_review = read(fixture.cwd.join("actual-argv.txt"));
+    assert!(argv_review.contains("-m\ngpt-6.3-astra"), "{argv_review}");
+    assert!(argv_review.contains("model_reasoning_effort=\"xhigh\""), "{argv_review}");
+    assert!(argv_review.contains("service_tier=\"fast\""), "{argv_review}");
+    let prompt_review = read(fixture.cwd.join("actual-prompt.txt"));
+    assert!(
+        prompt_review.contains("## 本轮担任岗位：独立审核（由 Codex · gpt-6.3-astra · xhigh 执行）"),
+        "{prompt_review}"
+    );
+    assert!(
+        prompt_review.contains("- 岗位职责与准则：只读独立审查，专挑边界反例，不改业务代码。"),
+        "{prompt_review}"
+    );
+    let state_review = fixture.state("审-按名称");
+    assert_eq!(state_review["roleId"], "review");
+    assert_eq!(state_review["roleName"], "独立审核");
+    assert_eq!(state_review["roleText"], "只读独立审查，专挑边界反例，不改业务代码。");
+
+    // 2. Dispatch dev role on same codex agent -> resolves to sol + medium + default independently.
+    check(
+        fixture
+            .start("开-按ID", &["--role", "dev"])
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv_dev = read(fixture.cwd.join("actual-argv.txt"));
+    assert!(argv_dev.contains("-m\ngpt-6.2-sol"), "{argv_dev}");
+    assert!(argv_dev.contains("model_reasoning_effort=\"medium\""), "{argv_dev}");
+    assert!(argv_dev.contains("service_tier=\"default\""), "{argv_dev}");
+    let prompt_dev = read(fixture.cwd.join("actual-prompt.txt"));
+    assert!(prompt_dev.contains("## 本轮担任岗位：主力开发"), "{prompt_dev}");
+    assert!(prompt_dev.contains("后端架构与核心功能开发。"), "{prompt_dev}");
+
+    // 3. Updating the role's text refreshes on send; deleting the role preserves existing roleText.
+    config.roles[2].role = "更新后的审查准则：必须附复现步骤。".into();
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+    check(
+        fixture
+            .command()
+            .args(["send", "审-按名称", "--role", "独立审核", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let prompt_updated = read(fixture.cwd.join("actual-prompt.txt"));
+    assert!(prompt_updated.contains("更新后的审查准则：必须附复现步骤。"), "{prompt_updated}");
+
+    // Switching --role on send must be rejected.
+    let switch_err = fixture
+        .command()
+        .args(["send", "审-按名称", "--role", "主力开发", "--message"])
+        .arg(&fixture.brief)
+        .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+        .output()
+        .unwrap();
+    assert_eq!(switch_err.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&switch_err.stderr).contains("不能更换 --role"));
+
+    // Deleting the role from config does not overwrite the ongoing task's role with another role.
+    config.roles.retain(|r| r.id != "review");
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+    check(
+        fixture
+            .command()
+            .args(["send", "审-按名称", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(fixture.state("审-按名称")["roleName"], "独立审核");
+    assert_eq!(
+        fixture.state("审-按名称")["roleText"],
+        "更新后的审查准则：必须附复现步骤。"
+    );
+
+    // 4. Reject disabled role, unknown role, and conflicting --role + --agent.
+    for (task, flags, expected) in [
+        ("拒-停用", &["--role", "点名攻坚"][..], "停用"),
+        ("拒-未知", &["--role", "不存在岗位"][..], "未找到岗位"),
+        ("拒-冲突", &["--role", "主力开发", "--agent", "dsh"][..], "冲突"),
+    ] {
+        let out = fixture
+            .start(task, flags)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{task}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!fixture.runs.join(task).join("state.json").exists());
+    }
 }

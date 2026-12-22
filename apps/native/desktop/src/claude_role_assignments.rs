@@ -48,7 +48,7 @@ pub(crate) const MANUAL_MODEL_SENTINEL: &str = "__manual__";
 // paraphrased.
 const VIEW_TITLE: &str = "模型分配";
 const VIEW_SUBTITLE: &str =
-    "所有 Claude Code 会话直接按此处配置生效；整套换通道可使用「一键全切」。";
+    "在这里设置新卡片的默认推理强度。卡片里手动改过的强度会保留。";
 const VIEW_HEAD_TIER: &str = "档位";
 const VIEW_HEAD_PROVIDER: &str = "供应商 / 账号";
 const VIEW_HEAD_MODEL: &str = "模型";
@@ -64,7 +64,7 @@ const VIEW_SAVED: &str = "模型分配已保存";
 const VIEW_SAVE_ERROR: &str = "保存未确认，请重试。原选择已保留。";
 const VIEW_PRIVACY: &str = "使用指定供应商时，请求所需的对话内容会发送给该供应商。";
 const VIEW_SCOPE: &str =
-    "保存后，新会话立即生效；已通过码头网关的会话从下一轮请求起使用新档位分配。";
+    "更换模型或供应商后，使用码头网关的会话从下一轮请求起使用新分配。";
 const VIEW_SEARCH_TIER: &str = "网页搜索";
 const VIEW_SEARCH_UNASSIGNED: &str = "未指定";
 const VIEW_SEARCH_FOLLOW_TIER: &str = "未指定：搜索请求使用当前档位供应商";
@@ -613,7 +613,7 @@ impl AssignmentView {
                     .line_height(relative(1.65))
                     .text_color(rgba(colors.muted))
                     .whitespace_normal()
-                    .child(self.locale.text(VIEW_SUBTITLE, "All Claude Code sessions follow these assignments directly. Use Apply to all to switch every tier at once.")),
+                    .child(self.locale.text(VIEW_SUBTITLE, "Set the default effort for new cards here. Each card keeps your manual changes.")),
             );
 
         let mut section = div().flex().flex_col().gap(px(10.)).child(header);
@@ -801,7 +801,7 @@ impl AssignmentView {
                     .text_color(rgba(colors.muted))
                     .child(self.locale.text(
                         VIEW_SCOPE,
-                        "New sessions use saved assignments immediately. Gateway-managed sessions use the new tiers on the next request.",
+                        "Gateway sessions use reassigned models and providers on the next request.",
                     )),
             );
         if let Some(note) = session_window_note {
@@ -1962,7 +1962,7 @@ pub(super) fn allocation_card(skin: &ResolvedSkin) -> Div {
 
 pub(super) fn agent_trigger(
     key: String,
-    label: String,
+    label: impl IntoElement,
     focused: bool,
     skin: &ResolvedSkin,
 ) -> Stateful<Div> {
@@ -1972,7 +1972,7 @@ pub(super) fn agent_trigger(
 
 fn allocation_trigger(
     key: String,
-    label: String,
+    label: impl IntoElement,
     border: Rgba,
     colors: &AssignmentColors,
 ) -> Stateful<Div> {
@@ -2218,7 +2218,7 @@ use matou_native_runtime::protocol::{
 };
 use serde_json::Value;
 
-use super::effort_name;
+use crate::provider_settings::effort_label as assignment_effort_name;
 use super::subscription_settings::{
     account_line as subscription_account_line, subscription_ready, subscription_status,
 };
@@ -2409,11 +2409,32 @@ fn global_effort(provider: &Value) -> &str {
         .unwrap_or("follow")
 }
 
+fn dedicated_search(provider:&Value)->bool {
+    !subscription(provider) && provider["builtIn"]!=true && provider["endpoint"].as_str()
+        .and_then(matou_native_core::provider_config::SearchService::for_provider).is_some()
+}
+
+fn native_search(provider: &Value) -> bool {
+    subscription(provider)
+        || dedicated_search(provider)
+        || (provider["viaChat"] != true
+            && !provider["upstreamProtocol"].is_string()
+            && matou_native_core::provider_config::chat_fallback(provider, "claude-code").is_none()
+            && matou_native_core::provider_config::upstream_fallback(provider, "claude-code").is_none())
+}
+
 fn search_models(provider: &Value, native: &[Value]) -> Vec<AssignmentOption> {
+    if !native_search(provider) {
+        return Vec::new();
+    }
     // Reuse the tier directory behavior: with no authoritative directory the
     // startup/tier models stay as suggestions and manual ids remain allowed.
     // An existing but empty directory yields no fallback suggestions.
-    available_models(provider, native)
+    let mut choices = available_models(provider, native);
+    if let Some(rows) = catalog(provider, native) {
+        choices.retain(|choice| !model_metadata(rows, &choice.value).is_some_and(|m| m["webSearch"] == false));
+    }
+    choices
 }
 
 fn effort_choices(provider: &Value, model: &str, native: &[Value]) -> Vec<&'static str> {
@@ -2422,42 +2443,27 @@ fn effort_choices(provider: &Value, model: &str, native: &[Value]) -> Vec<&'stat
     {
         return choice.efforts().collect();
     }
-    let mut choices = vec!["follow"];
-    if let Some(supported) = model_metadata(catalog(provider, native).unwrap_or_default(), model)
-        .and_then(|metadata| metadata["supportedEfforts"].as_array())
-    {
-        for level in supported.iter().filter_map(Value::as_str) {
-            if let Some(&effort) = EFFORTS.iter().find(|&&effort| effort == level)
-                && !choices.contains(&effort)
-            {
-                choices.push(effort);
-            }
-        }
-        return choices;
-    }
+    let levels = assignment_levels(provider, model, native);
+    std::iter::once("follow").chain(levels.unwrap_or_default()).collect()
+}
 
-    let label = format!(
-        "{} {} {model}",
-        provider["id"].as_str().unwrap_or_default(),
-        provider["name"].as_str().unwrap_or_default()
-    )
-    .to_ascii_lowercase();
-    let gpt_family = label
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .any(|word| {
-            matches!(word, "gpt" | "codex") || matches!(word.as_bytes(), [b'o', b'1'..=b'9'])
-        });
-    let claude_family = !subscription(provider)
-        || (provider["subscription"]["provider"] != "codex"
-            && ROLES
-                .into_iter()
-                .chain(["claude"])
-                .any(|role| label.contains(role)));
-    choices.extend_from_slice(&EFFORTS[1..5]);
-    if !gpt_family && claude_family {
-        choices.push("max");
+fn assignment_levels(provider: &Value, model: &str, native: &[Value]) -> Option<Vec<&'static str>> {
+    use matou_native_core::provider_config::effort_options;
+    if official(provider) {
+        let mut source=provider.clone();
+        source["modelMetadata"] = serde_json::json!([model_metadata(native,model)]);
+        effort_options(&source, "claude-code", model)
+    } else {
+        effort_options(provider, "claude-code", model)
     }
-    choices
+}
+
+// An old explicit choice is not a declaration. Keep it readable without
+// suggesting that other unverified levels can be sent to this provider.
+fn retain_effort(provider: &Value, model: &str, effort: &str, native: &[Value]) -> bool {
+    effort_choices(provider, model, native).contains(&effort)
+        || (assignment_levels(provider, model, native).is_none()
+            && matches!(effort,"low"|"medium"|"high"|"xhigh"|"max"))
 }
 
 fn row_problem(
@@ -2502,7 +2508,7 @@ fn row_problem(
         return Some(Problem::Model);
     }
     let effort = resolved_effort(provider, id, effort, native);
-    (!effort_choices(provider, id, native).contains(&effort)).then_some(Problem::Effort)
+    (!retain_effort(provider, id, effort, native)).then_some(Problem::Effort)
 }
 
 /// A web-search row is stricter than a tier row: the target must be a
@@ -2523,9 +2529,12 @@ fn search_problem(
         if !subscription_ready(provider) {
             return Some(Problem::Account);
         }
+    } else if !native_search(provider) {
+        return Some(Problem::Provider);
     } else if provider["hasApiKey"] != true {
         return Some(Problem::Key);
     }
+    if dedicated_search(provider) && model=="web-search" {return None;}
     // An existing but empty authoritative/native directory is reported before
     // the empty-model prompt, so the user is not asked to pick a model that
     // cannot exist yet.
@@ -2550,12 +2559,12 @@ fn search_problem(
         return Some(Problem::Invalid);
     }
     if let Some(models) = directory
-        && model_metadata(models, id).is_none()
+        && model_metadata(models, id).is_none_or(|m| m["webSearch"] == false)
     {
         return Some(Problem::Model);
     }
     let effort = resolved_effort(provider, id, effort, native);
-    (!effort_choices(provider, id, native).contains(&effort)).then_some(Problem::Effort)
+    (!retain_effort(provider, id, effort, native)).then_some(Problem::Effort)
 }
 
 fn search_patch(search: Option<&ClaudeRoleAssignment>) -> Option<Value> {
@@ -2572,20 +2581,6 @@ fn store_search_effort(search: &mut Option<ClaudeRoleAssignment>, effort: &str) 
     if let Some(target) = search {
         target.effort = Some(effort.to_owned());
     }
-}
-
-fn assignment_effort_name(effort: &str, locale: InterfaceLocale) -> &'static str {
-    locale.text(
-        effort_name(effort),
-        match effort {
-            "low" => "Low",
-            "medium" => "Medium",
-            "high" => "High",
-            "xhigh" => "XHigh",
-            "max" => "Max",
-            _ => "Follow session",
-        },
-    )
 }
 
 fn account_caption(provider: Option<&Value>, locale: InterfaceLocale) -> String {
@@ -2611,11 +2606,11 @@ fn option(value: impl Into<String>, label: impl Into<String>) -> AssignmentOptio
     }
 }
 
-fn provider_option(provider: &Value, rows: &[Value]) -> Option<AssignmentOption> {
+fn provider_option(provider: &Value, rows: &[Value], locale: InterfaceLocale) -> Option<AssignmentOption> {
     let id = provider["id"].as_str()?;
     Some(AssignmentOption {
         value: id.into(),
-        label: super::agent_settings::channel_name(provider, rows),
+        label: format!("{} · {}", super::agent_settings::channel_name(provider, rows), super::agent_settings::route_badge(provider, "claude-code", locale)),
         provider_logo: Some(ProviderLogo::new(provider)),
     })
 }
@@ -3055,7 +3050,7 @@ impl ClaudeAssignments {
                     official(provider) || provider["hasApiKey"] == true
                 }
             })
-            .filter_map(|row| provider_option(row, providers.providers()))
+            .filter_map(|row| provider_option(row, providers.providers(), locale))
             .collect();
         let all_enabled = enabled && !all_items.is_empty();
         let selected = single_provider
@@ -3200,7 +3195,7 @@ impl ClaudeAssignments {
             provider_id: provider["id"].as_str().unwrap_or_default().into(),
             model: model.into(),
             effort: Some(
-                if effort_choices(provider, model, native).contains(&effort) {
+                if retain_effort(provider, model, effort, native) {
                     effort
                 } else {
                     "follow"
@@ -3306,14 +3301,14 @@ impl ClaudeAssignments {
                 format!(
                     "{} {}",
                     assignment_effort_name(effort, locale),
-                    locale.text("（不支持）", "(unsupported)")
+                    if assignment_levels(provider_value,model,native).is_none(){locale.text("（未确认）","(unverified)")}else{locale.text("（不支持）", "(unsupported)")}
                 ),
             ));
         }
         let mut options: Vec<_> = providers
             .providers()
             .iter()
-            .filter_map(|row| provider_option(row, providers.providers()))
+            .filter_map(|row| provider_option(row, providers.providers(), locale))
             .collect();
         if provider.is_none() && !provider_id.is_empty() {
             options.push(option(
@@ -3340,7 +3335,10 @@ impl ClaudeAssignments {
                         || catalog(provider_value, native)
                             .is_some_and(|models| !models.is_empty())),
             ),
-            effort: select(efforts, effort, can_edit && !model.is_empty()),
+            effort: if efforts.len()==1 && efforts[0].value=="follow" && !model.is_empty() {
+                let label=if assignment_levels(provider_value,model,native).is_none() {locale.text("档位未确认", "Unverified")} else {locale.text("模型默认", "Model default")};
+                select(vec![option("follow",label)],"follow",false)
+            } else {select(efforts, effort, can_edit && !model.is_empty())},
             manual_model: manual.then(|| model.to_owned()),
             target: String::new(),
             note: None,
@@ -3393,8 +3391,12 @@ impl ClaudeAssignments {
         let problem = assigned.and_then(|_| search_problem(provider, selected, effort, native));
         let selectable = enabled
             && assigned.is_some()
-            && provider
-                .is_some_and(|provider| !subscription(provider) || subscription_ready(provider));
+            && provider.is_some_and(|provider| {
+                native_search(provider) && (!subscription(provider) || subscription_ready(provider))
+            });
+        // An old search assignment may refer to a chat-converted API provider.
+        // Its identity stays visible for removal but cannot authorize a new search.
+        let incompatible = provider.is_some_and(|row| !native_search(row));
 
         let mut provider_items = vec![option(
             "",
@@ -3407,9 +3409,7 @@ impl ClaudeAssignments {
             ));
         }
         provider_items.extend(providers.providers().iter().filter_map(|provider| {
-            // A keyless target stays selectable so its frozen "API Key 未配置"
-            // reason is visible. A signed-out subscription keeps its stored
-            // value and can be re-authenticated from the row.
+            if !native_search(provider) { return None; }
             let id = provider["id"].as_str()?;
             Some(option(
                 id,
@@ -3494,29 +3494,49 @@ impl ClaudeAssignments {
             target
         };
 
+        if dedicated_search(provider_value) && assigned.is_some() {
+            return AssignmentRow {
+                tier:locale.text(VIEW_SEARCH_TIER,"Web search"),provider_logo:None,model_summary:String::new(),
+                provider:select(provider_items,provider_id.unwrap_or_default(),enabled),account:String::new(),
+                model:select(vec![option("",locale.text("无需选择模型","No model required"))],"",false),
+                effort:select(vec![option("",locale.text("不支持调整","Not adjustable"))],"",false),
+                manual_model:None,target:format!("{provider_name} · {}",locale.text("独立搜索","Search API")),
+                note:Some(locale.text("只发送搜索词，需开通搜索权限，可能产生费用。","Only the query is sent. Search access required; charges may apply.").into()),
+                problem:problem.map(|p|p.localized(locale).to_owned()),retry_catalog:false,relogin:None,
+            };
+        }
+        let mut search_provider = select(provider_items, provider_id.unwrap_or_default(), enabled);
+        if incompatible {
+            search_provider.label = format!("{provider_name} · {}", locale.text("不可用", "Unavailable"));
+        }
         AssignmentRow {
             tier: locale.text(VIEW_SEARCH_TIER, "Web search"),
             provider_logo: None,
             model_summary: String::new(),
-            provider: select(provider_items, provider_id.unwrap_or_default(), enabled),
+            provider: search_provider,
             account: if assigned.is_some() {
                 account_caption(provider, locale)
             } else {
                 String::new()
             },
-            model: select(model_items, model_selection, selectable),
+            model: select(model_items, if incompatible { selected } else { model_selection }, selectable),
             effort: select(efforts, effort_selection, selectable),
             manual_model: manual.then(|| selected.to_owned()),
             target,
             note: Some(locale.text(VIEW_SEARCH_NOTE, "Search requests include the current conversation content and are sent to that provider.").into()),
-            problem: problem.map(|problem| problem.localized(locale).to_owned()),
+            problem: if incompatible {
+                Some(locale.text("请选择支持网页搜索的原生接口，或清除这项分配。", "Select a native search endpoint or clear this assignment.").into())
+            } else {
+                problem.map(|problem| problem.localized(locale).to_owned())
+            },
             retry_catalog: problem == Some(Problem::Catalog),
-            relogin: provider
-                .filter(|provider| {
-                    subscription(provider) && subscription_status(provider) == "needs-sign-in"
+            relogin: (problem == Some(Problem::Account))
+                .then(|| {
+                    provider
+                        .and_then(|provider| provider["id"].as_str())
+                        .map(str::to_owned)
                 })
-                .and_then(|provider| provider["id"].as_str())
-                .map(str::to_owned),
+                .flatten(),
         }
     }
 
@@ -3579,14 +3599,18 @@ impl ClaudeAssignments {
                         {
                             return;
                         }
+                        if !id.is_empty() && !assignment_provider(providers.providers(), id).is_some_and(native_search) {
+                            return;
+                        }
                         self.manual[SEARCH_INDEX] = false;
                         self.search_draft = if id.is_empty() {
                             None
                         } else {
+                            let service=assignment_provider(providers.providers(),id).is_some_and(dedicated_search);
                             Some(ClaudeRoleAssignment {
                                 provider_id: id.clone(),
-                                model: String::new(),
-                                effort: None,
+                                model: if service {"web-search".into()} else {String::new()},
+                                effort: service.then(||"follow".into()),
                             })
                         };
                     } else {
@@ -4243,6 +4267,61 @@ mod assignment_validation_tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn effort_catalog_distinguishes_off_unknown_and_unadjustable() {
+        let mut p=json!({"id":"test","cli":"claude-code","name":"DeepSeek","endpoint":"https://api.deepseek.com/anthropic","modelMetadata":[{"id":"deepseek-flash","supportedEfforts":["low","high","max"]}]});
+        assert_eq!(effort_choices(&p,"deepseek-flash",&[]),["follow","none","low","high","max"]);
+        assert_eq!(super::assignment_effort_name("none",InterfaceLocale::Chinese),"none");
+        p["endpoint"]=json!("https://custom.invalid/anthropic");
+        p["modelMetadata"]=json!([{"id":"deepseek-flash"}]);
+        assert_eq!(effort_choices(&p,"deepseek-flash",&[]),["follow"]);
+        p["modelMetadata"][0]["supportedEfforts"]=json!([]);
+        assert_eq!(effort_choices(&p,"deepseek-flash",&[]),["follow"]);
+        p["modelMetadata"][0]["supportedEfforts"]=json!(["low","high"]);
+        assert_eq!(effort_choices(&p,"deepseek-flash",&[]),["follow","low","high"]);
+    }
+
+    #[test]
+    fn effort_catalog_fable_can_save_off_and_follow_separately() {
+        use super::AssignmentAction;
+        use crate::provider_settings::ProviderSettings;
+        let provider = json!({"id":"api","name":"DeepSeek","cli":"claude-code","hasApiKey":true,
+            "endpoint":"https://api.deepseek.com/anthropic","model":"deepseek-flash",
+            "modelMapping":{"opus":"deepseek-flash","sonnet":"deepseek-flash","haiku":"deepseek-flash"},
+            "effortMapping":{"opus":"high","fable":"high"},
+            "modelMetadata":[{"id":"deepseek-flash","displayName":"DeepSeek-V4.1-Flash","contextWindow":1048576,"supportedEfforts":["low","high","max"]}]});
+        let providers=ProviderSettings::with_test_providers(vec![provider],"api");
+        let mut state=ClaudeAssignments::new(RuntimeCommands::for_test());
+        state.baseline=Some(Default::default());
+        let panel=state.panel_localized(&providers,InterfaceLocale::Chinese);
+        let options=&panel.rows[1].effort.items;
+        assert_eq!(options.iter().map(|o|o.label.as_str()).collect::<Vec<_>>(),["跟随会话","none","low","high","max"]);
+        for value in ["none","follow","max"] {
+            state.change(&AssignmentAction::Effort(1,value.into()),&providers);
+            let panel=state.panel_localized(&providers,InterfaceLocale::Chinese);
+            assert_eq!(panel.rows[1].effort.selected,value);
+            assert_eq!(panel.rows[0].effort.selected,"high");
+            assert!(panel.rows[1].problem.is_none() && panel.can_save);
+            assert_eq!(state.draft["fable"].effort.as_deref(),Some(value));
+        }
+    }
+
+    #[test]
+    fn dedicated_search_selection_needs_no_model_or_effort() {
+        use super::{AssignmentAction, SEARCH_INDEX};
+        use crate::provider_settings::ProviderSettings;
+        for base in ["https://api.moonshot.cn/anthropic","https://open.bigmodel.cn/api/anthropic","https://api.minimax.cn/anthropic"] {
+            let providers=ProviderSettings::with_test_providers(vec![json!({"id":"api","cli":"claude-code","name":"test","endpoint":base,"hasApiKey":true,"model":"main","modelMetadata":[{"id":"main"}]})],"api");
+            let mut state=ClaudeAssignments::new(RuntimeCommands::for_test());
+            state.baseline=Some(Default::default());
+            state.change(&AssignmentAction::Provider(SEARCH_INDEX,"api".into()),&providers);
+            let row=state.search_row(&providers,true,InterfaceLocale::Chinese);
+            assert!(row.problem.is_none(),"{:?}",row.problem);
+            assert!(!row.model.enabled && !row.effort.enabled);
+            assert_eq!(state.search_draft.unwrap().model,"web-search");
+        }
+    }
+
+    #[test]
     fn antigravity_allocation_projects_legacy_tiers_and_search_and_edits_concrete_ids() {
         use super::{AssignmentAction, ROLES, SEARCH_INDEX, normalize_target};
         use crate::provider_settings::{
@@ -4294,7 +4373,7 @@ mod assignment_validation_tests {
             }
             let target = &panel.rows[SEARCH_INDEX].target;
             assert!(target.contains("Antigravity · Gemini 4 Hydrogen · "));
-            assert!(target.ends_with(locale.text("极高", "XHigh")));
+            assert!(target.ends_with("xhigh"));
             let note = panel.session_window_note.unwrap().text;
             assert!(note.contains("Sonnet · Gemini 4 Hydrogen"));
             assert!(!note.contains("(XHigh)"));
@@ -4305,7 +4384,11 @@ mod assignment_validation_tests {
                 &AssignmentAction::Model(index, "gemini-4-hydrogen-tiered".into()),
                 &providers,
             );
-            let row = allocation.row(index, &providers, true, InterfaceLocale::English);
+            let row = if index == SEARCH_INDEX {
+                allocation.search_row(&providers, true, InterfaceLocale::English)
+            } else {
+                allocation.row(index, &providers, true, InterfaceLocale::English)
+            };
             assert_eq!(row.model.label, "Gemini 4 Hydrogen (Tiered)");
             assert_eq!(
                 row.effort.selected,
@@ -4554,6 +4637,15 @@ mod assignment_validation_tests {
         assert_eq!(
             search_problem(Some(&ready), "a", "high", &[]),
             Some(Problem::Effort)
+        );
+        assert_eq!(
+            search_problem(
+                Some(&json!({"id": "relay", "hasApiKey": true, "viaChat": true})),
+                "a",
+                "follow",
+                &[],
+            ),
+            Some(Problem::Provider)
         );
         assert_eq!(
             search_problem(

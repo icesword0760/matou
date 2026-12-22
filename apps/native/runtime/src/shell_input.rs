@@ -184,6 +184,7 @@ fn interactive_launch_with_cc(
     command: &str,
     resolve_cc: impl FnOnce() -> Option<InteractiveLaunch>,
 ) -> Option<InteractiveLaunch> {
+    // Match the frozen JavaScript trim and whitespace folding.
     let whitespace = |c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{0085}');
     if crate::dsh_launch::matches_shell_command(command) {
         return Some(InteractiveLaunch {
@@ -204,10 +205,7 @@ fn interactive_launch_with_cc(
         });
     }
 
-    // Match the frozen JavaScript trim and whitespace folding.
-    let mut words = command
-        .split(whitespace)
-        .filter(|word| !word.is_empty());
+    let mut words = command.split(whitespace).filter(|word| !word.is_empty());
     let (profile, mode) = match (words.next(), words.next(), words.next()) {
         (Some("claude"), None, None) => (LaunchProfile::ClaudeCode, "default"),
         (Some("claude"), Some("--dangerously-skip-permissions"), None) => {

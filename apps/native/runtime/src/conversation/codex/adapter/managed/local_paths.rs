@@ -27,6 +27,9 @@ fn image_catalog(entries: &[Value], model: &str, provider: &str) -> bool {
 // A partial read policy may hide nested entries even under the cwd. Do not
 // advertise an unfiltered workspace unless the native policy permits it.
 fn workspace_readable(policy: &Value) -> bool {
+    if *policy == crate::protocol::CodexProfile::Unrestricted.policy() {
+        return true;
+    }
     let Some(fields) = policy.as_object() else {
         return false;
     };
@@ -87,8 +90,7 @@ impl CodexAdapter {
         let facts = &evidence.readback.facts;
         let mut overrides = json!({});
         self.permissions.apply(&mut overrides, true);
-        if !matches!(evidence.route, Route::Api(_))
-            || scope != self.material_scope()
+        if scope != self.material_scope()
             || generation != self.spec.generation
             || !workspace_readable(&evidence.readback.sandbox)
             || self
@@ -102,9 +104,17 @@ impl CodexAdapter {
         // Only the already attached service can supply this catalog. Keep path
         // disclosure independent of missing/unsupported model metadata.
         self.path_deadline = Some(Instant::now() + Duration::from_millis(500));
+        let is_subscription = matches!(evidence.route, Route::Subscription(_));
         let images = check_images && facts.route.as_deref().is_some_and(|provider| {
-            self.fetch_provider_models(Some(provider)).is_ok_and(|rows| {
-                facts.model.as_deref().is_some_and(|model| image_catalog(&rows, model, provider))
+            self.fetch_provider_models(Some(provider)).map_or(is_subscription, |rows| {
+                facts.model.as_deref().is_some_and(|model| {
+                    image_catalog(&rows, model, provider)
+                        || (is_subscription
+                            && !rows.iter().any(|row| {
+                                row["model"] == model
+                                    && row["inputModalities"] == json!(["text"])
+                            }))
+                })
             })
         });
         self.path_deadline = None;
@@ -151,8 +161,16 @@ impl PathDestination {
     }
 
     pub(crate) fn target(&self, user: String, workspace: String) -> Option<(Target, PathBuf)> {
-        let Route::Api(route) = &self.evidence.route else {
-            return None;
+        let fingerprint: String = match &self.evidence.route {
+            Route::Api(route) => route.0.iter().map(|b| format!("{b:02x}")).collect(),
+            Route::Subscription(fields) => {
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                for field in fields {
+                    hash.update(Sha256::digest(field.as_bytes()));
+                }
+                hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+            }
         };
         let facts = &self.evidence.readback.facts;
         let provider = facts.route.as_deref()?;
@@ -160,7 +178,6 @@ impl PathDestination {
         if model.chars().any(char::is_control) || model.len() > 128 {
             return None;
         }
-        let fingerprint: String = route.0.iter().map(|b| format!("{b:02x}")).collect();
         let listener = self.listener.upgrade()?;
         let target = Target {
             user,
@@ -244,6 +261,7 @@ mod tests {
         assert!(workspace_readable(
             &json!({"type":"readOnly","networkAccess":false,"access":{"type":"fullAccess"}})
         ));
+        assert!(workspace_readable(&json!({"type":"dangerFullAccess"})));
     }
     #[test]
     #[ignore = "requires isolated native CLI and empty test root; no model request"]

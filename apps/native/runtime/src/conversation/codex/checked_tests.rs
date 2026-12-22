@@ -642,6 +642,7 @@ fn offline_installed_codex_settings() {
         ]
         .into(),
         inherit_env: false,
+        ..Default::default()
     };
     let spec = StartSpec {
         card_id: "isolated".into(),

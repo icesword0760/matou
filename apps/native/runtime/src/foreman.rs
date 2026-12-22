@@ -40,7 +40,7 @@ const USAGE: &str = "Usage:
   mt-foreman transcript <任务名> [--last N | --all]
   mt-foreman review <任务名> <轮次> accept|rework|decision [--message <文件>]
   mt-foreman watch <任务名> [--watch-min N]
-  mt-foreman start <任务名> --cd <目录> [--brief <文件>] [--image <文件>]... [选项]
+  mt-foreman start <任务名> [--role <岗位>] --cd <目录> [--brief <文件>] [--image <文件>]... [选项]
   mt-foreman stop <任务名>
   mt-foreman send|resume <任务名> [--message <文件>] [--image <文件>]... [选项]
   mt-foreman ask|inbox|answer|note <任务名>";
@@ -245,27 +245,24 @@ impl Store {
 
     fn role_config(&self) -> Option<DispatchRolesConfig> {
         let path = PathBuf::from(std::env::var_os("MATOU_FOREMAN_ROLES_FILE")?);
-        let document = read_json(&path).ok()?;
-        if document["version"].as_u64() != Some(1) || !document["agents"].is_array() {
-            return None;
-        }
-        let has_default_agent = document.get("defaultAgent").is_some();
-        let mut config: DispatchRolesConfig =
-            if path.file_name().is_some_and(|name| name == ROLES_FILENAME) {
-                let snapshot = DispatchRolesStore::for_data_root(path.parent()?)
-                    .snapshot()
-                    .ok()?;
-                if !snapshot.exists {
-                    return None;
-                }
-                snapshot.config
-            } else {
-                let mut config: DispatchRolesConfig = serde_json::from_value(document).ok()?;
-                config.normalize_default_agent();
-                config
-            };
-        if !has_default_agent && let Some(agent) = self.legacy_default_agent() {
+        let content = fs::read_to_string(&path).ok()?;
+        let document: Value = serde_json::from_str(&content).ok()?;
+        let has_default = document.get("defaultRole").is_some()
+            || document.get("defaultAgent").is_some();
+        let mut config = if path.file_name().is_some_and(|name| name == ROLES_FILENAME) {
+            let snapshot = DispatchRolesStore::for_data_root(path.parent()?)
+                .snapshot()
+                .ok()?;
+            if !snapshot.exists {
+                return None;
+            }
+            snapshot.config
+        } else {
+            DispatchRolesConfig::parse_json(&content)?
+        };
+        if !has_default && let Some(agent) = self.legacy_default_agent() {
             config.default_agent = agent;
+            config.normalize_default_agent();
         }
         Some(config)
     }
@@ -461,11 +458,12 @@ impl Store {
             None => {
                 if let Some(code) = terminal_code(&state) {
                     clear_watcher(&directory);
+                    mark_final_seen(&directory, &state);
                     out.write_all(final_text(&directory, task, &state).as_bytes())?;
                     return Ok(code);
                 }
                 if let Some(question) = blocking_question(&directory, &state) {
-                    clear_watcher(&directory);
+                    set_watcher_answering(&directory, &question);
                     self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
@@ -494,6 +492,7 @@ impl Store {
             drain(&state, &mut out)?;
             if let Some(code) = terminal_code(&state) {
                 clear_watcher(&directory);
+                mark_final_seen(&directory, &state);
                 return if code == 6 {
                     unexpected_exit(&mut out)
                 } else {
@@ -507,7 +506,7 @@ impl Store {
                         .unwrap_or(false)
                 });
                 if seen || start.elapsed() >= max {
-                    clear_watcher(&directory);
+                    set_watcher_answering(&directory, &question);
                     self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
@@ -600,6 +599,17 @@ fn set_watcher_attached(directory: &Path) {
 }
 
 fn set_watcher_detached(directory: &Path, reason: &str) {
+    write_detached(directory, reason, Value::Null);
+}
+
+// Watch hands the question to the owner, which may answer without watching again.
+// Stay detached so completion still wakes the owner, but do not re-announce this
+// question: the owner is reading it right now.
+fn set_watcher_answering(directory: &Path, question: &Value) {
+    write_detached(directory, "question", question["n"].clone());
+}
+
+fn write_detached(directory: &Path, reason: &str, announced: Value) {
     let _ = mail::write_json(
         &watcher_path(directory),
         &json!({
@@ -607,9 +617,31 @@ fn set_watcher_detached(directory: &Path, reason: &str) {
             "attached": false,
             "detached": true,
             "reason": reason,
+            "announcedQuestion": announced,
             "at": mail::timestamp(),
         }),
     );
+}
+
+/// The question watch already showed the owner before it detached, if any.
+pub(super) fn watcher_announced_question(directory: &Path) -> Option<u64> {
+    read_json(&watcher_path(directory)).ok()?["announcedQuestion"].as_u64()
+}
+
+fn final_seen_path(directory: &Path) -> PathBuf {
+    directory.join(".final-seen.json")
+}
+
+// The owner read this round's result through watch, so a delayed wake-up is redundant.
+fn mark_final_seen(directory: &Path, state: &Value) {
+    let _ = mail::write_json(
+        &final_seen_path(directory),
+        &json!({"round": turns(state).len()}),
+    );
+}
+
+pub(super) fn final_seen(directory: &Path, round: u64) -> bool {
+    read_json(&final_seen_path(directory)).is_ok_and(|seen| seen["round"] == round)
 }
 
 pub(super) fn clear_watcher(directory: &Path) {

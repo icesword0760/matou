@@ -66,17 +66,33 @@ fn search_route(
     effort: Option<&str>,
 ) -> Result<AgentRoute> {
     native_source(agent)?;
-    let mut route = resolve_catalog(state, agent, target, true)?;
+    let mut route = if matches!(
+        target.source.as_str(),
+        CODEX_SUBSCRIPTION | ANTIGRAVITY_SUBSCRIPTION
+    ) {
+        subscription_route(state, target)?
+    } else {
+        resolve_catalog(state, agent, target, true)?
+    };
     if let Some(level) = effort {
         ensure!(
-            match agent {
-                "antigravity" => antigravity_efforts(&target.model).contains(&level),
-                "codex" => CODEX_EFFORTS.contains(&level),
-                _ => false,
-            },
-            "Unsupported web search effort"
+            route.endpoint != DEEPSEEK_SEARCH && SearchService::at(&route.endpoint).is_none(),
+            "Search service has no reasoning level"
         );
-        route.effort = Some(level.to_owned());
+        if route.is_managed_subscription() {
+            ensure!(agent != "dsh", "Unsupported web search effort");
+            route.effort = Some(resolved_effort(state, agent, &route, level)?);
+        } else {
+            ensure!(
+                match agent {
+                    "antigravity" => antigravity_efforts(&target.model).contains(&level),
+                    "codex" => CODEX_EFFORTS.contains(&level),
+                    _ => false,
+                },
+                "Unsupported web search effort"
+            );
+            route.effort = Some(level.to_owned());
+        }
     }
     Ok(route)
 }
@@ -120,11 +136,23 @@ impl Allocation {
         let mut choice = default.choice();
         choice.compaction = self.compaction.clone();
         choice.compaction_effort = self.compaction_effort.clone();
-        if default.target.source == native {
+        if let Some(target) = &self.web_search {
             ensure!(
-                self.web_search.is_none() && self.web_search_effort.is_none(),
+                default.target.source != native || agent == "codex",
                 "Native defaults cannot route web search"
             );
+            search_route(state, agent, target, self.web_search_effort.as_deref())?;
+        } else {
+            ensure!(
+                self.web_search_effort.is_none(),
+                if default.target.source == native && agent != "codex" {
+                    "Native defaults cannot route web search"
+                } else {
+                    "Choose a web search model first"
+                }
+            );
+        }
+        if default.target.source == native {
             if agent != "antigravity" {
                 ensure!(
                     self.compaction.is_none() && self.compaction_effort.is_none(),
@@ -133,14 +161,6 @@ impl Allocation {
                 return Ok(None);
             }
             validate_native(state, &choice)?;
-        }
-        if let Some(target) = &self.web_search {
-            search_route(state, agent, target, self.web_search_effort.as_deref())?;
-        } else {
-            ensure!(
-                self.web_search_effort.is_none(),
-                "Choose a web search model first"
-            );
         }
         Ok(Some(choice))
     }
@@ -167,6 +187,11 @@ impl ProviderConfigStore {
             );
             let plan = allocation.map(parse).transpose()?;
             let choice = match &plan {
+                Some(plan) if !self.subscription_status.lock().unwrap().is_empty() => {
+                    let mut available = state.clone();
+                    self.apply_account_status(&mut available);
+                    plan.validate(&available, agent)?
+                }
                 Some(plan) => plan.validate(state, agent)?,
                 None => {
                     ensure!(draft, "Select a default model");
@@ -229,7 +254,7 @@ impl ProviderConfigStore {
 
     pub fn assigned_route(&self, agent: &str, target: &AgentTarget) -> Result<AgentRoute> {
         native_source(agent)?;
-        let state = self.read()?;
+        let state = self.routing_state()?;
         let plan = parse(&state["agentSettings"][agent]["allocation"])?;
         let row = plan
             .rows
@@ -245,7 +270,7 @@ impl ProviderConfigStore {
             return Ok(None);
         }
         native_source(agent)?;
-        let state = self.read()?;
+        let state = self.routing_state()?;
         if let Some(saved) = binding {
             if saved["agentWebSearch"].is_null() {
                 ensure!(

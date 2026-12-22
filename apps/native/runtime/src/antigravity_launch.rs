@@ -316,21 +316,30 @@ pub(crate) fn endpoint_hash(endpoint: &str) -> String {
     format!("{:x}", Sha256::digest(endpoint.as_bytes()))
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_routed(
+    input: LaunchInput<'_>,
+    route: Option<matou_native_core::provider_config::AgentRoute>,
+) -> Result<LaunchPlan> {
+    prepare_with_access(input, route, None)
+}
+
+pub(crate) fn prepare_with_access(
     mut input: LaunchInput<'_>,
     route: Option<matou_native_core::provider_config::AgentRoute>,
+    access: Option<crate::codex_launch::compaction::SubscriptionAccess>,
 ) -> Result<LaunchPlan> {
     let Some(route) = route else {
         return prepare(input);
     };
-    let hash = endpoint_hash(&route.endpoint);
+    let hash = route.endpoint_hash();
     let preferences = route.binding();
     if route.target.source == OAUTH {
         ensure!(
             route.target.provider_id.is_empty() && !route.target.model.trim().is_empty()
                 && route.endpoint == OFFICIAL
                 && route.api_key.is_empty()
-                && matches!(input.mode, LaunchMode::Resume(_)),
+                && matches!(input.mode, LaunchMode::Fresh | LaunchMode::Resume(_)),
             "Invalid official resume"
         );
         input.inherited_environment.retain(|k, _| !override_key(k));
@@ -346,13 +355,22 @@ pub(crate) fn prepare_routed(
         plan.route = Some((route.target, hash, None));
         return Ok(plan);
     }
-    // Only a provider's own explicit key is used. Never take a key from
-    // the shell, a previous run, or the subscription account store.
+    // The logical account pin stays in Matou. The CLI can only reach this run's bridge.
+    let managed = if route.is_managed_subscription() {
+        Some(crate::managed_bridge::ManagedBridge::start(
+            "antigravity", &route, access.context("Subscription unavailable")?,
+        )?)
+    } else {
+        None
+    };
+    let (url, key) = managed.as_ref()
+        .map(|bridge| (&bridge.base_url, &bridge.token))
+        .unwrap_or((&route.endpoint, &route.api_key));
     input.inherited_environment.retain(|k, _| !override_key(k));
     input.run_environment.extend([
         ("MATOU_AGY_CARD_GATEWAY".into(), "1".into()),
-        ("AGY_LLM_GATEWAY_URL".into(), route.endpoint.clone().into()),
-        ("AGY_LLM_GATEWAY_API_KEY".into(), route.api_key.clone().into()),
+        ("AGY_LLM_GATEWAY_URL".into(), url.clone().into()),
+        ("AGY_LLM_GATEWAY_API_KEY".into(), key.clone().into()),
         (
             "AGY_LLM_GATEWAY_MODELS".into(),
             route.target.model.clone().into(),
@@ -363,11 +381,13 @@ pub(crate) fn prepare_routed(
         model: Some(&route.target.model),
         ..input
     })?;
-    if let Some(level) = &route.effort {
+    if managed.is_none() && !route.needs_adapter() && let Some(level) = &route.effort {
         plan.argv.extend([OsString::from("--effort"), level.into()]);
     }
     plan.preferences = preferences;
-    if route.via_chat {
+    if let Some(bridge) = managed {
+        plan.search = Some(crate::agent_search::agy_subscription(bridge, &hash, &mut plan.environment));
+    } else if route.needs_adapter() {
         plan.search = Some(crate::agent_search::agy_chat(&route,&mut plan.environment)?);
     }
     plan.route = Some((route.target, hash, route.effort));
@@ -788,6 +808,16 @@ mod tests {
     }
 
     #[test]
+    fn neon_title_is_only_an_alias_for_the_verified_gateway_model() {
+        let label = "Gemini 4 Neon (High)";
+        let neon = "gemini-4-neon";
+        assert_eq!(super::status_model(label, "1.5.32", Some(neon)), neon);
+        assert_eq!(super::status_model(label, "1.5.32", None), label);
+        assert_eq!(super::status_model(label, "1.5.33", Some(neon)), label);
+        assert_eq!(super::status_model(label, "1.5.32", Some("flash")), label);
+    }
+
+    #[test]
     fn gateway_matches_only_the_exact_declared_model_and_protocol() {
         let mut env = BTreeMap::from([("AGY_LLM_GATEWAY_MODELS".into(), "gateway-b".into())]);
         assert!(!gateway_matches(&env, "gateway-b"));
@@ -939,6 +969,43 @@ mod tests {
 // interpreted as a URL or passed to the CLI.
 pub(crate) const OAUTH: &str = "agy-google-oauth";
 pub(crate) const OFFICIAL: &str = "Google OAuth";
+pub(crate) const LEGACY_UNCONFIRMED_ACCOUNT: &str =
+    "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.";
+pub(crate) const UNCONFIRMED_ACCOUNT: &str =
+    "未检测到已登录的 Google 账号，请先在 Antigravity 登录或新建会话。Google OAuth login unconfirmed.";
+
+// Official Antigravity conversations live in the local CLI SQLite catalog and
+// are not account-locked by the CLI. Any valid local official card (legacy or
+// previously pinned to another Google account) may resume under the currently
+// signed-in local Google account, while foreign roots or corrupted pins stay blocked.
+pub(crate) fn recoverable_google_binding(metadata: &Value, home: &Path) -> bool {
+    let pinned = metadata.get("agentOAuthIdentity");
+    if !pinned.is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+        return false;
+    }
+    let expected_root = endpoint_hash(&home.join(".gemini/antigravity-cli").to_string_lossy());
+    let root_ok = match metadata.get("agentOfficialRoot") {
+        Some(value) => value.as_str() == Some(expected_root.as_str()),
+        None => pinned.is_some() || metadata["providerSource"] == OAUTH,
+    };
+    root_ok
+        && (official_binding(metadata).is_some()
+            || pinned.is_some()
+            || metadata["providerSource"] == OAUTH)
+}
+
+// The native status line renamed the same official model in agy 1.6.
+// Neither display label is a valid --model argument. Only translate a known
+// pair on an official card, never a gateway label or a later model change.
+pub(crate) fn native_resume_model(metadata: &Value) -> Option<&str> {
+    let model = metadata["model"].as_str()?;
+    match (official_binding(metadata), model) {
+        (Some(("Gemini 4 Neon (High)", _)), "Gemini 4 Neon (High)" | "Gemini Neon (High)") => {
+            Some("gemini-4-neon-high")
+        }
+        _ => Some(model),
+    }
+}
 
 // Only the previous schema encoded the model implicitly. Never combine a
 // partial new observation with a legacy window or a gateway's current model.
@@ -950,6 +1017,24 @@ pub(crate) fn official_binding(metadata: &Value) -> Option<(&str, u64)> {
     (window > 0 && !model.is_empty() && model.trim() == model
         && !model.chars().any(char::is_control) && valid_model_override(model))
         .then_some((model, window))
+}
+
+pub(crate) fn official_display_name(metadata: &Value) -> Option<&str> {
+    metadata["agentOfficial"]["displayName"]
+        .as_str()
+        .or_else(|| metadata["expectedModelDisplay"].as_str())
+        .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+}
+
+/// Match an `agy` statusLine model string against the launched official target.
+/// `agy 1.5.32` accepts a CLI slug (`gemini-4-carbon-high`) on `--model` while
+/// reporting its display label (`Gemini 4 Carbon (High)`) in statusLine JSON.
+pub(crate) fn matches_official_model(metadata: &Value, expected: &str, reported: &str) -> bool {
+    if reported == expected {
+        return true;
+    }
+    metadata["providerSource"] == OAUTH
+        && official_display_name(metadata).is_some_and(|label| label == reported)
 }
 
 pub(crate) fn official_target(model: &str) -> matou_native_core::provider_config::AgentTarget {
@@ -992,6 +1077,16 @@ fn gateway_matches(env: &BTreeMap<OsString, OsString>, model: &str) -> bool {
         && env_value(env, "AGY_LLM_GATEWAY_WIRE_PROTOCOL").is_some_and(|v| v == "genai")
 }
 
+// 1.5.32 emits the built-in display label even when the gateway request
+// carries the literal Neon ID and an independent LOW/MEDIUM effort. Do not
+// infer the effort, provider or window from this text. Never map OAuth.
+pub(crate) fn status_model<'a>(reported: &'a str, version: &str, pinned: Option<&str>) -> &'a str {
+    match (version, pinned, reported) {
+        ("1.5.32", Some("gemini-4-neon"), "Gemini 4 Neon (High)") => "gemini-4-neon",
+        _ => reported,
+    }
+}
+
 // Called inside the statusline child. Only attest the effective transport,
 // never serialize the environment, an API key or account information.
 pub(crate) fn live_transport(model: &str) -> Option<String> {
@@ -1007,7 +1102,25 @@ pub(crate) fn live_transport(model: &str) -> Option<String> {
 #[cfg(windows)]
 mod windows_probe;
 
-pub(crate) const VERIFIED_AGY: &str = "1.5.30";
+pub(crate) fn verified_version(version: &str) -> bool {
+    // The CLI version is only a compatibility floor. The live payload must
+    // still attest the model, transport, working directory and capacity.
+    let mut parts = version.split('.');
+    let parse = |part: Option<&str>| -> Option<u32> {
+        let s = part?;
+        let n = s.parse::<u32>().ok()?;
+        (n.to_string() == s).then_some(n)
+    };
+    let (Some(major), Some(minor), Some(patch), None) = (
+        parse(parts.next()),
+        parse(parts.next()),
+        parse(parts.next()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    major == 1 && ((minor == 5 && patch >= 30) || minor >= 6)
+}
 
 impl LaunchPlan {
     pub(crate) fn native_summary_profile(&mut self, home: &Path) -> Result<()> {
@@ -1064,9 +1177,47 @@ impl LaunchPlan {
         self.verify_transport()
     }
 
+    pub(crate) fn clone_for_status_probe(&self) -> Self {
+        Self {
+            search: None,
+            executable: self.executable.clone(),
+            argv: Vec::new(),
+            cwd: self.cwd.clone(),
+            environment: self.environment.clone(),
+            mode: LaunchMode::Fresh,
+            limitations: Vec::new(),
+            verify_source: false,
+            preferences: Value::Null,
+            profile: self.profile.clone(),
+            route: None,
+        }
+    }
+
     // Only short, local CLI status queries. Bound output, never reflect it in
     // diagnostics and never wait indefinitely on an unavailable keychain.
     fn local_status(&self, args: &[&str], official: bool) -> Result<String> {
+        // The same binary and profile are used from inspection and launch.
+        // A cold version check can exceed three seconds under concurrent load.
+        let timeout = if args == ["--version"] {
+            Duration::from_secs(6)
+        } else if self.profile.is_some()
+            || (official && matches!(self.mode, LaunchMode::Resume(_)))
+        {
+            Duration::from_secs(3)
+        } else {
+            // Cold local OAuth status regularly approaches one second on macOS.
+            Duration::from_millis(1500)
+        };
+        self.local_status_with_timeout(args, official, timeout, 4096)
+    }
+
+    fn local_status_with_timeout(
+        &self,
+        args: &[&str],
+        official: bool,
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<String> {
         use std::process::Command;
         let mut cmd = Command::new(&self.executable);
         cmd.current_dir(&self.cwd)
@@ -1080,34 +1231,52 @@ impl LaunchPlan {
                 cmd.env_remove(key);
             }
         }
-        // The same binary and profile are used from inspection and launch.
-        // A cold version check can exceed three seconds under concurrent load.
-        let timeout = if args == ["--version"] {
-            Duration::from_secs(6)
-        } else if self.profile.is_some() {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_millis(900)
-        };
         let operation = if args == ["--version"] {
             "version check"
+        } else if args == ["models"] {
+            "models check"
         } else {
             "login check"
         };
         cmd.args(args);
-        let output = bounded_output(cmd, operation, timeout, 4096)?;
+        let output = bounded_output(cmd, operation, timeout, limit)?;
         Ok(std::str::from_utf8(&output)
             .context("Invalid agy status output")?
             .trim()
             .to_string())
     }
+
+    pub(crate) fn official_models_output(&self) -> Result<String> {
+        self.local_status_with_timeout(&["models"], true, Duration::from_secs(8), 64 * 1024)
+    }
+
     // Match the version and exact status contract used by transport checks.
     // Never persist the account name or pass it to a gateway or the CLI.
     pub(crate) fn oauth_identity(&self) -> Option<String> {
-        if self.local_status(&["--version"], true).ok()? != VERIFIED_AGY {
+        if !verified_version(&self.local_status(&["--version"], true).ok()?) {
             return None;
         }
+        self.google_login_identity()
+    }
+
+    // Native resume only needs the exact login status. Managed model switching
+    // also depends on the CLI's version-specific transport and window reports.
+    fn google_login_identity(&self) -> Option<String> {
         let status = self.local_status(&["login", "--status"], true).ok()?;
+        let name = status.strip_prefix("Signed in as ")?.strip_suffix(" (Google OAuth).")?;
+        (!name.is_empty() && name.trim() == name && !name.chars().any(char::is_control))
+            .then(|| endpoint_hash(&format!("agy-google-oauth\0{name}")))
+    }
+
+    /// Cold-start / on-demand recovery variant with an explicit login budget so
+    /// multi-card startup contention does not silently drop OAuth identity.
+    pub(crate) fn oauth_identity_with_budget(&self, login_timeout: Duration) -> Option<String> {
+        if !verified_version(&self.local_status(&["--version"], true).ok()?) {
+            return None;
+        }
+        let status = self
+            .local_status_with_timeout(&["login", "--status"], true, login_timeout, 4096)
+            .ok()?;
         let name = status.strip_prefix("Signed in as ")?.strip_suffix(" (Google OAuth).")?;
         (!name.is_empty() && name.trim() == name && !name.chars().any(char::is_control))
             .then(|| endpoint_hash(&format!("agy-google-oauth\0{name}")))
@@ -1118,12 +1287,6 @@ impl LaunchPlan {
         self.oauth_identity().is_some()
     }
 
-    pub(crate) fn check_oauth_identity(&self, metadata: &Value) -> Result<()> {
-        let digest = self.oauth_identity().context("Google OAuth unavailable")?;
-        ensure!(metadata["agentOAuthIdentity"] == digest, "Google OAuth identity unconfirmed");
-        Ok(())
-    }
-
     pub(crate) fn bind_native_identity(&mut self, metadata: &Value) -> Result<()> {
         // A gateway may have an optional return destination. Do not prevent
         // resuming that gateway when its unrelated Google login is signed out.
@@ -1131,28 +1294,51 @@ impl LaunchPlan {
             return Ok(());
         }
         let pinned = metadata.get("agentOAuthIdentity");
-        let requires_identity = pinned.is_some() || official_binding(metadata).is_some()
-            || metadata["providerSource"] == OAUTH || self.route.is_some();
-        let local_profile = env_value(&self.environment,"HOME").map(Path::new).is_some_and(|home| {
-            home.is_absolute() && crate::antigravity_catalog::catalog_root(home, &self.environment)
-                == home.join(".gemini/antigravity-cli")
-        });
-        if !requires_identity && self.environment.keys().any(|key| override_key(key)) {
+        let requires_identity = pinned.is_some()
+            || official_binding(metadata).is_some()
+            || metadata["providerSource"] == OAUTH
+            || self.route.is_some();
+        let local_home = env_value(&self.environment, "HOME")
+            .map(Path::new)
+            .filter(|home| {
+                home.is_absolute()
+                    && crate::antigravity_catalog::catalog_root(home, &self.environment)
+                        == home.join(".gemini/antigravity-cli")
+            });
+        let overridden = self.environment.keys().any(|key| override_key(key));
+        if !requires_identity && overridden {
             // Inherited settings may be ignored by the CLI. Carry only a
             // candidate until the independent statusline attests OAuth.
-            if local_profile && let Some(digest) = self.oauth_identity() {
+            if local_home.is_some()
+                && let Some(digest) = self.oauth_identity_with_budget(Duration::from_secs(3))
+            {
                 self.preferences["oauthCandidate"] = json!(digest);
             }
             return Ok(());
         }
-        let digest = if local_profile && !self.environment.keys().any(|key| override_key(key)) {
-            if self.profile.is_some() || self.verify_source {
-                self.preferences["agentOAuthIdentity"].as_str().map(str::to_owned)
-            } else { self.oauth_identity() }
-        } else { None };
+        let native_resume = matches!(self.mode, LaunchMode::Resume(_))
+            && self.route.is_none()
+            && self.profile.is_none()
+            && !self.verify_source;
+        let digest = if local_home.is_none() || overridden {
+            None
+        } else if self.profile.is_some() || self.verify_source {
+            self.preferences["agentOAuthIdentity"].as_str().map(str::to_owned)
+        } else if native_resume && requires_identity {
+            self.google_login_identity()
+        } else {
+            self.oauth_identity_with_budget(Duration::from_secs(3))
+        };
         if requires_identity {
-            ensure!(digest.is_some() && pinned.and_then(Value::as_str) == digest.as_deref(),
-                "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.");
+            let account = digest.as_deref().context(UNCONFIRMED_ACCOUNT)?;
+            let account_matches = pinned.and_then(Value::as_str) == Some(account);
+            let local_rebind = local_home.is_some_and(|home| {
+                recoverable_google_binding(metadata, home)
+                    && (matches!(self.mode, LaunchMode::Resume(_) | LaunchMode::Fork(_))
+                        || metadata["freshPermission"].is_string()
+                        || self.route.is_some())
+            });
+            ensure!(account_matches || local_rebind, UNCONFIRMED_ACCOUNT);
         }
         if let Some(digest) = digest {
             self.preferences["agentOAuthIdentity"] = json!(digest);
@@ -1186,8 +1372,8 @@ impl LaunchPlan {
                 "Antigravity gateway model not confirmed"
             );
             ensure!(
-                self.local_status(&["--version"], false)? == VERIFIED_AGY,
-                "Antigravity 1.5.30 version not confirmed"
+                verified_version(&self.local_status(&["--version"], false)?),
+                "Antigravity version not confirmed"
             );
             let status = self
                 .local_status(&["login", "--status"], false)
@@ -1203,7 +1389,7 @@ impl LaunchPlan {
                     }
                 })
         };
-        ensure!(verified, "Antigravity 1.5.30 source unconfirmed");
+        ensure!(verified, "Antigravity source unconfirmed");
         self.verify_source = true;
         Ok(())
     }
@@ -1321,7 +1507,53 @@ mod status_tests {
     }
 
     #[test]
-    fn agy_status_rejects_another_valid_account_on_restore() -> Result<()> {
+    fn legacy_google_resume_uses_only_the_original_local_profile() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let status = |login: &str| fs::write(home.join("agy"), format!(
+            "case \"$3\" in --version) echo 1.6.1;; login) echo '{login}';; *) exit 1;; esac"
+        ));
+        status("Signed in as first (Google OAuth).")?;
+        let resume = || {
+            let mut launch = plan(home);
+            launch.mode = LaunchMode::Resume("original".into());
+            launch
+        };
+        let old = json!({
+            "agentOfficialRoot": endpoint_hash(&home.join(".gemini/antigravity-cli").to_string_lossy()),
+            "agentOfficial":{"model":"official-b","contextWindow":128000}
+        });
+        let mut launch = resume();
+        launch.bind_native_identity(&old)?;
+        let saved = &launch.preferences["agentOAuthIdentity"];
+        assert!(saved.as_str().is_some_and(|value| value.len() == 64));
+        let mut bound = old.clone();
+        bound["agentOAuthIdentity"] = saved.clone();
+        resume().bind_native_identity(&bound)?;
+        status("Signed in as second (Google OAuth).")?;
+        let mut switched = resume();
+        switched.bind_native_identity(&bound)?;
+        let rebound = &switched.preferences["agentOAuthIdentity"];
+        assert!(rebound.as_str().is_some_and(|value| value.len() == 64));
+        assert_ne!(rebound, saved);
+        assert!(!rebound.to_string().contains("second"));
+        assert!(plan(home).bind_native_identity(&old).is_err());
+        for (key, value) in [
+            ("agentOfficialRoot", json!("foreign")),
+            ("agentOAuthIdentity", Value::Null),
+        ] {
+            let mut invalid = old.clone();
+            invalid[key] = value;
+            assert!(resume().bind_native_identity(&invalid).is_err(), "{key}");
+        }
+        status("Not signed in.")?;
+        assert!(resume().bind_native_identity(&old).is_err());
+        assert!(resume().bind_native_identity(&bound).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn agy_status_rebinds_to_current_google_account_on_restore() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut launch = plan(root.path());
         let status = |name: &str| fs::write(root.path().join("agy"), format!(
@@ -1330,7 +1562,6 @@ mod status_tests {
         status("first-fixture")?;
         let old = json!({"agentOfficial":{"model":"official-b","contextWindow":128000}});
         assert!(launch.bind_native_identity(&old).is_err());
-        assert!(launch.check_oauth_identity(&old).is_err());
         launch.bind_native_identity(&Value::Null)?;
         let binding = launch.preferences.clone();
         assert_eq!(binding["agentOAuthIdentity"].as_str().unwrap().len(), 64);
@@ -1338,9 +1569,17 @@ mod status_tests {
         launch.mode = LaunchMode::Resume("fixture".into());
         launch.bind_native_identity(&binding)?;
         status("second-fixture")?;
+        launch.bind_native_identity(&binding)?;
+        let second = launch.preferences["agentOAuthIdentity"].as_str().unwrap().to_owned();
+        assert_eq!(second.len(), 64);
+        assert_ne!(second, binding["agentOAuthIdentity"].as_str().unwrap());
+        assert!(!second.contains("second-fixture"));
+        fs::write(
+            root.path().join("agy"),
+            "case \"$3\" in --version) echo '1.5.30';; login) echo 'Not signed in.';; *) exit 1;; esac",
+        )?;
         let error = launch.bind_native_identity(&binding).unwrap_err();
         assert!(!error.to_string().contains("fixture"));
-        assert!(launch.check_oauth_identity(&binding).is_err());
         status("first-fixture")?;
         launch.environment.insert("AGY_LLM_GATEWAY_URL".into(), "http://127.0.0.1".into());
         assert!(launch.bind_native_identity(&binding).is_err());
@@ -1356,7 +1595,10 @@ mod status_tests {
             ("1.5.27", "Signed in as fixture (Google OAuth).", false),
             ("1.5.30", "Signed in as   (Google OAuth).", false),
             ("1.5.30", "Signed in as fixture\t (Google OAuth).", false),
-            ("1.5.31", "Signed in as fixture (Google OAuth).", false),
+            ("1.5.31", "Signed in as fixture (Google OAuth).", true),
+            ("1.6.0", "Signed in as fixture (Google OAuth).", true),
+            ("1.6.1", "Signed in as fixture (Google OAuth).", true),
+            ("2.0.0", "Signed in as fixture (Google OAuth).", false),
             (
                 "1.5.30",
                 "Signed in via Enterprise LLM Gateway (http://127.0.0.1).",
@@ -1372,6 +1614,25 @@ mod status_tests {
             )?;
             assert_eq!(plan.oauth_available(), ok);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn agy_compatible_patch_still_requires_the_status_contract() {
+        assert!(verified_version("1.5.32"));
+        assert!(verified_version("1.6.0"));
+        assert!(verified_version("1.6.1"));
+        for version in ["1.5.29", "1.5.31-beta", "2.0.0", "1.5.31.extra", "1.5.+33"] {
+            assert!(!verified_version(version));
+        }
+    }
+
+    #[test]
+    fn agy_status_accepts_cold_login_within_interactive_budget() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let plan=plan(root.path());
+        fs::write(root.path().join("agy"),"/bin/sleep 1; echo ready")?;
+        assert_eq!(plan.local_status(&["login","--status"],true)?,"ready");
         Ok(())
     }
 

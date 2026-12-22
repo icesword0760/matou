@@ -18,7 +18,7 @@ use std::{
     convert::Infallible,
     ffi::OsString,
     net::{Ipv4Addr, TcpListener},
-    sync::Arc,
+    sync::{Arc, RwLock},
     thread,
     time::Duration,
 };
@@ -31,6 +31,8 @@ use tower_service::Service;
 
 mod request;
 mod response;
+mod upstream;
+pub(crate) use request::normalize_gemini_schema;
 #[cfg(test)]
 mod tests;
 
@@ -42,12 +44,25 @@ enum Protocol {
     Gemini,
     Messages,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HotTarget {
+    pub model: String,
+    pub capacity: u64,
+    pub effort: Option<String>,
+    pub thinking_switch: bool,
+}
+
 struct State {
     host: String,
     token: String,
+    opencode_session: String,
     protocol: Protocol,
-    model: String,
-    capacity: u64,
+    passthrough: bool,
+    upstream: Option<String>,
+    /// The model identifier the child CLI was launched with and sends on local requests.
+    launch_model: String,
+    /// Live upstream target rewritten per request on same-provider hot switches.
+    hot: Arc<RwLock<HotTarget>>,
     uri: Uri,
     key: String,
     proxy: ProxyEnvironment,
@@ -56,6 +71,7 @@ struct State {
 pub(crate) struct ChatAdapter {
     pub(crate) base_url: String,
     pub(crate) token: String,
+    hot: Arc<RwLock<HotTarget>>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -77,19 +93,21 @@ impl ChatAdapter {
             agent,
             route,
             ProxyEnvironment::capture(env, &Default::default()),
+            None,
         )
     }
     pub(crate) fn start_with_proxy(
         agent: &str,
         route: &AgentRoute,
         proxy: ProxyEnvironment,
+        run_session: Option<&str>,
     ) -> Result<Self> {
         ensure!(
-            route.via_chat,
+            route.needs_adapter() || agent == "dsh",
             "Only a declared Chat provider can be converted"
         );
         let protocol = match agent {
-            "codex" => Protocol::Responses,
+            "codex" | "dsh" => Protocol::Responses,
             "antigravity" => Protocol::Gemini,
             "claude-code" => Protocol::Messages,
             _ => anyhow::bail!("Unsupported Chat client"),
@@ -114,18 +132,41 @@ impl ChatAdapter {
                         && matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))),
             "Invalid third-party Chat connection"
         );
-        let uri = format!("{}/chat/completions", url.as_str().trim_end_matches('/')).parse()?;
+        let base = url.as_str().trim_end_matches('/');
+        let path = match route.upstream_protocol.as_deref() {
+            Some("anthropic-messages") if !base.ends_with("/v1") => "v1/messages".to_owned(),
+            Some("gemini") if !base.ends_with("/v1beta") => {
+                format!("v1beta/models/{}:generateContent", route.target.model)
+            }
+            Some("anthropic-messages") => "messages".to_owned(),
+            Some("gemini") => format!("models/{}:generateContent", route.target.model),
+            Some("openai-responses") => "responses".to_owned(),
+            Some(_) => anyhow::bail!("Unsupported upstream protocol"),
+            None => "chat/completions".to_owned(),
+        };
+        let uri = format!("{base}/{path}").parse()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let host = listener.local_addr()?.to_string();
         let base_url = format!("http://{host}");
         let token = uuid::Uuid::new_v4().simple().to_string();
+        let hot = Arc::new(RwLock::new(HotTarget {
+            model: route.target.model.clone(),
+            capacity: route.capacity,
+            effort: route.effort.clone(),
+            thinking_switch: route.thinking_switch,
+        }));
         let state = Arc::new(State {
             host,
             token: token.clone(),
+            opencode_session: run_session
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             protocol,
-            model: route.target.model.clone(),
-            capacity: route.capacity,
+            passthrough: agent == "dsh",
+            upstream: route.upstream_protocol.clone(),
+            launch_model: route.target.model.clone(),
+            hot: Arc::clone(&hot),
             uri,
             key: route.api_key.clone(),
             proxy,
@@ -148,9 +189,21 @@ impl ChatAdapter {
         Ok(Self {
             base_url,
             token,
+            hot,
             stop: Some(stop),
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn update_target(&self, next: HotTarget) {
+        if let Ok(mut guard) = self.hot.write() {
+            *guard = next;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_target(&self) -> HotTarget {
+        self.hot.read().unwrap().clone()
     }
 }
 async fn serve(listener: tokio::net::TcpListener, state: Arc<State>) {
@@ -224,29 +277,27 @@ impl State {
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        let hot = self.hot.read().unwrap().clone();
         let path = parts.uri.path();
         if self.protocol == Protocol::Gemini && parts.method == "GET" && path == "/v1beta/models" {
             return Ok(reply(
                 StatusCode::OK,
-                json!({"models":[{"name":format!("models/{}",self.model),"displayName":self.model,"inputTokenLimit":self.capacity,"supportedGenerationMethods":["generateContent"]}]}),
+                json!({"models":[{"name":format!("models/{}",self.launch_model),"displayName":self.launch_model,"inputTokenLimit":hot.capacity,"supportedGenerationMethods":["generateContent"]}]}),
             ));
         }
         if parts.method != "POST" {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
+        let matches_gemini = |op: &str| {
+            path == format!("/v1beta/models/{}:{op}", self.launch_model)
+                || path == format!("/v1beta/models/{}:{op}", hot.model)
+        };
         let stream = match self.protocol {
-            Protocol::Responses if path == "/v1/responses" => None,
+            Protocol::Responses if self.passthrough && path == "/v1/chat/completions" => None,
+            Protocol::Responses if !self.passthrough && path == "/v1/responses" => None,
             Protocol::Messages if path == "/v1/messages" => None,
-            Protocol::Gemini
-                if path == format!("/v1beta/models/{}:streamGenerateContent", self.model) =>
-            {
-                Some(true)
-            }
-            Protocol::Gemini
-                if path == format!("/v1beta/models/{}:generateContent", self.model) =>
-            {
-                Some(false)
-            }
+            Protocol::Gemini if matches_gemini("streamGenerateContent") => Some(true),
+            Protocol::Gemini if matches_gemini("generateContent") => Some(false),
             _ => return Err(StatusCode::NOT_FOUND),
         };
         let raw = timeout(Duration::from_secs(30), Limited::new(body, LIMIT).collect())
@@ -254,10 +305,38 @@ impl State {
             .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
             .to_bytes();
-        let data: Value = serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut data: Value = serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
         let stream = stream.unwrap_or(data["stream"] == true);
-        let chat = request::convert(self.protocol, &data, &self.model, stream)
+        if self.upstream.is_some() {
+            return upstream::handle(self, data, hot, stream).await;
+        }
+        // DSH already speaks Chat. Rewrite the verified same-provider model and reasoning fields.
+        if self.passthrough {
+            if (data["model"] != self.launch_model && data["model"] != hot.model)
+                || !data["messages"].is_array()
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            data["model"] = json!(hot.model);
+            Self::apply_effort(&hot, &mut data, None);
+            let (res, guard) =
+                timeout(Duration::from_secs(300), self.post(data.to_string().into()))
+                    .await
+                    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                    .ok_or(StatusCode::BAD_GATEWAY)?;
+            if !res.status().is_success() {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            return Ok(response::relay(res.into_body(), guard, stream));
+        }
+        let mut chat = request::convert(self.protocol, &data, &hot.model, stream)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let thinking = if self.protocol == Protocol::Messages {
+            data["thinking"]["type"].as_str()
+        } else {
+            None
+        };
+        Self::apply_effort(&hot, &mut chat.body, thinking);
         let (res, guard) = timeout(
             Duration::from_secs(300),
             self.post(chat.body.to_string().into()),
@@ -272,7 +351,7 @@ impl State {
                 res.status()
             });
         }
-        let output = response::Output::new(self.protocol, &self.model, chat.names);
+        let output = response::Output::new(self.protocol, &self.launch_model, chat.names);
         if stream {
             Ok(response::stream(res.into_body(), guard, output))
         } else {
@@ -288,14 +367,58 @@ impl State {
             ))
         }
     }
+    fn apply_effort(hot: &HotTarget, body: &mut Value, thinking: Option<&str>) {
+        let Some(map) = body.as_object_mut() else {
+            return;
+        };
+        if let Some(level) = &hot.effort {
+            map.remove("reasoning_effort");
+            if !matches!(level.as_str(), "none" | "enabled")
+                || !hot.thinking_switch && level == "none"
+            {
+                map.insert("reasoning_effort".into(), json!(level));
+            }
+        }
+        let mode = match hot.effort.as_deref() {
+            Some("none") if hot.thinking_switch => Some("disabled"),
+            Some("enabled") => Some("enabled"),
+            Some(_) if hot.thinking_switch => Some("enabled"),
+            _ => thinking.filter(|v| matches!(*v, "enabled" | "disabled")),
+        };
+        if let Some(mode) = mode {
+            if mode == "disabled" {
+                map.remove("reasoning_effort");
+            }
+            map.insert("thinking".into(), json!({"type":mode}));
+        }
+    }
     async fn post(&self, data: Bytes) -> Option<(Response<Incoming>, http_proxy::AbortOnDrop)> {
-        let uri = &self.uri;
+        self.post_uri(data, &self.uri).await
+    }
+    async fn post_uri(
+        &self,
+        data: Bytes,
+        uri: &Uri,
+    ) -> Option<(Response<Incoming>, http_proxy::AbortOnDrop)> {
         let mut req = Request::post(uri.path_and_query()?.as_str())
             .header(header::HOST, uri.authority()?.as_str())
             .header(header::AUTHORIZATION, format!("Bearer {}", self.key))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(data))
             .ok()?;
+        http_proxy::set_opencode_session(req.headers_mut(), uri.host(), &self.opencode_session)
+            .ok()?;
+        if self.upstream.as_deref() == Some("anthropic-messages") {
+            req.headers_mut()
+                .insert("x-api-key", self.key.parse().ok()?);
+            req.headers_mut()
+                .insert("anthropic-version", "2023-06-01".parse().ok()?);
+            req.headers_mut().remove(header::AUTHORIZATION);
+        } else if self.upstream.as_deref() == Some("gemini") {
+            req.headers_mut()
+                .insert("x-goog-api-key", self.key.parse().ok()?);
+            req.headers_mut().remove(header::AUTHORIZATION);
+        }
         let (mut sender, driver) = if uri.scheme_str() == Some("http") {
             // Only literal loopback is permitted over cleartext. Never proxy it.
             http_proxy::connect_http1(http_proxy::http_connector().call(uri.clone()).await.ok()?)
@@ -306,7 +429,7 @@ impl State {
                 .await
                 .ok()?
         } else {
-            http_proxy::connect_http1(http_proxy::direct_https(uri.clone()).await.ok()?)
+            http_proxy::connect_http1(self.proxy.connect_https(uri.clone()).await.ok()?)
                 .await
                 .ok()?
         };
