@@ -140,12 +140,35 @@ pub(super) fn markdown_style(skin: &ResolvedSkin, cx: &App) -> TextViewStyle {
     text_style
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct MarkdownTable {
+    alignments: Vec<pulldown_cmark::Alignment>,
+    header: Vec<SharedString>,
+    rows: Vec<Vec<SharedString>>,
+    column_shares: Vec<f32>,
+}
+
 struct MarkdownBlock {
     offset: usize,
     text: SharedString,
     top_gap: f32,
     marker: Option<String>,
     heading_size: Option<f32>,
+    table: Option<MarkdownTable>,
+}
+
+fn visual_text_units(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() {
+                0.0
+            } else if (ch as u32) >= 0x1100 {
+                1.85
+            } else {
+                1.0
+            }
+        })
+        .sum()
 }
 
 // The non-scrollable TextView passes is_last=true to every root child.
@@ -207,9 +230,104 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     top_gap: item_gap,
                     marker: Some(marker),
                     heading_size: None,
+                    table: None,
                 });
                 number = number.map(|n| n.saturating_add(1));
                 item_gap = 6.;
+            }
+            continue;
+        }
+
+        if let Event::Start(Tag::Table(alignments)) = event {
+            let mut header = Vec::<SharedString>::new();
+            let mut rows = Vec::<Vec<SharedString>>::new();
+            let mut col_weights = vec![4.0_f32; alignments.len()];
+            let mut in_head = false;
+            let mut current_row = Vec::<SharedString>::new();
+
+            while let Some((table_event, table_span)) = events.next() {
+                match table_event {
+                    Event::End(TagEnd::Table) if table_span == range => break,
+                    Event::Start(Tag::TableHead) => {
+                        in_head = true;
+                        current_row.clear();
+                    }
+                    Event::End(TagEnd::TableHead) => {
+                        in_head = false;
+                        header = std::mem::take(&mut current_row);
+                    }
+                    Event::Start(Tag::TableRow) => {
+                        current_row.clear();
+                    }
+                    Event::End(TagEnd::TableRow) => {
+                        if in_head {
+                            header = std::mem::take(&mut current_row);
+                        } else {
+                            rows.push(std::mem::take(&mut current_row));
+                        }
+                    }
+                    Event::Start(Tag::TableCell) => {
+                        let col_ix = current_row.len();
+                        let mut cell_inner = None::<std::ops::Range<usize>>;
+                        let mut cell_units = 0.0_f32;
+                        for (cell_ev, cell_sp) in events.by_ref() {
+                            if cell_ev == Event::End(TagEnd::TableCell) && cell_sp == table_span {
+                                break;
+                            }
+                            match &cell_ev {
+                                Event::Text(t) => cell_units += visual_text_units(t),
+                                Event::Code(c) => cell_units += visual_text_units(c) + 1.5,
+                                _ => {}
+                            }
+                            if let Some(inner) = &mut cell_inner {
+                                inner.start = inner.start.min(cell_sp.start);
+                                inner.end = inner.end.max(cell_sp.end);
+                            } else {
+                                cell_inner = Some(cell_sp);
+                            }
+                        }
+                        if col_weights.len() <= col_ix {
+                            col_weights.resize(col_ix + 1, 4.0);
+                        }
+                        col_weights[col_ix] =
+                            col_weights[col_ix].max(cell_units.clamp(4.0, 72.0));
+                        let raw_cell = cell_inner
+                            .map_or("", |sp| source[sp].trim())
+                            .replace("\\|", "|");
+                        let cell_md = if raw_cell.is_empty() {
+                            SharedString::default()
+                        } else if references.is_empty() {
+                            raw_cell.into()
+                        } else {
+                            format!("{raw_cell}{references}").into()
+                        };
+                        current_row.push(cell_md);
+                    }
+                    _ => {}
+                }
+            }
+
+            let num_cols = col_weights
+                .len()
+                .max(header.len())
+                .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+            if num_cols > 0 {
+                col_weights.resize(num_cols, 4.0);
+                let sum: f32 = col_weights.iter().sum::<f32>().max(1.0);
+                let column_shares = col_weights.into_iter().map(|w| w / sum).collect();
+                blocks.push(MarkdownBlock {
+                    offset: range.start,
+                    text: SharedString::default(),
+                    top_gap: gap,
+                    marker: None,
+                    heading_size: None,
+                    table: Some(MarkdownTable {
+                        alignments,
+                        header,
+                        rows,
+                        column_shares,
+                    }),
+                });
             }
             continue;
         }
@@ -244,9 +362,123 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             top_gap: gap,
             marker: None,
             heading_size,
+            table: None,
         });
     }
     blocks
+}
+
+fn render_markdown_table(
+    key: &SharedString,
+    offset: usize,
+    table: &MarkdownTable,
+    base_style: &TextViewStyle,
+    skin: &ResolvedSkin,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    use gpui_component::text::TextView;
+    use pulldown_cmark::Alignment;
+
+    let colors = skin.surface(SurfaceRole::Document);
+    let mut cell_style = base_style.clone().paragraph_gap(rems(0.));
+    cell_style.heading_base_font_size = base_style.heading_base_font_size;
+
+    let num_cols = table.column_shares.len();
+    let total_rows = usize::from(!table.header.is_empty()) + table.rows.len();
+    let mut rendered_rows = Vec::with_capacity(total_rows);
+
+    let all_rows = (!table.header.is_empty())
+        .then_some((0_usize, true, table.header.as_slice()))
+        .into_iter()
+        .chain(
+            table
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(ix, r)| (ix + 1, false, r.as_slice())),
+        );
+
+    for (visual_row_ix, (row_key_ix, is_header, cells)) in all_rows.enumerate() {
+        let is_last_row = visual_row_ix + 1 == total_rows;
+        let mut row_cells = Vec::with_capacity(num_cols);
+        for col_ix in 0..num_cols {
+            let share = table
+                .column_shares
+                .get(col_ix)
+                .copied()
+                .unwrap_or(1.0 / (num_cols.max(1) as f32));
+            let align = table
+                .alignments
+                .get(col_ix)
+                .copied()
+                .unwrap_or(Alignment::None);
+            let is_last_col = col_ix + 1 == num_cols;
+            let cell_md = cells.get(col_ix).cloned().unwrap_or_default();
+
+            let cell_content = if cell_md.is_empty() {
+                div().min_w_0().w_full()
+            } else {
+                div().min_w_0().w_full().child(
+                    TextView::markdown(
+                        SharedString::from(format!(
+                            "{key}:table:{offset}:r{row_key_ix}:c{col_ix}"
+                        )),
+                        cell_md,
+                        window,
+                        cx,
+                    )
+                    .style(cell_style.clone())
+                    .selectable(true)
+                    .min_w_0()
+                    .w_full(),
+                )
+            };
+
+            row_cells.push(
+                div()
+                    .w(relative(share))
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .whitespace_normal()
+                    .when(is_header, |cell| cell.font_weight(FontWeight::SEMIBOLD))
+                    .when(align == Alignment::Center, |cell| {
+                        cell.flex().justify_center().text_center()
+                    })
+                    .when(align == Alignment::Right, |cell| {
+                        cell.flex().justify_end().text_right()
+                    })
+                    .when(!is_last_col, |cell| {
+                        cell.border_r_1().border_color(rgba(colors.border))
+                    })
+                    .child(cell_content),
+            );
+        }
+
+        rendered_rows.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .when(is_header, |r| r.bg(rgba(colors.surface_sunken)))
+                .when(!is_last_row, |r| {
+                    r.border_b_1().border_color(rgba(colors.border))
+                })
+                .children(row_cells),
+        );
+    }
+
+    div()
+        .debug_selector(move || format!("conversation-md-table-{offset}"))
+        .w_full()
+        .min_w_0()
+        .border_1()
+        .border_color(rgba(colors.border))
+        .rounded(px(colors.radius_sm))
+        .overflow_hidden()
+        .children(rendered_rows)
 }
 
 pub(super) fn assistant_markdown(
@@ -274,6 +506,22 @@ pub(super) fn assistant_markdown(
         .flex()
         .flex_col()
         .children(blocks.iter().map(|block| {
+            let row = div().mt(px(block.top_gap));
+            if let Some(table) = &block.table {
+                return row
+                    .debug_selector(|| format!("conversation-md-block-{}", block.offset))
+                    .w_full()
+                    .min_w_0()
+                    .child(render_markdown_table(
+                        &key,
+                        block.offset,
+                        table,
+                        &style,
+                        skin,
+                        window,
+                        cx,
+                    ));
+            }
             let rich = TextView::markdown(
                 SharedString::from(format!("{key}:block:{}", block.offset)),
                 block.text.clone(),
@@ -284,7 +532,6 @@ pub(super) fn assistant_markdown(
             .selectable(true)
             .min_w_0()
             .w_full();
-            let row = div().mt(px(block.top_gap));
             if let Some(marker) = &block.marker {
                 row.debug_selector(|| format!("conversation-md-item-{}", block.offset))
                     .flex()
@@ -325,7 +572,28 @@ mod tests {
         assert_eq!(blocks[4].marker.as_deref(), Some("8."));
         assert_eq!(blocks[5].text.as_str(), "```rust\n- literal\n```");
         assert_eq!(blocks[6].text.as_str(), "> quote");
-        assert!(blocks[7].text.ends_with("| 1 | 2 |"));
+        let table = blocks[7].table.as_ref().expect("parsed markdown table");
+        assert_eq!(table.header, vec![SharedString::from("A"), SharedString::from("B")]);
+        assert_eq!(table.rows, vec![vec![SharedString::from("1"), SharedString::from("2")]]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_table_weights_ascii_paths_above_short_cjk_labels_without_truncating() {
+        let md = "| 文件 | 改动 |\n|---|---|\n| `src/server.js` | 新增任务路由与请求日志 |\n| `docs/02-API-CONTRACT.md` | 新增中文接口契约 |";
+        let blocks = markdown_blocks(md);
+        assert_eq!(blocks.len(), 1);
+        let table = blocks[0].table.as_ref().expect("table block");
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[1][0].as_str(), "`docs/02-API-CONTRACT.md`");
+        assert_eq!(table.rows[1][1].as_str(), "新增中文接口契约");
+        // 23-char inline-code path needs more horizontal share than 10 CJK chars (unlike UTF-8 byte len 23 vs 30).
+        assert!(
+            table.column_shares[0] > table.column_shares[1],
+            "expected path column share ({}) > CJK column share ({})",
+            table.column_shares[0],
+            table.column_shares[1]
+        );
+        assert!((table.column_shares.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     }
 
     #[::core::prelude::v1::test]
