@@ -1461,12 +1461,12 @@ pub fn claude_binding(db: &Connection, session_id: &str) -> Result<Option<Claude
            AND EXISTS (SELECT 1 FROM sessions WHERE id = session_id AND kind = 'claude-code')
          ORDER BY CASE WHEN json_valid(metadata_json)
                     THEN json_type(metadata_json, '$.catalogRollback') IS NOT NULL ELSE 0 END DESC,
-                  CASE WHEN resume_state = 'available' AND (validated_at IS NOT NULL
+                  CASE WHEN (validated_at IS NOT NULL
                        OR CASE WHEN json_valid(metadata_json)
                           THEN json_extract(metadata_json, '$.loadedFromCatalog') = 1
                           ELSE 0 END IS TRUE)
-                       AND invalidated_at IS NULL AND user_exited_at IS NULL
-                       AND restore_state <> 'failed' AND provider_session_id <> '' THEN 1 ELSE 0 END DESC,
+                       AND provider_session_id <> ''
+                       AND provider_session_id NOT LIKE 'pending-%' THEN 1 ELSE 0 END DESC,
                   updated_at DESC, (invalidated_at IS NULL) DESC, id DESC LIMIT 1",
             [session_id],
             |row| {

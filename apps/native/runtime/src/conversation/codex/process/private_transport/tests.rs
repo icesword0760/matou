@@ -52,7 +52,7 @@ fn fragmented_reverse_request_with_ping_and_masked_pong() {
 #[test]
 fn invalid_messages_fail_before_payload_allocation() {
     for header in [
-        &[129, 127, 0, 0, 0, 0, 2, 0, 0, 1][..],
+        &[129, 127, 0, 0, 0, 0, 16, 0, 0, 1][..],
         &[129, 128],
         &[128, 0],
         &[9, 0],

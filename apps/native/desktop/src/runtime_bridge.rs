@@ -1027,6 +1027,52 @@ mod supervisor_tests {
         })?;
         Ok(result.unwrap())
     }
+    fn ready_shell(bridge: &RuntimeBridge) -> Result<(u64, String)> {
+        let mut initial = None;
+        next(bridge, |event| {
+            if let BridgeEvent::Runtime {
+                generation,
+                event: Event::Ready { hierarchy, .. },
+            } = event
+            {
+                let scene_id = hierarchy.scene.unwrap().id;
+                let session = hierarchy.session.unwrap();
+                initial = Some((generation, scene_id, session.id, session.kind));
+                true
+            } else {
+                false
+            }
+        })?;
+        let (generation, scene_id, session_id, kind) = initial.unwrap();
+        if kind == "shell" {
+            return Ok((generation, session_id));
+        }
+        bridge.commands.send_at(
+            generation,
+            Command::CreateShellSibling {
+                scene_id,
+                source_session_id: session_id,
+                parent_session_id: None,
+            },
+        )?;
+        let mut shell_id = None;
+        next(bridge, |event| {
+            if let BridgeEvent::Runtime {
+                generation: g,
+                event: Event::Navigation { hierarchy, .. },
+            } = event
+                && g == generation
+                && let Some(s) = hierarchy.session
+                && s.kind == "shell"
+            {
+                shell_id = Some(s.id);
+                true
+            } else {
+                false
+            }
+        })?;
+        Ok((generation, shell_id.unwrap()))
+    }
     fn wait_for_shell_prompt(
         bridge: &RuntimeBridge,
         generation: u64,
@@ -1126,7 +1172,7 @@ mod supervisor_tests {
     fn queued_old_input_paused_before_pipe_is_never_replayed() -> Result<()> {
         const NEW_INPUT_LIMIT: Duration = Duration::from_secs(30);
         let (root, mut bridge) = setup()?;
-        let (g1, session) = ready(&bridge)?;
+        let (g1, session) = ready_shell(&bridge)?;
         // Ready opens the bridge before the Shell and its journal are initialized.
         wait_for_shell_prompt(&bridge, g1, &session, "RACE_READY>")?;
         let (paused, resume) = install(&bridge.commands.shared.hooks.before_business);
@@ -1581,7 +1627,7 @@ mod supervisor_tests {
                 "transient spawn failure invented a child PID"
             );
             ensure!(bridge.commands.send_at(1, Command::Refresh) == Err(SendError::NotReady));
-            let (generation, session) = ready(&bridge)?;
+            let (generation, session) = ready_shell(&bridge)?;
             ensure!(generation == 2 && bridge.runtime_pid() > 0);
             let delay = scheduled_delay(&bridge, 1);
             ensure!(delay >= Duration::from_millis(100) && delay < Duration::from_secs(2));

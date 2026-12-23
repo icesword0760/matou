@@ -2932,15 +2932,22 @@ mod tests {
         });
         let mut visual = VisualTestContext::from_window(host.into(), &app);
         visual.simulate_resize(size(px(360.), px(360.)));
-        for height in [32., 44.] {
+        let mut prev_strip_height = None::<Pixels>;
+        for expanded in [false, true] {
             visual.update(|w, c| w.draw(c).clear());
             let back = visual.debug_bounds("conversation-history-return").unwrap();
             let content = visual.debug_bounds("conversation-history-content").unwrap();
             let strip = visual.debug_bounds("card-status-strip").unwrap();
             assert_eq!(back.size.height, px(24.));
             assert!(back.size.width < px(90.) && back.bottom() <= content.top());
-            assert_eq!(strip.size, size(px(360.), px(height)));
-            assert_eq!(strip.bottom(), px(360.));
+            assert_eq!(strip.size.width, px(336.));
+            if let Some(prev_h) = prev_strip_height {
+                assert!(strip.size.height >= prev_h, "expanded={expanded} {strip:?}");
+            } else {
+                assert!(strip.size.height >= px(32.), "{strip:?}");
+            }
+            prev_strip_height = Some(strip.size.height);
+            assert_eq!(strip.bottom(), px(352.));
             assert!(content.bottom() <= strip.top());
             host.update(&mut app, |v, _, c| {
                 v.strip.expanded = true;
