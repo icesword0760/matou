@@ -29,7 +29,6 @@ pub enum LaunchpadAction {
         target_cwd: PathBuf,
         draft_text: String,
     },
-    ConvertToPlainShell,
     StartFreshInSameDir,
 }
 
@@ -910,46 +909,6 @@ impl ConversationView {
                                             .size(px(12.))
                                             .flex_none()
                                             .text_color(rgba(style.caption)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("launchpad-convert-shell")
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(8.))
-                                    .text_color(rgba(style.caption))
-                                    .hover(move |s| {
-                                        s.bg(rgba(style.hover)).text_color(rgba(style.text))
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.launchpad.dir_menu_open = false;
-                                        if let Some(cb) = view.launchpad_action.clone() {
-                                            cb(LaunchpadAction::ConvertToPlainShell, cx);
-                                        }
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/provider-shell.svg")
-                                            .size(px(13.))
-                                            .flex_none()
-                                            .text_color(rgba(style.caption)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .child(locale.text(
-                                                "此卡改开普通终端",
-                                                "Switch card to local terminal",
-                                            )),
                                     ),
                             )
                             .children(dir_menu),

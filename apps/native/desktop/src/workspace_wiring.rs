@@ -1320,7 +1320,6 @@ impl Workspace {
             self.dismiss_wiring_overlay(window, cx);
         }
         self.sync_conversation_launchpads(cx);
-        self.finish_converted_shell_focus(window, cx);
         self.refresh_live_wiring(cx);
     }
 

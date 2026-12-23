@@ -7267,26 +7267,12 @@ impl ShellOwner {
             "已有对话记录的卡片不能从空卡启动台改写。"
         );
         if let Some(card) = self.conversation_cards.get(session_id) {
-            let has_dsh_transcript = card.spec.provider == ProviderId::Dsh
-                && card.identity.as_deref().is_some_and(|native_id| {
-                    self.resolved_dsh_session_root().is_some_and(|session_root| {
-                        matches!(
-                            dsh_catalog::session_has_transcript(
-                                &session_root,
-                                Path::new(&stored.cwd),
-                                native_id,
-                            ),
-                            Ok(true)
-                        )
-                    })
-                });
             let has_live_timeline = self
                 .conversation_timelines
                 .get(session_id)
                 .is_some_and(|t| !t.items().is_empty());
             ensure!(
                 !card.user_submitted_turn
-                    && !has_dsh_transcript
                     && !has_live_timeline
                     && !card.has_unresolved_submit()
                     && card.pending.is_none()

@@ -4329,7 +4329,6 @@ pub struct Workspace {
     locale_preference: LocalePreference,
     data_root: Option<PathBuf>,
     primary_agent_kind: String,
-    pending_converted_shell_focus: Option<String>,
     agent_readiness: Option<Vec<matou_native_runtime::agent_readiness::AgentStatus>>,
     terminal_font_size: u8,
     shortcut_alt_down: bool,
@@ -5603,7 +5602,6 @@ impl Workspace {
                 )
                 .kind()
                 .to_owned(),
-            pending_converted_shell_focus: None,
             data_root,
             agent_readiness: None,
             terminal_font_size,
@@ -9613,28 +9611,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn finish_converted_shell_focus(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(target) = self.pending_converted_shell_focus.clone() else {
-            return;
-        };
-        if !self.order.contains(&target) {
-            self.pending_converted_shell_focus = None;
-            return;
-        }
-        if self
-            .graph_node(&target)
-            .is_some_and(|n| n["currentMode"] == "shell")
-            && self.terminals.contains_key(&target)
-        {
-            self.pending_converted_shell_focus = None;
-            self.focus_created_shell(&target, window, cx);
-        }
-    }
-
     fn handle_launchpad_action(
         &mut self,
         id: &str,
@@ -9706,19 +9682,6 @@ impl Workspace {
                         target_kind,
                         target_cwd: Some(target_cwd.to_string_lossy().into_owned()),
                         draft_text: Some(draft_text),
-                    },
-                    cx,
-                );
-                cx.notify();
-            }
-            LaunchpadAction::ConvertToPlainShell => {
-                self.pending_converted_shell_focus = Some(id.to_owned());
-                self.send(
-                    Command::ReconfigureEmptyCard {
-                        session_id: id.to_owned(),
-                        target_kind: "shell".into(),
-                        target_cwd: None,
-                        draft_text: None,
                     },
                     cx,
                 );
