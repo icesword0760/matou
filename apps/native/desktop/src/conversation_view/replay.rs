@@ -1034,7 +1034,7 @@ impl ConversationView {
                     message_row(&style).child(assistant_row(
                         message_column(&style),
                         style,
-                        div().child(markdown).child(self.message_actions(
+                        div().w_full().min_w_0().child(markdown).child(self.message_actions(
                             key,
                             None,
                             Some((id.to_owned(), false)),
@@ -1045,7 +1045,7 @@ impl ConversationView {
                         )),
                     ))
                 } else {
-                    framed().child(assistant_row(div(), style, markdown))
+                    framed().child(assistant_row(div().w_full().min_w_0(), style, markdown))
                 };
             }
             let missing = kind == HistoryItemKind::User && payload["noRecordedReply"] == true;
@@ -1928,5 +1928,48 @@ mod tests {
             assert_eq!(view.displayed_state(), None);
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn replay_assistant_table_does_not_overlap_following_paragraph_across_widths() {
+        let reply_md = "已实现 `GET /api/tasks`、优先级筛选、逐项 `riskLevel` 分级及安全实时请求日志。\n\n- **测试全绿**：3 项原统计测试、15 个分级边界用例、14 次回环 HTTP 请求，以及数据不变性检查全部通过。测试监听已关闭。\n- **风险分布**：`high` 1 条、`medium` 1 条、`low` 4 条、`null` 0 条。活动逾期仍为 9 小时。\n- **启动命令**：`node src/server.js`，默认监听 `127.0.0.1:4100`，支持 `PORT` 环境变量。\n\n本次仅改动四个白名单文件：\n\n| 文件 | 改动 |\n|---|---|\n| `src/server.js` | 新增任务路由与请求日志 |\n| `src/risk.js` | 新增风险分级模块 |\n| `test.js` | 增补测试，保留原断言 |\n| `docs/02-API-CONTRACT.md` | 新增中文接口契约 |\n\n已核对 Git 差异及未跟踪文件，`git diff --check` 通过，阶段一成果完整保留，其他文件未改动。未提交、未安装依赖、未访问外网。";
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("table-snap", "session", 5), cx);
+            let mut saved = page("table-snap", 0, 1, false);
+            saved.rows[0].kind = HistoryItemKind::Assistant;
+            saved.rows[0].payload = json!(reply_md);
+            deliver(view, saved, cx);
+        })
+        .unwrap();
+
+        let table_offset = reply_md.find("| 文件").expect("table offset");
+        let after_offset = reply_md.find("已核对 Git").expect("after offset");
+        let tb_sel: &'static str =
+            Box::leak(format!("conversation-md-table-{table_offset}").into_boxed_str());
+        let r4_sel: &'static str =
+            Box::leak(format!("conversation-md-table-{table_offset}-r4").into_boxed_str());
+        let pb_sel: &'static str =
+            Box::leak(format!("conversation-md-block-{after_offset}").into_boxed_str());
+
+        for w in [380.0_f32, 760.0_f32, 400.0_f32, 820.0_f32] {
+            visual.simulate_resize(size(px(w), px(1200.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let tb = visual.debug_bounds(tb_sel).expect("table bounds");
+            let r4 = visual.debug_bounds(r4_sel).expect("r4 bounds");
+            let pb = visual.debug_bounds(pb_sel).expect("after bounds");
+            assert!(
+                (tb.size.width - pb.size.width).abs() <= px(1.0),
+                "replay width={w}: table width {:?} != paragraph width {:?}",
+                tb.size.width,
+                pb.size.width
+            );
+            assert!(
+                r4.bottom() <= tb.bottom() + px(1.0) && tb.bottom() <= pb.top() + px(0.5),
+                "replay width={w}: r4={r4:?} table={tb:?} overlapped after={pb:?}",
+            );
+        }
     }
 }

@@ -417,9 +417,9 @@ fn render_markdown_table(
             let cell_md = cells.get(col_ix).cloned().unwrap_or_default();
 
             let cell_content = if cell_md.is_empty() {
-                div().min_w_0().w_full()
+                div().min_w_0().w_full().h_auto()
             } else {
-                div().min_w_0().w_full().child(
+                div().min_w_0().w_full().h_auto().child(
                     TextView::markdown(
                         SharedString::from(format!(
                             "{key}:table:{offset}:r{row_key_ix}:c{col_ix}"
@@ -431,14 +431,17 @@ fn render_markdown_table(
                     .style(cell_style.clone())
                     .selectable(true)
                     .min_w_0()
-                    .w_full(),
+                    .w_full()
+                    .h_auto(),
                 )
             };
 
             row_cells.push(
                 div()
                     .w(relative(share))
+                    .flex_none()
                     .min_w_0()
+                    .h_auto()
                     .px(px(10.))
                     .py(px(6.))
                     .whitespace_normal()
@@ -456,10 +459,14 @@ fn render_markdown_table(
             );
         }
 
+        let r_ix = visual_row_ix;
         rendered_rows.push(
             div()
+                .debug_selector(move || format!("conversation-md-table-{offset}-r{r_ix}"))
                 .w_full()
                 .min_w_0()
+                .h_auto()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .when(is_header, |r| r.bg(rgba(colors.surface_sunken)))
@@ -474,6 +481,9 @@ fn render_markdown_table(
         .debug_selector(move || format!("conversation-md-table-{offset}"))
         .w_full()
         .min_w_0()
+        .h_auto()
+        .flex()
+        .flex_col()
         .border_1()
         .border_color(rgba(colors.border))
         .rounded(px(colors.radius_sm))
@@ -506,12 +516,10 @@ pub(super) fn assistant_markdown(
         .flex()
         .flex_col()
         .children(blocks.iter().map(|block| {
-            let row = div().mt(px(block.top_gap));
+            let row = div().mt(px(block.top_gap)).w_full().min_w_0().flex_none();
             if let Some(table) = &block.table {
                 return row
                     .debug_selector(|| format!("conversation-md-block-{}", block.offset))
-                    .w_full()
-                    .min_w_0()
                     .child(render_markdown_table(
                         &key,
                         block.offset,
@@ -531,7 +539,8 @@ pub(super) fn assistant_markdown(
             .style(style.clone())
             .selectable(true)
             .min_w_0()
-            .w_full();
+            .w_full()
+            .h_auto();
             if let Some(marker) = &block.marker {
                 row.debug_selector(|| format!("conversation-md-item-{}", block.offset))
                     .flex()
@@ -594,6 +603,75 @@ mod tests {
             table.column_shares[1]
         );
         assert!((table.column_shares.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_table_does_not_overlap_following_paragraph_across_width_changes() {
+        use matou_native_runtime::conversation::{
+            ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+        };
+        let mut cx = TestAppContext::single();
+        let light = resolve_builtin_skin(AppTheme::Light, 1);
+        let reply_md = "已实现 `GET /api/tasks`、优先级筛选、逐项 `riskLevel` 分级及安全实时请求日志。\n\n- **测试全绿**：3 项原统计测试、15 个分级边界用例、14 次回环 HTTP 请求，以及数据不变性检查全部通过。测试监听已关闭。\n- **风险分布**：`high` 1 条、`medium` 1 条、`low` 4 条、`null` 0 条。活动逾期仍为 9 小时。\n- **启动命令**：`node src/server.js`，默认监听 `127.0.0.1:4100`，支持 `PORT` 环境变量。\n\n本次仅改动四个白名单文件：\n\n| 文件 | 改动 |\n|---|---|\n| `src/server.js` | 新增任务路由与请求日志 |\n| `src/risk.js` | 新增风险分级模块 |\n| `test.js` | 增补测试，保留原断言 |\n| `docs/02-API-CONTRACT.md` | 新增中文接口契约 |\n\n已核对 Git 差异及未跟踪文件，`git diff --check` 通过，阶段一成果完整保留，其他文件未改动。未提交、未安装依赖、未访问外网。";
+        let blocks = markdown_blocks(reply_md);
+        let table_offset = blocks
+            .iter()
+            .find(|b| b.table.is_some())
+            .expect("table block")
+            .offset;
+        let after_offset = blocks
+            .last()
+            .expect("trailing paragraph")
+            .offset;
+
+        let host = cx.add_window(|_, cx| {
+            let mut v = ConversationView::new(light.clone(), cx);
+            v.apply(
+                EventEnvelope {
+                    meta: EventMeta {
+                        provider: ProviderId::Codex,
+                        card_id: "card".into(),
+                        session_id: "session".into(),
+                        generation: 1,
+                        sequence: 1,
+                    },
+                    event: ConversationEvent::MessageDelta {
+                        turn_id: "t1".into(),
+                        item_id: "m1".into(),
+                        text: reply_md.into(),
+                    },
+                },
+                cx,
+            );
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        let tb_sel: &'static str = Box::leak(format!("conversation-md-table-{table_offset}").into_boxed_str());
+        let r4_sel: &'static str = Box::leak(format!("conversation-md-table-{table_offset}-r4").into_boxed_str());
+        let pb_sel: &'static str = Box::leak(format!("conversation-md-block-{after_offset}").into_boxed_str());
+        for w in [380.0_f32, 760.0_f32, 400.0_f32, 820.0_f32] {
+            visual.simulate_resize(size(px(w), px(1200.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let tb = visual
+                .debug_bounds(tb_sel)
+                .expect("table bounds");
+            let r4 = visual
+                .debug_bounds(r4_sel)
+                .expect("last table row bounds");
+            let pb = visual
+                .debug_bounds(pb_sel)
+                .expect("after paragraph bounds");
+            assert!(
+                (tb.size.width - pb.size.width).abs() <= px(1.0),
+                "width={w}: table width {:?} != paragraph width {:?}",
+                tb.size.width,
+                pb.size.width
+            );
+            assert!(
+                r4.bottom() <= tb.bottom() + px(1.0) && tb.bottom() <= pb.top() + px(0.5),
+                "width={w}: r4={r4:?} table={tb:?} overlapped following paragraph={pb:?}",
+            );
+        }
     }
 
     #[::core::prelude::v1::test]
