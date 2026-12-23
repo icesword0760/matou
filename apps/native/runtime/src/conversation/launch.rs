@@ -290,15 +290,22 @@ fn validate_input(input: &ConversationLaunchInput) -> Result<(), AdapterError> {
     Ok(())
 }
 
-/// Only the verified original conversation may request plan. The managed
-/// launcher normally consumes permissionMode itself; the owner strips that
-/// legacy field before preparation so stale grants cannot become arguments.
+/// Reapplies the verified permission mode captured in the original session's
+/// baseline when resuming Claude. The owner strips the unverified legacy
+/// `permissionMode` hint before preparation so stale grants cannot become
+/// arguments, and only the verified baseline fact restores the CLI permission.
 pub(crate) fn claude_restore_permission(
     plan: &mut ConversationLaunchPlan,
     old: &super::restore::Baseline,
 ) -> Result<(), AdapterError> {
     use crate::protocol::{ClaudeMode, PermissionFact};
-    let ConversationLaunchPlan::Claude { launch, resume_id: Some(id), .. } = plan else {
+    let ConversationLaunchPlan::Claude {
+        launch,
+        settings,
+        resume_id: Some(id),
+        ..
+    } = plan
+    else {
         return Err(error("session_id_mismatch", "无法核实原会话", false));
     };
     if old.facts.id != *id || launch.args.iter().any(|arg| {
@@ -307,8 +314,21 @@ pub(crate) fn claude_restore_permission(
     }) {
         return Err(error("session_id_mismatch", "原会话身份或权限不符", false));
     }
-    if old.facts.permission == Some(PermissionFact::Claude(ClaudeMode::Plan)) {
-        launch.args.extend(["--permission-mode".into(), "plan".into()]);
+    if let Some(PermissionFact::Claude(mode)) = old.facts.permission {
+        match mode {
+            ClaudeMode::Default => {}
+            ClaudeMode::BypassPermissions => {
+                launch.args.push("--dangerously-skip-permissions".into());
+            }
+            ClaudeMode::AcceptEdits | ClaudeMode::Plan | ClaudeMode::DontAsk | ClaudeMode::Auto => {
+                launch
+                    .args
+                    .extend(["--permission-mode".into(), mode.as_cli_str().into()]);
+            }
+        }
+        if let Some(obj) = settings.as_object_mut() {
+            obj.insert("permissionMode".into(), mode.as_cli_str().into());
+        }
     }
     Ok(())
 }
@@ -1479,5 +1499,70 @@ mod round2_launch_tests {
             "Claude continuation must preserve the original card's providerConfigId"
         );
         assert_eq!(meta["effort"], "low");
+    }
+
+    #[test]
+    fn claude_restore_permission_reapplies_all_verified_modes() {
+        use super::super::restore::{Baseline, RestoreFacts};
+        use crate::protocol::{ClaudeMode, PermissionFact};
+
+        let cases: &[(ClaudeMode, &[&str], &str)] = &[
+            (ClaudeMode::Default, &[], "default"),
+            (
+                ClaudeMode::BypassPermissions,
+                &["--dangerously-skip-permissions"],
+                "bypassPermissions",
+            ),
+            (
+                ClaudeMode::AcceptEdits,
+                &["--permission-mode", "acceptEdits"],
+                "acceptEdits",
+            ),
+            (ClaudeMode::Plan, &["--permission-mode", "plan"], "plan"),
+            (
+                ClaudeMode::DontAsk,
+                &["--permission-mode", "dontAsk"],
+                "dontAsk",
+            ),
+            (ClaudeMode::Auto, &["--permission-mode", "auto"], "auto"),
+        ];
+
+        for &(mode, expected_args, expected_setting) in cases {
+            let mut plan = ConversationLaunchPlan::Claude {
+                launch: ClaudeLaunch {
+                    executable: "claude".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    inherit_env: true,
+                },
+                settings: serde_json::json!({ "permissionMode": "default" }),
+                subscriptions: None,
+                resume_id: Some("session-1".into()),
+                reserved_id: None,
+            };
+            let mut facts = RestoreFacts::launch(ProviderId::Claude, "session-1".into(), None, None);
+            facts.permission = Some(PermissionFact::Claude(mode));
+            let baseline = Baseline {
+                version: 1,
+                cwd: PathBuf::from("/tmp"),
+                fingerprint: "fp".into(),
+                transcript: Some(true),
+                facts,
+            };
+            claude_restore_permission(&mut plan, &baseline).unwrap();
+            let ConversationLaunchPlan::Claude {
+                launch, settings, ..
+            } = plan
+            else {
+                unreachable!();
+            };
+            let actual_args: Vec<String> = launch
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(actual_args, expected_args, "mode={mode:?}");
+            assert_eq!(settings["permissionMode"], expected_setting, "mode={mode:?}");
+        }
     }
 }
