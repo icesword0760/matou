@@ -505,6 +505,10 @@ impl ConversationView {
         &self.input.focus
     }
 
+    pub(super) fn has_history_binding(&self) -> bool {
+        self.replay.has_history_binding()
+    }
+
     pub fn set_skin(&mut self, skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) {
         if Arc::ptr_eq(&self.skin, &skin) {
             return;
@@ -648,6 +652,12 @@ impl ConversationView {
                         _ => None,
                     };
                     if !self.input.fail_send(self.engine, notice) {
+                        self.last_error_detail = Some(match &error {
+                            ControllerError::Adapter(e) if !e.message.trim().is_empty() => {
+                                format!("{}: {}", e.code, e.message)
+                            }
+                            _ => error.to_string(),
+                        });
                         let retrying = std::mem::take(&mut self.retrying);
                         self.state_surface = Some(match &error {
                             ControllerError::UnsupportedMode(_) => ConversationStateView::UnsupportedTarget,

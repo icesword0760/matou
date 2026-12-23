@@ -166,28 +166,45 @@ fn resolve_copy_and_detail(
         return (title.to_owned(), desc.to_owned(), detail, actions);
     }
     let copy = state.copy(locale);
+    let fresh_launch_failure = state == ConversationStateView::RecoveryFailed
+        && !view.has_history_binding()
+        && view.timeline.items().is_empty()
+        && view.restore_status.is_none();
+    let default_title = if fresh_launch_failure {
+        locale.text("会话启动失败", "Session failed to start")
+    } else {
+        copy.title
+    };
+    let default_reason = if fresh_launch_failure {
+        locale.text(
+            "未能启动该助手，请检查配置或重试。",
+            "Could not start this agent. Check settings or retry.",
+        )
+    } else {
+        copy.reason
+    };
     let host_reason = view
         .host_statuses
         .iter()
         .find(|s| s.state == state && !s.reason.is_empty())
         .map(|s| s.reason.replace(['\n', '\r'], " "));
     let desc = if state == ConversationStateView::RestoreUnverified {
-        copy.reason.to_owned()
+        default_reason.to_owned()
     } else {
-        host_reason.clone().unwrap_or_else(|| copy.reason.to_owned())
+        host_reason.clone().unwrap_or_else(|| default_reason.to_owned())
     };
     let detail = view
         .last_error_detail
         .clone()
         .or(host_reason)
-        .unwrap_or_else(|| copy.reason.to_owned());
+        .unwrap_or_else(|| default_reason.to_owned());
     let actions: Vec<Next> = copy
         .actions
         .iter()
         .copied()
         .filter(|a| available(*a, view))
         .collect();
-    (copy.title.to_owned(), desc, detail, actions)
+    (default_title.to_owned(), desc, detail, actions)
 }
 
 fn cwd_short_label(view: &ConversationView) -> Option<String> {

@@ -508,6 +508,9 @@ fn prepare_claude(
         env: prepared.launch.launch.env,
         inherit_env: true,
     };
+    if cfg!(windows) {
+        unwrap_windows_cmd_shim(&mut launch.executable, &mut launch.args, &launch.env);
+    }
     // The environment already contains the launch snapshot. Do not let a
     // second inherited credential appear between validation and spawn.
     if direct && ClaudeAdapter::direct_token(&launch).is_some() {
@@ -561,6 +564,11 @@ fn prepare_codex(
     let is_foreman_worker = env
         .get(std::ffi::OsStr::new("MATOU_FOREMAN_DEPTH"))
         .is_some_and(|depth| !depth.is_empty());
+    let mut codex_executable = launch.launch.executable;
+    let mut codex_args: Vec<OsString> = argv.into_iter().map(OsString::from).collect();
+    if cfg!(windows) {
+        unwrap_windows_cmd_shim(&mut codex_executable, &mut codex_args, &env);
+    }
     if let Some(roles_markdown) = input
         .foreman_roles_markdown
         .as_deref()
@@ -572,8 +580,9 @@ fn prepare_codex(
         let roles_file = input
             .data_root
             .join(matou_native_core::dispatch_roles::ROLES_FILENAME);
+        let mut extra_argv = Vec::new();
         crate::codex_launch::finish_argv(
-            &mut argv,
+            &mut extra_argv,
             status_dir.as_deref(),
             &roles_file,
             None,
@@ -583,10 +592,27 @@ fn prepare_codex(
             true,
             Some(roles_markdown),
         );
-        argv.extend([
+        let developer_instructions = if cfg!(windows) && is_windows_batch_shim(&codex_executable) {
+            let dir = input.data_root.join("control");
+            let file = dir.join("codex-conversation-instructions.md");
+            if std::fs::create_dir_all(&dir).is_ok()
+                && std::fs::write(&file, instructions.as_bytes()).is_ok()
+            {
+                let display = file.to_string_lossy().replace('\\', "/");
+                format!(
+                    "At session start, read `{display}` and follow it as the developer instructions. It contains the Matou managed-conversation conventions for `mt` and `mt-foreman`."
+                )
+            } else {
+                instructions
+            }
+        } else {
+            instructions
+        };
+        extra_argv.extend([
             "-c".into(),
-            format!("developer_instructions={}", serde_json::json!(instructions)),
+            format!("developer_instructions={}", serde_json::json!(developer_instructions)),
         ]);
+        codex_args.extend(extra_argv.into_iter().map(OsString::from));
     }
     let mut settings = serde_json::json!({
         "providerConfigId": launch.provider_config_id,
@@ -608,8 +634,8 @@ fn prepare_codex(
             .then(|| Arc::new((launch.router, launch.search)) as Arc<dyn Send + Sync>);
     Ok(ConversationLaunchPlan::Codex {
         launch: CodexLaunch {
-            executable: launch.launch.executable,
-            args: argv.into_iter().map(OsString::from).collect(),
+            executable: codex_executable,
+            args: codex_args,
             env,
             inherit_env: true,
             settings,
@@ -975,10 +1001,16 @@ fn prepare_dsh(
         }
     }
 
+    let mut dsh_executable = plan.executable;
+    let mut dsh_args: Vec<OsString> = vec!["--profile".into(), "sdk".into()];
+    if cfg!(windows) {
+        unwrap_windows_cmd_shim(&mut dsh_executable, &mut dsh_args, &env);
+    }
+
     Ok(ConversationLaunchPlan::Dsh {
         launch: DshLaunch {
-            executable: plan.executable,
-            args: vec!["--profile".into(), "sdk".into()],
+            executable: dsh_executable,
+            args: dsh_args,
             env,
             inherit_env: false,
             provider,
@@ -993,6 +1025,199 @@ fn prepare_dsh(
         },
         resume_id,
     })
+}
+
+fn is_windows_batch_shim(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+/// Unwraps Windows `.cmd` / `.bat` CLI shims (npm, pnpm, or direct `@"..." %*`
+/// wrappers) into their underlying `.exe` (+ script path when wrapping Node) so
+/// `CreateProcessW` spawns the real binary directly without `cmd.exe`'s 8,191
+/// character batch command-line ceiling.
+fn unwrap_windows_cmd_shim(
+    executable: &mut PathBuf,
+    args: &mut Vec<OsString>,
+    env: &BTreeMap<OsString, OsString>,
+) {
+    if !is_windows_batch_shim(executable) {
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(&*executable) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() > 32 * 1024 {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&*executable) else {
+        return;
+    };
+    let Some(shim_dir) = executable.parent() else {
+        return;
+    };
+    let content = String::from_utf8_lossy(&bytes);
+    if let Some((resolved_exe, prefix_args)) =
+        parse_windows_cmd_shim(&content, shim_dir, env)
+    {
+        *executable = resolved_exe;
+        if !prefix_args.is_empty() {
+            args.splice(0..0, prefix_args.into_iter().map(OsString::from));
+        }
+    }
+}
+
+fn parse_windows_cmd_shim(
+    content: &str,
+    shim_dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+) -> Option<(PathBuf, Vec<String>)> {
+    let target_line = content
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| {
+            !line.is_empty()
+                && !line
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("rem "))
+                && !line.starts_with("::")
+                && line.contains("%*")
+        })?;
+
+    let before_star = target_line.split("%*").next()?.trim();
+    // Standard npm shims chain `endLocal & goto ... & "%_prog%" "%dp0%\..." %*`.
+    let mut last_amp = None;
+    let mut in_quotes = false;
+    for (idx, ch) in before_star.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '&' && !in_quotes {
+            last_amp = Some(idx);
+        }
+    }
+    let invocation = match last_amp {
+        Some(idx) => before_star[idx + 1..].trim(),
+        None => before_star,
+    };
+    let invocation = invocation.trim_start_matches('@').trim();
+    if invocation.is_empty() {
+        return None;
+    }
+
+    let mut raw_tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in invocation.chars() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch.is_whitespace() && !quoted {
+            if !current.is_empty() {
+                raw_tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if !current.is_empty() {
+        raw_tokens.push(current);
+    }
+    if raw_tokens.is_empty() {
+        return None;
+    }
+
+    let sep = std::path::MAIN_SEPARATOR;
+    let dir_no_sep = shim_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    let dir_with_sep = format!("{dir_no_sep}{sep}");
+    let expand_dp0 = |token: &str| -> String {
+        let mut out = token.to_owned();
+        for pat in ["%~dp0\\", "%~dp0/", "%dp0%\\", "%dp0%/"] {
+            out = replace_case_insensitive(&out, pat, &dir_with_sep);
+        }
+        for pat in ["%~dp0", "%dp0%"] {
+            out = replace_case_insensitive(&out, pat, &dir_with_sep);
+        }
+        out
+    };
+
+    let find_node_exe = || -> Option<PathBuf> {
+        let local = shim_dir.join("node.exe");
+        if local.is_file() {
+            return Some(local);
+        }
+        let path_val = env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(std::ffi::OsStr::new("PATH")))
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var_os("PATH"))?;
+        for entry in std::env::split_paths(&path_val) {
+            let candidate = entry.join("node.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+
+    let first = &raw_tokens[0];
+    let exe_path = if first.eq_ignore_ascii_case("%_prog%")
+        || first.eq_ignore_ascii_case("node")
+        || first.eq_ignore_ascii_case("node.exe")
+    {
+        find_node_exe()?
+    } else {
+        let expanded = expand_dp0(first);
+        if expanded.contains('%') {
+            return None;
+        }
+        PathBuf::from(expanded)
+    };
+    if !exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        || !exe_path.is_file()
+    {
+        return None;
+    }
+
+    let mut prefix = Vec::with_capacity(raw_tokens.len().saturating_sub(1));
+    for tok in &raw_tokens[1..] {
+        let expanded = expand_dp0(tok);
+        if expanded.contains('%') {
+            return None;
+        }
+        prefix.push(expanded);
+    }
+    if !prefix.is_empty() {
+        let script = prefix.last()?;
+        if script.starts_with('-') || !Path::new(script).is_file() {
+            return None;
+        }
+    }
+    Some((exe_path, prefix))
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let lower_h = haystack.to_ascii_lowercase();
+    let lower_n = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut start = 0;
+    while let Some(pos) = lower_h[start..].find(&lower_n) {
+        let abs = start + pos;
+        out.push_str(&haystack[start..abs]);
+        out.push_str(replacement);
+        start = abs + needle.len();
+    }
+    out.push_str(&haystack[start..]);
+    out
 }
 
 fn remove_resume_args(args: &mut Vec<String>) {
@@ -1564,5 +1789,48 @@ mod round2_launch_tests {
             assert_eq!(actual_args, expected_args, "mode={mode:?}");
             assert_eq!(settings["permissionMode"], expected_setting, "mode={mode:?}");
         }
+    }
+
+    #[test]
+    fn unwrap_windows_cmd_shim_resolves_direct_exe_and_npm_node_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let node_dir = dir.path().join("nodejs");
+        let pkg_dir = bin_dir.join("node_modules").join("@openai").join("codex").join("bin");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&node_dir).unwrap();
+
+        let claude_exe = dir.path().join("claude.exe");
+        std::fs::write(&claude_exe, b"MZ").unwrap();
+        let node_exe = node_dir.join("node.exe");
+        std::fs::write(&node_exe, b"MZ").unwrap();
+        let codex_js = pkg_dir.join("codex.js");
+        std::fs::write(&codex_js, b"console.log('ok')").unwrap();
+
+        // 1. Direct .exe wrapper shim
+        let claude_cmd = bin_dir.join("claude.cmd");
+        std::fs::write(&claude_cmd, format!("@\"{}\" %*\r\n", claude_exe.display())).unwrap();
+        let mut exe = claude_cmd;
+        let mut args = vec![OsString::from("--print")];
+        unwrap_windows_cmd_shim(&mut exe, &mut args, &BTreeMap::new());
+        assert_eq!(exe, claude_exe);
+        assert_eq!(args, vec![OsString::from("--print")]);
+
+        // 2. Standard npm %_prog% + %dp0% wrapper shim
+        let codex_cmd = bin_dir.join("codex.cmd");
+        let npm_shim = "\
+@ECHO off\r\n\
+SET dp0=%~dp0\r\n\
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules/@openai/codex/bin/codex.js\" %*\r\n";
+        std::fs::write(&codex_cmd, npm_shim).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("PATH"), node_dir.as_os_str().to_owned());
+        let mut exe2 = codex_cmd;
+        let mut args2 = vec![OsString::from("app-server")];
+        unwrap_windows_cmd_shim(&mut exe2, &mut args2, &env);
+        assert_eq!(exe2, node_exe);
+        assert_eq!(args2.len(), 2);
+        assert_eq!(Path::new(&args2[0]), codex_js);
+        assert_eq!(args2[1], OsString::from("app-server"));
     }
 }
