@@ -417,8 +417,8 @@ impl ConversationView {
         let accent = if dark { 0x5b9de9ff } else { 0x458bd7ff };
         let accent_soft = if dark { 0x5b9de922 } else { 0x458bd716 };
         let amber = 0xf59e0bff;
-        let menu_bg = if dark { 0x22252cff } else { 0xffffffff };
-        let menu_border = if dark { 0xffffff24 } else { 0x0000001c };
+        let menu_bg = if dark { 0x22252cff } else { style.input_bg };
+        let menu_border = if dark { 0xffffff24 } else { style.border_l2 };
 
         let live_model_subtitle = self.composer.active_model_summary();
 
@@ -617,11 +617,12 @@ impl ConversationView {
         let dir_menu = self.launchpad.dir_menu_open.then(|| {
             let mut menu = div()
                 .id("launchpad-dir-popover")
+                .debug_selector(|| "launchpad-dir-popover".into())
                 .absolute()
                 .left_0()
-                .top(px(34.))
+                .bottom(px(36.))
                 .w(px(280.))
-                .max_h(px(260.))
+                .max_h(px(240.))
                 .overflow_y_scroll()
                 .p(px(6.))
                 .rounded(px(12.))
@@ -633,6 +634,7 @@ impl ConversationView {
                 .flex_col()
                 .gap(px(2.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(super::stop_vertical_scroll)
                 .child(
                     div()
                         .px(px(8.))
@@ -791,7 +793,7 @@ impl ConversationView {
                                 .child(locale.text("选择其他目录…", "Choose another folder…")),
                         ),
                 );
-            menu.occlude()
+            deferred(menu.occlude()).with_priority(2)
         });
 
         let header_line = if matches!(
@@ -1048,6 +1050,53 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn dir_popover_opens_upward_above_composer_without_occlusion() {
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        use matou_native_runtime::conversation::EngineState;
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            v.launchpad.enabled = true;
+            v.launchpad.dir_menu_open = true;
+            v.launchpad.current_cwd = Some(PathBuf::from("/tmp/project"));
+            v.launchpad.dir_entries = vec![
+                LaunchpadDirEntry {
+                    label: "project (项目根目录)".into(),
+                    badge: "project".into(),
+                    path: PathBuf::from("/tmp/project"),
+                    is_worktree: false,
+                },
+                LaunchpadDirEntry {
+                    label: "人物".into(),
+                    badge: "人物".into(),
+                    path: PathBuf::from("/tmp/project/人物"),
+                    is_worktree: false,
+                },
+            ];
+            v.launchpad_action = Some(Rc::new(|_, _| {}));
+            v.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    waiting: false,
+                    root_running: false,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(460.), px(640.)));
+        visual.update(|w, c| w.draw(c).clear());
+        let popover = visual.debug_bounds("launchpad-dir-popover").unwrap();
+        let composer = visual.debug_bounds("conversation-input").unwrap();
+        assert!(
+            popover.bottom() <= composer.top(),
+            "directory popover must open upward above composer: popover={popover:?} composer={composer:?}"
+        );
     }
 }
 

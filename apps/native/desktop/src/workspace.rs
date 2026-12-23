@@ -9676,7 +9676,9 @@ impl Workspace {
                 target_kind,
                 draft_text,
             } => {
-                self.conversation.prepare_reconfigure(id, false);
+                // Keep the existing ConversationView mounted until runtime confirms
+                // the graph mode change; prevents getting stuck on "Opening session..."
+                // if reconfiguration is rejected or while switching in-place.
                 self.send(
                     Command::ReconfigureEmptyCard {
                         session_id: id.to_owned(),
@@ -9698,7 +9700,6 @@ impl Workspace {
                     .filter(|k| *k != "shell")
                     .unwrap_or("codex")
                     .to_owned();
-                self.conversation.prepare_reconfigure(id, false);
                 self.send(
                     Command::ReconfigureEmptyCard {
                         session_id: id.to_owned(),
@@ -9711,7 +9712,6 @@ impl Workspace {
                 cx.notify();
             }
             LaunchpadAction::ConvertToPlainShell => {
-                self.conversation.prepare_reconfigure(id, true);
                 self.pending_converted_shell_focus = Some(id.to_owned());
                 self.send(
                     Command::ReconfigureEmptyCard {
@@ -9725,7 +9725,6 @@ impl Workspace {
                 cx.notify();
             }
             LaunchpadAction::StartFreshInSameDir => {
-                self.conversation.prepare_reconfigure(id, false);
                 self.send(
                     Command::StartFreshConversationInSameDir {
                         session_id: id.to_owned(),

@@ -1472,6 +1472,7 @@ struct ConversationCard {
     binding_recorded: bool,
     gate: RestoreGate,
     submitted: bool,
+    user_submitted_turn: bool,
     start_error: Option<String>,
     worker_failed: bool,
     history_fault: Option<String>,
@@ -1767,6 +1768,7 @@ impl ConversationCard {
             gate: Default::default(),
             binding_recorded: false,
             submitted: resume.is_some(),
+            user_submitted_turn: false,
             start_error: None,
             worker_failed: false,
             history_fault: None,
@@ -1920,6 +1922,7 @@ impl ConversationCard {
             conversation_run_id: None,
             binding_recorded: false,
             submitted: resume.is_some(),
+            user_submitted_turn: false,
             state: EngineState::Starting,
             start_error: None,
             worker_failed: false,
@@ -2089,6 +2092,7 @@ impl ConversationCard {
             )
             .map_err(|_| ConversationFault::NOT_READY)?;
         self.submitted = true;
+        self.user_submitted_turn = true;
         self.pending = Some(PendingConversationSend {
             control_id: None,
             key,
@@ -2172,6 +2176,7 @@ impl ConversationCard {
                         | conversation::ConversationEvent::QuestionRequested { .. })
                     {
                         self.submitted = true;
+        self.user_submitted_turn = true;
                     }
                     if let Some(hud) = &mut self.hud
                         && self.spec.card_id == envelope.meta.card_id
@@ -2213,6 +2218,7 @@ impl ConversationCard {
                                     self.replay_source = None;
                                 } else {
                                     self.submitted = true;
+        self.user_submitted_turn = true;
                                 }
                             }
                         }
@@ -7261,8 +7267,27 @@ impl ShellOwner {
             "已有对话记录的卡片不能从空卡启动台改写。"
         );
         if let Some(card) = self.conversation_cards.get(session_id) {
+            let has_dsh_transcript = card.spec.provider == ProviderId::Dsh
+                && card.identity.as_deref().is_some_and(|native_id| {
+                    self.resolved_dsh_session_root().is_some_and(|session_root| {
+                        matches!(
+                            dsh_catalog::session_has_transcript(
+                                &session_root,
+                                Path::new(&stored.cwd),
+                                native_id,
+                            ),
+                            Ok(true)
+                        )
+                    })
+                });
+            let has_live_timeline = self
+                .conversation_timelines
+                .get(session_id)
+                .is_some_and(|t| !t.items().is_empty());
             ensure!(
-                !card.submitted
+                !card.user_submitted_turn
+                    && !has_dsh_transcript
+                    && !has_live_timeline
                     && !card.has_unresolved_submit()
                     && card.pending.is_none()
                     && !card.outbox.active()
@@ -7345,6 +7370,8 @@ impl ShellOwner {
             next_record.save(root, session_id)?;
             self.conversation_modes.insert(session_id.to_owned());
             self.pending_conversation_starts.insert(session_id.to_owned());
+            self.fresh_conversation_starts.insert(session_id.to_owned());
+            self.conversation_action(root, session_id, ConversationAction::Inspect);
         }
         Ok(())
     }
