@@ -14705,10 +14705,31 @@ fn dump_dsh_with_options(
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let [_, dump] = crate::dsh_launch::DUMP_CONFIG_ARGS;
+    let node_js_prefix = plan
+        .executable
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("node"))
+        && plan.argv.first().is_some_and(|arg| {
+            Path::new(arg)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("js")
+                        || ext.eq_ignore_ascii_case("mjs")
+                        || ext.eq_ignore_ascii_case("cjs")
+                })
+        });
+    let profile_idx = if node_js_prefix {
+        command.arg(&plan.argv[0]);
+        1
+    } else {
+        0
+    };
     if sdk_profile {
         command.args(["--profile", "sdk"]);
     } else {
-        command.arg(plan.argv.first().context("Missing DSH profile")?);
+        command.arg(plan.argv.get(profile_idx).context("Missing DSH profile")?);
     }
     if let Some(path) = patch {
         command.arg("--patch").arg(path);

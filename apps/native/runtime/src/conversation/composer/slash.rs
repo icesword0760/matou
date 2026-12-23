@@ -37,8 +37,35 @@ struct Launch {
     english: bool,
     provider: ProviderId,
     executable: PathBuf,
+    prefix_args: Vec<String>,
     cwd: PathBuf,
     env: BTreeMap<OsString, OsString>,
+}
+
+fn node_script_prefix(executable: &Path, args: &[OsString]) -> Vec<String> {
+    let is_node = executable
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("node"));
+    if !is_node {
+        return Vec::new();
+    }
+    let Some(first) = args.first() else {
+        return Vec::new();
+    };
+    let is_js = Path::new(first)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("mjs")
+                || ext.eq_ignore_ascii_case("cjs")
+        });
+    if is_js {
+        vec![first.to_string_lossy().into_owned()]
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Default)]
@@ -80,11 +107,13 @@ impl Menus {
                         | "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"
                 )
         });
+        let prefix_args = node_script_prefix(plan.executable(), &plan.args());
         let launch = Launch {
             english,
             provider: plan.provider(),
             cwd: cwd.into(),
             executable: plan.executable().into(),
+            prefix_args,
             env,
         };
         Self {
@@ -179,7 +208,7 @@ impl Client {
         for key in ["EDITOR", "VISUAL", "BROWSER"] {
             env.insert(key.into(), "/usr/bin/false".into());
         }
-        let mut argv = Vec::new();
+        let mut argv = launch.prefix_args.clone();
         let profile = match launch.provider {
             ProviderId::Claude => LaunchProfile::ClaudeCode,
             ProviderId::Codex => {
@@ -192,10 +221,13 @@ impl Client {
             }
             ProviderId::Antigravity => LaunchProfile::Antigravity,
             ProviderId::Dsh => {
+                let mut dump_argv: Vec<OsString> =
+                    launch.prefix_args.iter().map(OsString::from).collect();
+                dump_argv.push(crate::dsh_launch::DUMP_CONFIG_ARGS[0].into());
                 let plan = crate::dsh_launch::DshLaunchPlan {
                     executable: launch.executable.clone(),
                     cwd: launch.cwd.clone(),
-                    argv: vec![],
+                    argv: dump_argv,
                     environment: env.clone(),
                     mode: crate::dsh_launch::DshLaunchMode::Fresh,
                 };

@@ -162,6 +162,7 @@ mod tests {
             provider: ProviderId::Antigravity,
             cwd,
             executable,
+            prefix_args: Vec::new(),
             english: true,
             env: BTreeMap::from([
                 ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),

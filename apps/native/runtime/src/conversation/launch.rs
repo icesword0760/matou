@@ -1201,8 +1201,75 @@ fn parse_windows_cmd_shim(
         if script.starts_with('-') || !Path::new(script).is_file() {
             return None;
         }
+        if prefix.len() == 1
+            && let Some(native_codex) = resolve_windows_npm_codex_exe(Path::new(script))
+        {
+            return Some((native_codex, Vec::new()));
+        }
     }
     Some((exe_path, prefix))
+}
+
+/// When `@openai/codex` is installed via npm/pnpm on Windows, its `.cmd` shim
+/// launches `node.exe ".../@openai/codex/bin/codex.js"`, which in turn delegates
+/// to the per-architecture native `codex.exe` vendor binary. Resolving directly
+/// to that native `codex.exe` enables `ManagedCodex` private transport and
+/// direct TUI command-menu probing without an extra Node wrapper process.
+fn resolve_windows_npm_codex_exe(script: &Path) -> Option<PathBuf> {
+    let normalized = script.to_string_lossy().replace('\\', "/");
+    if !normalized
+        .to_ascii_lowercase()
+        .ends_with("@openai/codex/bin/codex.js")
+    {
+        return None;
+    }
+    let pkg_root = script.parent()?.parent()?;
+    let read_manifest = |dir: &Path| -> Option<serde_json::Value> {
+        let manifest = dir.join("package.json");
+        let meta = std::fs::symlink_metadata(&manifest).ok()?;
+        if !meta.is_file() || meta.len() > 256 * 1024 {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(&manifest).ok()?).ok()
+    };
+    let pkg = read_manifest(pkg_root)?;
+    if pkg["name"] != "@openai/codex" {
+        return None;
+    }
+    let version = pkg["version"].as_str()?;
+    let (suffix, triple) = match std::env::consts::ARCH {
+        "aarch64" => ("win32-arm64", "aarch64-pc-windows-msvc"),
+        "x86_64" => ("win32-x64", "x86_64-pc-windows-msvc"),
+        _ => return None,
+    };
+    let candidates = [
+        pkg_root
+            .join("node_modules")
+            .join("@openai")
+            .join(format!("codex-{suffix}")),
+        pkg_root.parent()?.join(format!("codex-{suffix}")),
+    ];
+    for vendor_pkg in candidates {
+        let Some(native_manifest) = read_manifest(&vendor_pkg) else {
+            continue;
+        };
+        let valid_name = native_manifest["name"] == "@openai/codex"
+            || native_manifest["name"] == format!("@openai/codex-{suffix}");
+        let valid_version = native_manifest["version"] == version
+            || native_manifest["version"] == format!("{version}-{suffix}");
+        if !valid_name || !valid_version {
+            continue;
+        }
+        let binary = vendor_pkg
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        if binary.is_file() {
+            return Some(binary);
+        }
+    }
+    None
 }
 
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -1825,12 +1892,43 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\n
         std::fs::write(&codex_cmd, npm_shim).unwrap();
         let mut env = BTreeMap::new();
         env.insert(OsString::from("PATH"), node_dir.as_os_str().to_owned());
-        let mut exe2 = codex_cmd;
+        let mut exe2 = codex_cmd.clone();
         let mut args2 = vec![OsString::from("app-server")];
         unwrap_windows_cmd_shim(&mut exe2, &mut args2, &env);
         assert_eq!(exe2, node_exe);
         assert_eq!(args2.len(), 2);
         assert_eq!(Path::new(&args2[0]), codex_js);
         assert_eq!(args2[1], OsString::from("app-server"));
+
+        // 3. When sibling @openai/codex-win32-{arch} vendor codex.exe exists, resolve directly to codex.exe
+        let (suffix, triple) = match std::env::consts::ARCH {
+            "aarch64" => ("win32-arm64", "aarch64-pc-windows-msvc"),
+            _ => ("win32-x64", "x86_64-pc-windows-msvc"),
+        };
+        let codex_pkg_root = pkg_dir.parent().unwrap();
+        std::fs::write(
+            codex_pkg_root.join("package.json"),
+            r#"{"name":"@openai/codex","version":"0.169.1"}"#,
+        )
+        .unwrap();
+        let vendor_pkg = codex_pkg_root
+            .parent()
+            .unwrap()
+            .join(format!("codex-{suffix}"));
+        let vendor_bin_dir = vendor_pkg.join("vendor").join(triple).join("bin");
+        std::fs::create_dir_all(&vendor_bin_dir).unwrap();
+        std::fs::write(
+            vendor_pkg.join("package.json"),
+            format!(r#"{{"name":"@openai/codex-{suffix}","version":"0.169.1"}}"#),
+        )
+        .unwrap();
+        let native_codex_exe = vendor_bin_dir.join("codex.exe");
+        std::fs::write(&native_codex_exe, b"MZ").unwrap();
+
+        let mut exe3 = codex_cmd;
+        let mut args3 = vec![OsString::from("app-server")];
+        unwrap_windows_cmd_shim(&mut exe3, &mut args3, &env);
+        assert_eq!(exe3, native_codex_exe);
+        assert_eq!(args3, vec![OsString::from("app-server")]);
     }
 }

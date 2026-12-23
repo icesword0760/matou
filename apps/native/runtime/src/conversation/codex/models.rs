@@ -506,6 +506,27 @@ impl CodexAdapter {
                 if !tier_only {
                     self.model = None;
                 }
+                // `thread/settings/updated` has no RPC id and can arrive slightly after
+                // the `{}` acknowledgement. When an approval baseline is active, drain
+                // until that matching settings notice arrives so a trailing notification
+                // in `poll()` cannot wipe `self.approval` after we return `Applied`.
+                if policy.is_some() {
+                    let fence_deadline =
+                        Instant::now() + self.control_timeout.min(Duration::from_millis(500));
+                    while self.settings.grant_revision == grants
+                        && account == self.settings.account_revision
+                        && !self.shutdown_signal.requested()
+                    {
+                        let remaining = fence_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match self.read(self.shutdown_signal.wait_slice(remaining)?)? {
+                            Some(frame) => self.route(frame)?,
+                            None => continue,
+                        }
+                    }
+                }
                 let before = self.settings.revision;
                 let mut read = self.read_current();
                 // The notification may follow the ack and race the read. Repeat
