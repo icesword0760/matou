@@ -30,6 +30,7 @@ pub enum LaunchpadAction {
         draft_text: String,
     },
     ConvertToPlainShell,
+    StartFreshInSameDir,
 }
 
 pub type LaunchpadCallback = Rc<dyn Fn(LaunchpadAction, &mut App)>;
@@ -991,6 +992,62 @@ mod tests {
         assert_eq!(agent_kind_for_alt_digit("3"), Some("antigravity"));
         assert_eq!(agent_kind_for_alt_digit("4"), Some("dsh"));
         assert_eq!(agent_kind_for_alt_digit("5"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn brand_new_dsh_binding_without_read_on_mount_keeps_launchpad_visible() {
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        use matou_native_runtime::{
+            conversation::{EngineState, history::ReplayBinding},
+            protocol::ConversationUpdate,
+        };
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            v.launchpad.enabled = true;
+            v.launchpad_action = Some(Rc::new(|_, _| {}));
+            v.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    waiting: false,
+                    root_running: false,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            v
+        });
+        host.update(&mut app, |v, _, cx| {
+            v.handle_runtime_update(
+                ConversationUpdate::HistoryBinding(ReplayBinding {
+                    provider: ProviderId::Dsh,
+                    session_id: "matou-fresh-dsh".into(),
+                    snapshot: "snap-1".into(),
+                    generation: 1,
+                    read_on_mount: false,
+                }),
+                cx,
+            );
+            assert!(
+                v.is_empty_launchpad_visible(),
+                "fresh DSH card with read_on_mount=false must keep empty-card launchpad visible"
+            );
+            v.handle_runtime_update(
+                ConversationUpdate::HistoryBinding(ReplayBinding {
+                    provider: ProviderId::Dsh,
+                    session_id: "matou-historical-dsh".into(),
+                    snapshot: "snap-2".into(),
+                    generation: 2,
+                    read_on_mount: true,
+                }),
+                cx,
+            );
+            assert!(
+                !v.is_empty_launchpad_visible(),
+                "resumed historical card with read_on_mount=true must suppress empty-card launchpad"
+            );
+        })
+        .unwrap();
     }
 }
 

@@ -2,7 +2,10 @@ use super::*;
 use matou_native_core::sessions::InterfaceLocale;
 use matou_native_runtime::protocol::{ConversationAction, RestoreReason, RestoreStatus};
 
-fn blocked(reason: RestoreReason, locale: InterfaceLocale) -> (&'static str, &'static str) {
+pub(super) fn blocked_copy(
+    reason: RestoreReason,
+    locale: InterfaceLocale,
+) -> (&'static str, &'static str) {
     use RestoreReason::*;
     let t = |zh, en| locale.text(zh, en);
     match reason {
@@ -55,6 +58,207 @@ fn blocked(reason: RestoreReason, locale: InterfaceLocale) -> (&'static str, &'s
                 "The session model is unknown. Your draft is saved.",
             ),
         ),
+    }
+}
+
+fn blocked(reason: RestoreReason, locale: InterfaceLocale) -> (&'static str, &'static str) {
+    blocked_copy(reason, locale)
+}
+
+pub(super) fn status_copy(
+    status: &RestoreStatus,
+    locale: InterfaceLocale,
+) -> Option<(&'static str, &'static str)> {
+    use RestoreStatus::*;
+    let t = |zh, en| locale.text(zh, en);
+    match status {
+        Checking => Some((
+            t("正在核验原会话…", "Verifying session…"),
+            t(
+                "正在连接并核对原会话上下文，你的草稿已自动保留。",
+                "Connecting and verifying the original session. Your draft is saved.",
+            ),
+        )),
+        Confirm { .. } => Some((
+            t(
+                "设置与创建时不同",
+                "Settings differ from when this session was created",
+            ),
+            t(
+                "仅对本会话生效 · 创建时 → 现在",
+                "This session only · Original → Current",
+            ),
+        )),
+        Blocked(reason) => Some(blocked_copy(*reason, locale)),
+        Restored => None,
+    }
+}
+
+pub(super) fn render_confirm_diffs(
+    status: &RestoreStatus,
+    colors: SurfaceRolePalette,
+    view: &ConversationView,
+) -> Option<Div> {
+    let RestoreStatus::Confirm {
+        model,
+        effort,
+        permission,
+        network_restricted,
+        ..
+    } = status
+    else {
+        return None;
+    };
+    let t = |zh, en| view.strip_locale.text(zh, en);
+    let mut rows = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .text_size(px(12.))
+        .line_height(px(17.));
+    for (label, pair) in [
+        (t("模型", "Model"), model),
+        (t("推理强度", "Effort"), effort),
+    ] {
+        if let Some([old, new]) = pair {
+            let value = |s: &String| {
+                if s.is_empty() {
+                    t("未设置", "Unset").to_owned()
+                } else {
+                    s.replace(['\n', '\r'], " ")
+                }
+            };
+            let before = value(old);
+            let after = value(new);
+            let detail = format!("{label}\n{before} → {after}");
+            let cell = |text| div().min_w_0().flex_1().truncate().child(text);
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("confirm-diff-{label}")))
+                    .w_full()
+                    .flex()
+                    .gap_1()
+                    .text_color(rgba(colors.text))
+                    .child(div().flex_none().text_color(rgba(colors.muted)).child(label))
+                    .child(cell(before))
+                    .child("→")
+                    .child(cell(after))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(detail.clone())
+                            .max_w(px(260.))
+                            .build(w, cx)
+                    }),
+            );
+        }
+    }
+    let stricter = |label: &str, before: &str, after: &str| {
+        let line = match view.strip_locale {
+            InterfaceLocale::Chinese => {
+                format!("{label} · 创建时 {before} → 现在 {after}（更严格）")
+            }
+            InterfaceLocale::English => {
+                format!("{label} · Original {before} → Now {after} (stricter)")
+            }
+        };
+        div().w_full().text_color(rgba(colors.text)).child(line)
+    };
+    if let Some([before, after]) = permission {
+        let label = |fact| {
+            use matou_native_runtime::{conversation::ProviderId, protocol::PermissionFact};
+            let provider = match fact {
+                PermissionFact::Claude(_) => ProviderId::Claude,
+                PermissionFact::Antigravity(_) => ProviderId::Antigravity,
+                PermissionFact::Dsh { .. } => ProviderId::Dsh,
+                PermissionFact::Codex { sandbox, .. } => {
+                    use matou_native_runtime::protocol::SandboxScope;
+                    match sandbox {
+                        SandboxScope::Workspace {
+                            extra_roots: false,
+                            temp: true,
+                        } => {
+                            return t("工作区及临时目录", "Workspace + temp folders").to_owned();
+                        }
+                        SandboxScope::Workspace {
+                            extra_roots: true,
+                            temp: true,
+                        } => {
+                            return t(
+                                "工作区、其他目录及临时目录",
+                                "Workspace + other and temp folders",
+                            )
+                            .to_owned();
+                        }
+                        _ => ProviderId::Codex,
+                    }
+                }
+            };
+            crate::conversation_view::composer::permission_labels(
+                provider,
+                fact,
+                view.strip_locale,
+            )
+            .expect("matching permission provider")
+            .0
+        };
+        if let (Some(a), Some(b)) = (before.planning(), after.planning())
+            && a != b
+        {
+            let mode = |active| if active { t("计划", "Plan") } else { t("普通", "Default") };
+            rows = rows.child(div().w_full().text_color(rgba(colors.text)).child(format!(
+                "{} · {} → {}",
+                t("会话模式", "Session mode"),
+                mode(a),
+                mode(b)
+            )));
+            let mut same_mode = *before;
+            match &mut same_mode {
+                matou_native_runtime::protocol::PermissionFact::Codex { plan, .. }
+                | matou_native_runtime::protocol::PermissionFact::Dsh { plan, .. } => *plan = b,
+                _ => {}
+            }
+            if same_mode != *after {
+                rows = rows.child(stricter(
+                    t("权限", "Permissions"),
+                    &label(same_mode),
+                    &label(*after),
+                ));
+            }
+        } else {
+            rows = rows.child(stricter(
+                t("权限", "Permissions"),
+                &label(*before),
+                &label(*after),
+            ));
+        }
+    }
+    if *network_restricted {
+        rows = rows.child(stricter(
+            t("网络访问", "Network access"),
+            t("允许", "Allowed"),
+            t("禁止", "Denied"),
+        ));
+    }
+    Some(rows)
+}
+
+pub(super) fn decide_confirm(
+    v: &mut ConversationView,
+    nonce: &str,
+    accept: bool,
+    cx: &mut Context<ConversationView>,
+) {
+    if !v.strip_read_only
+        && matches!(&v.restore_status, Some(RestoreStatus::Confirm { nonce: n, .. }) if n == nonce)
+        && v.send_action.as_ref().is_some_and(|send| {
+            send(ConversationAction::DecideRestore {
+                nonce: nonce.to_owned(),
+                accept,
+            })
+        })
+    {
+        v.restore_status = Some(RestoreStatus::Checking);
+        cx.notify();
     }
 }
 

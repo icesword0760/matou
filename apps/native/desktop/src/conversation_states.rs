@@ -64,6 +64,7 @@ fn act(
             if view.retry.as_ref().is_some_and(|retry| retry()) {
                 view.retrying = true;
                 view.state_surface = None;
+                view.last_error_detail = None;
             }
         }
         Recheck | Continue | RetryLaunch | RemoveFailed | RetryProvider | FreshCli => {
@@ -71,67 +72,792 @@ fn act(
                 send(next, window, cx);
             }
         }
-        PathHelp if view.strip.wrapped => view.strip.toggle_details(window, cx),
-        PathHelp => view.strip.expanded = true,
+        PathHelp | Details => {
+            view.strip.expanded = !view.strip.expanded;
+        }
         FullHistory | Records | CloseNotice | RetrySurface => return,
-        Details => view.strip.toggle_details(window, cx),
     }
     cx.notify();
 }
 
-pub(super) fn render(
-    state: ConversationStateView,
-    statuses: Vec<ConversationStateView>,
-    colors: SurfaceRolePalette,
-    view: &ConversationView,
-    window: &Window,
-    cx: &mut Context<ConversationView>,
-) -> Div {
-    if state == ConversationStateView::RestoreUnverified
+#[derive(Clone, Copy)]
+enum Tone {
+    Loading,
+    Warning,
+    Error,
+}
+
+fn tone_for(state: ConversationStateView, view: &ConversationView) -> Tone {
+    use ConversationStateView::*;
+    if state == RestoreUnverified
         && let Some(status) = &view.restore_status
     {
-        return restore::render(status, colors, view, cx);
+        return match status {
+            matou_native_runtime::protocol::RestoreStatus::Checking => Tone::Loading,
+            matou_native_runtime::protocol::RestoreStatus::Confirm { .. } => Tone::Warning,
+            matou_native_runtime::protocol::RestoreStatus::Blocked(_) => Tone::Error,
+            matou_native_runtime::protocol::RestoreStatus::Restored => Tone::Loading,
+        };
     }
+    match state {
+        LoadingHistory | ProviderRestoring | Switching => Tone::Loading,
+        TasksStopped
+        | MissingHistory
+        | CorruptHistory
+        | EgressPaused
+        | UnsupportedTarget
+        | StopUnconfirmed
+        | SwitchStopUnconfirmed
+        | ProviderFailed
+        | BackfillFailed => Tone::Warning,
+        TerminalSwitchFailed
+        | TerminalRecoveryFailed
+        | PathUnavailable
+        | NetworkInterrupted
+        | RecoveryFailed
+        | RestoreUnverified
+        | SwitchRecoveryFailed
+        | LaunchFailed => Tone::Error,
+    }
+}
+
+fn can_start_fresh_in_same_dir(state: ConversationStateView, view: &ConversationView) -> bool {
+    if view.launchpad_action.is_none() || view.strip_read_only {
+        return false;
+    }
+    if state == ConversationStateView::RestoreUnverified
+        && matches!(
+            view.restore_status,
+            Some(matou_native_runtime::protocol::RestoreStatus::Confirm { .. })
+        )
+    {
+        return false;
+    }
+    matches!(
+        state,
+        ConversationStateView::RecoveryFailed
+            | ConversationStateView::RestoreUnverified
+            | ConversationStateView::NetworkInterrupted
+            | ConversationStateView::SwitchRecoveryFailed
+            | ConversationStateView::LaunchFailed
+            | ConversationStateView::LoadingHistory
+    )
+}
+
+fn resolve_copy_and_detail(
+    state: ConversationStateView,
+    view: &ConversationView,
+) -> (String, String, String, Vec<Next>) {
     let locale = view.strip_locale;
+    if state == ConversationStateView::RestoreUnverified
+        && let Some(status) = &view.restore_status
+        && let Some((title, desc)) = restore::status_copy(status, locale)
+    {
+        let detail = view
+            .last_error_detail
+            .clone()
+            .unwrap_or_else(|| desc.to_owned());
+        let actions = match status {
+            matou_native_runtime::protocol::RestoreStatus::Blocked(_) => {
+                vec![Next::RetryRecovery, Next::History]
+            }
+            _ => Vec::new(),
+        };
+        return (title.to_owned(), desc.to_owned(), detail, actions);
+    }
     let copy = state.copy(locale);
-    let reason = if state == ConversationStateView::RestoreUnverified {
-        // Only localized copy belongs here, never provider diagnostics.
+    let host_reason = view
+        .host_statuses
+        .iter()
+        .find(|s| s.state == state && !s.reason.is_empty())
+        .map(|s| s.reason.replace(['\n', '\r'], " "));
+    let desc = if state == ConversationStateView::RestoreUnverified {
         copy.reason.to_owned()
     } else {
-        view.host_statuses
-            .iter()
-            .find(|s| s.state == state && !s.reason.is_empty())
-            .map(|s| s.reason.as_str())
-            .unwrap_or(copy.reason)
-            .replace(['\n', '\r'], " ")
+        host_reason.clone().unwrap_or_else(|| copy.reason.to_owned())
     };
-    let mut actions = copy.actions.iter().copied().filter_map(|a| {
-        let enabled = available(a, view);
-        // Provider retry and fresh launch have independent runtime gates.
-        (enabled || (state == ConversationStateView::ProviderFailed && !view.strip_read_only))
-            .then_some((a, enabled))
-    });
-    let primary = actions.next();
-    let more: Vec<_> = actions.chain([(Next::Details, true)]).collect();
-    StatusStrip {
-        statuses,
-        detached: false,
-        state,
-        locale,
-        reason,
-        primary,
-        more,
-        history_in_details: state == ConversationStateView::ProviderFailed && !view.history_open,
+    let detail = view
+        .last_error_detail
+        .clone()
+        .or(host_reason)
+        .unwrap_or_else(|| copy.reason.to_owned());
+    let actions: Vec<Next> = copy
+        .actions
+        .iter()
+        .copied()
+        .filter(|a| available(*a, view))
+        .collect();
+    (copy.title.to_owned(), desc, detail, actions)
+}
+
+fn cwd_short_label(view: &ConversationView) -> Option<String> {
+    let path = view.launchpad.current_cwd.as_deref()?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_str().unwrap_or_default());
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn tone_colors(tone: Tone, dark: bool) -> (u32, u32) {
+    match (tone, dark) {
+        (Tone::Error, false) => (0xc83e2fff, 0xd8524124),
+        (Tone::Error, true) => (0xef6c5cff, 0xef6c5c26),
+        (Tone::Loading, false) => (0x2b6be0ff, 0x3478f620),
+        (Tone::Loading, true) => (0x5b9de9ff, 0x5b9de924),
+        (Tone::Warning, false) => (0xb86e06ff, 0xf59e0b24),
+        (Tone::Warning, true) => (0xf59e0bff, 0xf59e0b24),
     }
-    .render(
-        &view.skin,
-        colors,
-        &view.strip,
-        |v| &mut v.strip,
-        act,
-        window,
-        cx,
-    )
+}
+
+fn tone_badge_glyph(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Error => "!",
+        Tone::Loading => "↻",
+        Tone::Warning => "▲",
+    }
+}
+
+fn primary_action_btn(
+    id: &'static str,
+    selector: &'static str,
+    label: String,
+    primary_bg: u32,
+    primary_fg: u32,
+    compact: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || selector.into())
+        .cursor_pointer()
+        .rounded(px(if compact { 7. } else { 8. }))
+        .px(px(if compact { 9. } else { 10. }))
+        .py(px(if compact { 4. } else { 5. }))
+        .bg(rgba(primary_bg))
+        .text_color(rgba(primary_fg))
+        .text_size(px(if compact { 12. } else { 12.5 }))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .hover(|d| d.opacity(0.9))
+        .child(label)
+}
+
+fn secondary_action_btn(
+    id: &'static str,
+    selector: Option<&'static str>,
+    label: String,
+    surface: u32,
+    border: u32,
+    text: u32,
+    compact: bool,
+) -> Stateful<Div> {
+    let mut el = div()
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(if compact { 7. } else { 8. }))
+        .px(px(if compact { 9. } else { 10. }))
+        .py(px(if compact { 4. } else { 5. }))
+        .bg(rgba(surface))
+        .border_1()
+        .border_color(rgba(border))
+        .text_color(rgba(text))
+        .text_size(px(if compact { 12. } else { 12.5 }))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .hover(|d| d.opacity(0.86))
+        .child(label);
+    if let Some(sel) = selector {
+        el = el.debug_selector(move || sel.into());
+    }
+    el
+}
+
+/// Scheme 1 (Empty Card): Centered recovery card inside the main timeline area.
+/// Eliminates the blank-body + corner-strip mismatch and keeps all details inline.
+pub(super) fn render_centered(
+    state: ConversationStateView,
+    colors: SurfaceRolePalette,
+    view: &ConversationView,
+    _window: &Window,
+    cx: &mut Context<ConversationView>,
+) -> Stateful<Div> {
+    let locale = view.strip_locale;
+    let dark = view.skin.settings_is_dark();
+    let style = crate::conversation_style::ConversationStyle::resolve(&view.skin);
+    let tone = tone_for(state, view);
+    let (accent, accent_soft) = tone_colors(tone, dark);
+    let card_bg = if dark { 0x1d1f25ff } else { style.input_bg };
+    let soft_bg = if dark { 0xffffff0f } else { 0x7c5c4414 };
+    let border = colors.border;
+    let primary_bg = if dark { 0x4f8fe8ff } else { style.text };
+    let primary_fg = if dark { 0xffffffff } else { style.background };
+    let (title, desc, detail, actions) = resolve_copy_and_detail(state, view);
+    let is_confirm_status = state == ConversationStateView::RestoreUnverified
+        && matches!(
+            view.restore_status,
+            Some(matou_native_runtime::protocol::RestoreStatus::Confirm { .. })
+        );
+    let is_restore_panel =
+        state == ConversationStateView::RestoreUnverified && view.restore_status.is_some();
+
+    let mut card = div()
+        .id(("recovery-center-card", cx.entity_id()))
+        .debug_selector(move || {
+            if is_restore_panel {
+                "restore-panel".into()
+            } else {
+                "card-status-strip".into()
+            }
+        })
+        .occlude()
+        .flex_none()
+        .w_full()
+        .max_w(px(410.))
+        .min_w_0()
+        .rounded(px(14.))
+        .bg(rgba(card_bg))
+        .border_1()
+        .border_color(rgba(border))
+        .shadow_md()
+        .p(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .child(
+                    div()
+                        .size(px(24.))
+                        .flex_none()
+                        .rounded(px(7.))
+                        .bg(rgba(accent_soft))
+                        .text_color(rgba(accent))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(tone_badge_glyph(tone)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(14.))
+                        .line_height(px(19.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(colors.text))
+                        .whitespace_normal()
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex_none()
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(rgba(colors.muted))
+                .whitespace_normal()
+                .child(desc),
+        );
+
+    if is_confirm_status
+        && let Some(status) = &view.restore_status
+        && let Some(diff_rows) = restore::render_confirm_diffs(status, colors, view)
+    {
+        card = card.child(
+            div()
+                .w_full()
+                .rounded(px(9.))
+                .bg(rgba(soft_bg))
+                .border_1()
+                .border_color(rgba(border))
+                .px(px(11.))
+                .py(px(9.))
+                .child(diff_rows),
+        );
+    }
+
+    if view.strip.expanded {
+        let mut detail_text = detail;
+        if let Some(cwd) = view.launchpad.current_cwd.as_deref() {
+            detail_text = format!("{detail_text}\ncwd={}", cwd.display());
+        }
+        card = card.child(
+            div()
+                .id(("card-status-details", cx.entity_id()))
+                .debug_selector(|| "card-status-details".into())
+                .w_full()
+                .max_h(px(96.))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .bg(rgba(soft_bg))
+                .border_1()
+                .border_color(rgba(border))
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(rgba(colors.muted))
+                .whitespace_normal()
+                .child(detail_text),
+        );
+    }
+
+    let mut action_row = div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.));
+    let mut has_any_action = false;
+    if is_confirm_status
+        && let Some(matou_native_runtime::protocol::RestoreStatus::Confirm { nonce, .. }) =
+            &view.restore_status
+        && !view.strip_read_only
+        && view.send_action.is_some()
+    {
+        has_any_action = true;
+        let accept_nonce = nonce.clone();
+        let pause_nonce = nonce.clone();
+        action_row = action_row
+            .child(
+                primary_action_btn(
+                    "restore-continue",
+                    "restore-continue",
+                    locale
+                        .text("使用新设置继续", "Continue with new settings")
+                        .to_owned(),
+                    primary_bg,
+                    primary_fg,
+                    false,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    restore::decide_confirm(v, &accept_nonce, true, cx);
+                })),
+            )
+            .child(
+                secondary_action_btn(
+                    "restore-pause",
+                    Some("restore-pause"),
+                    locale.text("暂不恢复", "Not now").to_owned(),
+                    soft_bg,
+                    border,
+                    colors.text,
+                    false,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    restore::decide_confirm(v, &pause_nonce, false, cx);
+                })),
+            );
+    } else {
+        for (idx, action) in actions.iter().copied().enumerate() {
+            has_any_action = true;
+            if idx == 0 {
+                let sel = if is_restore_panel && action == Next::RetryRecovery {
+                    "restore-retry"
+                } else {
+                    "card-status-primary"
+                };
+                let label = if is_restore_panel && action == Next::RetryRecovery {
+                    locale.text("重试", "Retry").to_owned()
+                } else {
+                    action.label(locale).to_owned()
+                };
+                action_row = action_row.child(
+                    primary_action_btn(
+                        "card-status-primary",
+                        sel,
+                        label,
+                        primary_bg,
+                        primary_fg,
+                        false,
+                    )
+                    .on_click(cx.listener(move |v, _, w, c| {
+                        act(action, v, w, c);
+                        if is_restore_panel && action == Next::RetryRecovery && v.retrying {
+                            v.restore_status =
+                                Some(matou_native_runtime::protocol::RestoreStatus::Checking);
+                        }
+                    })),
+                );
+            } else {
+                let sel = if is_restore_panel && action == Next::History {
+                    Some("restore-history")
+                } else {
+                    None
+                };
+                action_row = action_row.child(
+                    secondary_action_btn(
+                        if action.is_history() {
+                            "card-status-history"
+                        } else {
+                            "card-status-secondary"
+                        },
+                        sel,
+                        action.label(locale).to_owned(),
+                        soft_bg,
+                        border,
+                        colors.text,
+                        false,
+                    )
+                    .on_click(cx.listener(move |v, _, w, c| act(action, v, w, c))),
+                );
+            }
+        }
+        if can_start_fresh_in_same_dir(state, view) {
+            has_any_action = true;
+            action_row = action_row.child(
+                secondary_action_btn(
+                    "card-status-fresh-same-dir",
+                    Some("card-status-fresh-same-dir"),
+                    locale.text("原目录新开会话", "New session here").to_owned(),
+                    soft_bg,
+                    border,
+                    colors.text,
+                    false,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    if let Some(cb) = v.launchpad_action.clone() {
+                        cb(
+                            crate::conversation_view::launchpad::LaunchpadAction::StartFreshInSameDir,
+                            cx,
+                        );
+                    }
+                })),
+            );
+        }
+    }
+    if has_any_action {
+        card = card.child(action_row);
+    }
+
+    let cwd_hint = cwd_short_label(view).map(|name| {
+        format!(
+            "{}{name}",
+            locale.text("原目录：", "Directory: ")
+        )
+    });
+    card = card.child(
+        div()
+            .w_full()
+            .flex_none()
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(rgba(border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(px(11.5))
+            .line_height(px(16.))
+            .text_color(rgba(colors.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .children(cwd_hint),
+            )
+            .child(
+                div()
+                    .id(("card-status-details-toggle", cx.entity_id()))
+                    .debug_selector(|| "card-status-details-toggle".into())
+                    .flex_none()
+                    .cursor_pointer()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .hover(|d| d.bg(rgba(soft_bg)))
+                    .child(if view.strip.expanded {
+                        locale.text("收起技术详情", "Hide details")
+                    } else {
+                        locale.text("技术详情 ▾", "Details ▾")
+                    })
+                    .on_click(cx.listener(|v, _, w, c| act(Next::Details, v, w, c))),
+            ),
+    );
+
+    div()
+        .id(("recovery-center-stage", cx.entity_id()))
+        .absolute()
+        .inset_0()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .px(px(14.))
+        .py(px(12.))
+        .child(card)
+}
+
+/// Scheme 1 (Non-Empty Card): Clean in-card rounded strip directly above the composer.
+/// Keeps conversation history unobstructed above and never pops menus outside the card.
+pub(super) fn render_inline(
+    state: ConversationStateView,
+    colors: SurfaceRolePalette,
+    view: &ConversationView,
+    _window: &Window,
+    cx: &mut Context<ConversationView>,
+) -> Stateful<Div> {
+    let locale = view.strip_locale;
+    let dark = view.skin.settings_is_dark();
+    let style = crate::conversation_style::ConversationStyle::resolve(&view.skin);
+    let tone = tone_for(state, view);
+    let (accent, _) = tone_colors(tone, dark);
+    let card_bg = if dark { 0x1d1f25ff } else { style.input_bg };
+    let soft_bg = if dark { 0xffffff0f } else { 0x7c5c4414 };
+    let border = colors.border;
+    let primary_bg = if dark { 0x4f8fe8ff } else { style.text };
+    let primary_fg = if dark { 0xffffffff } else { style.background };
+    let (title, desc, detail, actions) = resolve_copy_and_detail(state, view);
+    let is_confirm_status = state == ConversationStateView::RestoreUnverified
+        && matches!(
+            view.restore_status,
+            Some(matou_native_runtime::protocol::RestoreStatus::Confirm { .. })
+        );
+    let is_restore_panel =
+        state == ConversationStateView::RestoreUnverified && view.restore_status.is_some();
+
+    let mut right_actions = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.));
+    if is_confirm_status
+        && let Some(matou_native_runtime::protocol::RestoreStatus::Confirm { nonce, .. }) =
+            &view.restore_status
+        && !view.strip_read_only
+        && view.send_action.is_some()
+    {
+        let accept_nonce = nonce.clone();
+        let pause_nonce = nonce.clone();
+        right_actions = right_actions
+            .child(
+                primary_action_btn(
+                    "restore-continue",
+                    "restore-continue",
+                    locale
+                        .text("使用新设置继续", "Continue with new settings")
+                        .to_owned(),
+                    primary_bg,
+                    primary_fg,
+                    true,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    restore::decide_confirm(v, &accept_nonce, true, cx);
+                })),
+            )
+            .child(
+                secondary_action_btn(
+                    "restore-pause",
+                    Some("restore-pause"),
+                    locale.text("暂不恢复", "Not now").to_owned(),
+                    soft_bg,
+                    border,
+                    colors.text,
+                    true,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    restore::decide_confirm(v, &pause_nonce, false, cx);
+                })),
+            );
+    } else {
+        if let Some(&primary) = actions.first() {
+            let sel = if is_restore_panel && primary == Next::RetryRecovery {
+                "restore-retry"
+            } else {
+                "card-status-primary"
+            };
+            right_actions = right_actions.child(
+                primary_action_btn(
+                    "card-status-primary",
+                    sel,
+                    primary.label(locale).to_owned(),
+                    primary_bg,
+                    primary_fg,
+                    true,
+                )
+                .on_click(cx.listener(move |v, _, w, c| {
+                    act(primary, v, w, c);
+                    if is_restore_panel && primary == Next::RetryRecovery && v.retrying {
+                        v.restore_status =
+                            Some(matou_native_runtime::protocol::RestoreStatus::Checking);
+                    }
+                })),
+            );
+        }
+        if can_start_fresh_in_same_dir(state, view) {
+            right_actions = right_actions.child(
+                secondary_action_btn(
+                    "card-status-fresh-same-dir",
+                    Some("card-status-fresh-same-dir"),
+                    locale.text("原目录新开", "New here").to_owned(),
+                    soft_bg,
+                    border,
+                    colors.text,
+                    true,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    if let Some(cb) = v.launchpad_action.clone() {
+                        cb(
+                            crate::conversation_view::launchpad::LaunchpadAction::StartFreshInSameDir,
+                            cx,
+                        );
+                    }
+                })),
+            );
+        } else if let Some(&secondary) = actions.get(1) {
+            let sel = if is_restore_panel && secondary == Next::History {
+                Some("restore-history")
+            } else {
+                None
+            };
+            right_actions = right_actions.child(
+                secondary_action_btn(
+                    "card-status-secondary",
+                    sel,
+                    secondary.label(locale).to_owned(),
+                    soft_bg,
+                    border,
+                    colors.text,
+                    true,
+                )
+                .on_click(cx.listener(move |v, _, w, c| act(secondary, v, w, c))),
+            );
+        }
+        right_actions = right_actions.child(
+            div()
+                .id(("card-status-details-toggle", cx.entity_id()))
+                .debug_selector(|| "card-status-details-toggle".into())
+                .cursor_pointer()
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .text_color(rgba(colors.muted))
+                .hover(|d| d.bg(rgba(soft_bg)).text_color(rgba(colors.text)))
+                .child(if view.strip.expanded {
+                    locale.text("收起", "Hide")
+                } else {
+                    locale.text("详情", "Details")
+                })
+                .on_click(cx.listener(|v, _, w, c| act(Next::Details, v, w, c))),
+        );
+    }
+
+    let mut strip = div()
+        .id(("card-status-strip", cx.entity_id()))
+        .debug_selector(move || {
+            if is_restore_panel {
+                "restore-panel".into()
+            } else {
+                "card-status-strip".into()
+            }
+        })
+        .flex_none()
+        .min_w_0()
+        .mx(px(12.))
+        .mb(px(8.))
+        .px(px(11.))
+        .py(px(8.))
+        .rounded(px(10.))
+        .bg(rgba(card_bg))
+        .border_1()
+        .border_color(rgba(border))
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_x(px(8.))
+                .gap_y(px(6.))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().size(px(7.)).flex_none().rounded_full().bg(rgba(accent)))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(colors.text))
+                                .whitespace_nowrap()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .id(("card-status-summary", cx.entity_id()))
+                                .debug_selector(|| "card-status-summary".into())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgba(colors.muted))
+                                .child(desc),
+                        ),
+                )
+                .child(right_actions),
+        );
+
+    if is_confirm_status
+        && let Some(status) = &view.restore_status
+        && let Some(diff_rows) = restore::render_confirm_diffs(status, colors, view)
+    {
+        strip = strip.child(
+            div()
+                .w_full()
+                .rounded(px(8.))
+                .bg(rgba(soft_bg))
+                .border_1()
+                .border_color(rgba(border))
+                .px(px(10.))
+                .py(px(7.))
+                .child(diff_rows),
+        );
+    }
+
+    if view.strip.expanded {
+        strip = strip.child(
+            div()
+                .id(("card-status-details", cx.entity_id()))
+                .debug_selector(|| "card-status-details".into())
+                .w_full()
+                .rounded(px(8.))
+                .bg(rgba(soft_bg))
+                .border_1()
+                .border_color(rgba(border))
+                .px(px(10.))
+                .py(px(7.))
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(rgba(colors.muted))
+                .whitespace_normal()
+                .child(detail),
+        );
+    }
+
+    strip
 }
 
 mod restore;
@@ -167,21 +893,15 @@ mod tests {
                 visual.update(|w, c| w.draw(c).clear());
                 let strip = visual.debug_bounds("card-status-strip").unwrap();
                 let primary = visual.debug_bounds("card-status-primary").unwrap();
-                let more = visual.debug_bounds("card-status-more").unwrap();
+                let toggle = visual.debug_bounds("card-status-details-toggle").unwrap();
                 assert!(
-                    primary.right() <= more.left()
-                        && more.right() <= strip.right()
+                    primary.left() >= strip.left()
+                        && primary.right() <= strip.right()
+                        && toggle.right() <= strip.right()
                         && primary.top() >= strip.top()
-                        && more.bottom() <= strip.bottom(),
-                    "{width}: primary={primary:?} more={more:?} strip={strip:?}"
+                        && toggle.bottom() <= strip.bottom(),
+                    "{width}: primary={primary:?} toggle={toggle:?} strip={strip:?}"
                 );
-                assert!([px(32.), px(44.)].contains(&strip.size.height));
-                if width == 580. || (width == 360. && locale == InterfaceLocale::Chinese) {
-                    assert_eq!(strip.size.height, px(32.));
-                }
-                if width == 300. && locale == InterfaceLocale::English {
-                    assert_eq!(strip.size.height, px(44.));
-                }
             }
         }
     }
@@ -214,44 +934,32 @@ mod tests {
         let host = app.add_window(|_, cx| {
             let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 1), cx);
             v.engine = matou_native_runtime::conversation::EngineState::RecoveryFailed;
+            v.last_error_detail = Some("Google OAuth login unconfirmed".into());
             v.retry = Some(std::sync::Arc::new(|| true));
             v.strip_locale = InterfaceLocale::English;
             v
         });
         let mut visual = VisualTestContext::from_window(host.into(), &app);
-        visual.simulate_resize(size(px(485.), px(350.)));
-        host.update(&mut app, |v, w, _| w.focus(&v.input.focus))
-            .unwrap();
+        visual.simulate_resize(size(px(485.), px(420.)));
         visual.update(|w, c| w.draw(c).clear());
-        let bounds = visual.debug_bounds("card-status-strip").unwrap();
-        assert_eq!(bounds.size.height, px(32.));
+        let strip = visual.debug_bounds("card-status-strip").unwrap();
+        assert!(strip.size.width <= px(453.), "centered card fits inside card: {strip:?}");
+        assert!(visual.debug_bounds("card-status-details").is_none());
+        let toggle = visual.debug_bounds("card-status-details-toggle").unwrap().center();
+        visual.simulate_click(toggle, Modifiers::none());
+        visual.update(|w, c| w.draw(c).clear());
+        let details = visual.debug_bounds("card-status-details").unwrap();
+        let expanded_strip = visual.debug_bounds("card-status-strip").unwrap();
         assert!(
-            visual
-                .debug_bounds("card-status-summary")
-                .unwrap()
-                .size
-                .width
-                < px(300.)
+            details.left() >= expanded_strip.left() && details.right() <= expanded_strip.right(),
+            "details stay strictly inside the card without overflowing: details={details:?} strip={expanded_strip:?}"
         );
-        host.update(&mut app, |v, w, _| assert!(v.input.focus.is_focused(w)))
-            .unwrap();
-        let more = visual.debug_bounds("card-status-more").unwrap().center();
-        visual.simulate_click(more, Modifiers::none());
-        visual.simulate_keystrokes("down enter");
-        visual.update(|w, c| w.draw(c).clear());
-        assert_eq!(
-            visual
-                .debug_bounds("card-status-strip")
-                .unwrap()
-                .size
-                .height,
-            px(44.)
-        );
-        assert!(visual.debug_bounds("card-status-details").is_some());
-        visual.simulate_click(more, Modifiers::none());
-        visual.simulate_keystrokes("escape");
-        host.update(&mut app, |v, _, _| assert!(v.strip.menu.is_none()))
-            .unwrap();
+        let toggle = visual.debug_bounds("card-status-details-toggle").unwrap().center();
+        visual.simulate_click(toggle, Modifiers::none());
+        host.update(&mut app, |v, _, _| {
+            assert!(!v.strip.expanded, "second click should collapse details");
+        })
+        .unwrap();
     }
 
     #[::core::prelude::v1::test]
@@ -558,9 +1266,12 @@ mod tests {
                 visual.update(|w, c| w.draw(c).clear());
                 let strip = visual.debug_bounds("card-status-strip").unwrap();
                 let primary = visual.debug_bounds("card-status-primary").unwrap();
-                let more = visual.debug_bounds("card-status-more").unwrap();
-                assert!(primary.right() <= more.left() && more.right() <= strip.right());
-                assert!(more.bottom() <= strip.bottom());
+                let toggle = visual.debug_bounds("card-status-details-toggle").unwrap();
+                assert!(primary.right() <= strip.right() && toggle.right() <= strip.right());
+                assert!(
+                    toggle.bottom() <= strip.bottom(),
+                    "locale={locale:?} width={width} toggle={toggle:?} strip={strip:?}"
+                );
             }
             let retry = visual.debug_bounds("card-status-primary").unwrap().center();
             visual.simulate_click(retry, Modifiers::none());

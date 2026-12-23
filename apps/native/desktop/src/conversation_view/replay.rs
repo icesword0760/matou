@@ -181,11 +181,14 @@ pub(super) struct ReplayTimeline {
     retry: Option<ReplayPosition>,
     gap: bool,
     disconnected: bool,
+    confirmed_empty: bool,
 }
 
 impl ReplayTimeline {
     pub(in crate::conversation_view) fn has_history_binding(&self) -> bool {
-        self.binding.is_some() || self.pending.is_some()
+        self.pending.is_some()
+            || (!self.confirmed_empty
+                && self.binding.as_ref().is_some_and(|b| b.read_on_mount))
     }
 }
 
@@ -322,6 +325,7 @@ impl ConversationView {
             self.reset_history();
         }
 
+        self.replay.confirmed_empty = false;
         let previous = self.replay.binding.replace(binding.clone());
         if previous
             .as_ref()
@@ -467,6 +471,10 @@ impl ConversationView {
                 .prepend(&page.snapshot, entries, |_| GroupDisclosure::new(cx));
             self.replay.earlier = page.earlier;
             self.replay.gap |= page.gap.is_some();
+            self.replay.confirmed_empty = matches!(read.position, ReplayPosition::Latest)
+                && self.replay.entries.rows.is_empty()
+                && self.replay.earlier.is_none()
+                && !self.replay.gap;
         } else {
             self.replay.retry = Some(read.position);
         }

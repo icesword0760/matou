@@ -205,6 +205,7 @@ pub struct ConversationView {
     pub(super) backfill_failed: bool,
     pub(super) restore_status: Option<matou_native_runtime::protocol::RestoreStatus>,
     pub(super) state_surface: Option<ConversationStateView>,
+    pub(super) last_error_detail: Option<String>,
 }
 
 impl ConversationView {
@@ -254,6 +255,7 @@ impl ConversationView {
             backfill_failed: false,
             restore_status: None,
             state_surface: None,
+            last_error_detail: None,
             timeline: Timeline::default(),
             copied_message: None,
             live_rows: LiveRows::default(),
@@ -612,6 +614,7 @@ impl ConversationView {
                 self.switch_failure = None;
             }
             self.retrying = false;
+            self.last_error_detail = None;
         }
         self.input.sync_engine(state);
         self.reconcile_next_setting();
@@ -760,14 +763,18 @@ impl ConversationView {
                 if matches!(code.as_str(), "CONVERSATION_RESTORE_FAILED" | "CONVERSATION_REQUEST_FAILED")
                     && message == matou_native_runtime::owner::UNVERIFIED_RESTORE_MESSAGE =>
             {
+                self.last_error_detail = Some(message);
                 self.state_surface = Some(ConversationStateView::RestoreUnverified);
                 self.set_engine(EngineState::RecoveryFailed, cx);
             }
-            ConversationUpdate::Error { code, .. }
+            ConversationUpdate::Error { code, message }
                 if code == "CONVERSATION_RESTORE_FAILED"
                     || (self.retrying && code == "CONVERSATION_REQUEST_FAILED") =>
             {
                 self.retrying = false;
+                if !message.trim().is_empty() {
+                    self.last_error_detail = Some(message);
+                }
                 self.state_surface = Some(ConversationStateView::RecoveryFailed);
             }
             ConversationUpdate::Error { code, message } => {
@@ -1623,20 +1630,19 @@ impl Render for ConversationView {
         if let Some(sheet) = self.continuation_sheet(window,cx) {return sheet;}
         self.sync_composer_focus(window,cx);
         self.strip.sync(current, attempt, window);
-        let mut statuses: Vec<_> = self.host_statuses.iter().map(|s| s.state).collect();
-        for state in self.engine_status().into_iter().chain(
-            self.backfill_failed
-                .then_some(ConversationStateView::BackfillFailed),
-        ) {
-            if !statuses.contains(&state) {
-                statuses.push(state);
-            }
-        }
-        self.strip.validate_inspection(&statuses);
-        let state = current.map(|winner| {
-            let state = self.strip.inspected.unwrap_or(winner);
-            conversation_states::render(state, statuses, colors, self, window, cx)
-        });
+        let launchpad_visible = self.is_empty_launchpad_visible();
+        let use_center_recovery =
+            current.is_some() && !launchpad_visible && self.row_count() == 0 && !self.history_open;
+        let centered_recovery = if use_center_recovery {
+            current.map(|winner| conversation_states::render_centered(winner, colors, self, window, cx))
+        } else {
+            None
+        };
+        let state = if launchpad_visible || use_center_recovery {
+            None
+        } else {
+            current.map(|winner| conversation_states::render_inline(winner, colors, self, window, cx))
+        };
         if self.history_open && self.send_action.is_some() {
             return self
                 .render_history(colors, cx)
@@ -1782,11 +1788,15 @@ impl Render for ConversationView {
                         .min_h_0(),
                     )
                     .when(
-                        self.is_empty_launchpad_visible() && request.is_none(),
+                        launchpad_visible && request.is_none(),
                         |well| {
                             let width = f32::from(self.list.viewport_bounds().size.width);
                             well.child(self.render_empty_launchpad(style, width, window, cx))
                         },
+                    )
+                    .when(
+                        !launchpad_visible && request.is_none(),
+                        |well| well.children(centered_recovery),
                     )
                     .child(
                         div()
@@ -2941,23 +2951,21 @@ mod tests {
             let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
             view.history_open = true;
             view.send_action = Some(Arc::new(|_| true));
-            view.host_statuses.push(HostStatus {
-                state: ConversationStateView::ProviderFailed,
-                reason: "Provider recovery failed".into(),
-                enabled: vec![StatusAction::RetryProvider, StatusAction::FreshCli],
-                revision: None,
-            });
+            view.retry = Some(Arc::new(|| true));
+            view.engine = EngineState::RecoveryFailed;
+            view.last_error_detail = Some("Provider recovery failed".into());
             view
         });
         let mut visual = VisualTestContext::from_window(host.into(), &app);
-        visual.simulate_resize(size(px(1200.), px(780.)));
+        visual.simulate_resize(size(px(520.), px(780.)));
         visual.update(|w, cx| w.draw(cx).clear());
-        let more = visual.debug_bounds("card-status-more").unwrap();
-        visual.simulate_click(more.center(), Modifiers::none());
+        let strip = visual.debug_bounds("card-status-strip").unwrap();
+        let toggle = visual.debug_bounds("card-status-details-toggle").unwrap();
+        assert!(strip.right() <= px(520.) && toggle.right() <= strip.right(), "{strip:?}");
+        visual.simulate_click(toggle.center(), Modifiers::none());
         visual.update(|w, cx| w.draw(cx).clear());
-        let menu = visual.debug_bounds("card-context-menu-panel").unwrap();
-        assert!(menu.bottom() <= px(772.) && menu.right() <= px(1192.), "{menu:?}");
-        assert!(menu.origin.y <= more.center().y && menu.size.height >= px(56.));
+        let details = visual.debug_bounds("card-status-details").unwrap();
+        assert!(details.right() <= strip.right() && details.bottom() <= px(780.), "{details:?}");
     }
 
     #[::core::prelude::v1::test]

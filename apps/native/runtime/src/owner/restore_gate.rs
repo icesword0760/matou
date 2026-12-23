@@ -13,6 +13,11 @@ impl std::fmt::Display for PreflightBlocked {
 }
 impl std::error::Error for PreflightBlocked {}
 
+pub(super) enum RestoredBaseline {
+    Verified(restore::Baseline),
+    LegacyAdopt { expected_id: String },
+}
+
 impl ShellOwner {
     // Legacy clients cannot compare the restored ACP mode. Neither Inspect
     // nor a switch to an ordinary terminal may bypass the saved restriction.
@@ -29,6 +34,42 @@ impl ShellOwner {
             return Ok(Some(binding).filter(|b| !b.metadata["dshPermissionPending"].is_null()));
         }
         Ok(self.antigravity_binding(card_id)?.filter(|b| !b.metadata["acpPermissionPending"].is_null()))
+    }
+
+    pub(super) fn restore_baseline_or_legacy(
+        &self,
+        stored: &StoredSession,
+        provider: ProviderId,
+        binding: Option<&ProviderBinding>,
+        record: &ConversationModeRecord,
+        handoff: bool,
+    ) -> Result<Option<RestoredBaseline>> {
+        if !handoff
+            && self.unified_agent_view()
+            && let Some(bound) = binding
+            && bound.metadata["restore_baseline"].is_null()
+        {
+            if !bound.resumable
+                || bound.provider_session_id.trim().is_empty()
+                || bound.metadata["provider"]
+                    .as_str()
+                    .is_some_and(|v| v != provider_kind(provider))
+                || record
+                    .identity
+                    .as_ref()
+                    .is_some_and(|id| id != &bound.provider_session_id)
+                || bound.metadata["cwd"]
+                    .as_str()
+                    .is_some_and(|c| Path::new(c) != Path::new(&stored.cwd))
+            {
+                anyhow::bail!(PreflightBlocked(RestoreReason::IdentityMismatch));
+            }
+            return Ok(Some(RestoredBaseline::LegacyAdopt {
+                expected_id: bound.provider_session_id.clone(),
+            }));
+        }
+        self.restore_baseline(stored, provider, binding, record, handoff)
+            .map(|opt| opt.map(RestoredBaseline::Verified))
     }
 
     pub(super) fn restore_baseline(
@@ -96,6 +137,7 @@ pub(super) struct RestoreGate {
     pub launch: restore::Launch,
     pub unused: bool,
     pub previous: Option<restore::Baseline>,
+    pub legacy_adopt_id: Option<String>,
     pub current: Option<restore::Baseline>,
     pub status: Option<RestoreStatus>,
     pub buffer: VecDeque<ConversationWorkerEvent>,
@@ -259,102 +301,117 @@ impl ConversationCard {
                 Event::Envelope(ref envelope)
                     if matches!(envelope.event, conversation::ConversationEvent::Ready) =>
                 {
-                    let result = self
-                        .gate
-                        .previous
-                        .as_ref()
-                        .zip(self.gate.current.as_ref())
-                        .filter(|(_, now)| {
-                            envelope.meta.provider == self.spec.provider
-                                && envelope.meta.card_id == self.spec.card_id
-                                && envelope.meta.session_id == now.facts.id
-                        })
-                        .ok_or(RestoreReason::IdentityMismatch)
-                        .and_then(|(old, now)| {
-                            if self.gate.unused {
-                                return restore::verify_unused(old, now);
-                            }
-                            if self.spec.provider == ProviderId::Claude
-                                && !self.launch_metadata["claudePermissionPending"].is_null()
-                                && now.facts.permission != Some(crate::protocol::PermissionFact::Claude(crate::protocol::ClaudeMode::Plan))
-                            {
-                                return Err(RestoreReason::PermissionUnreadable);
-                            }
-                            if self.spec.provider == ProviderId::Antigravity
-                                && !self.launch_metadata["acpPermissionPending"].is_null()
-                                && now.facts.permission != Some(crate::protocol::PermissionFact::Antigravity(crate::protocol::AgMode::Plan))
-                            {
-                                return Err(RestoreReason::PermissionUnreadable);
-                            }
-                            if self.spec.provider == ProviderId::Codex
-                                && !self.launch_metadata["codexPermissionPending"].is_null()
-                            {
-                                // A timeout is not proof of a write. Only accept the exact
-                                // original or the reviewed alternative on this same thread.
-                                let target =
-                                    self.launch_metadata["codexPermissionPending"]["target"]
-                                        .as_str();
-                                let preset =
-                                    target.and_then(crate::protocol::CodexProfile::from_id);
-                                if preset.is_some()
-                                    || matches!(target, Some("PlanOn" | "PlanOff"))
-                                        && old
+                    let result = if self.gate.previous.is_none()
+                        && let Some(expected_id) = self.gate.legacy_adopt_id.as_deref()
+                    {
+                        self.gate
+                            .current
+                            .as_ref()
+                            .filter(|now| {
+                                envelope.meta.provider == self.spec.provider
+                                    && envelope.meta.card_id == self.spec.card_id
+                                    && envelope.meta.session_id == expected_id
+                                    && now.facts.id == expected_id
+                            })
+                            .map(|_| RestoreStatus::Restored)
+                            .ok_or(RestoreReason::IdentityMismatch)
+                    } else {
+                        self.gate
+                            .previous
+                            .as_ref()
+                            .zip(self.gate.current.as_ref())
+                            .filter(|(_, now)| {
+                                envelope.meta.provider == self.spec.provider
+                                    && envelope.meta.card_id == self.spec.card_id
+                                    && envelope.meta.session_id == now.facts.id
+                            })
+                            .ok_or(RestoreReason::IdentityMismatch)
+                            .and_then(|(old, now)| {
+                                if self.gate.unused {
+                                    return restore::verify_unused(old, now);
+                                }
+                                if self.spec.provider == ProviderId::Claude
+                                    && !self.launch_metadata["claudePermissionPending"].is_null()
+                                    && now.facts.permission != Some(crate::protocol::PermissionFact::Claude(crate::protocol::ClaudeMode::Plan))
+                                {
+                                    return Err(RestoreReason::PermissionUnreadable);
+                                }
+                                if self.spec.provider == ProviderId::Antigravity
+                                    && !self.launch_metadata["acpPermissionPending"].is_null()
+                                    && now.facts.permission != Some(crate::protocol::PermissionFact::Antigravity(crate::protocol::AgMode::Plan))
+                                {
+                                    return Err(RestoreReason::PermissionUnreadable);
+                                }
+                                if self.spec.provider == ProviderId::Codex
+                                    && !self.launch_metadata["codexPermissionPending"].is_null()
+                                {
+                                    // A timeout is not proof of a write. Only accept the exact
+                                    // original or the reviewed alternative on this same thread.
+                                    let target =
+                                        self.launch_metadata["codexPermissionPending"]["target"]
+                                            .as_str();
+                                    let preset =
+                                        target.and_then(crate::protocol::CodexProfile::from_id);
+                                    if preset.is_some()
+                                        || matches!(target, Some("PlanOn" | "PlanOff"))
+                                            && old
+                                                .facts
+                                                .permission
+                                                .and_then(|p| p.codex_profile())
+                                                .is_some()
+                                    {
+                                        let before = old
                                             .facts
                                             .permission
-                                            .and_then(|p| p.codex_profile())
-                                            .is_some()
-                                {
-                                    let before = old
-                                        .facts
-                                        .permission
-                                        .ok_or(RestoreReason::PermissionUnreadable)?;
-                                    let after = now
-                                        .facts
-                                        .permission
-                                        .ok_or(RestoreReason::PermissionUnreadable)?;
-                                    let observed = after
-                                        .codex_profile()
-                                        .ok_or(RestoreReason::PermissionUnreadable)?;
-                                    if now.facts.network != observed.network()
-                                        || now.facts.read_scope != observed.read_scope()
-                                        || preset.is_some() && before.planning() != after.planning()
-                                        || (Some(observed) != before.codex_profile()
-                                            && preset != Some(observed))
+                                            .ok_or(RestoreReason::PermissionUnreadable)?;
+                                        let after = now
+                                            .facts
+                                            .permission
+                                            .ok_or(RestoreReason::PermissionUnreadable)?;
+                                        let observed = after
+                                            .codex_profile()
+                                            .ok_or(RestoreReason::PermissionUnreadable)?;
+                                        if now.facts.network != observed.network()
+                                            || now.facts.read_scope != observed.read_scope()
+                                            || preset.is_some() && before.planning() != after.planning()
+                                            || (Some(observed) != before.codex_profile()
+                                                && preset != Some(observed))
+                                        {
+                                            return Err(RestoreReason::PermissionUnreadable);
+                                        }
+                                        let mut expected = old.clone();
+                                        expected.facts.permission = Some(after);
+                                        expected.facts.read_scope = observed.read_scope();
+                                        expected.facts.network = observed.network();
+                                        return restore::verify(&expected, now);
+                                    }
+                                    // Existing approval-only transitions stay in the read-only sandbox.
+                                    if now.facts.network != Some(false) || now.facts.permission
+                                        .and_then(|p| p.plan_change(ProviderId::Codex)).is_none()
                                     {
                                         return Err(RestoreReason::PermissionUnreadable);
                                     }
+                                    let plan_ticket = matches!(
+                                        self.launch_metadata["codexPermissionPending"]["target"].as_str(),
+                                        Some("PlanOn" | "PlanOff")
+                                    );
+                                    let unchanged = |permission: Option<crate::protocol::PermissionFact>| {
+                                        permission.and_then(|p| if plan_ticket {
+                                            p.plan_change(ProviderId::Codex).map(|pair| pair.0)
+                                        } else {
+                                            p.planning().map(|active| if active { "plan" } else { "default" })
+                                        })
+                                    };
+                                    if unchanged(old.facts.permission) != unchanged(now.facts.permission) {
+                                        return Err(RestoreReason::PermissionUnreadable);
+                                    }
                                     let mut expected = old.clone();
-                                    expected.facts.permission = Some(after);
-                                    expected.facts.read_scope = observed.read_scope();
-                                    expected.facts.network = observed.network();
+                                    expected.facts.permission = now.facts.permission;
                                     return restore::verify(&expected, now);
                                 }
-                                // Existing approval-only transitions stay in the read-only sandbox.
-                                if now.facts.network != Some(false) || now.facts.permission
-                                    .and_then(|p| p.plan_change(ProviderId::Codex)).is_none()
-                                {
-                                    return Err(RestoreReason::PermissionUnreadable);
-                                }
-                                let plan_ticket = matches!(
-                                    self.launch_metadata["codexPermissionPending"]["target"].as_str(),
-                                    Some("PlanOn" | "PlanOff")
-                                );
-                                let unchanged = |permission: Option<crate::protocol::PermissionFact>| {
-                                    permission.and_then(|p| if plan_ticket {
-                                        p.plan_change(ProviderId::Codex).map(|pair| pair.0)
-                                    } else {
-                                        p.planning().map(|active| if active { "plan" } else { "default" })
-                                    })
-                                };
-                                if unchanged(old.facts.permission) != unchanged(now.facts.permission) {
-                                    return Err(RestoreReason::PermissionUnreadable);
-                                }
-                                let mut expected = old.clone();
-                                expected.facts.permission = now.facts.permission;
-                                return restore::verify(&expected, now);
-                            }
-                            restore::verify(old, now)
-                        });
+                                restore::verify(old, now)
+                            })
+                    };
                     if matches!(result, Err(RestoreReason::PermissionWider) | Ok(Confirm { .. }))
                         && let Some(target) = self.acp_restore_target()
                     {
@@ -1392,5 +1449,53 @@ mod tests {
         assert!(!owner.conversation_cards.contains_key(ID));
         assert_eq!(owner.dsh_binding(ID)?.unwrap().metadata, bound.metadata);
         Ok(())
+    }
+
+    #[test]
+    fn legacy_cli_binding_without_baseline_auto_adopts_and_persists_baseline() -> Result<()> {
+        let _guard = TEST_CARD.lock().unwrap();
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let root = root.as_path();
+        let mut owner = initial(root, "codex")?;
+        let cwd = owner.session(ID)?.unwrap().cwd;
+        // Strip restore_baseline and mark stale CLI 'restoring' state to simulate
+        // an existing historical CLI session opened under unified UI Conversation mode.
+        let legacy_meta = json!({
+            "provider": "codex",
+            "cwd": cwd,
+            "model": "legacy-cli-model",
+            "permissionMode": "default"
+        });
+        owner.connection.execute(
+            "UPDATE provider_bindings SET metadata_json = ?1, restore_state = 'restoring' WHERE session_id = ?2",
+            rusqlite::params![legacy_meta.to_string(), ID],
+        )?;
+        assert_eq!(owner.clear_stale_restoring_agent_bindings()?, 1);
+        assert_eq!(owner.codex_binding(ID)?.unwrap().restore_state, "none");
+        // Re-open with unified_agent_view (composer_v1 + restore_verification_v1)
+        // and verify it seamlessly adopts the legacy binding on matching identity.
+        owner.shutdown()?;
+        drop(owner);
+        let matou_native_core::startup::BootstrapResult::Writable {
+            connection,
+            ownership,
+            ..
+        } = matou_native_core::startup::open(root, &Uuid::new_v4().to_string())?
+        else {
+            anyhow::bail!("db")
+        };
+        let mut owner = ShellOwner::new(connection, ownership, || Uuid::new_v4().to_string())?;
+        owner.composer_v1 = true;
+        owner.restore_verification_v1 = true;
+        owner.conversation_fixtures = false;
+        spawn(&mut owner, root, "restore-same")?;
+        poll(&mut owner, bound)?;
+        assert_eq!(owner.conversation_cards[ID].gate.status, Some(Restored));
+        let updated = owner.codex_binding(ID)?.unwrap();
+        assert_eq!(updated.restore_state, "none");
+        assert_eq!(updated.metadata["restore_baseline"]["version"], 1);
+        assert_eq!(updated.metadata["restore_baseline"]["facts"]["id"], "thread-1");
+        close(&mut owner)
     }
 }

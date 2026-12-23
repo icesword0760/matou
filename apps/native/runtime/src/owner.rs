@@ -2954,6 +2954,7 @@ pub struct ShellOwner {
     // Only a live shell promotion may treat its own shell runs as pre-launch.
     // Never infer this from the saved view after a restart.
     pending_conversation_starts: HashSet<String>,
+    fresh_conversation_starts: HashSet<String>,
     conversation_cards: HashMap<String, ConversationCard>,
     retired_workers: Vec<(String, conversation::WorkerJoin)>,
     /// Live events survive a conversation-to-terminal handoff so the history
@@ -3454,6 +3455,7 @@ impl ShellOwner {
         let mut owner = Self {
             conversation_modes: HashSet::new(),
             pending_conversation_starts: HashSet::new(),
+            fresh_conversation_starts: HashSet::new(),
             conversation_cards: HashMap::new(),
             retired_workers: Vec::new(),
             asides: HashMap::new(),
@@ -3802,7 +3804,12 @@ impl ShellOwner {
                 } else {
                     None
                 };
+                let explicit_fresh = self.fresh_conversation_starts.contains(card_id);
+                if explicit_fresh {
+                    binding = None;
+                }
                 let needs_restore = self.composer_v1
+                    && !explicit_fresh
                     && (binding.is_some() && !options_only
                         || record.requires_verified_restore()
                         || (!options_only && record_override.is_none()
@@ -3827,10 +3834,22 @@ impl ShellOwner {
                 if permission_pending && (!needs_restore || !recheck_permission || record_override.is_some()) {
                     return Err(anyhow::Error::msg(restore_gate::PERMISSION_PENDING));
                 }
-                let baseline = if needs_restore {
-                    self.restore_baseline(&stored, provider, binding.as_ref(), &record, record_override.is_some())?
+                let (baseline, legacy_adopt_id) = if needs_restore {
+                    match self.restore_baseline_or_legacy(
+                        &stored,
+                        provider,
+                        binding.as_ref(),
+                        &record,
+                        record_override.is_some(),
+                    )? {
+                        Some(restore_gate::RestoredBaseline::Verified(old)) => (Some(old), None),
+                        Some(restore_gate::RestoredBaseline::LegacyAdopt { expected_id }) => {
+                            (None, Some(expected_id))
+                        }
+                        None => (None, None),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 let baseline = if provider == ProviderId::Dsh && needs_restore && record_override.is_some() {
                     Some(self.launching_dsh.clone().context(UNVERIFIED_RESTORE_MESSAGE)?)
@@ -4058,8 +4077,10 @@ impl ShellOwner {
                 }
                 // A normal restart has a persisted baseline, whereas a live
                 // transfer must reconnect to its original released listener.
-                let cold_codex = provider == ProviderId::Codex && baseline.is_some()
-                    && record_override.is_none() && !permission_pending;
+                let cold_codex = provider == ProviderId::Codex
+                    && (baseline.is_some() || legacy_adopt_id.is_some())
+                    && record_override.is_none()
+                    && !permission_pending;
                 let managed_root = (self.composer_v1 && self.restore_verification_v1 && (!needs_restore || cold_codex))
                     .then_some(root);
                 if let Some(brief)=record.handoff_seed.take(){
@@ -4086,10 +4107,14 @@ impl ShellOwner {
                     card.gate.unused = unused;
                     card.gate.previous = Some(old);
                     card.gate.status = Some(RestoreStatus::Checking);
+                } else if let Some(expected_id) = legacy_adopt_id {
+                    card.gate.legacy_adopt_id = Some(expected_id);
+                    card.gate.status = Some(RestoreStatus::Checking);
                 }
                 self.conversation_cards.insert(card_id.to_owned(), card);
             }
             self.pending_conversation_starts.remove(card_id);
+            self.fresh_conversation_starts.remove(card_id);
         }
         self.conversation_cards
             .get_mut(card_id)
@@ -5111,7 +5136,7 @@ impl ShellOwner {
                                 });
                             }
                         }
-                        if card.gate.previous.is_some() {
+                        if card.gate.previous.is_some() || card.gate.legacy_adopt_id.is_some() {
                             updates.insert(0,ConversationUpdate::Restore(RestoreStatus::Restored));
                         }
                     }
@@ -7324,6 +7349,80 @@ impl ShellOwner {
         Ok(())
     }
 
+    pub(crate) fn clear_stale_restoring_agent_bindings(&mut self) -> Result<usize> {
+        sessions::clear_stale_restoring_agent_bindings(&mut self.connection, now())
+    }
+
+    /// Escape hatch for cards whose historical provider session can no longer be
+    /// restored: expires the stale provider binding (preserving history records),
+    /// keeps the card's current working directory and draft, and boots a clean
+    /// fresh conversation of the same Agent.
+    pub fn start_fresh_conversation_in_same_dir(
+        &mut self,
+        root: &Path,
+        session_id: &str,
+    ) -> Result<()> {
+        ensure!(!self.control_is_read_only()?, "当前为只读模式，无法新建会话。");
+        let stored = self
+            .session(session_id)?
+            .filter(|s| s.archived_at.is_none())
+            .context("会话不存在或已关闭。")?;
+        ensure!(stored.kind != "shell", "普通终端卡无需重开 UI 会话。");
+        ensure!(
+            !self.has_shell_worker(session_id) && !self.mode_switches.contains_key(session_id),
+            "当前卡片忙碌中，请稍后再试。"
+        );
+        let record = ConversationModeRecord::load(root, session_id)?;
+        let preserved_draft = self
+            .conversation_cards
+            .get(session_id)
+            .map(|c| c.draft.clone())
+            .or(record.draft);
+        let preserved_reattach = self
+            .conversation_cards
+            .get(session_id)
+            .map_or(record.reattach_materials, |c| !c.materials.anchors.is_empty());
+        let owned_run_id = self
+            .conversation_cards
+            .get(session_id)
+            .and_then(|c| c.conversation_run_id.clone());
+
+        if let Some(card) = self.conversation_cards.remove(session_id) {
+            self.retired_workers.retain_mut(|(_, worker)| !worker.finished_ok());
+            self.retired_workers.push((session_id.to_owned(), card.worker.retire()));
+        }
+        self.conversation_timelines.remove(session_id);
+        self.conversation_replay.remove(session_id);
+        self.switch_blocked.remove(session_id);
+
+        let cmd_id = (self.next_id)();
+        let commit = sessions::expire_provider_bindings_for_fresh_start(
+            &mut self.connection,
+            &command(
+                cmd_id.clone(),
+                "session.start-fresh-same-dir",
+                format!("{session_id}:{cmd_id}"),
+            ),
+            session_id,
+            owned_run_id.as_deref(),
+            now(),
+        )?;
+        self.pending.push(OwnerEvent::Domain(commit));
+
+        let next_record = ConversationModeRecord {
+            conversation_mode: ConversationMode::Conversation,
+            draft: preserved_draft,
+            reattach_materials: preserved_reattach,
+            ..Default::default()
+        };
+        next_record.save(root, session_id)?;
+        self.conversation_modes.insert(session_id.to_owned());
+        self.pending_conversation_starts.insert(session_id.to_owned());
+        self.fresh_conversation_starts.insert(session_id.to_owned());
+        self.conversation_action(root, session_id, ConversationAction::Inspect);
+        Ok(())
+    }
+
     pub fn create_shell_sibling(
         &mut self,
         command: &CommandMetadata,
@@ -7883,6 +7982,12 @@ impl ShellOwner {
                 if has_run {
                     candidates.push((id, workspace, automatic));
                 }
+                continue;
+            }
+            if self.unified_agent_view() {
+                // All Agent cards run in UI Conversation mode; never schedule legacy
+                // PTY startup launches or flip provider_bindings.restore_state to
+                // 'restoring' for cards that will not spawn a terminal PTY.
                 continue;
             }
             if kind == "antigravity" {

@@ -82,36 +82,39 @@ impl Workspace {
             }
             add(State::EgressPaused, v.message, enabled);
         }
-        // Account recovery owns the retry action while a quota issue is active.
-        let provider = self.provider_restore_banner(id, node).filter(|_| {
-            self.read_only.is_some() || self.wiring.is_detached(id)
-                || self.quota_issue_for_banner(id, Some(node)).is_none()
-        });
-        if matches!(
-            provider,
-            Some(
-                ProviderRestoreBanner::Restoring
-                    | ProviderRestoreBanner::Failed { pending: true, .. }
-            )
-        ) {
-            add(State::ProviderRestoring, String::new(), vec![]);
-        }
-        if let Some(ProviderRestoreBanner::Failed {
-            reason,
-            retry_blocked,
-            fresh_blocked,
-            pending: false,
-            ..
-        }) = provider
-        {
-            let mut enabled = vec![Action::History];
-            if retry_blocked.is_none() {
-                enabled.push(Action::RetryProvider);
+        // Legacy PTY terminal restore banners only apply to terminal cards.
+        // Conversation UI cards own their single authoritative recovery state.
+        if terminal {
+            let provider = self.provider_restore_banner(id, node).filter(|_| {
+                self.read_only.is_some() || self.wiring.is_detached(id)
+                    || self.quota_issue_for_banner(id, Some(node)).is_none()
+            });
+            if matches!(
+                provider,
+                Some(
+                    ProviderRestoreBanner::Restoring
+                        | ProviderRestoreBanner::Failed { pending: true, .. }
+                )
+            ) {
+                add(State::ProviderRestoring, String::new(), vec![]);
             }
-            if fresh_blocked.is_none() {
-                enabled.push(Action::FreshCli);
+            if let Some(ProviderRestoreBanner::Failed {
+                reason,
+                retry_blocked,
+                fresh_blocked,
+                pending: false,
+                ..
+            }) = provider
+            {
+                let mut enabled = vec![Action::History];
+                if retry_blocked.is_none() {
+                    enabled.push(Action::RetryProvider);
+                }
+                if fresh_blocked.is_none() {
+                    enabled.push(Action::FreshCli);
+                }
+                add(State::ProviderFailed, reason.into(), enabled);
             }
-            add(State::ProviderFailed, reason.into(), enabled);
         }
         if let Some(f) = self.start_failure_card(id, node) {
             add(
@@ -334,29 +337,16 @@ impl Workspace {
         &self,
         id: &str,
         terminal: Option<Entity<TerminalStrip>>,
-        conversation: Option<Entity<ConversationView>>,
-        w: &mut Window,
+        _conversation: Option<Entity<ConversationView>>,
+        _w: &mut Window,
         c: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let conversation = conversation.filter(|v| v.read(c).has_strip());
-        if terminal.is_none() && conversation.is_none() {
-            return None;
-        }
-        let focus = if let Some(t) = &terminal {
-            t.read(c).header_focus.clone()
-        } else {
-            w.use_keyed_state(
-                SharedString::from(format!("status-header-focus-{id}")),
-                c,
-                |_, c| c.focus_handle().tab_stop(true),
-            )
-            .read(c)
-            .clone()
-        };
-        let origin = terminal
-            .as_ref()
-            .map(|t| t.read(c).header_origin.clone())
-            .unwrap_or_default();
+        // Conversation cards surface recovery controls directly inside the card
+        // body (centered card when empty, in-card light strip when populated),
+        // so the redundant header button is only kept for plain terminal strips.
+        let terminal = terminal?;
+        let focus = terminal.read(c).header_focus.clone();
+        let origin = terminal.read(c).header_origin.clone();
         let bounds = origin.clone();
         let label = self.locale.text("状态与恢复", "Status and recovery");
         Some(
@@ -379,11 +369,7 @@ impl Workspace {
                     ),
                 &focus,
                 move |_, w, c| {
-                    if let Some(t) = &terminal {
-                        t.update(c, |t, c| t.open_menu(origin.get(), w, c));
-                    } else if let Some(v) = &conversation {
-                        v.update(c, |v, c| v.open_status_menu(origin.get(), w, c));
-                    }
+                    terminal.update(c, |t, c| t.open_menu(origin.get(), w, c));
                 },
                 c,
             ),

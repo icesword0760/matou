@@ -7222,6 +7222,7 @@ impl Workspace {
                     | Command::CreateShellSibling { .. }
                     | Command::CreatePrimarySessionSibling { .. }
                     | Command::ReconfigureEmptyCard { .. }
+                    | Command::StartFreshConversationInSameDir { .. }
                     | Command::CreateAgentSibling { .. }
                     | Command::ForkSession { .. }
             )
@@ -7279,6 +7280,7 @@ impl Workspace {
                     | Command::CreateShellSibling { .. }
                     | Command::CreatePrimarySessionSibling { .. }
                     | Command::ReconfigureEmptyCard { .. }
+                    | Command::StartFreshConversationInSameDir { .. }
                     | Command::CreateAgentSibling { .. }
                     | Command::ReorderScene { .. }
             )
@@ -9717,6 +9719,16 @@ impl Workspace {
                         target_kind: "shell".into(),
                         target_cwd: None,
                         draft_text: None,
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            LaunchpadAction::StartFreshInSameDir => {
+                self.conversation.prepare_reconfigure(id, false);
+                self.send(
+                    Command::StartFreshConversationInSameDir {
+                        session_id: id.to_owned(),
                     },
                     cx,
                 );

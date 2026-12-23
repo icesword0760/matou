@@ -675,6 +675,96 @@ pub fn reconfigure_untouched_session(
     })
 }
 
+/// Clears stale legacy terminal `restore_state = 'restoring'` flags left behind
+/// on active Agent sessions now that all Agent cards run in UI Conversation mode.
+pub fn clear_stale_restoring_agent_bindings(db: &mut Connection, now: i64) -> Result<usize> {
+    let tx = db.transaction()?;
+    let cleared = tx.execute(
+        "UPDATE provider_bindings
+            SET restore_state = 'none',
+                restore_error = NULL,
+                updated_at = ?1
+          WHERE restore_state = 'restoring'
+            AND session_id IN (
+                SELECT id FROM sessions
+                 WHERE archived_at IS NULL
+                   AND kind IN ('codex', 'claude-code', 'antigravity', 'dsh')
+            )",
+        [now],
+    )?;
+    tx.execute(
+        "UPDATE sessions
+            SET work_status = 'idle',
+                updated_at = ?1
+          WHERE archived_at IS NULL
+            AND kind IN ('codex', 'claude-code', 'antigravity', 'dsh')
+            AND work_status = 'starting'
+            AND NOT EXISTS (
+                SELECT 1 FROM session_runs
+                 WHERE session_id = sessions.id
+                   AND status IN ('starting', 'running')
+            )",
+        [now],
+    )?;
+    tx.commit()?;
+    Ok(cleared)
+}
+
+/// Expires unrecoverable provider bindings on an active Agent card while
+/// preserving its working directory and historical DB records so the card can
+/// open a clean fresh conversation in the same directory.
+pub fn expire_provider_bindings_for_fresh_start(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    session_id: &str,
+    owned_run_id: Option<&str>,
+    now: i64,
+) -> Result<DomainCommit> {
+    execute(db, command, now, |tx, events| {
+        let before = require_session(tx, session_id)?;
+        ensure!(
+            before.kind != "shell" && before.archived_at.is_none(),
+            "only an active agent card can start a fresh conversation in the same directory"
+        );
+        if let Some(run_id) = owned_run_id
+            && let Some(run) = get_run(tx, run_id)?
+            && run.session_id == session_id
+            && matches!(run.status.as_str(), "starting" | "running")
+        {
+            let _ = interrupt_run_in_transaction(tx, command, run_id, now)?;
+        }
+        require_no_active_run(tx, session_id)?;
+        tx.execute(
+            "UPDATE provider_bindings
+                SET resume_state = 'expired',
+                    restore_state = 'none',
+                    restore_error = NULL,
+                    invalidated_at = COALESCE(invalidated_at, ?1),
+                    updated_at = ?1
+              WHERE session_id = ?2",
+            params![now, session_id],
+        )?;
+        tx.execute(
+            "UPDATE sessions
+                SET work_status = 'idle',
+                    updated_at = ?1,
+                    last_activity_at = ?1,
+                    version = version + 1
+              WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        let session = require_session(tx, session_id)?;
+        events.push(session_event(
+            command,
+            "session.updated",
+            &before,
+            now,
+            json!({"session": session}),
+        ));
+        Ok(serde_json::to_value(session)?)
+    })
+}
+
 pub fn return_promoted_claude_to_shell(
     db: &mut Connection,
     command: &CommandMetadata,

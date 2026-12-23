@@ -1315,6 +1315,9 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         draft_text: Option<String>,
     },
+    StartFreshConversationInSameDir {
+        session_id: String,
+    },
     SelectScene {
         scene_id: String,
     },
@@ -5269,6 +5272,9 @@ fn run_writable(
     let mut owner = ShellOwner::new(connection, ownership, id)?;
     owner.restore_verification_v1 = wiring.restore_verification_v1;
     owner.composer_v1 = wiring.composer_v1;
+    if owner.unified_agent_view() {
+        let _ = owner.clear_stale_restoring_agent_bindings();
+    }
     if initial_bootstrap_profile.is_agent()
         && hierarchy
             .session
@@ -6898,6 +6904,7 @@ fn run_writable_domain(
                     | Command::CreateShellSibling { .. }
                     | Command::CreatePrimarySessionSibling { .. }
                     | Command::ReconfigureEmptyCard { .. }
+                    | Command::StartFreshConversationInSameDir { .. }
                     | Command::CreateAgentSibling { .. }
                     | Command::ForkSession { .. }
                     | Command::RetryFork { .. }
@@ -6959,6 +6966,7 @@ fn run_writable_domain(
                         | Command::CreateShellSibling { .. }
                         | Command::CreatePrimarySessionSibling { .. }
                         | Command::ReconfigureEmptyCard { .. }
+                        | Command::StartFreshConversationInSameDir { .. }
                         | Command::CreateAgentSibling { .. }
                         | Command::RetryFork { .. }
                         | Command::SelectScene { .. }
@@ -9391,6 +9399,7 @@ fn run_writable_domain(
                 | Command::CreateShellSibling { .. }
                 | Command::CreatePrimarySessionSibling { .. }
                 | Command::ReconfigureEmptyCard { .. }
+                | Command::StartFreshConversationInSameDir { .. }
                 | Command::CreateAgentSibling { .. }
                 | Command::ForkSession { .. }
                 | Command::RetryFork { .. }
@@ -16025,6 +16034,9 @@ fn navigate(
                 target_cwd.as_deref(),
                 draft_text.as_deref(),
             )?;
+        }
+        Command::StartFreshConversationInSameDir { session_id } => {
+            owner.start_fresh_conversation_in_same_dir(data_root, &session_id)?;
         }
         Command::CreateAgentSibling {
             scene_id,
