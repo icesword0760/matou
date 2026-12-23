@@ -109,7 +109,7 @@ fn now_ms() -> i64 {
 // The two desktop OSes ship ICU. Use its Gregorian calendar so relative days
 // work across DST transitions without changing the terminal process's time zone.
 #[cfg_attr(target_os = "macos", link(name = "icucore"))]
-#[cfg_attr(windows, link(name = "icu.dll", kind = "raw-dylib"))]
+#[cfg_attr(windows, link(name = "icu", kind = "raw-dylib"))]
 unsafe extern "C" {
     fn ucal_open(
         zone: *const u16,
