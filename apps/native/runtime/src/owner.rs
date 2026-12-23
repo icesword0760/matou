@@ -1021,6 +1021,8 @@ struct ConversationModeRecord {
     continuations: continuations::Book,
     #[serde(default)]
     conversation_mode: ConversationMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_agent_choice: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backfill: Option<ConversationHistoryWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3754,6 +3756,10 @@ impl ShellOwner {
                 Some(record) => record.clone(),
                 None => ConversationModeRecord::load(root, card_id)?,
             };
+            ensure!(
+                !record.awaiting_agent_choice,
+                "会话尚未选择 Agent，暂不启动后台进程。"
+            );
             if self.conversation_fixtures {
                 #[cfg(feature = "conversation-fake")]
                 {
@@ -4440,6 +4446,13 @@ impl ShellOwner {
             }
             if mode == ConversationMode::Conversation {
                 self.conversation_modes.insert(card_id.into());
+                if record.awaiting_agent_choice {
+                    updates.push(ConversationUpdate::AwaitingAgentChoice(true));
+                    updates.push(ConversationUpdate::Draft(
+                        record.draft.clone().unwrap_or_default(),
+                    ));
+                    return Ok(updates);
+                }
                 let inspected = self.conversation_card(root, card_id).map(|card| {
                     let mut drained = card.continuation.project(card.resume_expected.is_some());
                     drained.extend(card.inspect_replay());
@@ -4489,6 +4502,9 @@ impl ShellOwner {
                 }));
             }
             return Ok(updates);
+        }
+        if record.awaiting_agent_choice {
+            return Ok(Vec::new());
         }
         ensure!(
             !self.mode_switches.contains_key(card_id) && record.switch_error().is_none(),
@@ -4676,9 +4692,7 @@ impl ShellOwner {
             return Err(ConversationFault::SWITCHING);
         }
         if ConversationModeRecord::load(root, card_id)
-            .map_err(|_| ConversationFault::NOT_READY)?
-            .switch_error()
-            .is_some()
+            .map_or(true, |record| record.switch_error().is_some() || record.awaiting_agent_choice)
         {
             return Err(ConversationFault::NOT_READY);
         }
@@ -7213,6 +7227,7 @@ impl ShellOwner {
         ids: &canvas::CanvasIds,
         messages: &canvas::CanvasMessages<'_>,
         profile: LaunchProfile,
+        awaiting_choice: bool,
         committed_at: i64,
     ) -> Result<Value> {
         ensure!(profile.is_agent(), "Primary session sibling must be an agent profile");
@@ -7234,7 +7249,11 @@ impl ShellOwner {
             committed_at,
             &sibling_profile,
         )?;
-        self.open_promoted_agent_in_conversation(root, &ids.session_id, "default")?;
+        if awaiting_choice {
+            self.open_standby_agent_launchpad(root, &ids.session_id)?;
+        } else {
+            self.open_promoted_agent_in_conversation(root, &ids.session_id, "default")?;
+        }
         Ok(created)
     }
 
@@ -7247,49 +7266,33 @@ impl ShellOwner {
         draft_text: Option<&str>,
     ) -> Result<()> {
         ensure!(!self.control_is_read_only()?, "当前为只读模式，无法修改会话。");
+        ensure!(
+            target_profile.is_agent(),
+            "如需普通终端，请直接新建终端卡。"
+        );
         let stored = self
             .session(session_id)?
             .filter(|s| s.archived_at.is_none())
             .context("会话不存在或已关闭。")?;
         ensure!(
             stored.kind != "shell",
-            "仅尚未发送消息的空会话卡可原地切换。"
+            "仅待选 Agent 的新建会话卡可点火启动。"
         );
         ensure!(
             !self.has_shell_worker(session_id)
                 && !self.mode_switches.contains_key(session_id)
                 && !self.asides.contains_key(session_id),
-            "当前卡片忙碌中，无法原地切换。"
+            "当前卡片忙碌中，请稍后再试。"
         );
         let record = ConversationModeRecord::load(root, session_id)?;
+        ensure!(
+            record.awaiting_agent_choice,
+            "当前卡片已选定 Agent，如需更换请新建会话卡。"
+        );
         ensure!(
             record.continuations.empty() && record.backfill.is_none(),
             "已有对话记录的卡片不能从空卡启动台改写。"
         );
-        if let Some(card) = self.conversation_cards.get(session_id) {
-            let has_live_timeline = self
-                .conversation_timelines
-                .get(session_id)
-                .is_some_and(|t| !t.items().is_empty());
-            ensure!(
-                !card.user_submitted_turn
-                    && !has_live_timeline
-                    && !card.has_unresolved_submit()
-                    && card.pending.is_none()
-                    && !card.outbox.active()
-                    && !matches!(
-                        card.state,
-                        EngineState::Ready {
-                            idle: false,
-                            ..
-                        } | EngineState::Ready {
-                            root_running: true,
-                            ..
-                        }
-                    ),
-                "首条消息已发出，无法再按空卡改写。"
-            );
-        }
         let validated_cwd = match target_cwd {
             Some(raw) => {
                 let path = Path::new(raw.trim());
@@ -7319,8 +7322,7 @@ impl ShellOwner {
             .and_then(|c| c.conversation_run_id.clone());
 
         if let Some(card) = self.conversation_cards.remove(session_id) {
-            self.retired_workers.retain_mut(|(_, worker)| !worker.finished_ok());
-            self.retired_workers.push((session_id.to_owned(), card.worker.retire()));
+            let _ = card.worker.shutdown();
         }
         self.conversation_timelines.remove(session_id);
         self.conversation_replay.remove(session_id);
@@ -7342,22 +7344,31 @@ impl ShellOwner {
         )?;
         self.pending.push(OwnerEvent::Domain(commit));
 
-        if target_profile == LaunchProfile::Shell {
-            let _ = std::fs::remove_file(conversation_mode_path(root, session_id));
-            self.conversation_modes.remove(session_id);
-            self.pending_conversation_starts.remove(session_id);
-        } else {
-            let next_record = ConversationModeRecord {
-                conversation_mode: ConversationMode::Conversation,
-                draft: preserved_draft,
-                reattach_materials: preserved_reattach,
-                ..Default::default()
-            };
-            next_record.save(root, session_id)?;
-            self.conversation_modes.insert(session_id.to_owned());
-            self.pending_conversation_starts.insert(session_id.to_owned());
-            self.fresh_conversation_starts.insert(session_id.to_owned());
-            self.conversation_action(root, session_id, ConversationAction::Inspect);
+        let next_record = ConversationModeRecord {
+            conversation_mode: ConversationMode::Conversation,
+            awaiting_agent_choice: false,
+            draft: preserved_draft,
+            reattach_materials: preserved_reattach,
+            ..Default::default()
+        };
+        next_record.save(root, session_id)?;
+        self.conversation_modes.insert(session_id.to_owned());
+        self.pending_conversation_starts.insert(session_id.to_owned());
+        self.fresh_conversation_starts.insert(session_id.to_owned());
+        self.pending.push(conversation_update(
+            session_id,
+            ConversationUpdate::AwaitingAgentChoice(false),
+        ));
+        self.conversation_action(root, session_id, ConversationAction::Inspect);
+        if self.composer_v1
+            && let Some(card) = self.conversation_cards.get_mut(session_id)
+        {
+            let subscribed = card.subscribe();
+            self.pending.extend(
+                subscribed
+                    .into_iter()
+                    .map(|update| conversation_update(session_id, update)),
+            );
         }
         Ok(())
     }
@@ -7401,8 +7412,7 @@ impl ShellOwner {
             .and_then(|c| c.conversation_run_id.clone());
 
         if let Some(card) = self.conversation_cards.remove(session_id) {
-            self.retired_workers.retain_mut(|(_, worker)| !worker.finished_ok());
-            self.retired_workers.push((session_id.to_owned(), card.worker.retire()));
+            let _ = card.worker.shutdown();
         }
         self.conversation_timelines.remove(session_id);
         self.conversation_replay.remove(session_id);
@@ -7424,6 +7434,7 @@ impl ShellOwner {
 
         let next_record = ConversationModeRecord {
             conversation_mode: ConversationMode::Conversation,
+            awaiting_agent_choice: false,
             draft: preserved_draft,
             reattach_materials: preserved_reattach,
             ..Default::default()
@@ -7432,7 +7443,21 @@ impl ShellOwner {
         self.conversation_modes.insert(session_id.to_owned());
         self.pending_conversation_starts.insert(session_id.to_owned());
         self.fresh_conversation_starts.insert(session_id.to_owned());
+        self.pending.push(conversation_update(
+            session_id,
+            ConversationUpdate::AwaitingAgentChoice(false),
+        ));
         self.conversation_action(root, session_id, ConversationAction::Inspect);
+        if self.composer_v1
+            && let Some(card) = self.conversation_cards.get_mut(session_id)
+        {
+            let subscribed = card.subscribe();
+            self.pending.extend(
+                subscribed
+                    .into_iter()
+                    .map(|update| conversation_update(session_id, update)),
+            );
+        }
         Ok(())
     }
 
@@ -8495,6 +8520,21 @@ impl ShellOwner {
         Ok(())
     }
 
+    pub(crate) fn open_standby_agent_launchpad(
+        &mut self,
+        root: &Path,
+        session_id: &str,
+    ) -> Result<()> {
+        let mut record = ConversationModeRecord::load(root, session_id)?;
+        record.conversation_mode = ConversationMode::Conversation;
+        record.awaiting_agent_choice = true;
+        record.initial_permission = None;
+        record.save(root, session_id)?;
+        self.conversation_modes.insert(session_id.to_owned());
+        self.pending_conversation_starts.remove(session_id);
+        Ok(())
+    }
+
     pub(crate) fn open_promoted_agent_in_conversation(
         &mut self,
         root: &Path,
@@ -8505,6 +8545,7 @@ impl ShellOwner {
         // can schedule a terminal restart. Inspect will start the provider once.
         let mut record = ConversationModeRecord::load(root, session_id)?;
         record.conversation_mode = ConversationMode::Conversation;
+        record.awaiting_agent_choice = false;
         record.initial_permission = (permission != "default").then(|| permission.to_owned());
         record.save(root, session_id)?;
         self.conversation_modes.insert(session_id.to_owned());

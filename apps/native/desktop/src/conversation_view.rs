@@ -558,6 +558,7 @@ impl ConversationView {
             return Some(failure);
         }
         match self.engine {
+            EngineState::Starting if !self.replay.has_history_binding() => self.state_surface,
             EngineState::Starting | EngineState::Recovering | EngineState::Switching => self
                 .state_surface
                 .or(Some(ConversationStateView::LoadingHistory)),
@@ -696,6 +697,17 @@ impl ConversationView {
                 cx.notify();
             }
             ConversationUpdate::Composer(event) => self.receive_composer(event,cx),
+            ConversationUpdate::AwaitingAgentChoice(awaiting) => {
+                let was_awaiting = self.launchpad.awaiting_choice;
+                self.launchpad.awaiting_choice = awaiting;
+                self.launchpad.igniting = false;
+                if was_awaiting
+                    && !awaiting
+                    && let Some(request) = &self.composer.request
+                {
+                    let _ = request(composer::ComposerRequest::Refresh(0));
+                }
+            }
             ConversationUpdate::Mode(_)
             | ConversationUpdate::SwitchConfirmation { .. }
             => {}
@@ -1727,11 +1739,7 @@ impl Render for ConversationView {
                             let input = self.input.focus.clone();
                             well.on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |view, _, window, cx| {
-                                    if view.launchpad.dir_menu_open {
-                                        view.launchpad.dir_menu_open = false;
-                                        cx.notify();
-                                    }
+                                cx.listener(move |_, _, window, _| {
                                     window.focus(&input);
                                 }),
                             )
@@ -1836,7 +1844,10 @@ impl Render for ConversationView {
             .when(!takeover, |area| area.children(request.take()))
             .children(state)
             .children(request)
-            .when(!takeover, |area| area.child(conversation_input::render(self, window, cx)))
+            .when(
+                !takeover && !self.is_choose_agent_stage_visible(),
+                |area| area.child(conversation_input::render(self, window, cx)),
+            )
             .children(self.image_viewer(cx))
             .children(self.feedback_dialog(window, cx))
             .into_any_element()

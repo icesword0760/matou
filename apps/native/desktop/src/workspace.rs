@@ -9065,6 +9065,26 @@ impl Workspace {
                         {
                             self.show_error_toast(message.clone(), cx);
                         }
+                        ConversationUpdate::AwaitingAgentChoice(awaiting) => {
+                            if awaiting {
+                                self.recovery.remove(&card_id);
+                                self.restoring_sessions.remove(&card_id);
+                                self.first_frame_content.remove(&card_id);
+                            }
+                            self.conversation
+                                .set_awaiting_choice(&card_id, awaiting, cx);
+                            if (self.active_level_focus() == Some(card_id.as_str())
+                                || self.wiring.is_detached(&card_id))
+                                && self.dialog.is_none()
+                                && self.settings.is_none()
+                            {
+                                if self.wiring.is_detached(&card_id) {
+                                    self.focus_detached_card(&card_id, cx);
+                                } else if let Some(focus) = self.card_content_focus(&card_id, cx) {
+                                    window.focus(&focus);
+                                }
+                            }
+                        }
                         update => self.conversation.apply(&card_id, update, cx),
                     }
                     cx.notify();
@@ -9479,8 +9499,15 @@ impl Workspace {
             view.preferences=self.conversation_prefs.effective(view.workspace_id.as_deref());
             view.agent_directory = self.graph_node(id)
                 .and_then(|node|node["cwd"].as_str()).map(str::to_owned);
-            let keep_dir_open = view.launchpad.dir_menu_open;
-            view.launchpad = self.build_launchpad_state(id, keep_dir_open);
+            let prev_focused = (!view.launchpad.focused_kind.is_empty())
+                .then(|| view.launchpad.focused_kind.clone());
+            let awaiting_choice =
+                self.conversation.is_awaiting_choice(id) || view.launchpad.awaiting_choice;
+            view.launchpad = self.build_launchpad_state(
+                awaiting_choice,
+                view.launchpad.igniting,
+                prev_focused,
+            );
             let (launchpad_host, launchpad_card) = (parent.clone(), target.clone());
             view.launchpad_action = Some(Rc::new(move |action, cx| {
                 let (launchpad_host, launchpad_card) =
@@ -9533,52 +9560,16 @@ impl Workspace {
 
     fn build_launchpad_state(
         &self,
-        id: &str,
-        keep_menu_open: bool,
+        awaiting_choice: bool,
+        igniting: bool,
+        prev_focused: Option<String>,
     ) -> crate::conversation_view::launchpad::LaunchpadState {
-        let workspace_root = self
-            .hierarchy
-            .as_ref()
-            .and_then(|h| h.workspace.as_ref())
-            .filter(|w| !w.root_directory.is_empty())
-            .map(|w| PathBuf::from(&w.root_directory));
-        let node = self.graph_node(id).or_else(|| self.hud_node(id));
-        let current_cwd = node
-            .and_then(|n| n["cwd"].as_str())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| workspace_root.clone());
-        let current_branch = node.and_then(|n| {
-            n["worktree"]["branch"]
-                .as_str()
-                .or_else(|| n["git"]["branch"].as_str())
-        });
-        let mut known_worktrees = Vec::new();
-        for peer in session_levels::nodes(&self.graph) {
-            if let (Some(branch), Some(wt_path)) = (
-                peer["worktree"]["branch"].as_str(),
-                peer["worktree"]["path"].as_str(),
-            ) && !wt_path.is_empty()
-            {
-                known_worktrees.push((branch.to_owned(), PathBuf::from(wt_path)));
-            }
-        }
-        let is_english = matches!(self.locale, InterfaceLocale::English);
-        let (current_dir_badge, dir_entries) =
-            crate::conversation_view::launchpad::collect_workspace_directories(
-                workspace_root.as_deref(),
-                current_cwd.as_deref(),
-                current_branch,
-                &known_worktrees,
-                is_english,
-            );
         crate::conversation_view::launchpad::LaunchpadState {
             enabled: true,
+            awaiting_choice,
+            igniting,
             primary_kind: self.primary_agent_kind.clone(),
-            current_cwd,
-            current_dir_badge,
-            dir_entries,
-            dir_menu_open: keep_menu_open,
+            focused_kind: prev_focused.unwrap_or_else(|| self.primary_agent_kind.clone()),
         }
     }
 
@@ -9593,13 +9584,25 @@ impl Workspace {
                 .graph_node(&id)
                 .and_then(|n| n["cwd"].as_str())
                 .map(str::to_owned);
-            let keep_open = view.read(cx).launchpad.dir_menu_open;
-            let next_state = self.build_launchpad_state(&id, keep_open);
+            let awaiting_from_wiring = self.conversation.is_awaiting_choice(&id);
+            let (awaiting_choice, igniting, prev_focused) = {
+                let read = view.read(cx);
+                let focused = if read.launchpad.primary_kind != self.primary_agent_kind {
+                    Some(self.primary_agent_kind.clone())
+                } else if !read.launchpad.focused_kind.is_empty() {
+                    Some(read.launchpad.focused_kind.clone())
+                } else {
+                    None
+                };
+                (
+                    awaiting_from_wiring || read.launchpad.awaiting_choice,
+                    read.launchpad.igniting,
+                    focused,
+                )
+            };
+            let next_state = self.build_launchpad_state(awaiting_choice, igniting, prev_focused);
             view.update(cx, |v, cx| {
-                let changed = v.launchpad.primary_kind != next_state.primary_kind
-                    || v.launchpad.current_cwd != next_state.current_cwd
-                    || v.launchpad.current_dir_badge != next_state.current_dir_badge
-                    || v.agent_directory != next_cwd_str;
+                let changed = v.launchpad != next_state || v.agent_directory != next_cwd_str;
                 if let Some(cwd) = next_cwd_str {
                     v.agent_directory = Some(cwd);
                 }
@@ -9648,40 +9651,15 @@ impl Workspace {
                 self.sync_conversation_launchpads(cx);
                 cx.notify();
             }
-            LaunchpadAction::SelectAgent {
-                target_kind,
-                draft_text,
-            } => {
-                // Keep the existing ConversationView mounted until runtime confirms
-                // the graph mode change; prevents getting stuck on "Opening session..."
-                // if reconfiguration is rejected or while switching in-place.
+            LaunchpadAction::SelectAgent { target_kind } => {
+                self.conversation
+                    .track_agent_view(id, ConversationMode::Conversation);
                 self.send(
                     Command::ReconfigureEmptyCard {
                         session_id: id.to_owned(),
                         target_kind,
                         target_cwd: None,
-                        draft_text: Some(draft_text),
-                    },
-                    cx,
-                );
-                cx.notify();
-            }
-            LaunchpadAction::SelectDirectory {
-                target_cwd,
-                draft_text,
-            } => {
-                let target_kind = self
-                    .graph_node(id)
-                    .and_then(|n| n["currentMode"].as_str())
-                    .filter(|k| *k != "shell")
-                    .unwrap_or("codex")
-                    .to_owned();
-                self.send(
-                    Command::ReconfigureEmptyCard {
-                        session_id: id.to_owned(),
-                        target_kind,
-                        target_cwd: Some(target_cwd.to_string_lossy().into_owned()),
-                        draft_text: Some(draft_text),
+                        draft_text: None,
                     },
                     cx,
                 );
@@ -14860,6 +14838,12 @@ impl Workspace {
     fn session_loader_tooltip(&self, id: &str, node: &Value) -> (&'static str, bool) {
         if let Some(reason) = self.session_loader_blocked_reason(id, node) {
             return (reason, false);
+        }
+        if self.conversation.is_awaiting_choice(id) {
+            return (
+                self.locale.text("载入历史会话", "Load historical session"),
+                true,
+            );
         }
         let label = match node["currentMode"].as_str() {
             Some("codex") => self.locale.text("载入 Codex 会话", "Load a Codex session"),
@@ -25173,22 +25157,32 @@ impl Render for Workspace {
                     .relative(),
                 )
             } else {
+                let choose_stage = self.conversation.is_awaiting_choice(id)
+                    || conversation
+                        .as_ref()
+                        .is_some_and(|v| v.read(cx).is_choose_agent_stage_visible());
                 let mut actions = Self::session_card_actions()
                     .on_children_prepainted({
                         let action_bounds = action_bounds.clone();
                         move |children, _, _| action_bounds.borrow_mut().extend(children)
                     })
-                    .children(badge)
-                    .children(self.status_header(
-                        id,
-                        strip.clone(),
-                        conversation.clone(),
-                        window,
-                        cx,
-                    ));
+                    .children((!choose_stage).then_some(badge).flatten())
+                    .children((!choose_stage).then(|| {
+                        self.status_header(
+                            id,
+                            strip.clone(),
+                            conversation.clone(),
+                            window,
+                            cx,
+                        )
+                    }).flatten());
                 if let Some(node) = node {
                     actions = actions.children(
                         card_header_actions(node, self.scene_membership_count() > 1)
+                        .filter(|action| {
+                            !choose_stage
+                                || matches!(action, CardHeaderAction::Load | CardHeaderAction::Remove)
+                        })
                         .filter_map(|action| match action {
                             CardHeaderAction::History => self.card_history_button(id, cx),
                             CardHeaderAction::Load => {
@@ -25204,19 +25198,30 @@ impl Render for Workspace {
                         }),
                     );
                 }
+                let display_title = if choose_stage {
+                    self.locale.text("新建会话", "New Session").to_owned()
+                } else {
+                    title.replace(['\r', '\n'], " ")
+                };
+                let display_mark = if choose_stage {
+                    None
+                } else {
+                    Self::session_provider_mark(
+                        id,
+                        node.and_then(|node| node["currentMode"].as_str()),
+                        self.locale,
+                        skin.card_header_is_dark(),
+                    )
+                };
+                let display_loading = if choose_stage { None } else { header_loading };
                 card.child(
                     Self::session_card_header_skinned(
-                        ui_text(title.replace(['\r', '\n'], " ")),
+                        ui_text(display_title),
                         actions,
                         &skin,
                         unread,
-                        Self::session_provider_mark(
-                            id,
-                            node.and_then(|node| node["currentMode"].as_str()),
-                            self.locale,
-                            skin.card_header_is_dark(),
-                        ),
-                        header_loading,
+                        display_mark,
+                        display_loading,
                         node.filter(|_| !in_split)
                             .and_then(|node| self.card_environment_badges(id, node, width, &skin)),
                         notification_badge(),
@@ -30293,11 +30298,30 @@ mod conversation_workspace_tests {
             cmd, Command::Conversation { card_id, action: ConversationAction::Inspect } if card_id == card
         )));
         confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        host.update(&mut app, |view, window, cx| {
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::AwaitingAgentChoice(true),
+                    },
+                },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
         let mut visual = VisualTestContext::from_window(host.into(), &app);
         visual.update(|window, cx| window.draw(cx).clear());
         assert!(
             visual.debug_bounds("conversation-empty-launchpad").is_some(),
-            "empty conversation card renders the scheme-1 launchpad before the first message"
+            "standby conversation card renders the Scheme 1 Choose-Agent stage before Agent selection"
+        );
+        assert!(
+            visual.debug_bounds("launchpad-dir-trigger").is_none()
+                && visual.debug_bounds("conversation-input-card").is_none(),
+            "directory switcher and bottom composer must not be rendered on the Scheme 1 Choose-Agent stage"
         );
         host.update(&mut app, |view, window, cx| {
             let menu = view.wiring_card_menu(card);
@@ -30310,10 +30334,7 @@ mod conversation_workspace_tests {
             let surface = view.conversation_view(card).unwrap();
             assert!(surface.read(cx).focus().is_focused(window));
             surface.update(cx, |conv, cx| {
-                conv.input.draft.update(cx, |input, cx| {
-                    input.replace_text_in_range(None, "@claude 帮我梳理登录逻辑", window, cx);
-                });
-                conv.composer_edited(cx);
+                conv.trigger_launchpad_agent("claude-code", cx);
             });
         })
         .unwrap();
@@ -30326,10 +30347,34 @@ mod conversation_workspace_tests {
                     session_id,
                     target_kind,
                     target_cwd: None,
-                    draft_text: Some(text),
-                } if session_id == card && target_kind == "claude-code" && text == "帮我梳理登录逻辑"
+                    draft_text: None,
+                } if session_id == card && target_kind == "claude-code"
             )),
-            "typing @claude + space on an empty card reconfigures the card in-place while preserving the remaining draft"
+            "selecting an Agent on the Choose-Agent stage ignites that Agent once"
+        );
+        host.update(&mut app, |view, window, cx| {
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::AwaitingAgentChoice(false),
+                    },
+                },
+                window,
+                cx,
+            );
+            let surface = view.conversation_view(card).unwrap();
+            assert!(
+                !surface.read(cx).is_choose_agent_stage_visible(),
+                "once an Agent is ignited, the Choose-Agent stage is permanently dismissed"
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            visual.debug_bounds("conversation-input-card").is_some(),
+            "once an Agent is ignited, the bottom composer input box mounts immediately"
         );
     }
 

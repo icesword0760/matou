@@ -882,12 +882,19 @@ impl Features {
     }
     pub fn permits_event(&self, event: &Event) -> bool {
         use crate::conversation::ConversationEvent;
-        let Event::Conversation { update: ConversationUpdate::Envelope(envelope), .. } = event else {
-            return true;
-        };
-        match envelope.event {
-            ConversationEvent::ContextUsageUpdated { .. } => self.context_usage_v1,
-            ConversationEvent::ResponseRetry { .. } => self.response_retry_v1,
+        match event {
+            Event::Conversation {
+                update: ConversationUpdate::AwaitingAgentChoice(_),
+                ..
+            } => self.composer_v1,
+            Event::Conversation {
+                update: ConversationUpdate::Envelope(envelope),
+                ..
+            } => match envelope.event {
+                ConversationEvent::ContextUsageUpdated { .. } => self.context_usage_v1,
+                ConversationEvent::ResponseRetry { .. } => self.response_retry_v1,
+                _ => true,
+            },
             _ => true,
         }
     }
@@ -1096,6 +1103,7 @@ pub enum ConversationUpdate {
     Restore(RestoreStatus),
     Composer(ComposerUpdate),
     Mode(crate::owner::ConversationMode),
+    AwaitingAgentChoice(bool),
     SwitchConfirmation {
         nonce: String,
         mode: crate::owner::ConversationMode,

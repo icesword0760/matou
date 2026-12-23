@@ -66,6 +66,7 @@ use crate::{conversation_view::ConversationView, skin_engine::ResolvedSkin};
 pub struct ConversationWiring {
     modes: HashMap<String, ConversationMode>,
     pending_modes: HashMap<String, ConversationMode>,
+    awaiting_choice: HashSet<String>,
     pub switch_status: HashMap<String, SwitchStatus>,
     pub terminal_frames_pending: HashSet<String>,
     // The scene graph only includes the visible tab. A hidden terminal has
@@ -103,8 +104,13 @@ impl ConversationWiring {
         if let Some(known) = self.inspected.get_mut(card) {
             if *known != provider {
                 *known = provider;
+                let was_conversation = self.mode(card) == ConversationMode::Conversation;
                 self.views.remove(card);
                 self.modes.remove(card);
+                if was_conversation {
+                    self.pending_modes
+                        .insert(card.into(), ConversationMode::Conversation);
+                }
                 let _ = send(runtime, generation, card, ConversationAction::Inspect);
             }
         } else if send(runtime, generation, card, ConversationAction::Inspect) {
@@ -239,8 +245,26 @@ impl ConversationWiring {
         }
     }
 
+    pub fn is_awaiting_choice(&self, card: &str) -> bool {
+        self.awaiting_choice.contains(card)
+    }
+
+    pub fn set_awaiting_choice(&mut self, card: &str, awaiting: bool, cx: &mut App) {
+        if awaiting {
+            self.awaiting_choice.insert(card.into());
+        } else {
+            self.awaiting_choice.remove(card);
+        }
+        if let Some(view) = self.views.get(card) {
+            view.update(cx, |view, cx| {
+                view.handle_runtime_update(ConversationUpdate::AwaitingAgentChoice(awaiting), cx);
+            });
+        }
+    }
+
     pub fn remove(&mut self, card: &str) {
         self.reject_mode_change(card);
+        self.awaiting_choice.remove(card);
         self.switch_status.remove(card);
         self.terminal_frames_pending.remove(card);
         self.views.remove(card);
@@ -252,6 +276,7 @@ impl ConversationWiring {
     pub fn disconnect(&mut self, cx: &mut App) {
         self.inspected.clear();
         self.pending_modes.clear();
+        self.awaiting_choice.clear();
         self.terminal_frames_pending.clear();
         for view in self.views.values() {
             view.update(cx, |view, cx| {
@@ -295,8 +320,12 @@ impl ConversationWiring {
             let card = card.to_owned();
             move |action| send(&runtime, generation, &card, action)
         });
+        let awaiting_choice = self.awaiting_choice.contains(card);
         view.update(cx, |view, _| {
             view.configure_provider(provider);
+            if awaiting_choice {
+                view.launchpad.awaiting_choice = true;
+            }
             view.composer.card = Some(card.into());
             if view.composer.connection != generation {
                 view.composer.disconnect();

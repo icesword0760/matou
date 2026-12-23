@@ -390,41 +390,6 @@ impl ConversationView {
     }
 
     pub(crate) fn composer_edited(&mut self, cx: &mut Context<Self>) {
-        if self.is_empty_launchpad_visible() {
-            let matched = {
-                let editor = self.input.draft.read(cx);
-                if editor.composing() {
-                    None
-                } else {
-                    crate::conversation_view::launchpad::parse_agent_prefix_shortcut(&editor.text)
-                        .map(|(prefix_len, target)| {
-                            (prefix_len, target, editor.text[prefix_len..].to_owned())
-                        })
-                }
-            };
-            if let Some((prefix_len, target_kind, remaining)) = matched {
-                self.input
-                    .draft
-                    .update(cx, |e, cx| e.complete_word(0..prefix_len, "", cx));
-                self.composer.close();
-                self.launchpad.dir_menu_open = false;
-                if target_kind != self.current_agent_kind() {
-                    if let Some(cb) = self.launchpad_action.clone() {
-                        cb(
-                            crate::conversation_view::launchpad::LaunchpadAction::SelectAgent {
-                                target_kind: target_kind.to_owned(),
-                                draft_text: remaining,
-                            },
-                            cx,
-                        );
-                    }
-                } else {
-                    self.sync_composer_draft(cx);
-                }
-                cx.notify();
-                return;
-            }
-        }
         let editor = self.input.draft.read(cx);
         // Removing the slash token notifies the editor on the next GPUI
         // update. That notification belongs to the panel just opened.
@@ -1604,28 +1569,6 @@ impl ConversationView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.launchpad.dir_menu_open && e.keystroke.key == "escape" {
-            self.launchpad.dir_menu_open = false;
-            w.prevent_default();
-            cx.stop_propagation();
-            cx.notify();
-            return true;
-        }
-        if self.is_empty_launchpad_visible()
-            && !self.input.composing(cx)
-            && e.keystroke.modifiers.alt
-            && !e.keystroke.modifiers.platform
-            && !e.keystroke.modifiers.control
-            && let Some(target_kind) =
-                crate::conversation_view::launchpad::agent_kind_for_alt_digit(
-                    e.keystroke.key.as_str(),
-                )
-        {
-            w.prevent_default();
-            cx.stop_propagation();
-            self.trigger_launchpad_agent(target_kind, cx);
-            return true;
-        }
         if self.composer.menu.is_none() {
             if self.composer.vim == crate::rename_input::composer_vim::Mode::Off
                 || self.input.composing(cx)

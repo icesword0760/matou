@@ -164,6 +164,12 @@ impl ShellOwner {
             return Ok(());
         }
         let mut record = ConversationModeRecord::load(root, id)?;
+        if record.conversation_mode == ConversationMode::Conversation
+            && record.awaiting_agent_choice
+        {
+            self.conversation_modes.insert(id.to_owned());
+            return Ok(());
+        }
         if record.reserving_terminal && !self.starting_agent_terminals.contains_key(id) {
             record.conversation_mode = ConversationMode::Terminal;
             record.manual_override = record.reserving_manual_override;
@@ -1170,8 +1176,38 @@ mod tests {
         assert_eq!(ConversationMode::agent_launch_mode(root), Conversation);
 
         owner.promote_shell_to_agent("empty-card", LaunchProfile::Codex)?;
-        owner.open_promoted_agent_in_conversation(root, "empty-card", "default")?;
+        owner.open_standby_agent_launchpad(root, "empty-card")?;
 
+        // Standby card must emit AwaitingAgentChoice(true) on Inspect with 0 workers spawned.
+        let standby_updates =
+            owner.apply_conversation_action(root, "empty-card", ConversationAction::Inspect)?;
+        assert!(
+            standby_updates
+                .iter()
+                .any(|u| matches!(u, ConversationUpdate::AwaitingAgentChoice(true))),
+            "standby card must report AwaitingAgentChoice(true)"
+        );
+        assert!(
+            !owner.conversation_cards.contains_key("empty-card"),
+            "standby card must not spawn any ConversationCard worker before Agent selection"
+        );
+        let run_count: i64 = owner.connection.query_row(
+            "SELECT COUNT(*) FROM session_runs WHERE session_id = 'empty-card'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(run_count, 0, "standby card must create 0 session_runs");
+
+        // Restart alignment must preserve awaiting_agent_choice = true with 0 workers.
+        owner.conversation_modes.clear();
+        owner.align_agent_launch(root, "empty-card")?;
+        assert!(
+            ConversationModeRecord::load(root, "empty-card")?.awaiting_agent_choice,
+            "restart alignment must preserve standby awaiting_agent_choice"
+        );
+        assert!(!owner.conversation_cards.contains_key("empty-card"));
+
+        // One-way ignition selects the chosen Agent once and clears awaiting_agent_choice.
         let sub_str = sub_dir.to_string_lossy().into_owned();
         owner.reconfigure_empty_card(
             root,
@@ -1184,38 +1220,25 @@ mod tests {
         assert_eq!(updated.kind, "claude-code");
         assert_eq!(updated.title, "Claude");
         assert_eq!(updated.cwd, sub_str);
-        assert!(owner.fresh_sibling_session("empty-card")?);
         let saved_record = ConversationModeRecord::load(root, "empty-card")?;
         assert_eq!(saved_record.conversation_mode, Conversation);
+        assert!(!saved_record.awaiting_agent_choice);
         assert_eq!(
             saved_record.draft.as_ref().map(|d| d.text.as_str()),
             Some("保留的草稿内容")
         );
 
-        // Once a user prompt has been recorded in provider_bindings, launchpad reconfiguration must refuse.
-        owner.connection.execute(
-            "INSERT INTO provider_bindings (
-               id, session_id, provider, provider_session_id, resume_state, metadata_json,
-               created_at, updated_at
-             ) VALUES ('b1', 'empty-card', 'claude-code', 's1', 'available', '{\"observedUserPrompt\":true}', 1, 1)",
-            [],
-        )?;
+        // Once an Agent is ignited, a second in-place Agent reconfigure is rejected (one-way lock).
         assert!(
             owner
                 .reconfigure_empty_card(root, "empty-card", LaunchProfile::Dsh, None, None)
                 .is_err()
         );
-
-        // Clear the synthetic binding and verify converting an untouched card to plain Shell.
-        owner
-            .connection
-            .execute("DELETE FROM provider_bindings WHERE session_id='empty-card'", [])?;
-        owner.reconfigure_empty_card(root, "empty-card", LaunchProfile::Shell, None, None)?;
-        let shell_session = owner.session("empty-card")?.expect("converted shell");
-        assert_eq!(shell_session.kind, "shell");
-        assert_eq!(shell_session.title, "Shell");
-        assert_eq!(shell_session.cwd, sub_str);
-        assert!(!owner.conversation_modes.contains("empty-card"));
+        assert!(
+            owner
+                .reconfigure_empty_card(root, "empty-card", LaunchProfile::Shell, None, None)
+                .is_err()
+        );
         Ok(())
     }
 }

@@ -191,12 +191,13 @@ fn resolve_copy_and_detail(
 }
 
 fn cwd_short_label(view: &ConversationView) -> Option<String> {
-    let path = view.launchpad.current_cwd.as_deref()?;
+    let raw = view.agent_directory.as_deref().filter(|s| !s.is_empty())?;
+    let path = std::path::Path::new(raw);
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| path.to_str().unwrap_or_default());
+        .unwrap_or(raw);
     (!name.is_empty()).then(|| name.to_owned())
 }
 
@@ -388,8 +389,8 @@ pub(super) fn render_centered(
 
     if view.strip.expanded {
         let mut detail_text = detail;
-        if let Some(cwd) = view.launchpad.current_cwd.as_deref() {
-            detail_text = format!("{detail_text}\ncwd={}", cwd.display());
+        if let Some(cwd) = view.agent_directory.as_deref().filter(|s| !s.is_empty()) {
+            detail_text = format!("{detail_text}\ncwd={cwd}");
         }
         card = card.child(
             div()

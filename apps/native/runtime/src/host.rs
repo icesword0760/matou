@@ -5281,11 +5281,7 @@ fn run_writable(
             .as_ref()
             .is_some_and(|s| s.id == bootstrap_ids.session_id)
     {
-        let _ = owner.open_promoted_agent_in_conversation(
-            &data_root,
-            &bootstrap_ids.session_id,
-            "default",
-        );
+        let _ = owner.open_standby_agent_launchpad(&data_root, &bootstrap_ids.session_id);
     }
     let (sessions, clean_exit) = match run_writable_domain(
         options,
@@ -15777,11 +15773,7 @@ fn navigate(
             if default_card_profile.is_agent()
                 && result["created"]["session"]["id"].as_str() == Some(new_ids.session_id.as_str())
             {
-                owner.open_promoted_agent_in_conversation(
-                    data_root,
-                    &new_ids.session_id,
-                    "default",
-                )?;
+                owner.open_standby_agent_launchpad(data_root, &new_ids.session_id)?;
             }
         }
         Command::SelectWorkspace { workspace_id } => {
@@ -15876,11 +15868,7 @@ fn navigate(
             if default_card_profile.is_agent()
                 && result["created"]["session"]["id"].as_str() == Some(new_ids.session_id.as_str())
             {
-                owner.open_promoted_agent_in_conversation(
-                    data_root,
-                    &new_ids.session_id,
-                    "default",
-                )?;
+                owner.open_standby_agent_launchpad(data_root, &new_ids.session_id)?;
             }
         }
         Command::SelectTask { task_id } => {
@@ -15954,11 +15942,7 @@ fn navigate(
                     .session(&replacement_ids.session_id)?
                     .is_some_and(|s| s.archived_at.is_none())
             {
-                owner.open_promoted_agent_in_conversation(
-                    data_root,
-                    &replacement_ids.session_id,
-                    "default",
-                )?;
+                owner.open_standby_agent_launchpad(data_root, &replacement_ids.session_id)?;
             }
             return Ok((owner.hierarchy(window_id)?, disposed, None));
         }
@@ -15979,7 +15963,7 @@ fn navigate(
                 time,
             )?;
             if default_card_profile.is_agent() {
-                owner.open_promoted_agent_in_conversation(data_root, &ids.session_id, "default")?;
+                owner.open_standby_agent_launchpad(data_root, &ids.session_id)?;
             }
         }
         Command::CreatePrimarySessionSibling {
@@ -15988,6 +15972,7 @@ fn navigate(
             parent_session_id,
             target_kind,
         } => {
+            let awaiting_choice = matches!(target_kind.as_deref(), None | Some("default" | ""));
             let profile = match target_kind.as_deref() {
                 None | Some("default" | "") => LaunchProfile::default_agent(data_root),
                 Some(explicit) => LaunchProfile::from_agent_kind(explicit)
@@ -16007,12 +15992,13 @@ fn navigate(
                 data_root,
                 &metadata(
                     "hierarchy.create-primary-sibling",
-                    &json!({"input": input, "profile": profile.kind()}),
+                    &json!({"input": input, "profile": profile.kind(), "awaitingChoice": awaiting_choice}),
                 ),
                 &input,
                 &ids,
                 &messages,
                 profile,
+                awaiting_choice,
                 time,
             )?;
         }
@@ -16219,11 +16205,7 @@ fn navigate(
             if default_card_profile.is_agent()
                 && result["outcome"].as_str() == Some("default-task-created")
             {
-                owner.open_promoted_agent_in_conversation(
-                    data_root,
-                    &replacement_ids.session_id,
-                    "default",
-                )?;
+                owner.open_standby_agent_launchpad(data_root, &replacement_ids.session_id)?;
             }
             let disposed = serde_json::from_value(result["disposedSessionIds"].clone())?;
             let action = json!({
