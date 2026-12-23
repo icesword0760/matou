@@ -153,7 +153,7 @@ impl DshAdapter {
             launch,
             spec,
             shutdown_signal: Default::default(),
-            startup_timeout: Duration::from_secs(10),
+            startup_timeout: Duration::from_secs(60),
             control_timeout: Duration::from_secs(2),
             process: None,
             next_rpc: 0,

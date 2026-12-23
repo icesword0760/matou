@@ -142,6 +142,7 @@ pub(super) struct RestoreGate {
     pub status: Option<RestoreStatus>,
     pub buffer: VecDeque<ConversationWorkerEvent>,
     pub stopping: Option<RestoreReason>,
+    pub worker_error: Option<String>,
 }
 impl RestoreGate {
     pub fn locked(&self) -> bool {
@@ -273,7 +274,12 @@ impl ConversationCard {
                         self.state = EngineState::Stopped;
                         self.gate.stopping = None;
                         self.gate.status = Some(Blocked(reason));
-                        self.start_error = Some("恢复已暂停".into());
+                        self.start_error = Some(
+                            self.gate
+                                .worker_error
+                                .clone()
+                                .unwrap_or_else(|| "恢复已暂停".into()),
+                        );
                         return self.gate.status.clone();
                     }
                     Event::State(EngineState::StopUnconfirmed) => {
@@ -433,7 +439,10 @@ impl ConversationCard {
                         Err(reason) => self.stop_restore(reason),
                     }
                 }
-                Event::Error(_) => self.stop_restore(RestoreReason::IdentityMismatch),
+                Event::Error(error) => {
+                    self.gate.worker_error = Some(error.to_string());
+                    self.stop_restore(RestoreReason::IdentityMismatch);
+                }
                 Event::State(EngineState::Starting | EngineState::Recovering) => {}
                 other => self.gate.buffer.push_back(other),
             }
@@ -1468,11 +1477,19 @@ mod tests {
             "permissionMode": "default"
         });
         owner.connection.execute(
-            "UPDATE provider_bindings SET metadata_json = ?1, restore_state = 'restoring' WHERE session_id = ?2",
+            "UPDATE provider_bindings
+                SET metadata_json = ?1,
+                    resume_state = 'failed',
+                    restore_state = 'failed',
+                    restore_error = 'provider process could not start',
+                    invalidated_at = 42
+              WHERE session_id = ?2",
             rusqlite::params![legacy_meta.to_string(), ID],
         )?;
         assert_eq!(owner.clear_stale_restoring_agent_bindings()?, 1);
-        assert_eq!(owner.codex_binding(ID)?.unwrap().restore_state, "none");
+        let rehabilitated = owner.codex_binding(ID)?.unwrap();
+        assert_eq!(rehabilitated.restore_state, "none");
+        assert!(rehabilitated.resumable);
         // Re-open with unified_agent_view (composer_v1 + restore_verification_v1)
         // and verify it seamlessly adopts the legacy binding on matching identity.
         owner.shutdown()?;

@@ -784,6 +784,7 @@ impl ConversationView {
                     || (self.retrying && code == "CONVERSATION_REQUEST_FAILED") =>
             {
                 self.retrying = false;
+                self.restore_status = None;
                 if !message.trim().is_empty() {
                     self.last_error_detail = Some(message);
                 }
@@ -1798,7 +1799,12 @@ impl Render for ConversationView {
                     .when(
                         launchpad_visible && request.is_none(),
                         |well| {
-                            let width = f32::from(self.list.viewport_bounds().size.width);
+                            let measured = f32::from(self.live_rows.viewport.get().width);
+                            let width = if measured > 0. {
+                                measured
+                            } else {
+                                f32::from(self.list.viewport_bounds().size.width)
+                            };
                             well.child(self.render_empty_launchpad(style, width, window, cx))
                         },
                     )

@@ -675,16 +675,38 @@ pub fn reconfigure_untouched_session(
     })
 }
 
-/// Clears stale legacy terminal `restore_state = 'restoring'` flags left behind
-/// on active Agent sessions now that all Agent cards run in UI Conversation mode.
+/// Clears stale legacy terminal `restore_state = 'restoring'` flags and
+/// rehabilitates legacy non-baseline startup-failure bindings left behind on
+/// active Agent sessions now that all Agent cards run in UI Conversation mode.
 pub fn clear_stale_restoring_agent_bindings(db: &mut Connection, now: i64) -> Result<usize> {
     let tx = db.transaction()?;
-    let cleared = tx.execute(
+    let mut cleared = tx.execute(
         "UPDATE provider_bindings
             SET restore_state = 'none',
                 restore_error = NULL,
                 updated_at = ?1
           WHERE restore_state = 'restoring'
+            AND session_id IN (
+                SELECT id FROM sessions
+                 WHERE archived_at IS NULL
+                   AND kind IN ('codex', 'claude-code', 'antigravity', 'dsh')
+            )",
+        [now],
+    )?;
+    cleared += tx.execute(
+        "UPDATE provider_bindings
+            SET resume_state = 'available',
+                restore_state = 'none',
+                restore_error = NULL,
+                invalidated_at = NULL,
+                updated_at = ?1
+          WHERE restore_state = 'failed'
+            AND validated_at IS NOT NULL
+            AND user_exited_at IS NULL
+            AND provider_session_id <> ''
+            AND provider_session_id NOT LIKE 'pending-%'
+            AND (NOT json_valid(metadata_json)
+                 OR json_type(metadata_json, '$.restore_baseline') IS NULL)
             AND session_id IN (
                 SELECT id FROM sessions
                  WHERE archived_at IS NULL
@@ -1439,6 +1461,12 @@ pub fn claude_binding(db: &Connection, session_id: &str) -> Result<Option<Claude
            AND EXISTS (SELECT 1 FROM sessions WHERE id = session_id AND kind = 'claude-code')
          ORDER BY CASE WHEN json_valid(metadata_json)
                     THEN json_type(metadata_json, '$.catalogRollback') IS NOT NULL ELSE 0 END DESC,
+                  CASE WHEN resume_state = 'available' AND (validated_at IS NOT NULL
+                       OR CASE WHEN json_valid(metadata_json)
+                          THEN json_extract(metadata_json, '$.loadedFromCatalog') = 1
+                          ELSE 0 END IS TRUE)
+                       AND invalidated_at IS NULL AND user_exited_at IS NULL
+                       AND restore_state <> 'failed' AND provider_session_id <> '' THEN 1 ELSE 0 END DESC,
                   updated_at DESC, (invalidated_at IS NULL) DESC, id DESC LIMIT 1",
             [session_id],
             |row| {
@@ -5773,6 +5801,17 @@ mod tests {
         let updated_claude = claude_binding(&db, "session")?.unwrap();
         assert_eq!(updated_claude.metadata["effort"], "low");
         assert_eq!(updated_claude.metadata["restore_baseline"]["facts"]["effort"], "low");
+
+        // A newer unvalidated 'unknown' seed row must never shadow a validated
+        // resumable Claude binding on the same card.
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, metadata_json, resume_state, restore_state, created_at, updated_at)
+             VALUES ('pending:session', 'session', 'claude-code', 'pending-session', '{}', 'unknown', 'none', 99, 99)",
+            [],
+        )?;
+        let selected = claude_binding(&db, "session")?.unwrap();
+        assert_eq!(selected.id, "bind-claude");
+        assert!(selected.resumable);
         Ok(())
     }
 }

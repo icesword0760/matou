@@ -13,7 +13,7 @@ use std::{
 use super::super::AdapterError;
 use super::protocol::{CodexInbound, CodexOutbound, decode_inbound, encode_outbound};
 
-const MAX_FRAME_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024;
 const QUEUE_SIZE: usize = 32;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 

@@ -50,7 +50,7 @@ pub(super) mod skills;
 mod materials;
 use materials::{MaterialPrompt, MaterialTicket};
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 128;

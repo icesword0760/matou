@@ -3796,8 +3796,36 @@ impl ShellOwner {
                 // must not make a previously used card look new, even after a
                 // clean quit with no draft. Check before legacy empty-history
                 // fallbacks, which deliberately discard the resume target.
-                let fresh_control =
-                    !record.requires_verified_restore() && self.fresh_sibling_session(card_id)?;
+                let legacy_unbound_card = self.unified_agent_view()
+                    && record_override.is_none()
+                    && !record.requires_verified_restore()
+                    && !conversation_mode_path(root, card_id).exists()
+                    && !self.connection.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM provider_bindings
+                              WHERE session_id = ?1
+                                AND NOT (id = ?2 AND provider_session_id = ?3 AND validated_at IS NULL)
+                         ) OR EXISTS(
+                             SELECT 1 FROM domain_events
+                              WHERE session_id = ?1
+                                AND (
+                                    event_type = 'session.restore-state-changed'
+                                    OR (
+                                        json_valid(payload_json)
+                                        AND COALESCE(json_extract(payload_json, '$.providerSessionId'), '') <> ''
+                                        AND json_extract(payload_json, '$.providerSessionId') NOT LIKE 'pending-%'
+                                    )
+                                )
+                         )",
+                        rusqlite::params![
+                            card_id,
+                            format!("pending:{card_id}"),
+                            format!("pending-{card_id}"),
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                let fresh_control = !record.requires_verified_restore()
+                    && (self.fresh_sibling_session(card_id)? || legacy_unbound_card);
                 // A create-session permission seed has no native identity, history
                 // or permission receipt. Never treat a real binding this way.
                 let options_only = fresh_control
@@ -3824,7 +3852,9 @@ impl ShellOwner {
                     && !explicit_fresh
                     && (binding.is_some() && !options_only
                         || record.requires_verified_restore()
-                        || (!options_only && record_override.is_none()
+                        || (!options_only
+                            && !legacy_unbound_card
+                            && record_override.is_none()
                             && self.connection.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM session_runs
                                                WHERE session_id=?1 AND (NOT ?2 OR profile IS NOT 'shell'))
@@ -5092,7 +5122,17 @@ impl ShellOwner {
             });
             if card.gate.locked() {
                 if let Some(status) = card.poll_restore() {
+                    let worker_error = card.gate.worker_error.take();
                     events.push(conversation_update(&card_id, ConversationUpdate::Restore(status)));
+                    if let Some(message) = worker_error {
+                        events.push(conversation_update(
+                            &card_id,
+                            ConversationUpdate::Error {
+                                code: "CONVERSATION_RESTORE_FAILED".into(),
+                                message,
+                            },
+                        ));
+                    }
                 }
                 if card.gate.locked() {
                     self.conversation_cards.insert(card_id, card);

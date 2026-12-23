@@ -13,7 +13,7 @@ use std::{
 use super::super::AdapterError;
 use super::protocol::{ClaudeOutbound, encode_line};
 
-const MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 const PIPE_QUEUE: usize = 64;
 const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 

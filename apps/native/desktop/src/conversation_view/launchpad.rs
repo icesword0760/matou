@@ -46,10 +46,6 @@ struct AgentOption {
     kind: &'static str,
     name: &'static str,
     brand: ProviderBrand,
-    detail_zh: &'static str,
-    detail_en: &'static str,
-    tags_zh: [&'static str; 2],
-    tags_en: [&'static str; 2],
     light_tint: u32,
     dark_tint: u32,
 }
@@ -66,10 +62,6 @@ const AGENT_OPTIONS: [AgentOption; 4] = [
         kind: "codex",
         name: "Codex",
         brand: ProviderBrand::OpenAi,
-        detail_zh: "多档深度推理 · 复杂重构与沙箱审校",
-        detail_en: "Multi-level reasoning · Refactor & diff review",
-        tags_zh: ["深度推理", "沙箱审批"],
-        tags_en: ["Deep reasoning", "Sandbox"],
         light_tint: 0x1e293bff,
         dark_tint: 0x34d399ff,
     },
@@ -78,10 +70,6 @@ const AGENT_OPTIONS: [AgentOption; 4] = [
         kind: "claude-code",
         name: "Claude Code",
         brand: ProviderBrand::Claude,
-        detail_zh: "长上下文架构设计 · 细腻编码与写作",
-        detail_en: "Long-context architecture · Expressive coding",
-        tags_zh: ["架构长文", "细腻编码"],
-        tags_en: ["Architecture", "Long context"],
         light_tint: 0xd97757ff,
         dark_tint: 0xe69275ff,
     },
@@ -90,10 +78,6 @@ const AGENT_OPTIONS: [AgentOption; 4] = [
         kind: "antigravity",
         name: "Antigravity",
         brand: ProviderBrand::Antigravity,
-        detail_zh: "多模态理解 · 跨模型编排协同网关",
-        detail_en: "Multimodal · Cross-model orchestration",
-        tags_zh: ["多模态", "协同网关"],
-        tags_en: ["Multimodal", "Gateway"],
         light_tint: 0x5b5bd6ff,
         dark_tint: 0x818cf8ff,
     },
@@ -102,10 +86,6 @@ const AGENT_OPTIONS: [AgentOption; 4] = [
         kind: "dsh",
         name: "DSH",
         brand: ProviderBrand::DeepSeek,
-        detail_zh: "DeepSeek 高速直连 · 极速轻量响应",
-        detail_en: "DeepSeek direct · Fast lightweight turns",
-        tags_zh: ["高速直连", "轻量极速"],
-        tags_en: ["Fast direct", "Low latency"],
         light_tint: 0x4d6bfeff,
         dark_tint: 0x6984ffff,
     },
@@ -146,7 +126,6 @@ struct StageTokens {
     card_active_bg: u32,
     card_border: u32,
     card_active_border: u32,
-    sunken_bg: u32,
     keycap_bg: u32,
     keycap_border: u32,
     keycap_lip: u32,
@@ -185,11 +164,6 @@ impl StageTokens {
         let card_active_bg = mix_rgba(skin_accent, card_bg, if dark { 0.14 } else { 0.065 });
         let card_border = if dark { 0xffffff18 } else { style.border_l2 };
         let card_active_border = mix_rgba(skin_accent, card_border, if dark { 0.82 } else { 0.72 });
-        let sunken_bg = if dark {
-            mix_rgba(0x000000ff, style.background, 0.24)
-        } else {
-            mix_rgba(0x000000ff, style.background, 0.035)
-        };
         let keycap_bg = if dark {
             mix_rgba(0xffffffff, card_bg, 0.08)
         } else {
@@ -210,7 +184,6 @@ impl StageTokens {
             card_active_bg,
             card_border,
             card_active_border,
-            sunken_bg,
             keycap_bg,
             keycap_border,
             keycap_lip,
@@ -419,32 +392,29 @@ impl ConversationView {
         is_primary: bool,
         style: ConversationStyle,
         tokens: StageTokens,
-        with_label: bool,
+        primary_label: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let locale = self.strip_locale;
         let target_for_star = opt.kind;
+        let has_pill_label = is_primary && primary_label.is_some();
         let label = if is_primary {
-            if with_label {
-                locale.text("★ 默认主力", "★ Primary")
-            } else {
-                "★"
-            }
+            primary_label.unwrap_or("★")
         } else {
             "☆"
         };
         div()
             .id(SharedString::from(format!("launchpad-star-{}", opt.kind)))
             .debug_selector(move || format!("launchpad-star-{target_for_star}"))
-            .px(px(if is_primary && with_label { 7. } else { 5. }))
+            .flex_none()
+            .px(px(if has_pill_label { 7. } else { 5. }))
             .py(px(2.))
             .rounded(px(6.))
-            .bg(rgba(if is_primary && with_label {
+            .bg(rgba(if has_pill_label {
                 mix_rgba(tokens.amber, tokens.card_bg, 0.15)
             } else {
                 0x00000000
             }))
-            .text_size(px(if is_primary && with_label { 11. } else { 13. }))
+            .text_size(px(if has_pill_label { 11. } else { 13. }))
             .line_height(px(16.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgba(if is_primary {
@@ -480,6 +450,10 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = self.strip_locale;
+        let is_narrow = viewport_width > 0. && viewport_width < 410.;
+        let is_ultra_narrow = viewport_width > 0. && viewport_width < 300.;
+        let three_cols = !is_narrow;
+
         let primary_kind = self.launchpad.primary_kind.as_str();
         let focused_kind = self.effective_focused_kind();
         let hero_opt = AGENT_OPTIONS
@@ -493,14 +467,6 @@ impl ConversationView {
 
         let hero_focused = focused_kind == hero_opt.kind;
         let hero_kind = hero_opt.kind;
-        let hero_tags = if matches!(
-            locale,
-            matou_native_core::sessions::InterfaceLocale::English
-        ) {
-            hero_opt.tags_en
-        } else {
-            hero_opt.tags_zh
-        };
 
         let (cta_bg, cta_border, cta_fg) = if hero_focused {
             (
@@ -512,12 +478,95 @@ impl ConversationView {
             (tokens.keycap_bg, tokens.keycap_border, style.secondary)
         };
 
+        let primary_badge_text = if is_narrow {
+            locale.text("★ 主力", "★ Main")
+        } else {
+            locale.text("★ 默认主力", "★ Primary")
+        };
+
+        let hero_identity = div()
+            .flex()
+            .items_center()
+            .gap(px(if is_narrow { 11. } else { 14. }))
+            .min_w_0()
+            .when(is_ultra_narrow, |d| d.w_full())
+            .when(!is_ultra_narrow, |d| d.flex_1())
+            .child(build_brand_medallion(
+                hero_opt,
+                if is_narrow { 40. } else { 46. },
+                if is_narrow { 21. } else { 24. },
+                tokens,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("launchpad-hero-title-{hero_kind}")))
+                            .debug_selector(move || format!("launchpad-hero-title-{hero_kind}"))
+                            .text_size(px(if is_narrow { 15. } else { 16.5 }))
+                            .line_height(px(if is_narrow { 19. } else { 21. }))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgba(style.text))
+                            .truncate()
+                            .child(hero_opt.name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.build_star_button(
+                                hero_opt,
+                                true,
+                                style,
+                                tokens,
+                                Some(primary_badge_text),
+                                cx,
+                            ))
+                            .child(build_keycap(hero_opt.digit, hero_focused, tokens, style)),
+                    ),
+            );
+
+        let hero_cta = div()
+            .id(SharedString::from(format!("launchpad-hero-cta-{hero_kind}")))
+            .debug_selector(move || format!("launchpad-hero-cta-{hero_kind}"))
+            .flex_none()
+            .when(is_ultra_narrow, |d| d.w_full().justify_center())
+            .px(px(if is_narrow { 11. } else { 14. }))
+            .py(px(if is_ultra_narrow { 6. } else if is_narrow { 7. } else { 8. }))
+            .rounded(px(10.))
+            .bg(rgba(cta_bg))
+            .border_1()
+            .border_b_2()
+            .border_color(rgba(cta_border))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.5))
+            .line_height(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgba(cta_fg))
+            .child(locale.text("启动", "Start"))
+            .child("↵");
+
         let hero_card = div()
             .id(SharedString::from(format!("launchpad-hero-{hero_kind}")))
             .debug_selector(move || format!("launchpad-hero-{hero_kind}"))
             .w_full()
-            .p(px(18.))
-            .rounded(px(18.))
+            .p(px(if is_ultra_narrow {
+                12.
+            } else if is_narrow {
+                14.
+            } else {
+                16.
+            }))
+            .rounded(px(if is_narrow { 15. } else { 18. }))
             .border_1()
             .border_color(rgba(if hero_focused {
                 tokens.card_active_border
@@ -533,128 +582,34 @@ impl ConversationView {
             .hover(move |s| s.bg(rgba(tokens.card_hover_bg)))
             .cursor_pointer()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(14.))
+            .when(is_ultra_narrow, |d| d.flex_col().gap(px(10.)))
+            .when(!is_ultra_narrow, |d| {
+                d.items_center().justify_between().gap(px(10.))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.trigger_launchpad_agent(hero_kind, cx);
                 window.focus(&view.input.focus);
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .min_w_0()
-                    .flex_1()
-                    .child(build_brand_medallion(hero_opt, 50., 26., tokens))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(16.5))
-                                            .line_height(px(21.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgba(style.text))
-                                            .truncate()
-                                            .child(hero_opt.name),
-                                    )
-                                    .child(self.build_star_button(
-                                        hero_opt, true, style, tokens, true, cx,
-                                    ))
-                                    .child(build_keycap(
-                                        hero_opt.digit,
-                                        hero_focused,
-                                        tokens,
-                                        style,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(17.))
-                                    .text_color(rgba(style.secondary))
-                                    .truncate()
-                                    .child(locale.text(hero_opt.detail_zh, hero_opt.detail_en)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .children(hero_tags.into_iter().map(|tag| {
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded(px(5.))
-                                            .bg(rgba(tokens.sunken_bg))
-                                            .text_size(px(11.))
-                                            .line_height(px(15.))
-                                            .text_color(rgba(style.tertiary))
-                                            .child(tag)
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(13.))
-                    .py(px(8.))
-                    .rounded(px(10.))
-                    .bg(rgba(cta_bg))
-                    .border_1()
-                    .border_b_2()
-                    .border_color(rgba(cta_border))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.5))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(cta_fg))
-                    .child(locale.text("启动", "Start"))
-                    .child("↵"),
-            );
+            .child(hero_identity)
+            .child(hero_cta);
 
-        let three_cols = viewport_width <= 0. || viewport_width >= 370.;
         let mut sub_container = if three_cols {
             div().w_full().flex().gap(px(9.))
         } else {
-            div().w_full().flex().flex_col().gap(px(8.))
+            div().w_full().flex().flex_col().gap(px(7.))
         };
 
         for opt in others {
             let is_focused = focused_kind == opt.kind;
             let opt_kind = opt.kind;
-            let sub_tag = if matches!(
-                locale,
-                matou_native_core::sessions::InterfaceLocale::English
-            ) {
-                opt.tags_en[0]
-            } else {
-                opt.tags_zh[0]
-            };
-            sub_container = sub_container.child(
+            let tile = if three_cols {
                 div()
                     .id(SharedString::from(format!("launchpad-sub-{opt_kind}")))
                     .debug_selector(move || format!("launchpad-sub-{opt_kind}"))
                     .flex_1()
                     .min_w_0()
-                    .p(px(13.))
-                    .min_h(px(if three_cols { 112. } else { 68. }))
+                    .p(px(12.))
                     .rounded(px(14.))
                     .border_1()
                     .border_color(rgba(if is_focused {
@@ -673,7 +628,7 @@ impl ConversationView {
                     .flex()
                     .flex_col()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(11.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.trigger_launchpad_agent(opt_kind, cx);
@@ -685,51 +640,104 @@ impl ConversationView {
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
-                            .child(build_brand_medallion(opt, 34., 18., tokens))
+                            .child(build_brand_medallion(opt, 32., 17., tokens))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
                                     .child(self.build_star_button(
-                                        opt, false, style, tokens, false, cx,
+                                        opt, false, style, tokens, None, cx,
                                     ))
                                     .child(build_keycap(opt.digit, is_focused, tokens, style)),
                             ),
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("launchpad-sub-title-{opt_kind}")))
+                            .debug_selector(move || format!("launchpad-sub-title-{opt_kind}"))
+                            .text_size(px(13.5))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgba(style.text))
+                            .truncate()
+                            .child(opt.name),
+                    )
+            } else {
+                div()
+                    .id(SharedString::from(format!("launchpad-sub-{opt_kind}")))
+                    .debug_selector(move || format!("launchpad-sub-{opt_kind}"))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgba(if is_focused {
+                        tokens.card_active_border
+                    } else {
+                        tokens.card_border
+                    }))
+                    .bg(rgba(if is_focused {
+                        tokens.card_active_bg
+                    } else {
+                        tokens.card_bg
+                    }))
+                    .when(is_focused, |d| d.shadow(style.soft_shadow()))
+                    .hover(move |s| s.bg(rgba(tokens.card_hover_bg)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.trigger_launchpad_agent(opt_kind, cx);
+                        window.focus(&view.input.focus);
+                    }))
+                    .child(
+                        div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .items_center()
+                            .gap(px(10.))
                             .min_w_0()
+                            .flex_1()
+                            .child(build_brand_medallion(opt, 30., 16., tokens))
                             .child(
                                 div()
+                                    .id(SharedString::from(format!(
+                                        "launchpad-sub-title-{opt_kind}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("launchpad-sub-title-{opt_kind}")
+                                    })
                                     .text_size(px(13.5))
                                     .line_height(px(18.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgba(style.text))
                                     .truncate()
                                     .child(opt.name),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.))
-                                    .text_color(rgba(style.tertiary))
-                                    .truncate()
-                                    .child(sub_tag),
                             ),
-                    ),
-            );
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(self.build_star_button(opt, false, style, tokens, None, cx))
+                            .child(build_keycap(opt.digit, is_focused, tokens, style)),
+                    )
+            };
+            sub_container = sub_container.child(tile);
         }
 
         div()
             .w_full()
-            .max_w(px(536.))
+            .max_w(px(520.))
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(if is_narrow { 10. } else { 12. }))
             .child(
                 div()
                     .flex()
@@ -738,36 +746,53 @@ impl ConversationView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(16.))
-                            .line_height(px(21.))
+                            .text_size(px(if is_narrow { 15. } else { 16. }))
+                            .line_height(px(if is_narrow { 20. } else { 21. }))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgba(style.text))
+                            .truncate()
                             .child(locale.text("选择 Agent 开启会话", "Choose an Agent")),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(if is_narrow { 11. } else { 11.5 }))
                             .line_height(px(15.))
                             .text_color(rgba(style.tertiary))
-                            .child(locale.text(
-                                "点选或按回车即刻启动 · 未选前不占后台进程",
-                                "Click or press Enter to start · Zero background processes until chosen",
-                            )),
+                            .truncate()
+                            .child(if is_narrow {
+                                locale.text(
+                                    "点选或按回车即刻启动",
+                                    "Click or press Enter to start",
+                                )
+                            } else {
+                                locale.text(
+                                    "点选或按回车即刻启动 · 未选前不占后台进程",
+                                    "Click or press Enter to start · Zero background processes until chosen",
+                                )
+                            }),
                     ),
             )
             .child(hero_card)
             .child(sub_container)
             .child(
                 div()
-                    .pt(px(2.))
+                    .pt(px(1.))
                     .text_center()
-                    .text_size(px(11.5))
+                    .text_size(px(if is_narrow { 11. } else { 11.5 }))
                     .line_height(px(16.))
                     .text_color(rgba(style.caption))
-                    .child(locale.text(
-                        "↵ Enter 启动当前高亮  ·  数字键 1–4 直达  ·  点 ☆ 设为默认主力",
-                        "↵ Enter launches highlighted  ·  1–4 quick pick  ·  ☆ sets primary",
-                    )),
+                    .truncate()
+                    .child(if is_narrow {
+                        locale.text(
+                            "↵ 启动  ·  1–4 直达  ·  ☆ 设主力",
+                            "↵ Start  ·  1–4 pick  ·  ☆ primary",
+                        )
+                    } else {
+                        locale.text(
+                            "↵ Enter 启动当前高亮  ·  数字键 1–4 直达  ·  点 ☆ 设为默认主力",
+                            "↵ Enter launches highlighted  ·  1–4 quick pick  ·  ☆ sets primary",
+                        )
+                    }),
             )
     }
 
@@ -780,6 +805,13 @@ impl ConversationView {
     ) -> AnyElement {
         let _ = window;
         let tokens = StageTokens::resolve(&self.skin, style);
+        let horizontal_pad = if viewport_width > 0. && viewport_width < 300. {
+            10.
+        } else if viewport_width > 0. && viewport_width < 410. {
+            13.
+        } else {
+            20.
+        };
         let body = self.render_scheme1_hero(style, tokens, viewport_width, cx);
         let focus = self.input.focus.clone();
 
@@ -802,8 +834,8 @@ impl ConversationView {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .px(px(20.))
-                    .py(px(12.))
+                    .px(px(horizontal_pad))
+                    .py(px(10.))
                     .child(body),
             )
             .into_any_element()
@@ -943,5 +975,114 @@ mod tests {
         visual.update(|window, cx| window.draw(cx).clear());
         assert!(visual.debug_bounds("launchpad-hero-dsh").is_some());
         assert!(visual.debug_bounds("launchpad-sub-codex").is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn narrow_and_ultra_narrow_cards_keep_hero_title_readable_and_non_overlapping() {
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+
+        struct SizedCard {
+            width: f32,
+            view: Entity<ConversationView>,
+        }
+
+        impl Render for SizedCard {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(self.width))
+                    .h(px(540.))
+                    .flex()
+                    .child(self.view.clone())
+            }
+        }
+
+        for width in [520.0_f32, 330.0_f32, 248.0_f32] {
+            let mut app = TestAppContext::single();
+            let host = app.add_window(|_, cx| {
+                let view = cx.new(|cx| {
+                    let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+                    v.launchpad.enabled = true;
+                    v.launchpad.awaiting_choice = true;
+                    v.launchpad.primary_kind = "claude-code".into();
+                    v.launchpad.focused_kind = String::new();
+                    v.launchpad_action = Some(Rc::new(|_, _| {}));
+                    v
+                });
+                SizedCard { width, view }
+            });
+            let mut visual = VisualTestContext::from_window(host.into(), &app);
+            visual.update(|window, cx| window.draw(cx).clear());
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear());
+
+            let title = visual
+                .debug_bounds("launchpad-hero-title-claude-code")
+                .expect("hero agent title must render");
+            let star = visual
+                .debug_bounds("launchpad-star-claude-code")
+                .expect("hero primary star badge must render");
+            let cta = visual
+                .debug_bounds("launchpad-hero-cta-claude-code")
+                .expect("hero CTA button must render");
+
+            assert!(
+                f32::from(title.size.width) >= 90.,
+                "width={width}: hero title collapsed to {:?} (must stay readable, never 0px)",
+                title.size.width
+            );
+            // Title is on its own line above the primary badge, and must not overlap the CTA button.
+            assert!(
+                title.bottom() <= star.top() + px(2.),
+                "width={width}: hero title {:?} must sit cleanly above star badge {:?}",
+                title,
+                star
+            );
+            if width >= 300. {
+                assert!(
+                    title.right() <= cta.left() + px(1.),
+                    "width={width}: hero title {:?} collided horizontally with CTA {:?}",
+                    title,
+                    cta
+                );
+            } else {
+                assert!(
+                    star.bottom() <= cta.top() + px(2.),
+                    "width={width}: ultra-narrow CTA {:?} must stack cleanly below badges {:?}",
+                    cta,
+                    star
+                );
+            }
+
+            // Secondary Agent titles must stay at full natural width and never overlap star/keycap.
+            for (selector, star_selector, min_width) in [
+                ("launchpad-sub-title-codex", "launchpad-star-codex", 36.0_f32),
+                (
+                    "launchpad-sub-title-antigravity",
+                    "launchpad-star-antigravity",
+                    68.0_f32,
+                ),
+                ("launchpad-sub-title-dsh", "launchpad-star-dsh", 22.0_f32),
+            ] {
+                let sub_title = visual
+                    .debug_bounds(selector)
+                    .expect("secondary title must render");
+                let sub_star = visual
+                    .debug_bounds(star_selector)
+                    .expect("secondary star must render");
+                assert!(
+                    f32::from(sub_title.size.width) >= min_width,
+                    "width={width}: secondary title {selector} collapsed to {:?} (< {min_width})",
+                    sub_title.size.width
+                );
+                if width < 410. {
+                    assert!(
+                        sub_title.right() <= sub_star.left() + px(1.),
+                        "width={width}: secondary title {selector} {:?} overlapped star {:?}",
+                        sub_title,
+                        sub_star
+                    );
+                }
+            }
+        }
     }
 }
