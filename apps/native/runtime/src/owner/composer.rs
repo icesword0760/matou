@@ -56,6 +56,20 @@ pub(super) fn read_sibling_settings(value: &Value) -> Result<restore::RestoreFac
     Ok(facts)
 }
 
+fn trailing_managed_codex_configs(mut tail: &[&str]) -> usize {
+    let original = tail.len();
+    while let [head @ .., "-c", value] = tail {
+        if value.starts_with("shell_environment_policy.set.MATOU_")
+            || value.starts_with("developer_instructions=")
+        {
+            tail = head;
+        } else {
+            break;
+        }
+    }
+    original - tail.len()
+}
+
 // A verified session policy is not a CLI preset. On recovery never send a
 // speculative policy: let the service report it, then compare with the ticket.
 pub(super) fn restore_codex_approval(
@@ -84,9 +98,12 @@ pub(super) fn restore_codex_approval(
             .map(|arg| arg.to_str())
             .collect::<Option<_>>()
             .context(blocked)?;
+        let managed_tail = trailing_managed_codex_configs(&tail);
+        let perm_len = tail.len() - managed_tail;
+        let perm_end = index + perm_len;
         ensure!(
             matches!(
-                tail.as_slice(),
+                &tail[..perm_len],
                 [
                     "--ask-for-approval",
                     "on-request" | "never",
@@ -126,24 +143,30 @@ pub(super) fn restore_codex_approval(
                         .is_some_and(|p| p != profile),
                     blocked
                 );
-                args.truncate(index);
+                args.splice(index..perm_end, std::iter::empty());
                 return Ok(());
             }
         }
-        args.truncate(index);
-        args.extend([
-            "--ask-for-approval".into(),
-            profile.approval().into(),
-            "--sandbox".into(),
-            profile.sandbox().into(),
-        ]);
+        args.splice(
+            index..perm_end,
+            [
+                "--ask-for-approval".into(),
+                profile.approval().into(),
+                "--sandbox".into(),
+                profile.sandbox().into(),
+            ],
+        );
         return Ok(());
     }
     let (mode, next) = facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).context(blocked)?;
     ensure!(facts.network == Some(false) && facts.provider == ProviderId::Codex && facts.read_scope.is_some(), blocked);
     let index = args.iter().position(|arg| arg == "--ask-for-approval").context(blocked)?;
     let tail: Vec<_> = args[index + 1..].iter().filter_map(|arg| arg.to_str()).collect();
-    ensure!(tail.len() == args.len() - index - 1 && matches!(tail.as_slice(),
+    ensure!(tail.len() == args.len() - index - 1, blocked);
+    let managed_tail = trailing_managed_codex_configs(&tail);
+    let perm_len = tail.len() - managed_tail;
+    let perm_end = index + 1 + perm_len;
+    ensure!(matches!(&tail[..perm_len],
         ["on-request" | "untrusted", "--sandbox", "read-only"]
         | ["on-request", "-c", "sandbox_mode=\"read-only\"", "-c", "default_permissions=\":read-only\"",
            "-c", "approvals_reviewer=\"user\""]), blocked);
@@ -159,7 +182,7 @@ pub(super) fn restore_codex_approval(
         let target = if next == "untrusted" { ApprovalPolicy::Untrusted } else { ApprovalPolicy::OnRequest };
         ensure!(ticket["target"] == json!(target) && ticket["id"].as_str().is_some_and(|v| !v.is_empty()), blocked);
         // No approval, sandbox or reviewer override may mask the actual reply.
-        args.truncate(index);
+        args.splice(index..perm_end, std::iter::empty());
     }
     Ok(())
 }
@@ -187,6 +210,56 @@ fn codex_permission_recheck_preserves_baseline_without_sending_either_policy() {
     assert_eq!(args[1], "on-request");
     args[3] = "workspace-write".into();
     assert!(restore_codex_approval(&mut args, &facts, &Value::Null, false).is_err());
+}
+
+#[test]
+fn codex_full_access_restore_preserves_trailing_managed_configs() {
+    use crate::protocol::{ApprovalPolicy, PermissionFact, Reviewer, SandboxScope};
+    let facts = restore::RestoreFacts::codex(
+        "id".into(),
+        &json!({"sandbox":{"type":"dangerFullAccess"}}),
+        Some(PermissionFact::Codex {
+            plan: false,
+            sandbox: SandboxScope::Unrestricted,
+            approval: ApprovalPolicy::Never,
+            reviewer: Reviewer::User,
+        }),
+    );
+    let mut args: Vec<std::ffi::OsString> = [
+        "-c",
+        "check_for_update_on_startup=false",
+        "--ask-for-approval",
+        "on-request",
+        "--sandbox",
+        "danger-full-access",
+        "-c",
+        "shell_environment_policy.set.MATOU_AGENT_STATUS_DIR=\"/tmp/status\"",
+        "-c",
+        "developer_instructions=\"managed\"",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    restore_codex_approval(&mut args, &facts, &Value::Null, true).unwrap();
+    let rendered: Vec<&str> = args.iter().map(|s| s.to_str().unwrap()).collect();
+    assert_eq!(
+        rendered,
+        vec![
+            "-c",
+            "check_for_update_on_startup=false",
+            "--ask-for-approval",
+            "never",
+            "--sandbox",
+            "danger-full-access",
+            "-c",
+            "shell_environment_policy.set.MATOU_AGENT_STATUS_DIR=\"/tmp/status\"",
+            "-c",
+            "developer_instructions=\"managed\"",
+        ]
+    );
+    // Non-managed trailing overrides must still be rejected.
+    args.extend(["-c".into(), "sandbox_mode=\"read-only\"".into()]);
+    assert!(restore_codex_approval(&mut args, &facts, &Value::Null, true).is_err());
 }
 
 struct LateMaterial {
