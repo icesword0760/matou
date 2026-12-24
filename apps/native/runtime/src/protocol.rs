@@ -634,8 +634,13 @@ pub use matou_native_core::codex_access::CodexProfile;
 pub enum PermissionFact {
     Claude(ClaudeMode),
     Antigravity(AgMode),
-    /// Only presets whose effective approval policy was read back as ask.
-    Dsh { workspace_write: bool, plan: bool },
+    /// Presets whose effective sandbox and approval policy were read back.
+    Dsh {
+        workspace_write: bool,
+        #[serde(default)]
+        full_access: bool,
+        plan: bool,
+    },
     Codex {
         sandbox: SandboxScope,
         approval: ApprovalPolicy,
@@ -651,20 +656,26 @@ impl PermissionFact {
     pub fn codex_profile(self) -> Option<CodexProfile> {
         let Self::Codex {
             sandbox,
-            approval: ApprovalPolicy::OnRequest,
+            approval,
             reviewer: Reviewer::User,
             ..
         } = self
         else {
             return None;
         };
-        match sandbox {
-            SandboxScope::ReadOnly => Some(CodexProfile::ReadOnly),
-            SandboxScope::Workspace {
-                extra_roots: false,
-                temp: true,
-            } => Some(CodexProfile::Workspace),
-            SandboxScope::Unrestricted => Some(CodexProfile::Unrestricted),
+        match (sandbox, approval) {
+            (SandboxScope::ReadOnly, ApprovalPolicy::OnRequest) => Some(CodexProfile::ReadOnly),
+            (
+                SandboxScope::Workspace {
+                    extra_roots: false,
+                    temp: true,
+                },
+                ApprovalPolicy::OnRequest,
+            ) => Some(CodexProfile::Workspace),
+            (SandboxScope::Unrestricted, ApprovalPolicy::OnRequest) => {
+                Some(CodexProfile::Unrestricted)
+            }
+            (SandboxScope::Unrestricted, ApprovalPolicy::Never) => Some(CodexProfile::FullAccess),
             _ => None,
         }
     }
@@ -680,6 +691,22 @@ impl PermissionFact {
         )
     }
 
+    pub fn is_unrestricted(self) -> bool {
+        matches!(
+            self,
+            Self::Claude(ClaudeMode::BypassPermissions)
+                | Self::Dsh {
+                    full_access: true,
+                    ..
+                }
+                | Self::Codex {
+                    sandbox: SandboxScope::Unrestricted,
+                    approval: ApprovalPolicy::Never,
+                    ..
+                }
+        )
+    }
+
     pub fn planning(self) -> Option<bool> {
         match self {
             Self::Dsh { plan, .. } | Self::Codex { plan, .. } => Some(plan),
@@ -687,12 +714,60 @@ impl PermissionFact {
         }
     }
 
+    pub fn permission_mode_id(self, provider: crate::conversation::ProviderId) -> Option<&'static str> {
+        use crate::conversation::ProviderId;
+        match (provider, self) {
+            (ProviderId::Claude, Self::Claude(mode)) => Some(mode.as_cli_str()),
+            (ProviderId::Dsh, Self::Dsh { full_access: true, .. }) => Some("danger-full-access"),
+            (ProviderId::Dsh, Self::Dsh { workspace_write: true, full_access: false, .. }) => {
+                Some("workspace-write")
+            }
+            (ProviderId::Dsh, Self::Dsh { workspace_write: false, full_access: false, .. }) => {
+                Some("read-only")
+            }
+            (ProviderId::Antigravity, Self::Antigravity(mode)) => Some(mode.as_id()),
+            (ProviderId::Codex, _) => self.codex_profile().map(CodexProfile::id),
+            _ => None,
+        }
+    }
+
+    pub fn permission_targets(self, provider: crate::conversation::ProviderId) -> &'static [&'static str] {
+        use crate::conversation::ProviderId;
+        match (provider, self) {
+            (ProviderId::Claude, Self::Claude(_)) => {
+                &["default", "acceptEdits", "plan", "bypassPermissions"]
+            }
+            (ProviderId::Dsh, Self::Dsh { .. }) => {
+                &["read-only", "workspace-write", "danger-full-access"]
+            }
+            _ => &[],
+        }
+    }
+
+    pub fn allows_permission_transition(
+        self,
+        provider: crate::conversation::ProviderId,
+        source: &str,
+        target: &str,
+    ) -> bool {
+        if self.plan_change(provider) == Some((source, target)) {
+            return true;
+        }
+        self.permission_mode_id(provider) == Some(source)
+            && source != target
+            && self.permission_targets(provider).contains(&target)
+    }
+
     /// Closed session transitions. A display label or a provider string is not a grant.
     pub fn plan_change(self, provider: crate::conversation::ProviderId) -> Option<(&'static str, &'static str)> {
         use crate::conversation::ProviderId;
         match (provider, self) {
-            (ProviderId::Dsh, Self::Dsh { workspace_write: true, .. }) => Some(("workspace-write", "read-only")),
-            (ProviderId::Dsh, Self::Dsh { workspace_write: false, .. }) => Some(("read-only", "workspace-write")),
+            (ProviderId::Dsh, Self::Dsh { full_access: false, workspace_write: true, .. }) => {
+                Some(("workspace-write", "read-only"))
+            }
+            (ProviderId::Dsh, Self::Dsh { full_access: false, workspace_write: false, .. }) => {
+                Some(("read-only", "workspace-write"))
+            }
             (ProviderId::Codex, Self::Codex {
                 sandbox: SandboxScope::ReadOnly, approval, reviewer: Reviewer::User, ..
             }) => match approval {

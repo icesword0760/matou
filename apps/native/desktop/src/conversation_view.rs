@@ -148,6 +148,8 @@ pub enum AgentCardAction {
 
 pub struct ConversationView {
     pub(crate) preferences: crate::conversation_preferences::Preferences,
+    pub(crate) data_root: Option<std::path::PathBuf>,
+    pub(crate) on_default_permission_changed: Option<std::rc::Rc<dyn Fn(&mut App)>>,
     pub(crate) workspace_id: Option<String>,
     pub(crate) project_folders: Vec<(String,std::path::PathBuf)>,
     requests_only: bool,
@@ -221,6 +223,8 @@ impl ConversationView {
         });
         Self {
             preferences: Default::default(),
+            data_root: None,
+            on_default_permission_changed: None,
             workspace_id:None,
             project_folders:vec![],
             requests_only:false,

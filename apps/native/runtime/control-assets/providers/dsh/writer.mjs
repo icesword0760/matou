@@ -33,10 +33,11 @@ export async function route(ctx, expectedProvider = defaultProvider) {
 export function permission(ctx, agent) {
   const presets = ctx.get('permissionPresets')
   const mode = presets?.current(agent.session)
-  if (mode !== 'read-only' && mode !== 'workspace-write') return null
+  if (mode !== 'read-only' && mode !== 'workspace-write' && mode !== 'danger-full-access') return null
   const preset = presets.resolve(mode)
-  return preset.sandbox === mode && preset.approval === 'ask'
-    && ctx.get('approval')?.effectivePolicy(agent.session) === 'ask' ? mode : null
+  const expectedApproval = mode === 'danger-full-access' ? 'never' : 'ask'
+  return preset.sandbox === mode && preset.approval === expectedApproval
+    && ctx.get('approval')?.effectivePolicy(agent.session) === expectedApproval ? mode : null
 }
 
 // A handoff must exclude work owned by the native process, including work

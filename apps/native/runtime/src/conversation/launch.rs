@@ -318,6 +318,9 @@ pub(crate) fn claude_restore_permission(
         match mode {
             ClaudeMode::Default => {}
             ClaudeMode::BypassPermissions => {
+                launch
+                    .args
+                    .retain(|arg| arg != "--allow-dangerously-skip-permissions");
                 launch.args.push("--dangerously-skip-permissions".into());
             }
             ClaudeMode::AcceptEdits | ClaudeMode::Plan | ClaudeMode::DontAsk | ClaudeMode::Auto => {
@@ -480,6 +483,11 @@ fn prepare_claude(
     };
     let mut args = prepared.launch.launch.argv;
     remove_resume_args(&mut args);
+    if !args.iter().any(|arg| {
+        arg == "--dangerously-skip-permissions" || arg == "--allow-dangerously-skip-permissions"
+    }) {
+        args.push("--allow-dangerously-skip-permissions".into());
+    }
     let is_foreman_worker = prepared
         .launch
         .launch
@@ -860,6 +868,16 @@ fn prepare_dsh(
     use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
 
     let mut environment = input.environment;
+    if resume_id.is_none()
+        && let Some(mode) = input.initial_permission.as_deref()
+        && matches!(mode, "read-only" | "workspace-write" | "danger-full-access")
+    {
+        matou_native_core::pty::set_var(
+            &mut environment,
+            "DSH_PERMISSION_MODE".into(),
+            mode.into(),
+        );
+    }
     if let Some(root) = input.dsh_session_root.as_deref() {
         matou_native_core::pty::set_var(
             &mut environment,

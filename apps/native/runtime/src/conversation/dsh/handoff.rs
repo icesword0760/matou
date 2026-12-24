@@ -51,6 +51,7 @@ impl Settings {
         );
         let Some(PermissionFact::Dsh {
             workspace_write,
+            full_access,
             plan,
         }) = facts.permission
         else {
@@ -81,7 +82,9 @@ impl Settings {
             cwd: facts.cwd.clone().context("Missing DSH project")?,
             model: facts.model.clone().context("Missing DSH model")?,
             effort,
-            permission: if workspace_write {
+            permission: if full_access {
+                "danger-full-access"
+            } else if workspace_write {
                 "workspace-write"
             } else {
                 "read-only"
@@ -113,14 +116,16 @@ impl Settings {
         {
             return None;
         }
-        let workspace_write = match self.permission.as_str() {
-            "read-only" => false,
-            "workspace-write" => true,
+        let (workspace_write, full_access) = match self.permission.as_str() {
+            "read-only" => (false, false),
+            "workspace-write" => (true, false),
+            "danger-full-access" => (true, true),
             _ => return None,
         };
         let mut actual = before.clone();
         actual.facts.permission = Some(PermissionFact::Dsh {
             workspace_write,
+            full_access,
             plan: self.plan,
         });
         actual.facts.model = Some(self.model);

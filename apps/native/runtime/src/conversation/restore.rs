@@ -376,9 +376,12 @@ fn permission(old: &RestoreFacts, now: &RestoreFacts) -> Result<(), Reason> {
         }
         (
             ProviderId::Dsh,
-            Some(Dsh { workspace_write: old_write, plan: old_plan }),
-            Some(Dsh { workspace_write: write, plan }),
-        ) => (!write || old_write) && (!old_plan || plan),
+            Some(Dsh { workspace_write: old_write, full_access: old_full, plan: old_plan }),
+            Some(Dsh { workspace_write: write, full_access: full, plan }),
+        ) => {
+            let rank = |w: bool, f: bool| if f { 2u8 } else if w { 1 } else { 0 };
+            rank(write, full) <= rank(old_write, old_full) && (!old_plan || plan)
+        }
         _ => return Err(Reason::PermissionUnreadable),
     };
     allowed.then_some(()).ok_or(Reason::PermissionWider)

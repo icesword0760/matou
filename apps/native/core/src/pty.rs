@@ -78,6 +78,7 @@ pub struct HistorySeamProfile {
 
 impl LaunchProfile {
     pub const DEFAULT_AGENT_PREFERENCE: &'static str = "default-agent-profile.json";
+    pub const DEFAULT_PERMISSIONS_PREFERENCE: &'static str = "default-agent-permissions.json";
 
     pub fn kind(self) -> &'static str {
         match self {
@@ -128,6 +129,54 @@ impl LaunchProfile {
         serde_json::to_writer(&mut file, self.kind())?;
         file.as_file().sync_all()?;
         file.persist(data_root.join(Self::DEFAULT_AGENT_PREFERENCE))?;
+        Ok(())
+    }
+
+    pub fn valid_default_permission(self, mode: &str) -> bool {
+        match self {
+            Self::ClaudeCode => {
+                matches!(mode, "default" | "acceptEdits" | "plan" | "bypassPermissions")
+            }
+            Self::Codex => matches!(
+                mode,
+                ":read-only" | ":workspace" | ":danger-full-access" | ":full-access"
+            ),
+            Self::Dsh => matches!(mode, "read-only" | "workspace-write" | "danger-full-access"),
+            Self::Antigravity | Self::Shell => false,
+        }
+    }
+
+    pub fn default_permission(self, data_root: &Path) -> Option<String> {
+        let raw = fs::read_to_string(data_root.join(Self::DEFAULT_PERMISSIONS_PREFERENCE)).ok()?;
+        let map: BTreeMap<String, String> = serde_json::from_str(&raw).ok()?;
+        let value = map.get(self.kind())?;
+        self.valid_default_permission(value).then(|| value.clone())
+    }
+
+    pub fn save_default_permission(self, data_root: &Path, mode: Option<&str>) -> Result<()> {
+        ensure!(self.is_agent(), "Default permission cannot be saved for Shell");
+        if let Some(m) = mode {
+            ensure!(
+                self.valid_default_permission(m),
+                "Unsupported default permission {m} for {}",
+                self.kind()
+            );
+        }
+        fs::create_dir_all(data_root)?;
+        let path = data_root.join(Self::DEFAULT_PERMISSIONS_PREFERENCE);
+        let mut map: BTreeMap<String, String> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if let Some(m) = mode {
+            map.insert(self.kind().to_owned(), m.to_owned());
+        } else {
+            map.remove(self.kind());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(data_root)?;
+        serde_json::to_writer_pretty(&mut file, &map)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
         Ok(())
     }
 
@@ -1100,6 +1149,31 @@ mod windows_termination_tests {
             LaunchProfile::ClaudeCode
         );
         assert!(LaunchProfile::Shell.save_default_agent(dir.path()).is_err());
+
+        assert_eq!(LaunchProfile::ClaudeCode.default_permission(dir.path()), None);
+        LaunchProfile::ClaudeCode
+            .save_default_permission(dir.path(), Some("bypassPermissions"))?;
+        LaunchProfile::Codex.save_default_permission(dir.path(), Some(":full-access"))?;
+        LaunchProfile::Dsh.save_default_permission(dir.path(), Some("danger-full-access"))?;
+        assert_eq!(
+            LaunchProfile::ClaudeCode.default_permission(dir.path()).as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            LaunchProfile::Codex.default_permission(dir.path()).as_deref(),
+            Some(":full-access")
+        );
+        assert_eq!(
+            LaunchProfile::Dsh.default_permission(dir.path()).as_deref(),
+            Some("danger-full-access")
+        );
+        LaunchProfile::ClaudeCode.save_default_permission(dir.path(), None)?;
+        assert_eq!(LaunchProfile::ClaudeCode.default_permission(dir.path()), None);
+        assert!(
+            LaunchProfile::ClaudeCode
+                .save_default_permission(dir.path(), Some("invalid"))
+                .is_err()
+        );
         assert!(!ZSH_RC.contains("unalias cc"));
         assert!(!ZSH_RC.contains("mt create session"));
         Ok(())

@@ -9497,6 +9497,16 @@ impl Workspace {
                 .map(|w|(w.name.clone(),w.root_directory.clone().into())).collect();
             view.workspace_id=self.hierarchy.as_ref().and_then(|h|h.workspace.as_ref()).map(|ws|ws.id.clone());
             view.preferences=self.conversation_prefs.effective(view.workspace_id.as_deref());
+            view.data_root = self.data_root.clone();
+            let perm_host = parent.clone();
+            view.on_default_permission_changed = Some(Rc::new(move |cx| {
+                let perm_host = perm_host.clone();
+                cx.defer(move |cx| {
+                    let _ = perm_host.update(cx, |this, cx| {
+                        this.sync_conversation_default_permissions(cx);
+                    });
+                });
+            }));
             view.agent_directory = self.graph_node(id)
                 .and_then(|node|node["cwd"].as_str()).map(str::to_owned);
             let prev_focused = (!view.launchpad.focused_kind.is_empty())
@@ -9612,6 +9622,18 @@ impl Workspace {
                 }
             });
         }
+    }
+
+    fn sync_conversation_default_permissions(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<_> = self
+            .conversation
+            .mounted_views()
+            .map(|(_, view)| view.clone())
+            .collect();
+        for view in views {
+            view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
     }
 
     fn handle_launchpad_action(

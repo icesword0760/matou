@@ -9,6 +9,7 @@ pub enum CodexProfile {
     ReadOnly,
     Workspace,
     Unrestricted,
+    FullAccess,
 }
 
 impl CodexProfile {
@@ -17,6 +18,7 @@ impl CodexProfile {
             ":read-only" => Some(Self::ReadOnly),
             ":workspace" => Some(Self::Workspace),
             ":danger-full-access" => Some(Self::Unrestricted),
+            ":full-access" => Some(Self::FullAccess),
             _ => None,
         }
     }
@@ -26,6 +28,22 @@ impl CodexProfile {
             Self::ReadOnly => ":read-only",
             Self::Workspace => ":workspace",
             Self::Unrestricted => ":danger-full-access",
+            Self::FullAccess => ":full-access",
+        }
+    }
+
+    pub fn cli_profile_id(self) -> &'static str {
+        match self {
+            Self::ReadOnly => ":read-only",
+            Self::Workspace => ":workspace",
+            Self::Unrestricted | Self::FullAccess => ":danger-full-access",
+        }
+    }
+
+    pub fn approval(self) -> &'static str {
+        match self {
+            Self::FullAccess => "never",
+            Self::ReadOnly | Self::Workspace | Self::Unrestricted => "on-request",
         }
     }
 
@@ -33,7 +51,7 @@ impl CodexProfile {
         match self {
             Self::ReadOnly => "read-only",
             Self::Workspace => "workspace-write",
-            Self::Unrestricted => "danger-full-access",
+            Self::Unrestricted | Self::FullAccess => "danger-full-access",
         }
     }
 
@@ -42,7 +60,7 @@ impl CodexProfile {
             Self::ReadOnly => json!({"type":"readOnly","networkAccess":false}),
             Self::Workspace => json!({"type":"workspaceWrite","writableRoots":[],
                 "networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}),
-            Self::Unrestricted => json!({"type":"dangerFullAccess"}),
+            Self::Unrestricted | Self::FullAccess => json!({"type":"dangerFullAccess"}),
         }
     }
 
@@ -52,14 +70,21 @@ impl CodexProfile {
 
     pub fn network(self) -> Option<bool> {
         // No separate network flag is reported for dangerFullAccess.
-        (self != Self::Unrestricted).then_some(false)
+        (!matches!(self, Self::Unrestricted | Self::FullAccess)).then_some(false)
     }
 
     fn stored_scope(self) -> Value {
         match self {
             Self::ReadOnly => json!("ReadOnly"),
             Self::Workspace => json!({"Workspace":{"extra_roots":false,"temp":true}}),
-            Self::Unrestricted => json!("Unrestricted"),
+            Self::Unrestricted | Self::FullAccess => json!("Unrestricted"),
+        }
+    }
+
+    fn stored_approval(self) -> &'static str {
+        match self {
+            Self::FullAccess => "Never",
+            Self::ReadOnly | Self::Workspace | Self::Unrestricted => "OnRequest",
         }
     }
 
@@ -69,22 +94,28 @@ impl CodexProfile {
             || facts["confirmed"] != true
             || facts["source"] != "Reply"
             || p["reviewer"] != "User"
-            || p["approval"] != "OnRequest"
             || !p["plan"].is_boolean()
         {
             return None;
         }
-        [Self::ReadOnly, Self::Workspace, Self::Unrestricted]
-            .into_iter()
-            .find(|profile| {
-                p["sandbox"] == profile.stored_scope()
-                    && facts["network"] == json!(profile.network())
-                    && facts["read_scope"] == json!(profile.read_scope())
-            })
+        [
+            Self::ReadOnly,
+            Self::Workspace,
+            Self::Unrestricted,
+            Self::FullAccess,
+        ]
+        .into_iter()
+        .find(|profile| {
+            p["approval"] == profile.stored_approval()
+                && p["sandbox"] == profile.stored_scope()
+                && facts["network"] == json!(profile.network())
+                && facts["read_scope"] == json!(profile.read_scope())
+        })
     }
 
     pub(crate) fn store(self, facts: &mut Value) {
         facts["permission"]["Codex"]["sandbox"] = self.stored_scope();
+        facts["permission"]["Codex"]["approval"] = json!(self.stored_approval());
         facts["network"] = json!(self.network());
         if let Some(scope) = self.read_scope() {
             facts["read_scope"] = json!(scope);

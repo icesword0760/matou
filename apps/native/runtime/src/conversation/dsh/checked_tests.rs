@@ -25,7 +25,7 @@ fn dsh_terminal_requires_original_settings_then_fresh_idle_readback() {
     facts.route = Some("deepseek-official".into());
     facts.token_source = Some("env".into());
     facts.source = Source::Reply;
-    facts.permission = Some(PermissionFact::Dsh { workspace_write: false, plan: false });
+    facts.permission = Some(PermissionFact::Dsh { workspace_write: false, full_access: false, plan: false });
     let original = Baseline { version: 1, cwd: cwd.clone(), fingerprint: "local".into(), transcript: None, facts };
     let state = Settings::from_snapshot(&original).unwrap();
     let mut guard = Guard::new(original.clone(), cwd.clone());
@@ -173,7 +173,7 @@ fn native_sdk_plan_task_records_one_user_message_and_keeps_permissions() {
             adapter.execute_checked(&permission).unwrap();
             assert_eq!(adapter.model_result(&permission), Some(OperationOutcome::Applied));
         }
-        let Some(PermissionFact::Dsh { workspace_write, plan: false }) = adapter.permission_fact() else {
+        let Some(PermissionFact::Dsh { workspace_write, full_access: false, plan: false }) = adapter.permission_fact() else {
             panic!("expected a fresh session outside plan mode");
         };
         assert_eq!(workspace_write, !read_only);
@@ -182,7 +182,7 @@ fn native_sdk_plan_task_records_one_user_message_and_keeps_permissions() {
         assert!(adapter.execute_checked(&op).unwrap().accepted());
         assert_eq!(adapter.model_result(&op), Some(OperationOutcome::Applied));
         assert_eq!(adapter.restore_facts().unwrap().permission,
-            Some(PermissionFact::Dsh { workspace_write, plan: true }));
+            Some(PermissionFact::Dsh { workspace_write, full_access: false, plan: true }));
         rejected(&mut adapter, &op);
         let mut texts = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -271,7 +271,7 @@ fn native_sdk_resumes_the_owned_root_without_prompt_or_model_override() {
     adapter.execute_checked(&plan).unwrap();
     assert_eq!(adapter.model_result(&plan), Some(OperationOutcome::Applied));
     let baseline = adapter.restore_facts().unwrap();
-    assert_eq!(baseline.permission, Some(PermissionFact::Dsh { workspace_write: false, plan: true }));
+    assert_eq!(baseline.permission, Some(PermissionFact::Dsh { workspace_write: false, full_access: false, plan: true }));
     assert_eq!(baseline.effort.as_deref(), Some("low"));
     assert_eq!(baseline.model.as_deref(), Some("deepseek-v4-pro"));
     assert_eq!(adapter.preflight_detach().as_ref(), Some(&baseline));

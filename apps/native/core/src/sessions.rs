@@ -1282,14 +1282,27 @@ pub fn write_conversation_permission(
             ensure!(permission["workspace_write"].is_boolean() && permission["plan"].is_boolean(),
                 "DSH permission baseline changed");
             match mode {
-                "read-only" | "workspace-write" => permission["workspace_write"] = json!(mode == "workspace-write"),
+                "read-only" => {
+                    permission["workspace_write"] = json!(false);
+                    permission["full_access"] = json!(false);
+                }
+                "workspace-write" => {
+                    permission["workspace_write"] = json!(true);
+                    permission["full_access"] = json!(false);
+                }
+                "danger-full-access" => {
+                    permission["workspace_write"] = json!(true);
+                    permission["full_access"] = json!(true);
+                }
                 "plan-on" | "plan-off" => permission["plan"] = json!(mode == "plan-on"),
                 _ => bail!("Unsupported DSH policy"),
             }
         } else {
-            let fact = match mode {
-                "plan" => "Plan",
-                "default" => "Default",
+            let fact = match (write.provider, mode) {
+                (_, "plan") => "Plan",
+                (_, "default") => "Default",
+                ("claude-code", "acceptEdits") => "AcceptEdits",
+                ("claude-code", "bypassPermissions") => "BypassPermissions",
                 _ => bail!("Unsupported conversation permission"),
             };
             metadata["restore_baseline"]["facts"]["permission"] = json!({(provider):fact});

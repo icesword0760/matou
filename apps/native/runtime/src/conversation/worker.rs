@@ -693,7 +693,7 @@ impl ConversationWorker {
                             ClaudeSetModel { .. } | ClaudeSetEffort { .. } | CodexSetting { .. }
                                 | DshSetting { .. } | DshCompact | DshFeedback { .. } | DshArchive { .. }
                                 | SessionPlan { .. } | DshPlanTask { .. } | SessionGoal { .. }
-                                | Permission { .. } | CodexProfile { .. }
+                                | Permission { .. } | PermissionTarget { .. } | CodexProfile { .. }
                         ) =>
                     {
                         if !ack.accepted() {

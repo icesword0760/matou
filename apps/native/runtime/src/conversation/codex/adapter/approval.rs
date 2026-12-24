@@ -5,7 +5,8 @@ pub(super) fn profiles(reply: &Value) -> Vec<CodexProfile> {
     let Some(data) = reply["data"].as_array() else {
         return Vec::new();
     };
-    data.iter()
+    let mut list: Vec<CodexProfile> = data
+        .iter()
         .filter_map(|entry| {
             let profile = CodexProfile::from_id(entry["id"].as_str()?)?;
             (entry["allowed"] == true
@@ -16,7 +17,11 @@ pub(super) fn profiles(reply: &Value) -> Vec<CodexProfile> {
                     == 1)
                 .then_some(profile)
         })
-        .collect()
+        .collect();
+    if list.contains(&CodexProfile::Unrestricted) && !list.contains(&CodexProfile::FullAccess) {
+        list.push(CodexProfile::FullAccess);
+    }
+    list
 }
 
 // Entering alone isn't enough. The same connection must offer a way back
@@ -51,7 +56,8 @@ impl Exchange {
             .is_some_and(|p| {
                 let active = &reply["activePermissionProfile"];
                 *sandbox == p.policy()
-                    && (active.is_null() || active["id"] == p.id() && active["extends"].is_null())
+                    && (active.is_null()
+                        || active["id"] == p.cli_profile_id() && active["extends"].is_null())
             });
         let eligible = supported
             && (read_only || preset)
@@ -136,8 +142,10 @@ impl CodexAdapter {
                 && from.codex_profile() != Some(*target)
                 && self.codex_profiles().contains(target) =>
             {
-                params["permissions"] = json!(target.id());
+                params["permissions"] = json!(target.cli_profile_id());
+                params["approvalPolicy"] = json!(target.approval());
                 expected["sandboxPolicy"] = target.policy();
+                expected["approvalPolicy"] = json!(target.approval());
                 let mut desired =
                     super::super::settings::permission_fact(&expected, "sandboxPolicy")
                         .ok_or_else(unsupported)?;

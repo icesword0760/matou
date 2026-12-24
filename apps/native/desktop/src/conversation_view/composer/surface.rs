@@ -411,8 +411,9 @@ impl ConversationView {
             if c.status != Status::Ready {
                 return None;
             }
+            let target_id = if permission { "permission" } else { "model" };
             let i = c.entries.iter()
-                .position(|e| e.kind == kind && !e.exact_only && e.disabled.is_none())?;
+                .position(|e| e.id == target_id && !e.exact_only && e.disabled.is_none())?;
             let key = self.composer.key(i);
             Button::new(if permission {
                 "composer-permission"
@@ -441,6 +442,9 @@ impl ConversationView {
         } else {
             self.model_caption(value)
         };
+        let danger_tint = permission && c.control.permission_unrestricted;
+        let fg_color = if danger_tint { 0xB42B1EFF } else { style.secondary };
+        let caret_color = if danger_tint { 0xB42B1ECC } else { style.caption };
         // The button centers an intrinsic-width label. Let the row lay out
         // the visible content directly and paint the button behind it so hover never dims the label.
         let content = div()
@@ -455,12 +459,12 @@ impl ConversationView {
             .text_size(px(13.))
             .line_height(px(20.))
             .font_weight(if permission { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-            .text_color(rgba(style.secondary))
+            .text_color(rgba(fg_color))
             .child(button)
             .when(permission, |row| row.child(
                 div().flex_none().size(px(14.))
                     .debug_selector(|| "composer-permission-icon".into())
-                    .child(permission_icon(style.secondary))
+                    .child(permission_icon(fg_color))
             ))
             .when(compact && !permission, |row| row.child(
                 div().flex_none().size(px(16.))
@@ -480,7 +484,7 @@ impl ConversationView {
             .when(detail.is_none(), |row| row
                 .child(div().flex_none().size(px(12.))
                     .debug_selector(move || if permission { "composer-permission-caret" } else { "composer-model-caret" }.into())
-                    .child(Icon::new(IconName::ChevronDown).with_size(px(12.)).text_color(rgba(style.caption)))));
+                    .child(Icon::new(IconName::ChevronDown).with_size(px(12.)).text_color(rgba(caret_color)))));
         Some(content)
     }
     pub(crate) fn hud_permission(
@@ -508,11 +512,11 @@ impl ConversationView {
 
     fn hud_setting(&self, permission: bool) -> Option<Key> {
         let catalog = self.composer.catalog.as_ref()?;
-        let kind = if permission { Kind::Permission } else { Kind::Model };
+        let target_id = if permission { "permission" } else { "model" };
         if self.locked() || self.question_pinned() || self.history_open
             || catalog.status != Status::Ready { return None; }
         let i = catalog.entries.iter()
-            .position(|e| e.kind == kind && !e.exact_only && e.disabled.is_none())?;
+            .position(|e| e.id == target_id && !e.exact_only && e.disabled.is_none())?;
         Some(self.composer.key(i))
     }
 
@@ -899,6 +903,15 @@ impl ConversationView {
                 } else if matches!(op.binding.key.version.as_str(), "on-request" | "untrusted") {
                     locale.text("仅当前会话。审批人仍是你，沙箱仍只读，网络和目录不变。审批时机可能改变，操作仍可能产生副作用。",
                         "This session only. You remain the reviewer. The sandbox stays read-only; network and folders are unchanged. Approval timing may change and actions can still have side effects.")
+                } else if op.binding.key.version == "bypassPermissions" {
+                    locale.text("将放开本会话全部文件读写与终端命令执行，不再逐次弹窗审批。请仅在可信工作区开启。",
+                        "Allows all file edits and shell commands in this session without approval prompts. Only enable in trusted workspaces.")
+                } else if op.binding.key.version == "danger-full-access" {
+                    locale.text("将跳过沙箱隔离并关闭审批提示，请仅在可信工作区开启。",
+                        "Bypasses sandbox isolation and disables approval prompts. Only enable in trusted workspaces.")
+                } else if op.binding.key.version == ":full-access" {
+                    locale.text("将移除沙箱限制并关闭审批弹窗，命令可直接读写工作区外文件及访问网络。请仅在可信工作区开启。",
+                        "Removes sandbox limits and disables approval prompts. Commands may modify files outside the workspace and access the network.")
                 } else if op.binding.key.version == ":danger-full-access" {
                     locale.text("仅当前会话。移除沙箱限制后，命令可修改工作区外的文件和访问网络。按需审批并不保证每次操作都先询问你。",
                         "This session can modify files outside the workspace and access the network. On-request approval does not prompt before every action.")

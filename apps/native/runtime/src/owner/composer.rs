@@ -77,9 +77,9 @@ pub(super) fn restore_codex_approval(
         );
         let index = args
             .iter()
-            .position(|arg| arg == "--ask-for-approval")
+            .position(|arg| arg == "--ask-for-approval" || arg == crate::shell_input::CODEX_BYPASS)
             .context(blocked)?;
-        let tail: Vec<_> = args[index + 1..]
+        let tail: Vec<_> = args[index..]
             .iter()
             .map(|arg| arg.to_str())
             .collect::<Option<_>>()
@@ -88,10 +88,12 @@ pub(super) fn restore_codex_approval(
             matches!(
                 tail.as_slice(),
                 [
-                    "on-request",
+                    "--ask-for-approval",
+                    "on-request" | "never",
                     "--sandbox",
                     "read-only" | "workspace-write" | "danger-full-access"
                 ] | [
+                    "--ask-for-approval",
                     "on-request",
                     "-c",
                     _,
@@ -99,7 +101,7 @@ pub(super) fn restore_codex_approval(
                     _,
                     "-c",
                     "approvals_reviewer=\"user\""
-                ]
+                ] | ["--dangerously-bypass-approvals-and-sandbox"]
             ),
             blocked
         );
@@ -128,8 +130,13 @@ pub(super) fn restore_codex_approval(
                 return Ok(());
             }
         }
-        args.truncate(index + 2);
-        args.extend(["--sandbox".into(), profile.sandbox().into()]);
+        args.truncate(index);
+        args.extend([
+            "--ask-for-approval".into(),
+            profile.approval().into(),
+            "--sandbox".into(),
+            profile.sandbox().into(),
+        ]);
         return Ok(());
     }
     let (mode, next) = facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).context(blocked)?;
@@ -917,8 +924,14 @@ impl ConversationCard {
                         && c.uncertain.is_empty() && self.history.uncertain.is_empty()
                         && self.permission_source(&c.menu).is_some()
                         && c.permission == self.live_permission(&c.menu)
-                        && (k.id == "session-plan" || c.permission.and_then(|p| p.plan_change(self.spec.provider))
-                            == Some((k.source.as_str(), k.version.as_str()))
+                        && (k.id == "session-plan"
+                            || c.permission.is_some_and(|p| {
+                                p.allows_permission_transition(
+                                    self.spec.provider,
+                                    k.source.as_str(),
+                                    k.version.as_str(),
+                                )
+                            })
                             || self.spec.provider == ProviderId::Codex
                                 && c.permission.and_then(|p| p.codex_profile()).is_some_and(
                                     |from| {
@@ -1680,6 +1693,14 @@ impl ConversationCard {
                 conversation::CheckedOperation::session_plan(meta, id, source, op.binding.key.version == "plan-off")
             } else if let Some(target) = CodexProfile::from_id(&op.binding.key.version) {
                 conversation::CheckedOperation::codex_profile(meta, id, source, from, target)
+            } else if matches!(self.spec.provider, ProviderId::Claude | ProviderId::Dsh) {
+                conversation::CheckedOperation::permission_target(
+                    meta,
+                    id,
+                    source,
+                    from,
+                    op.binding.key.version.clone(),
+                )
             } else {
                 conversation::CheckedOperation::permission(meta, id, source, from)
             }
@@ -1994,6 +2015,8 @@ impl ConversationCard {
                     Some(if fact.planning()? { "plan-on" } else { "plan-off" })
                 } else if CodexProfile::from_id(&key.version).is_some() {
                     fact.codex_profile().map(CodexProfile::id)
+                } else if matches!(self.spec.provider, ProviderId::Claude | ProviderId::Dsh) {
+                    fact.permission_mode_id(self.spec.provider)
                 } else {
                     fact.plan_change(self.spec.provider).map(|pair| pair.0)
                 }

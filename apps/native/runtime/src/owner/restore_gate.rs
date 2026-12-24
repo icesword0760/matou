@@ -338,7 +338,7 @@ impl ConversationCard {
                                 }
                                 if self.spec.provider == ProviderId::Claude
                                     && !self.launch_metadata["claudePermissionPending"].is_null()
-                                    && now.facts.permission != Some(crate::protocol::PermissionFact::Claude(crate::protocol::ClaudeMode::Plan))
+                                    && now.facts.permission.is_none()
                                 {
                                     return Err(RestoreReason::PermissionUnreadable);
                                 }

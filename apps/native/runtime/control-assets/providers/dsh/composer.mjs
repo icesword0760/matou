@@ -266,9 +266,10 @@ export function apply(ctx, config = {}) {
           && value === (before.plan ? 'plan-off' : 'plan-on'))
       }
       if (option === 'permission') {
-        check(before.permission && (value === 'read-only' || value === 'workspace-write'))
+        check(before.permission && (value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access'))
         const preset = ctx.get('permissionPresets').resolve(value)
-        check(preset.sandbox === value && preset.approval === 'ask')
+        const expectedApproval = value === 'danger-full-access' ? 'never' : 'ask'
+        check(preset.sandbox === value && preset.approval === expectedApproval)
         lines.permission = '/permission ' + value
       }
       check(Object.hasOwn(lines, option) && ctx.commands.find(agent, option)

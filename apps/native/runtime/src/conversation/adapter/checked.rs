@@ -4,6 +4,7 @@ use super::{AdapterError, EventMeta, ProviderId};
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CheckedAction {
     Permission { from: crate::protocol::PermissionFact },
+    PermissionTarget { from: crate::protocol::PermissionFact, target: String },
     CodexProfile { from: crate::protocol::PermissionFact, target: crate::protocol::CodexProfile },
     ClaudeSetModel {
         model: String,
@@ -55,6 +56,9 @@ impl CheckedAction {
         let present = |s: &str| !s.trim().is_empty();
         match self {
             Self::Permission { from } => from.plan_change(provider).is_some(),
+            Self::PermissionTarget { from, target } => from
+                .permission_mode_id(provider)
+                .is_some_and(|source| from.allows_permission_transition(provider, source, target)),
             Self::RestoreAgAuto => provider == ProviderId::Antigravity,
             Self::CodexProfile { from, target } => {
                 provider == ProviderId::Codex
@@ -145,6 +149,22 @@ pub struct CheckedOperation {
 }
 
 impl CheckedOperation {
+    pub(crate) fn permission_target(
+        meta: EventMeta,
+        op_id: String,
+        source: String,
+        from: crate::protocol::PermissionFact,
+        target: String,
+    ) -> Self {
+        Self {
+            meta,
+            op_id,
+            source,
+            action: CheckedAction::PermissionTarget { from, target },
+            material: None,
+        }
+    }
+
     pub(crate) fn codex_profile(
         meta: EventMeta,
         op_id: String,

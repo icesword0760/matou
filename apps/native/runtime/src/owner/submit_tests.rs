@@ -2632,7 +2632,7 @@ fn permission_cases(cases: &[&str]) -> Result<()> {
                 )
             };
             let mut bad = op.clone();
-            bad.binding.key.version = "bypassPermissions".into();
+            bad.binding.key.version = "unknownMode".into();
             assert!(!bind(card, bad));
             let state = card.state;
             card.state = EngineState::Ready {

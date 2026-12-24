@@ -149,12 +149,17 @@ impl Controls {
         }
     }
     pub(super) fn permission(&self) -> Option<PermissionFact> {
-        let workspace_write = match self.permission.as_deref()? {
-            "read-only" => false,
-            "workspace-write" => true,
+        let (workspace_write, full_access) = match self.permission.as_deref()? {
+            "read-only" => (false, false),
+            "workspace-write" => (true, false),
+            "danger-full-access" => (true, true),
             _ => return None,
         };
-        Some(PermissionFact::Dsh { workspace_write, plan: self.plan? })
+        Some(PermissionFact::Dsh {
+            workspace_write,
+            full_access,
+            plan: self.plan?,
+        })
     }
     pub(super) fn options(&self, option: &str) -> Option<ModelOptions> {
         let (current, values) = match option {
@@ -394,6 +399,12 @@ impl DshAdapter {
             CheckedAction::Permission { from } if state.has("permission")
                 && state.permission() == Some(*from) => {
                 ("permission", from.plan_change(ProviderId::Dsh).ok_or_else(denied)?.1)
+            }
+            CheckedAction::PermissionTarget { from, target } if state.has("permission")
+                && state.permission() == Some(*from)
+                && from.permission_mode_id(ProviderId::Dsh)
+                    .is_some_and(|source| from.allows_permission_transition(ProviderId::Dsh, source, target)) => {
+                ("permission", target.as_str())
             }
             CheckedAction::DshCompact if state.has("compact") => ("compact", ""),
             CheckedAction::DshFeedback { preview, note } if state.has("feedback") && state.official

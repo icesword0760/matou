@@ -2964,7 +2964,7 @@ fn goal_completion_between_pause_and_enter_never_sends_an_unrelated_draft() {
         let set = |v: &mut ConversationView, cx: &mut Context<ConversationView>, revision, finished: bool| {
             let mut menu = setting_menu(ProviderId::Dsh, revision, false, "a", "low");
             let ComposerUpdate::Catalog { permission, scope, turn, .. } = &mut menu else { unreachable!() };
-            *permission = Some(PermissionFact::Dsh { workspace_write: false, plan: false });
+            *permission = Some(PermissionFact::Dsh { workspace_write: false, full_access: false, plan: false });
             if !finished { *turn = Some(format!("t{revision}")); }
             let scope = *scope;
             v.receive_composer(menu, cx);
@@ -3066,7 +3066,7 @@ fn feedback_needs_explicit_consent_to_the_current_history_and_never_sends_a_prom
         h.update(|v, _, cx| {
             let mut menu = setting_menu(ProviderId::Dsh, 2, false, "a", "low");
             let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
-            *permission = Some(PermissionFact::Dsh { workspace_write: false, plan: false });
+            *permission = Some(PermissionFact::Dsh { workspace_write: false, full_access: false, plan: false });
             let scope = *scope;
             v.receive_composer(menu, cx);
             v.receive_composer(announce(scope, 1), cx);
@@ -3132,7 +3132,7 @@ fn dsh_goal_requires_explicit_rounds_and_fresh_state() {
         h.update(|v, _, cx| {
             let mut menu = setting_menu(ProviderId::Dsh, 2, false, "a", "low");
             let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
-            *permission = Some(PermissionFact::Dsh { workspace_write: false, plan: false });
+            *permission = Some(PermissionFact::Dsh { workspace_write: false, full_access: false, plan: false });
             let scope = *scope;
             v.receive_composer(menu, cx);
             v.receive_composer(announce(scope, 1), cx);
@@ -3421,7 +3421,7 @@ fn plan_switch_and_explicit_dsh_task_require_separate_confirmation_from_plain_in
                     *codex_approval_change = true;
                     PermissionFact::Codex { plan: active, sandbox: SandboxScope::ReadOnly,
                         approval: ApprovalPolicy::OnRequest, reviewer: Reviewer::User }
-                } else { PermissionFact::Dsh { workspace_write: false, plan: active } });
+                } else { PermissionFact::Dsh { workspace_write: false, full_access: false, plan: active } });
                 let scope = *scope;
                 v.receive_composer(menu, cx);
                 v.receive_composer(ComposerUpdate::Discovery {
@@ -3469,13 +3469,14 @@ fn permission_change_requires_a_separate_confirmation_and_keeps_draft() {
     let codex = |approval| PermissionFact::Codex { plan: false,
         sandbox: SandboxScope::ReadOnly, approval, reviewer: Reviewer::User,
     };
-    for (provider, mode, target) in [
-        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Default), "plan"),
-        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Plan), "default"),
-        (ProviderId::Antigravity, PermissionFact::Antigravity(AgMode::Plan), "default"),
-        (ProviderId::Dsh, PermissionFact::Dsh { workspace_write: true, plan: true }, "read-only"),
-        (ProviderId::Codex, codex(ApprovalPolicy::OnRequest), "untrusted"),
-        (ProviderId::Codex, codex(ApprovalPolicy::Untrusted), "on-request"),
+    for (provider, mode, target, needs_confirm) in [
+        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Default), "bypassPermissions", true),
+        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Plan), "default", false),
+        (ProviderId::Antigravity, PermissionFact::Antigravity(AgMode::Plan), "default", false),
+        (ProviderId::Dsh, PermissionFact::Dsh { workspace_write: true, full_access: false, plan: true }, "danger-full-access", true),
+        (ProviderId::Dsh, PermissionFact::Dsh { workspace_write: true, full_access: false, plan: true }, "read-only", false),
+        (ProviderId::Codex, codex(ApprovalPolicy::OnRequest), "untrusted", false),
+        (ProviderId::Codex, codex(ApprovalPolicy::Untrusted), "on-request", false),
     ] {
         let mut h = Harness::for_provider("unsent", provider);
         h.update(|v, _, cx| {
@@ -3503,20 +3504,37 @@ fn permission_change_requires_a_separate_confirmation_and_keeps_draft() {
             }
         });
         h.click("composer-current-permission");
-        h.click("composer-row-0");
+        let (mut current_row, mut target_row) = (0, 0);
+        h.update(|v, _, cx| {
+            let entries = &v.composer.catalog.as_ref().unwrap().entries;
+            let rows = v.composer.rows("", cx);
+            current_row = rows.iter().position(|&i| entries[i].id == "permission").unwrap();
+            target_row = rows.iter().position(|&i| entries[i].id == "permission-value" && entries[i].version == target).unwrap();
+        });
+        const ROWS: [&str; 6] = [
+            "composer-row-0",
+            "composer-row-1",
+            "composer-row-2",
+            "composer-row-3",
+            "composer-row-4",
+            "composer-row-5",
+        ];
+        h.click(ROWS[current_row]);
         assert!(h.requests.lock().unwrap().is_empty());
         h.update(|v, _, _| assert!(v.composer.menu.is_none(), "current mode does not change anything"));
         h.click("composer-current-permission");
-        h.click("composer-row-1");
-        h.update(|v, _, cx| {
-            assert!(matches!(v.composer.menu, Some(Menu::Confirm(_))));
-            assert_eq!(v.input.draft.read(cx).text.as_str(), "unsent");
-        });
-        h.visual.simulate_keystrokes("enter"); // Cancel by default, even when leaving plan mode.
-        assert!(h.requests.lock().unwrap().is_empty());
-        h.click("composer-current-permission");
-        h.visual.simulate_keystrokes("down enter");
-        h.visual.simulate_keystrokes("down enter");
+        h.click(ROWS[target_row]);
+        if needs_confirm {
+            h.update(|v, _, cx| {
+                assert!(matches!(v.composer.menu, Some(Menu::Confirm(_))));
+                assert_eq!(v.input.draft.read(cx).text.as_str(), "unsent");
+            });
+            h.visual.simulate_keystrokes("enter"); // Cancel by default on high-risk confirmation.
+            assert!(h.requests.lock().unwrap().is_empty());
+            h.click("composer-current-permission");
+            h.click(ROWS[target_row]);
+            h.visual.simulate_keystrokes("down enter");
+        }
         let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("missing bind") };
         assert_eq!(op.binding.key.id, "permission-value");
         assert_eq!(op.binding.key.version, target);

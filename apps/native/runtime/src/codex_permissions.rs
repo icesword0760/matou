@@ -11,20 +11,22 @@ use serde_json::Value;
 
 use crate::{codex_launch, shell_input::CODEX_BYPASS};
 
-pub(crate) const MODES: [&str; 5] = [
+pub(crate) const MODES: [&str; 6] = [
     "default",
     "askForApproval",
     "approveForMe",
     "readOnly",
+    "unrestrictedAsk",
     "fullAccess",
 ];
 const DEFAULT_PERMISSIONS: (&str, &str) = ("on-request", "workspace-write");
 
 pub(crate) fn normalize_mode(mode: &str) -> Option<&'static str> {
     let mode = match mode {
-        "acceptEdits" => "askForApproval",
-        "plan" => "readOnly",
-        "bypassPermissions" => "fullAccess",
+        "acceptEdits" | ":workspace" => "askForApproval",
+        "plan" | ":read-only" => "readOnly",
+        ":danger-full-access" => "unrestrictedAsk",
+        "bypassPermissions" | ":full-access" => "fullAccess",
         _ => mode,
     };
     MODES.into_iter().find(|candidate| *candidate == mode)
@@ -53,11 +55,11 @@ pub(crate) fn append_args(
             argv.push("--approve-for-me".into());
             return (mode, None);
         }
-        "askForApproval" | "readOnly" => {
-            let (sandbox, profile) = if mode == "askForApproval" {
-                ("workspace-write", ":workspace")
-            } else {
-                ("read-only", ":read-only")
+        "askForApproval" | "readOnly" | "unrestrictedAsk" => {
+            let (sandbox, profile) = match mode {
+                "askForApproval" => ("workspace-write", ":workspace"),
+                "readOnly" => ("read-only", ":read-only"),
+                _ => ("danger-full-access", ":danger-full-access"),
             };
             // Codex prefers the named profile when both settings are in the same layer.
             // Older versions can use sandbox_mode, while --sandbox would force it on all versions.

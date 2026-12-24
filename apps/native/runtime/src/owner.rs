@@ -7387,6 +7387,7 @@ impl ShellOwner {
         let next_record = ConversationModeRecord {
             conversation_mode: ConversationMode::Conversation,
             awaiting_agent_choice: false,
+            initial_permission: target_profile.default_permission(root),
             draft: preserved_draft,
             reattach_materials: preserved_reattach,
             ..Default::default()
@@ -7475,6 +7476,8 @@ impl ShellOwner {
         let next_record = ConversationModeRecord {
             conversation_mode: ConversationMode::Conversation,
             awaiting_agent_choice: false,
+            initial_permission: LaunchProfile::from_agent_kind(&stored.kind)
+                .and_then(|profile| profile.default_permission(root)),
             draft: preserved_draft,
             reattach_materials: preserved_reattach,
             ..Default::default()
@@ -8586,7 +8589,16 @@ impl ShellOwner {
         let mut record = ConversationModeRecord::load(root, session_id)?;
         record.conversation_mode = ConversationMode::Conversation;
         record.awaiting_agent_choice = false;
-        record.initial_permission = (permission != "default").then(|| permission.to_owned());
+        let saved_default = if permission == "default" {
+            self.session(session_id)?
+                .and_then(|s| LaunchProfile::from_agent_kind(&s.kind))
+                .and_then(|profile| profile.default_permission(root))
+        } else {
+            None
+        };
+        record.initial_permission = (permission != "default")
+            .then(|| permission.to_owned())
+            .or(saved_default);
         record.save(root, session_id)?;
         self.conversation_modes.insert(session_id.to_owned());
         self.pending_conversation_starts.insert(session_id.to_owned());

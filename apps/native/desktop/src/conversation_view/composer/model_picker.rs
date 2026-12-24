@@ -159,7 +159,7 @@ impl ConversationView {
         // Measure the unfiltered options so typing in the search field does
         // not shift the back button. Keep room for the checkmark on every row.
         let measure = |s: &str| surface::control_width(window, s, FontWeight::NORMAL);
-        let mut panel_width = if compact { width } else { width.min(if permissions { 168. } else { 240. }) };
+        let mut panel_width = if compact { width } else { width.min(if permissions { 286. } else { 240. }) };
         let limit = width.min(420.);
         if panel_width < limit {
             if permissions || speeds {
@@ -273,9 +273,37 @@ impl ConversationView {
             list = list.child(div().debug_selector(|| "composer-model-empty".into())
                 .text_size(px(12.)).text_color(rgba(style.secondary)).p(px(8.)).child(hint));
         }
+        let provider_profile = current
+            .catalog
+            .as_ref()
+            .and_then(|c| match c.provider {
+                ProviderId::Claude => Some(matou_native_core::pty::LaunchProfile::ClaudeCode),
+                ProviderId::Codex => Some(matou_native_core::pty::LaunchProfile::Codex),
+                ProviderId::Dsh => Some(matou_native_core::pty::LaunchProfile::Dsh),
+                ProviderId::Antigravity => None,
+            });
+        let saved_default_perm = permissions
+            .then(|| {
+                let root = self.data_root.as_deref()?;
+                provider_profile?.default_permission(root)
+            })
+            .flatten();
+        let mut added_danger_sep = false;
         for (n, &index) in rows.iter().enumerate() {
             let entry = &entries[index];
             let key = current.key(index);
+            let is_danger = permissions
+                && super::events::is_unrestricted_permission_target(&entry.version);
+            if is_danger && !added_danger_sep && n > 0 {
+                added_danger_sep = true;
+                list = list.child(
+                    div()
+                        .my(px(3.))
+                        .mx(px(6.))
+                        .h(px(1.))
+                        .bg(rgba(style.input_border)),
+                );
+            }
             let mut row = div().id(("composer-row", n))
                 .debug_selector(move || format!("composer-row-{n}"))
                 .flex_none().flex().items_center().min_w_0().gap(px(6.))
@@ -292,11 +320,92 @@ impl ConversationView {
                     .child(div().flex_1().min_w_0().truncate().text_right()
                         .text_color(rgba(style.secondary)).child(value_for(entry).to_owned()))
                     .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(rgba(style.secondary)));
+            } else if permissions {
+                let selected = entry.id == "permission";
+                let text = if selected { &entry.detail } else { &entry.label };
+                let title_color = if is_danger { 0xB42B1EFF } else { style.text };
+                let badge = match entry.version.as_str() {
+                    "bypassPermissions" => Some((locale.text("无限制", "Unrestricted"), true)),
+                    "danger-full-access" | ":full-access" => Some((locale.text("完全免审批", "No prompts"), true)),
+                    ":danger-full-access" => Some((locale.text("按需审批", "On request"), false)),
+                    _ => None,
+                };
+                let mut left = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(if selected || is_danger { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .text_color(rgba(title_color))
+                            .child(text.clone()),
+                    );
+                if let Some((badge_text, danger_badge)) = badge {
+                    left = left.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(rgba(if danger_badge { 0xFEE2E2FF } else { style.selector_bg }))
+                            .text_size(px(10.5))
+                            .text_color(rgba(if danger_badge { 0xB42B1EFF } else { style.secondary }))
+                            .child(badge_text),
+                    );
+                }
+                row = row.child(left).when(selected, |r| {
+                    r.child(
+                        Icon::new(IconName::Check)
+                            .size(px(14.))
+                            .text_color(rgba(title_color)),
+                    )
+                });
+                if let (Some(profile), Some(_)) = (provider_profile, self.data_root.as_ref())
+                    && profile.valid_default_permission(&entry.version)
+                {
+                    let is_default = saved_default_perm.as_deref() == Some(entry.version.as_str());
+                    let target_mode = entry.version.clone();
+                    let star_btn = div()
+                        .id(("composer-perm-star", n))
+                        .debug_selector(move || format!("composer-perm-star-{n}"))
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(7.))
+                        .bg(rgba(if is_default { 0xFEF3C7FF } else { 0x00000000 }))
+                        .text_size(px(11.5))
+                        .text_color(rgba(if is_default { 0xB45309FF } else { style.caption }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xFEF3C7CC)))
+                        .child(if is_default {
+                            locale.text("★ 默认", "★ Default")
+                        } else {
+                            "☆"
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                            w.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(root) = v.data_root.as_deref() {
+                                let next = if is_default { None } else { Some(target_mode.as_str()) };
+                                let _ = profile.save_default_permission(root, next);
+                                if let Some(cb) = v.on_default_permission_changed.clone() {
+                                    cb(cx);
+                                }
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }));
+                    row = row.child(star_btn);
+                }
             } else {
-                let selected = if permissions { entry.id == "permission" } else { current.selected_option(entry) };
-                let text = if speeds { &entry.label } else if permissions {
-                    if selected { &entry.detail } else { &entry.label }
-                } else { &entry.native };
+                let selected = current.selected_option(entry);
+                let text = if speeds { &entry.label } else { &entry.native };
                 row = row.child(div().flex_1().min_w_0().truncate().child(text.clone()))
                     .when(selected, |r| {
                         r.child(Icon::new(IconName::Check).size(px(14.)))

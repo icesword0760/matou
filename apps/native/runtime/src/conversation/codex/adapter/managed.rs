@@ -394,8 +394,8 @@ impl CodexAdapter {
                     && saved.network == profile.network()
                     && saved.read_scope == profile.read_scope()
                 {
-                    params["permissions"] = json!(profile.id());
-                    params["approvalPolicy"] = json!("on-request");
+                    params["permissions"] = json!(profile.cli_profile_id());
+                    params["approvalPolicy"] = json!(profile.approval());
                     params["approvalsReviewer"] = json!("user");
                 } else if saved
                     .permission

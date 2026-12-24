@@ -734,8 +734,7 @@ impl ClaudeAdapter {
             || self.permission_status_revision != Some(self.grant_revision)
             || self
                 .permission
-                .and_then(|p| p.plan_change(ProviderId::Claude))
-                .map(|(mode, _)| mode)
+                .and_then(|p| p.permission_mode_id(ProviderId::Claude))
                 != Some(target)
         {
             return Err(unknown());
@@ -1355,6 +1354,24 @@ impl Adapter for ClaudeAdapter {
             op.check_target(&self.live_meta(), &self.material_scope(),
                 &CheckedAction::Permission { from: previous })?;
             let (_, target) = from.plan_change(ProviderId::Claude).ok_or_else(unsupported)?;
+            return self.change_permission(op, target);
+        }
+        if let CheckedAction::PermissionTarget { from, target } = op.action() {
+            let previous = self.permission_fact().ok_or_else(unsupported)?;
+            op.check_target(
+                &self.live_meta(),
+                &self.material_scope(),
+                &CheckedAction::PermissionTarget {
+                    from: previous,
+                    target: target.clone(),
+                },
+            )?;
+            let source = from
+                .permission_mode_id(ProviderId::Claude)
+                .ok_or_else(unsupported)?;
+            if !from.allows_permission_transition(ProviderId::Claude, source, target) {
+                return Err(unsupported());
+            }
             return self.change_permission(op, target);
         }
         if matches!(op.action(), CheckedAction::NativeMaterials) {

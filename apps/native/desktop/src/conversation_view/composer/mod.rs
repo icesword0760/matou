@@ -122,6 +122,7 @@ pub struct ControlState {
     pub confirmed_speed: Option<String>,
     pub permission: Option<String>,
     pub permission_detail: Option<String>,
+    pub permission_unrestricted: bool,
     pub codex_planning: bool,
     pub codex_feedback: Option<String>,
     pub codex_goal: Option<matou_native_runtime::protocol::GoalView>,

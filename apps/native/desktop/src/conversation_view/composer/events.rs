@@ -1229,6 +1229,11 @@ impl ConversationView {
             self.composer.feedback = Some(self.strip_locale.text(
                 "请先移除附件再切换计划模式", "Remove the attachments before changing plan mode."
             ).into());
+        } else if op.binding.key.id == "permission-value"
+            && !is_unrestricted_permission_target(&op.binding.key.version)
+        {
+            self.composer.feedback = None;
+            self.bind(op);
         } else {
             self.composer.activate(0);
             self.composer.menu = Some(Menu::Confirm(op));
@@ -1869,6 +1874,8 @@ impl ConversationView {
                     || self.composer.catalog.as_ref().is_some_and(|old| old.revision >= revision) {
                     return;
                 }
+                let raw_permission = permission;
+                let permission_unrestricted = raw_permission.is_some_and(|fact| fact.is_unrestricted());
                 let change = permission.filter(|_| provider != ProviderId::Codex || codex_approval_change)
                     .and_then(|fact| fact.plan_change(provider));
                 use matou_native_runtime::protocol::CodexProfile;
@@ -1877,6 +1884,10 @@ impl ConversationView {
                     .and_then(|fact| fact.codex_profile());
                 let presets: Vec<_> = codex_profiles.into_iter()
                     .filter(|target| profile.is_some_and(|current| current != *target)).collect();
+                let multi_targets = raw_permission
+                    .filter(|_| matches!(provider, ProviderId::Claude | ProviderId::Dsh))
+                    .map(|fact| (fact.permission_mode_id(provider), fact.permission_targets(provider)))
+                    .and_then(|(cur, all)| cur.filter(|_| !all.is_empty()).map(|c| (c, all)));
                 let codex_plan = permission.filter(|_| provider == ProviderId::Codex).and_then(|p| p.planning());
                 let (permission, permission_detail) = permission
                     .filter(|_| matches!(self.engine, EngineState::Ready { .. }))
@@ -1895,7 +1906,7 @@ impl ConversationView {
                     })
                     .map(|(label, description)| {
                         let mut detail = format!("{label} · {description}");
-                        if change.is_none() && presets.is_empty() {
+                        if change.is_none() && presets.is_empty() && multi_targets.is_none() {
                             detail.push_str(if provider == ProviderId::Codex {
                                 locale.text("\n无法在此确认切换后的权限。", "\nPermission changes cannot be verified here.")
                             } else {
@@ -1982,78 +1993,135 @@ impl ConversationView {
                     Some(r) if !unset => format!("{} · {}", m.current, r.current),
                     _ => m.current.clone(),
                 });
-                if let Some(current) = &permission
-                    && (change.is_some() || !presets.is_empty())
+                let plural = matches!(provider, ProviderId::Codex | ProviderId::Claude);
+                if let (Some((current_mode, all_targets)), Some(current_label)) = (multi_targets, &permission) {
+                    let mut emitted_current = false;
+                    for &target in all_targets {
+                        let label = permission_target_label(target, locale);
+                        if target == current_mode {
+                            emitted_current = true;
+                            entries.push(Entry {
+                                id: "permission".into(),
+                                source: current_mode.into(),
+                                version: current_mode.into(),
+                                label: locale.text("权限", "Permissions").into(),
+                                native: if plural { "permissions" } else { "permission" }.into(),
+                                aliases: if plural { vec!["permission".into()] } else { vec![] },
+                                detail: label.into(),
+                                kind: Kind::Permission,
+                                disabled: None,
+                                exact_only: false,
+                            });
+                        } else {
+                            entries.push(Entry {
+                                id: "permission-value".into(),
+                                source: current_mode.into(),
+                                version: target.into(),
+                                label: label.into(),
+                                native: label.into(),
+                                aliases: vec![],
+                                detail: locale.text("仅当前会话", "This session only").into(),
+                                kind: Kind::Permission,
+                                disabled: None,
+                                exact_only: false,
+                            });
+                        }
+                    }
+                    if !emitted_current {
+                        entries.push(Entry {
+                            id: "permission".into(),
+                            source: current_mode.into(),
+                            version: current_mode.into(),
+                            label: locale.text("权限", "Permissions").into(),
+                            native: if plural { "permissions" } else { "permission" }.into(),
+                            aliases: if plural { vec!["permission".into()] } else { vec![] },
+                            detail: current_label.clone(),
+                            kind: Kind::Permission,
+                            disabled: None,
+                            exact_only: false,
+                        });
+                    }
+                } else if let (Some(source), Some(_)) = (profile, &permission)
+                    && !presets.is_empty()
                 {
-                    let source = change
-                        .map(|pair| pair.0)
-                        .or_else(|| profile.map(CodexProfile::id))
-                        .unwrap();
-                    let plural = matches!(provider, ProviderId::Codex | ProviderId::Claude);
+                    let canonical = [
+                        CodexProfile::ReadOnly,
+                        CodexProfile::Workspace,
+                        CodexProfile::Unrestricted,
+                        CodexProfile::FullAccess,
+                    ];
+                    for target in canonical {
+                        if target == source {
+                            let label = codex_profile_label(source, locale).0;
+                            entries.push(Entry {
+                                id: "permission".into(),
+                                source: source.id().into(),
+                                version: source.id().into(),
+                                label: locale.text("权限", "Permissions").into(),
+                                native: "permissions".into(),
+                                aliases: vec!["permission".into()],
+                                detail: label.into(),
+                                kind: Kind::Permission,
+                                disabled: None,
+                                exact_only: false,
+                            });
+                        } else if presets.contains(&target) {
+                            let (label, detail) = codex_profile_label(target, locale);
+                            entries.push(Entry {
+                                id: "permission-value".into(),
+                                source: source.id().into(),
+                                version: target.id().into(),
+                                label: label.into(),
+                                native: label.into(),
+                                aliases: vec![],
+                                detail: detail.into(),
+                                kind: Kind::Permission,
+                                disabled: None,
+                                exact_only: false,
+                            });
+                        }
+                    }
+                    if let Some((chg_src, chg_target)) = change {
+                        let next = permission_target_label(chg_target, locale);
+                        entries.push(Entry {
+                            id: "permission-value".into(),
+                            source: chg_src.into(),
+                            version: chg_target.into(),
+                            label: next.into(),
+                            native: next.into(),
+                            aliases: vec![],
+                            detail: locale.text("仅当前会话", "This session only").into(),
+                            kind: Kind::Permission,
+                            disabled: None,
+                            exact_only: false,
+                        });
+                    }
+                } else if let (Some((source, target)), Some(current)) = (change, &permission) {
                     entries.push(Entry {
                         id: "permission".into(),
                         source: source.into(),
                         version: source.into(),
                         label: locale.text("权限", "Permissions").into(),
                         native: if plural { "permissions" } else { "permission" }.into(),
-                        aliases: if plural {
-                            vec!["permission".into()]
-                        } else {
-                            vec![]
-                        },
+                        aliases: if plural { vec!["permission".into()] } else { vec![] },
                         detail: current.clone(),
                         kind: Kind::Permission,
                         disabled: None,
                         exact_only: false,
                     });
-                }
-                if let (Some((source, target)), Some(_)) = (change, &permission) {
-                    let next = match target {
-                        "plan" => locale.text("计划模式", "Plan mode"),
-                        "read-only" => locale.text("只读", "Read only"),
-                        "workspace-write" => locale.text("工作区可写", "Workspace write"),
-                        "on-request" => locale.text("按需审批", "Approval on request"),
-                        "untrusted" => locale.text("不受信任的命令需审批", "Untrusted commands require approval"),
-                        _ => locale.text("默认审批", "Default"),
-                    };
+                    let next = permission_target_label(target, locale);
                     entries.push(Entry {
-                        id: "permission-value".into(), source: source.into(), version: target.into(),
-                        label: next.into(), native: next.into(), aliases: vec![],
+                        id: "permission-value".into(),
+                        source: source.into(),
+                        version: target.into(),
+                        label: next.into(),
+                        native: next.into(),
+                        aliases: vec![],
                         detail: locale.text("仅当前会话", "This session only").into(),
-                        kind: Kind::Permission, disabled: None, exact_only: false,
+                        kind: Kind::Permission,
+                        disabled: None,
+                        exact_only: false,
                     });
-                }
-                if let Some(source) = profile
-                    && permission.is_some()
-                {
-                    for target in presets {
-                        let (label, detail) = match target {
-                            CodexProfile::ReadOnly => (
-                                locale.text("只读", "Read only"),
-                                locale.text("不允许写入或联网", "No writes or network"),
-                            ),
-                            CodexProfile::Workspace => (
-                                locale.text("工作区可写", "Workspace write"),
-                                locale.text("工作区和临时目录", "Workspace and temp folders"),
-                            ),
-                            CodexProfile::Unrestricted => (
-                                locale.text("无沙箱限制", "Unrestricted"),
-                                locale.text("可访问文件和网络", "File and network access"),
-                            ),
-                        };
-                        entries.push(Entry {
-                            id: "permission-value".into(),
-                            source: source.id().into(),
-                            version: target.id().into(),
-                            label: label.into(),
-                            native: label.into(),
-                            aliases: vec![],
-                            detail: detail.into(),
-                            kind: Kind::Permission,
-                            disabled: None,
-                            exact_only: false,
-                        });
-                    }
                 }
                 if let Some(m) = models {
                     entries.push(Entry {
@@ -2218,6 +2286,7 @@ impl ConversationView {
                             confirmed_speed,
                             permission,
                             permission_detail,
+                            permission_unrestricted,
                             codex_planning: codex_plan == Some(true),
                             codex_goal,
                             codex_feedback,
@@ -2584,14 +2653,21 @@ pub(crate) fn permission_labels(
     use matou_native_runtime::protocol::{ApprovalPolicy, ClaudeMode, PermissionFact, Reviewer, SandboxScope};
     let text = |zh, en| locale.text(zh, en);
     let (label, description) = match (provider, fact) {
-        (ProviderId::Dsh, PermissionFact::Dsh { workspace_write, plan }) => {
-            let name = match (workspace_write, plan) {
-                (false, false) => text("只读", "Read only"),
-                (true, false) => text("工作区可写", "Workspace write"),
-                (false, true) => text("计划 · 只读", "Plan · Read only"),
-                (true, true) => text("计划 · 工作区可写", "Plan · Workspace write"),
+        (ProviderId::Dsh, PermissionFact::Dsh { workspace_write, full_access, plan }) => {
+            let name = match (full_access, workspace_write, plan) {
+                (true, _, false) => text("无限制", "Unrestricted"),
+                (true, _, true) => text("计划 · 无限制", "Plan · Unrestricted"),
+                (false, false, false) => text("只读", "Read only"),
+                (false, true, false) => text("工作区可写", "Workspace write"),
+                (false, false, true) => text("计划 · 只读", "Plan · Read only"),
+                (false, true, true) => text("计划 · 工作区可写", "Plan · Workspace write"),
             };
-            (name, text("当前会话使用按需审批。计划模式单独设置。", "Approval on request. Plan mode is independent."))
+            let desc = if full_access {
+                text("当前会话跳过沙箱隔离且免审批。计划模式单独设置。", "Unrestricted without approval prompts. Plan mode is independent.")
+            } else {
+                text("当前会话使用按需审批。计划模式单独设置。", "Approval on request. Plan mode is independent.")
+            };
+            (name, desc)
         }
         (ProviderId::Antigravity, PermissionFact::Antigravity(mode)) => {
             use matou_native_runtime::protocol::AgMode;
@@ -2615,12 +2691,13 @@ pub(crate) fn permission_labels(
             (label, text("仅报告了模式，无法核实具体写入范围和审批规则。", "Only the mode is known. Write scope and approval rules are unverified."))
         }
         (ProviderId::Codex, PermissionFact::Codex { sandbox, approval, reviewer, plan }) => {
-            let label = match sandbox {
-                SandboxScope::ReadOnly => text("只读沙箱", "Read-only sandbox"),
-                SandboxScope::Workspace { extra_roots: true, .. } => text("工作区及其他目录", "Workspace + other folders"),
-                SandboxScope::Workspace { .. } => text("工作区可写", "Workspace write"),
-                SandboxScope::Unrestricted => text("无沙箱限制", "No sandbox limits"),
-                SandboxScope::External => text("外部沙箱", "External sandbox"),
+            let label = match (sandbox, approval) {
+                (SandboxScope::Unrestricted, ApprovalPolicy::Never) => text("无限制", "Unrestricted"),
+                (SandboxScope::ReadOnly, _) => text("只读沙箱", "Read-only sandbox"),
+                (SandboxScope::Workspace { extra_roots: true, .. }, _) => text("工作区及其他目录", "Workspace + other folders"),
+                (SandboxScope::Workspace { .. }, _) => text("工作区可写", "Workspace write"),
+                (SandboxScope::Unrestricted, _) => text("无沙箱限制", "No sandbox limits"),
+                (SandboxScope::External, _) => text("外部沙箱", "External sandbox"),
             };
             let scope = match sandbox {
                 SandboxScope::Workspace { temp: true, .. } => text("临时目录也可能可写", "Temp folders may also be writable"),
@@ -2643,4 +2720,48 @@ pub(crate) fn permission_labels(
         _ => return None,
     };
     Some((label.into(), description.into()))
+}
+
+pub(super) fn is_unrestricted_permission_target(version: &str) -> bool {
+    matches!(version, "bypassPermissions" | "danger-full-access" | ":full-access")
+}
+
+fn permission_target_label(target: &str, locale: InterfaceLocale) -> &'static str {
+    match target {
+        "default" => locale.text("默认审批", "Default"),
+        "acceptEdits" => locale.text("自动接受编辑", "Accept edits"),
+        "plan" => locale.text("计划模式", "Plan mode"),
+        "bypassPermissions" => locale.text("跳过权限检查", "Bypass permissions"),
+        "read-only" => locale.text("只读", "Read only"),
+        "workspace-write" => locale.text("工作区可写", "Workspace write"),
+        "danger-full-access" => locale.text("无限制", "Unrestricted"),
+        "on-request" => locale.text("按需审批", "Approval on request"),
+        "untrusted" => locale.text("不受信任的命令需审批", "Untrusted commands require approval"),
+        _ => locale.text("默认审批", "Default"),
+    }
+}
+
+fn codex_profile_label(
+    profile: matou_native_runtime::protocol::CodexProfile,
+    locale: InterfaceLocale,
+) -> (&'static str, &'static str) {
+    use matou_native_runtime::protocol::CodexProfile;
+    match profile {
+        CodexProfile::ReadOnly => (
+            locale.text("只读", "Read only"),
+            locale.text("不允许写入或联网", "No writes or network"),
+        ),
+        CodexProfile::Workspace => (
+            locale.text("工作区可写", "Workspace write"),
+            locale.text("工作区和临时目录", "Workspace and temp folders"),
+        ),
+        CodexProfile::Unrestricted => (
+            locale.text("无沙箱限制", "Unrestricted"),
+            locale.text("可访问文件和网络", "File and network access"),
+        ),
+        CodexProfile::FullAccess => (
+            locale.text("无限制", "Full access"),
+            locale.text("无沙箱限制且免审批", "No sandbox limits or prompts"),
+        ),
+    }
 }
