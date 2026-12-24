@@ -159,6 +159,8 @@ fn strip_trailing_managed_configs<'a>(mut rest: &'a [&'a str]) -> &'a [&'a str] 
                 | "default_permissions=\":read-only\""
                 | "sandbox_mode=\"workspace-write\""
                 | "default_permissions=\":workspace\""
+                | "sandbox_mode=\"danger-full-access\""
+                | "default_permissions=\":danger-full-access\""
                 | "approvals_reviewer=\"user\""
         ) || !valid_managed_config_override(value)
         {
@@ -228,6 +230,15 @@ fn prepared_args(args: &[OsString]) -> bool {
             "sandbox_mode=\"workspace-write\"",
             "-c",
             "default_permissions=\":workspace\"",
+            "-c",
+            "approvals_reviewer=\"user\""
+        ] | [
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            "sandbox_mode=\"danger-full-access\"",
+            "-c",
+            "default_permissions=\":danger-full-access\"",
             "-c",
             "approvals_reviewer=\"user\""
         ] | ["--approve-for-me"]

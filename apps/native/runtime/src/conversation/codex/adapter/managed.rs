@@ -257,6 +257,17 @@ pub(super) struct Connection {
     rollback_probe: bool,
 }
 
+fn initial_codex_profile(mode: &str) -> Option<crate::protocol::CodexProfile> {
+    use crate::protocol::CodexProfile;
+    match crate::codex_permissions::normalize_mode(mode)? {
+        "readOnly" => Some(CodexProfile::ReadOnly),
+        "askForApproval" => Some(CodexProfile::Workspace),
+        "unrestrictedAsk" => Some(CodexProfile::Unrestricted),
+        "fullAccess" => Some(CodexProfile::FullAccess),
+        _ => None,
+    }
+}
+
 impl CodexAdapter {
     pub(crate) fn managed(
         launch: CodexLaunch,
@@ -377,6 +388,19 @@ impl CodexAdapter {
         if expected.is_none() || self.managed.as_ref().is_none_or(|c| c.saved_thread.is_some()) {
             if let Some(model) = &self.model {
                 params["model"] = json!(model);
+            }
+            if expected.is_none()
+                && self.reservation.is_none()
+                && let Some(profile) = self
+                    .launch
+                    .settings
+                    .get("permissionMode")
+                    .and_then(Value::as_str)
+                    .and_then(initial_codex_profile)
+            {
+                params["permissions"] = json!(profile.cli_profile_id());
+                params["approvalPolicy"] = json!(profile.approval());
+                params["approvalsReviewer"] = json!("user");
             }
             self.permissions.apply(&mut params, false);
             if let Some(saved) = &self.reservation {
@@ -820,6 +844,44 @@ mod tests {
         assert_eq!(client.thread_params(Some("t")).unwrap(), json!({"threadId":"t","cwd":"project"}));
         client.managed = None;
         assert_eq!(client.thread_params(Some("t")).unwrap()["model"], "stale");
+    }
+
+    #[test]
+    fn fresh_thread_start_applies_default_permission_mode_without_affecting_resume() {
+        let spec = StartSpec {
+            card_id: "new-card".into(),
+            provider: ProviderId::Codex,
+            generation: 1,
+            cwd: "project".into(),
+        };
+        for (mode, expected_profile, expected_approval) in [
+            ("fullAccess", ":danger-full-access", "never"),
+            (":full-access", ":danger-full-access", "never"),
+            ("unrestrictedAsk", ":danger-full-access", "on-request"),
+            ("askForApproval", ":workspace", "on-request"),
+            ("readOnly", ":read-only", "on-request"),
+        ] {
+            let mut launch = CodexLaunch::default();
+            launch.settings = json!({"permissionMode": mode});
+            let client = CodexAdapter::new(launch, spec.clone());
+            let fresh = client.thread_params(None).unwrap();
+            assert_eq!(fresh["permissions"], expected_profile, "mode={mode}");
+            assert_eq!(fresh["approvalPolicy"], expected_approval, "mode={mode}");
+            assert_eq!(fresh["approvalsReviewer"], "user", "mode={mode}");
+
+            // Resuming an existing thread must never overwrite its saved policy
+            // with the new-card default permissionMode.
+            let resumed = client.thread_params(Some("existing-thread")).unwrap();
+            assert!(resumed.get("permissions").is_none(), "mode={mode}");
+            assert!(resumed.get("approvalPolicy").is_none(), "mode={mode}");
+        }
+
+        let mut default_launch = CodexLaunch::default();
+        default_launch.settings = json!({"permissionMode": "default"});
+        let default_client = CodexAdapter::new(default_launch, spec);
+        let fresh = default_client.thread_params(None).unwrap();
+        assert!(fresh.get("permissions").is_none());
+        assert!(fresh.get("approvalPolicy").is_none());
     }
     #[test]
     #[ignore = "requires a native CLI and network isolation; never uses a real account"]
