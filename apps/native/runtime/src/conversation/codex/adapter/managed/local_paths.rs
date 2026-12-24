@@ -74,6 +74,10 @@ impl CodexAdapter {
     pub(crate) fn probe_path_destination(&mut self) -> Option<PathDestination> {
         self.probe_destination(true)
     }
+    fn path_probe_timeout(&self) -> Duration {
+        self.control_timeout.min(Duration::from_secs(6))
+    }
+
     fn probe_destination(&mut self, check_images: bool) -> Option<PathDestination> {
         #[cfg(test)]
         PROBES.lock().unwrap().push(self.spec.cwd.clone());
@@ -82,8 +86,10 @@ impl CodexAdapter {
         }
         let generation = self.generation?;
         let scope = self.material_scope();
-        // Never leave the worker waiting for the handoff timeout on a menu read.
-        self.path_deadline = Some(Instant::now() + Duration::from_millis(500));
+        let probe_timeout = self.path_probe_timeout();
+        // Never leave the worker waiting for the handoff timeout on a menu read,
+        // while allowing enough room for proxy-routed account/read handshakes.
+        self.path_deadline = Some(Instant::now() + probe_timeout);
         let result = self.evidence();
         self.path_deadline = None;
         let evidence = result.ok()?;
@@ -103,7 +109,7 @@ impl CodexAdapter {
         }
         // Only the already attached service can supply this catalog. Keep path
         // disclosure independent of missing/unsupported model metadata.
-        self.path_deadline = Some(Instant::now() + Duration::from_millis(500));
+        self.path_deadline = Some(Instant::now() + probe_timeout);
         let is_subscription = matches!(evidence.route, Route::Subscription(_));
         let images = check_images && facts.route.as_deref().is_some_and(|provider| {
             self.fetch_provider_models(Some(provider)).map_or(is_subscription, |rows| {
@@ -262,6 +268,21 @@ mod tests {
             &json!({"type":"readOnly","networkAccess":false,"access":{"type":"fullAccess"}})
         ));
         assert!(workspace_readable(&json!({"type":"dangerFullAccess"})));
+    }
+
+    #[test]
+    fn path_probe_timeout_covers_proxy_account_read_and_respects_control_timeout() {
+        let spec = StartSpec {
+            provider: ProviderId::Codex,
+            card_id: "probe-timeout".into(),
+            generation: 1,
+            cwd: "project".into(),
+        };
+        let default_client = CodexAdapter::new(CodexLaunch::default(), spec.clone());
+        assert_eq!(default_client.path_probe_timeout(), Duration::from_secs(6));
+        let short_client = CodexAdapter::new(CodexLaunch::default(), spec)
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
+        assert_eq!(short_client.path_probe_timeout(), Duration::from_secs(2));
     }
     #[test]
     #[ignore = "requires isolated native CLI and empty test root; no model request"]
