@@ -1425,6 +1425,13 @@ pub fn write_conversation_selection(db: &Connection, choice: ConversationSelecti
                     && facts["token_source"].is_string(),
                 "Claude selection baseline changed"
             );
+            if let Some(role) = choice
+                .model
+                .strip_prefix("matou-role/")
+                .filter(|r| matches!(*r, "opus" | "sonnet" | "haiku" | "fable"))
+            {
+                meta["assignedRole"] = json!(role);
+            }
             if let Some(effort) = choice.effort {
                 meta["effort"] = json!(effort);
             } else if let Some(obj) = meta.as_object_mut() {

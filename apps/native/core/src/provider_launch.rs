@@ -1843,7 +1843,9 @@ impl ClaudeLaunch {
             {
                 self.provider_config_id.clone_from(&target.provider_id);
                 self.model.clone_from(&target.catalog_model);
-                self.effort.clone_from(&target.effort);
+                if self.effort.is_none() {
+                    self.effort.clone_from(&target.effort);
+                }
                 self.subscription_role = None;
                 let context_window = if exact {
                     projection.context_window
@@ -2456,10 +2458,11 @@ fn prepare_claude(
     ) || ((exact_model || legacy_role.is_some() || provider_binding["assignedRole"].is_string())
         && matches!(target, Some(ClaudeTarget::Fork(_))))
     {
-        ROLES
-            .into_iter()
-            .find(|role| provider_binding["assignedRole"].as_str() == Some(*role))
-            .or(legacy_role)
+        legacy_role.or_else(|| {
+            ROLES
+                .into_iter()
+                .find(|role| provider_binding["assignedRole"].as_str() == Some(*role))
+        })
     } else {
         None
     };

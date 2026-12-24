@@ -452,7 +452,12 @@ fn prepare_claude(
                 .request_role(&format!("matou-role/{role}"))
                 .and_then(|index| projection.role_target(index))
             {
-                let level = receiver.effort.clone().filter(|v| v != "follow");
+                let preferred = (plan.assigned_role == Some(role.as_str()))
+                    .then(|| plan.effort.clone())
+                    .flatten();
+                let level = preferred
+                    .or_else(|| receiver.effort.clone())
+                    .filter(|v| v != "follow");
                 if level
                     .as_deref()
                     .is_none_or(|v| crate::claude_request_gateway::supports_effort(receiver, v))
