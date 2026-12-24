@@ -1266,6 +1266,7 @@ impl ConversationCard {
                 self.refresh_explicit(missing_model);
                 let before = self.composer.menus.sequence;
                 let menu = self.composer.menus.request();
+                let menu = self.resolve_command_menu(menu);
                 if before != self.composer.menus.sequence
                     && self.spec.provider == ProviderId::Codex
                     && self.composer_ready(false)
@@ -1873,6 +1874,56 @@ impl ConversationCard {
         }));
     }
 
+    fn resolve_command_menu(
+        &self,
+        menu: crate::protocol::CommandMenu,
+    ) -> crate::protocol::CommandMenu {
+        use crate::protocol::{CommandItem, CommandMenu, Discovery};
+        if !matches!(menu, CommandMenu::Unavailable)
+            || self.spec.provider != ProviderId::Claude
+            || self.worker_failed
+            || !self.ready_identity_matches(&self.spec.card_id, None)
+        {
+            return menu;
+        }
+        let announced = self
+            .composer
+            .discovery
+            .as_ref()
+            .and_then(Catalog::announcement)
+            .cloned()
+            .or_else(|| {
+                self.worker
+                    .discovery
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(generation, _)| *generation == self.worker_generation)
+                    .map(|(_, snapshot)| snapshot.clone())
+            });
+        let Some(announced) = announced else {
+            return menu;
+        };
+        let Discovery::Ready(entries) = announced.as_ref() else {
+            return menu;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<CommandItem> = entries
+            .iter()
+            .filter(|entry| seen.insert(entry.name.clone()))
+            .map(|entry| CommandItem {
+                name: entry.name.clone(),
+                description: String::new(),
+                panel: false,
+            })
+            .collect();
+        if items.is_empty() {
+            menu
+        } else {
+            CommandMenu::Ready(items)
+        }
+    }
+
     fn poll_discovery(&mut self, updates: &mut Vec<ConversationUpdate>, replay: bool) {
         if !self.composer.discovering {
             return;
@@ -1959,6 +2010,7 @@ impl ConversationCard {
             }));
         }
         if let Some(menu) = self.composer.menus.poll() {
+            let menu = self.resolve_command_menu(menu);
             updates.push(Composer(ComposerUpdate::Commands {
                 scope: self.composer.scope,
                 sequence: self.composer.menus.sequence,

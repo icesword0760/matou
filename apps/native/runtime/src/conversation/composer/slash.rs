@@ -452,6 +452,14 @@ fn suggestions(
         {
             bail!("workspace confirmation required");
         }
+        if launch.provider == ProviderId::Claude
+            && lines.iter().any(|line| {
+                line.contains("Yes, I trust this folder")
+                    || line.contains("Itrustthisfolder")
+            })
+        {
+            bail!("workspace confirmation required");
+        }
         // Codex may present an optional hook review before its input.
         // Escape is the documented skip action. Never select a trust option
         // or confirm a project, migration, sign-in or install prompt.
