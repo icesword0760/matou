@@ -161,6 +161,7 @@ pub(crate) struct Baseline {
 #[derive(Default)]
 pub(crate) struct Launch {
     fingerprint: String,
+    alternate_fingerprints: Vec<String>,
     dsh_profile: Option<String>,
     projects: Option<PathBuf>,
     pub(crate) ag_client: Option<super::antigravity::handoff::Client>,
@@ -196,21 +197,63 @@ pub(crate) fn normalize_antigravity_gateway_env(
 impl Launch {
     pub fn capture(plan: &ConversationLaunchPlan, cwd: &Path) -> Self {
         let mut env = plan.environment();
+        let mut role_provider_ids = Vec::new();
         if let ConversationLaunchPlan::Claude { subscriptions: Some(route), .. } = plan {
             // The request gateway chooses a fresh listener for each run. Pin
             // the configured provider instead of fingerprinting that listener.
             matou_native_core::pty::set_var(
                 &mut env, "ANTHROPIC_BASE_URL".into(), format!("subscription/{}", route.provider_id).into(),
             );
+            role_provider_ids = route.role_provider_ids.clone();
         }
         if let ConversationLaunchPlan::Antigravity { preferences, .. } = plan {
             normalize_antigravity_gateway_env(&mut env, preferences);
         }
         let mut capture = Self::from_environment(plan.provider(), cwd, &env);
+        if !role_provider_ids.is_empty() {
+            let mut alts = Vec::with_capacity(role_provider_ids.len());
+            for provider_id in role_provider_ids {
+                let mut alt_env = env.clone();
+                matou_native_core::pty::set_var(
+                    &mut alt_env,
+                    "ANTHROPIC_BASE_URL".into(),
+                    format!("subscription/{provider_id}").into(),
+                );
+                let alt_fp = Self::from_environment(plan.provider(), cwd, &alt_env).fingerprint;
+                if alt_fp != capture.fingerprint && !alts.contains(&alt_fp) {
+                    alts.push(alt_fp);
+                }
+            }
+            capture.alternate_fingerprints = alts;
+        }
         if plan.provider() == ProviderId::Antigravity && plan.args() == [std::ffi::OsString::from("acp")] {
             capture.ag_client = super::antigravity::handoff::Client::capture(plan.executable());
         }
         capture
+    }
+
+    /// A Claude role-gateway card intentionally switches between roles backed
+    /// by different configured providers (for example Opus on DeepSeek and
+    /// Sonnet on a subscription). Allow cold restart when both baselines use
+    /// `matou-role/*` and the previous fingerprint belongs to a provider still
+    /// authorized in this card's active role gateway.
+    pub(crate) fn accepts_previous_fingerprint(&self, old: &Baseline, now: &Baseline) -> bool {
+        old.facts.provider == ProviderId::Claude
+            && now.facts.provider == ProviderId::Claude
+            && old
+                .facts
+                .model
+                .as_deref()
+                .is_some_and(|m| m.starts_with("matou-role/"))
+            && now
+                .facts
+                .model
+                .as_deref()
+                .is_some_and(|m| m.starts_with("matou-role/"))
+            && self
+                .alternate_fingerprints
+                .iter()
+                .any(|fp| fp == &old.fingerprint)
     }
     pub(crate) fn from_environment(
         provider: ProviderId,
@@ -280,6 +323,7 @@ impl Launch {
                 .then(|| super::dsh::handoff::profile_revision(env))
                 .flatten(),
             fingerprint,
+            alternate_fingerprints: Vec::new(),
             ag_client: None,
             projects,
         }
@@ -703,5 +747,56 @@ mod tests {
         assert_eq!(verify(&a, &b), Ok(RestoreStatus::Restored));
         b.facts.token_source = Some("other".into());
         assert_eq!(verify(&a, &b), Err(Reason::RouteChanged));
+    }
+
+    #[test]
+    fn claude_role_gateway_accepts_previous_assigned_provider_fingerprint() {
+        let cwd = std::env::current_dir().unwrap();
+        let make_env = |provider_id: &str| {
+            std::collections::BTreeMap::from([
+                (
+                    std::ffi::OsString::from("ANTHROPIC_BASE_URL"),
+                    std::ffi::OsString::from(format!("subscription/{provider_id}")),
+                ),
+                (
+                    std::ffi::OsString::from("ANTHROPIC_API_KEY"),
+                    std::ffi::OsString::from("matou-local-role-gateway"),
+                ),
+            ])
+        };
+        let opus_launch = Launch::from_environment(ProviderId::Claude, &cwd, &make_env("provider-opus"));
+        let mut sonnet_launch = Launch::from_environment(ProviderId::Claude, &cwd, &make_env("provider-sonnet"));
+        sonnet_launch.alternate_fingerprints = vec![opus_launch.fingerprint.clone()];
+
+        let args = [
+            "--model".into(),
+            "matou-role/sonnet".into(),
+            "--effort".into(),
+            "medium".into(),
+        ];
+        let facts = RestoreFacts::claude(
+            "session".into(),
+            &json!({"account":{"apiProvider":"firstParty","tokenSource":"none"}}),
+            &args,
+            Some(PermissionFact::Claude(ClaudeMode::BypassPermissions)),
+        );
+        let mut old = opus_launch.snapshot(&cwd, facts.clone());
+        old.transcript = Some(true);
+        let mut now = sonnet_launch.snapshot(&cwd, facts);
+        now.transcript = Some(true);
+
+        assert_ne!(old.fingerprint, now.fingerprint);
+        assert!(sonnet_launch.accepts_previous_fingerprint(&old, &now));
+
+        // Unrelated provider fingerprint must still be rejected.
+        let rogue_launch = Launch::from_environment(ProviderId::Claude, &cwd, &make_env("provider-rogue"));
+        let mut rogue_old = rogue_launch.snapshot(&cwd, old.facts.clone());
+        rogue_old.transcript = Some(true);
+        assert!(!sonnet_launch.accepts_previous_fingerprint(&rogue_old, &now));
+
+        // Non-role Claude session must still enforce exact provider fingerprint.
+        let mut direct_old = old.clone();
+        direct_old.facts.model = Some("claude-sonnet-4-6".into());
+        assert!(!sonnet_launch.accepts_previous_fingerprint(&direct_old, &now));
     }
 }

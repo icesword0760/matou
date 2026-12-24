@@ -55,6 +55,7 @@ pub struct ConversationLaunchInput {
 pub struct ClaudeSubscriptionLease {
     pub(crate) gateway: Arc<Gateway>,
     pub(crate) provider_id: String,
+    pub(crate) role_provider_ids: Vec<String>,
 }
 
 impl ConversationLaunchInput {
@@ -476,9 +477,23 @@ fn prepare_claude(
                 .argv
                 .extend(["--settings".into(), settings.to_string()]);
         }
+        let mut role_provider_ids = Vec::new();
+        if !projection.role_assignments().is_empty() {
+            for entry in projection.role_assignments().values() {
+                if !entry.provider_id.is_empty() {
+                    role_provider_ids.push(entry.provider_id.clone());
+                }
+            }
+            if !projection.source_provider_id().is_empty() {
+                role_provider_ids.push(projection.source_provider_id().to_owned());
+            }
+            role_provider_ids.sort();
+            role_provider_ids.dedup();
+        }
         Some(ClaudeSubscriptionLease {
             gateway: Arc::new(listener),
             provider_id: plan.provider_config_id.clone(),
+            role_provider_ids,
         })
     } else {
         None

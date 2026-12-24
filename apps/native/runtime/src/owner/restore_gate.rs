@@ -333,6 +333,15 @@ impl ConversationCard {
                             })
                             .ok_or(RestoreReason::IdentityMismatch)
                             .and_then(|(old, now)| {
+                                let normalized_old;
+                                let old = if self.gate.launch.accepts_previous_fingerprint(old, now) {
+                                    let mut updated = old.clone();
+                                    updated.fingerprint.clone_from(&now.fingerprint);
+                                    normalized_old = updated;
+                                    &normalized_old
+                                } else {
+                                    old
+                                };
                                 if self.gate.unused {
                                     return restore::verify_unused(old, now);
                                 }

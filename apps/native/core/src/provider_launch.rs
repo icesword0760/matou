@@ -1116,6 +1116,10 @@ impl ClaudeGatewayProjection {
         &self.role_assignments
     }
 
+    pub fn source_provider_id(&self) -> &str {
+        &self.source_provider_id
+    }
+
     pub fn connections(&self) -> impl Iterator<Item = &ClaudeGatewayConnection> {
         self.source
             .iter()
