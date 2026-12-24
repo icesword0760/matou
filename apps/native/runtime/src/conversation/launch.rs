@@ -425,11 +425,8 @@ fn prepare_claude(
     // Keep the same per-run transport and account binding as terminal Claude.
     // Start the request gateway whenever a gateway projection exists, covering
     // both managed subscriptions and non-subscription shared/translated routes.
-    let routes = prepared
-        .subscriptions
-        .take()
-        .filter(|s| !s.targets.is_empty());
-    if routes.is_some() && prepared.launch.gateway.is_none() {
+    let routes = prepared.subscriptions.take();
+    if routes.as_ref().is_some_and(|s| !s.targets.is_empty()) && prepared.launch.gateway.is_none() {
         return Err(error("provider_unavailable", "订阅会话缺少服务配置", false));
     }
     let subscriptions = if let Some(projection) = prepared.launch.gateway.take() {

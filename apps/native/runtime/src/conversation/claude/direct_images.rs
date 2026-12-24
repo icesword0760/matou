@@ -25,7 +25,7 @@ impl ClaudeAdapter {
             match arg? {
                 "--effort" | "--permission-mode"
                     if args.next()??.chars().all(|c| c.is_ascii_alphabetic()) => {}
-                "--dangerously-skip-permissions" => {}
+                "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" => {}
                 _ => return None,
             }
         }
