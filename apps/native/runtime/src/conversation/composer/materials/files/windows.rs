@@ -221,7 +221,61 @@ impl Grant {
                 return Err(Error::Denied);
             }
             let user = (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-            let same = !owner.is_null() && EqualSid(owner, user) != 0;
+            let mut same = !owner.is_null() && EqualSid(owner, user) != 0;
+            if !same && !owner.is_null() {
+                let mut owner_buf = [0usize; 32];
+                let mut owner_len = 0;
+                if GetTokenInformation(
+                    (-4isize) as _,
+                    TokenOwner,
+                    owner_buf.as_mut_ptr().cast(),
+                    size_of_val(&owner_buf) as u32,
+                    &mut owner_len,
+                ) != 0
+                {
+                    let token_owner = (*owner_buf.as_ptr().cast::<TOKEN_OWNER>()).Owner;
+                    same = !token_owner.is_null() && EqualSid(owner, token_owner) != 0;
+                }
+            }
+            if !same
+                && !owner.is_null()
+                && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+            {
+                // Under Windows UAC, an administrator running a standard
+                // (split-token) desktop process still has BUILTIN\Administrators
+                // in TokenGroups, while folders/DBs created from elevated
+                // shells or secondary drives are owned by BUILTIN\Administrators.
+                let mut groups_len = 0u32;
+                GetTokenInformation(
+                    (-4isize) as _,
+                    TokenGroups,
+                    null_mut(),
+                    0,
+                    &mut groups_len,
+                );
+                if groups_len as usize >= size_of::<TOKEN_GROUPS>() {
+                    let words = (groups_len as usize).div_ceil(size_of::<usize>());
+                    let mut groups_buf = vec![0usize; words];
+                    if GetTokenInformation(
+                        (-4isize) as _,
+                        TokenGroups,
+                        groups_buf.as_mut_ptr().cast(),
+                        groups_len,
+                        &mut groups_len,
+                    ) != 0
+                    {
+                        let groups = &*(groups_buf.as_ptr().cast::<TOKEN_GROUPS>());
+                        let slice = std::slice::from_raw_parts(
+                            groups.Groups.as_ptr(),
+                            groups.GroupCount as usize,
+                        );
+                        same = slice.iter().any(|entry| {
+                            !entry.Sid.is_null()
+                                && IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) != 0
+                        });
+                    }
+                }
+            }
             LocalFree(sd.cast());
             if !same || ConvertSidToStringSidW(user, &mut sid) == 0 {
                 return Err(Error::Denied);
