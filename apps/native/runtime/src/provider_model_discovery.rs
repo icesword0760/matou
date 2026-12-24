@@ -157,7 +157,15 @@ async fn discover_protocols(
     key: &str,
     budget: Duration,
 ) -> Result<Value, &'static str> {
-    let mut candidates = protocol_candidates(endpoint)?;
+    let mut configured = Url::parse(endpoint).map_err(|_| "invalid")?;
+    let configured_path = configured.path().trim_end_matches('/').to_owned();
+    configured.set_path(&configured_path);
+
+    let mut candidates: Vec<(Url, Option<Url>, &'static str, &'static str)> =
+        protocol_candidates(endpoint)?
+            .into_iter()
+            .map(|(url, agent, protocol)| (url, None, agent, protocol))
+            .collect();
     for url in urls {
         if !candidates.iter().any(|candidate| &candidate.0 == url) {
             let protocol = match cli {
@@ -172,12 +180,12 @@ async fn discover_protocols(
                 "codex" => "codex",
                 _ => "dsh",
             };
-            candidates.push((url.clone(), agent, protocol));
+            candidates.push((url.clone(), Some(configured.clone()), agent, protocol));
         }
     }
     let mut tasks = tokio::task::JoinSet::new();
     let deadline = tokio::time::Instant::now() + budget;
-    for (url, agent, protocol) in candidates {
+    for (url, runtime_endpoint, agent, protocol) in candidates {
         let key = key.to_owned();
         let agent = agent.to_owned();
         tasks.spawn(async move {
@@ -186,19 +194,23 @@ async fn discover_protocols(
                 discover_candidates(std::slice::from_ref(&url), &agent, &key),
             )
             .await;
-            (url, agent, protocol, result)
+            (url, runtime_endpoint, agent, protocol, result)
         });
     }
     let mut found = vec![];
     let mut error = "unsupported";
     while let Some(entry) = tasks.join_next().await {
         match entry {
-            Ok((url, agent, protocol, Ok(Ok(result)))) => {
-                found.push((url, agent, protocol, result))
+            Ok((url, runtime_endpoint, agent, protocol, Ok(Ok(result)))) => {
+                found.push((url, runtime_endpoint, agent, protocol, result))
             }
-            Ok((_, _, _, Ok(Err("auth")))) => error = "auth",
-            Ok((url, _, _, Ok(Err(code)))) if urls.contains(&url) && error != "auth" => error = code,
-            Ok((url, _, _, Err(_))) if urls.contains(&url) && error != "auth" => error = "timeout",
+            Ok((_, _, _, _, Ok(Err("auth")))) => error = "auth",
+            Ok((url, _, _, _, Ok(Err(code)))) if urls.contains(&url) && error != "auth" => {
+                error = code
+            }
+            Ok((url, _, _, _, Err(_))) if urls.contains(&url) && error != "auth" => {
+                error = "timeout"
+            }
             _ => {}
         }
     }
@@ -212,18 +224,22 @@ async fn discover_protocols(
             .cmp(&rank(&b.0))
             .then_with(|| a.0.as_str().cmp(b.0.as_str()))
     });
-    let mut result = found.first().map(|entry| entry.3.clone()).ok_or(error)?;
+    let mut result = found.first().map(|entry| entry.4.clone()).ok_or(error)?;
     let mut catalogs = serde_json::Map::new();
     let mut capabilities = vec![];
-    for (mut url, agent, protocol, models) in found {
-        let path = url.path().trim_end_matches("/models");
-        let path = match protocol {
-            "gemini" => path.strip_suffix("/v1beta").unwrap_or(path),
-            "anthropic-messages" => path.strip_suffix("/v1").unwrap_or(path),
-            _ => path,
+    for (mut url, runtime_endpoint, agent, protocol, models) in found {
+        if let Some(configured_url) = runtime_endpoint {
+            url = configured_url;
+        } else {
+            let path = url.path().trim_end_matches("/models");
+            let path = match protocol {
+                "gemini" => path.strip_suffix("/v1beta").unwrap_or(path),
+                "anthropic-messages" => path.strip_suffix("/v1").unwrap_or(path),
+                _ => path,
+            }
+            .to_owned();
+            url.set_path(&path);
         }
-        .to_owned();
-        url.set_path(&path);
         let metadata: Vec<_> = models["modelMetadata"]
             .as_array()
             .into_iter()
@@ -607,6 +623,81 @@ mod tests {
         assert_eq!(result["modelMetadata"][0]["contextWindow"], 128_000);
         assert_eq!(result["modelMetadata"][1]["contextWindow"], 1_000_000);
         assert_eq!(result["modelMetadata"][1]["maxOutputTokens"], 384_000);
+    }
+
+    #[test]
+    fn mapped_catalog_redirect_preserves_configured_anthropic_runtime_endpoint() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let configured = format!("http://{addr}/anthropic/");
+        let redirected_models = url::Url::parse(&format!("http://{addr}/models")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut requests = 0;
+            while requests < 5 && std::time::Instant::now() < deadline {
+                let (stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                };
+                requests += 1;
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req = String::new();
+                reader.read_line(&mut req).unwrap();
+                loop {
+                    let mut h = String::new();
+                    assert!(reader.read_line(&mut h).unwrap() > 0);
+                    if h == "\r\n" {
+                        break;
+                    }
+                }
+                let ok = req.contains(" /models ") || req.contains(" /v1/models ");
+                let (status, body) = if ok {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"deepseek-flash","context_window":1048576,"effort":{"supported_levels":["low","high","max"]}}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt
+            .block_on(super::discover_protocols(
+                &configured,
+                &[redirected_models],
+                "claude-code",
+                "fixture-key",
+                super::FETCH_DEADLINE,
+            ))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            result["agentCatalogs"]["claude-code"]["endpoint"],
+            format!("http://{addr}/anthropic")
+        );
+        assert_eq!(
+            result["agentCatalogs"]["dsh"]["endpoint"],
+            format!("http://{addr}/v1")
+        );
     }
 
     #[test]

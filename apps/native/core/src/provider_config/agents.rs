@@ -229,6 +229,27 @@ fn scoped_endpoint(base: &str, selected: &str) -> Result<()> {
     Ok(())
 }
 
+/// Self-heal saved Anthropic catalog entries where a catalog-only sibling path
+/// (`/models` or `/api/paas/v4/models`) previously stripped the `/anthropic` base.
+fn canonical_catalog_endpoint<'a>(
+    base: &'a str,
+    selected: &'a str,
+    protocol: Option<&str>,
+) -> &'a str {
+    if protocol == Some("anthropic-messages") {
+        let base_clean = base.trim().trim_end_matches('/');
+        let sel_clean = selected.trim().trim_end_matches('/');
+        if (base_clean == "https://api.deepseek.com/anthropic"
+            && sel_clean == "https://api.deepseek.com")
+            || (base_clean == "https://open.bigmodel.cn/api/anthropic"
+                && sel_clean == "https://open.bigmodel.cn/api/paas/v4")
+        {
+            return base;
+        }
+    }
+    selected
+}
+
 /// Prefer a native directory, then an explicit or derived Chat directory.
 /// Search declarations never override the main model.
 pub fn chat_fallback<'a>(row: &'a Value, agent: &str) -> Option<&'a Value> {
@@ -493,7 +514,14 @@ fn resolve_row(row: &Value, agent: &str, target: &AgentTarget, search: bool) -> 
         .context("Model or context limit not confirmed")?};
     let endpoint = row["endpoint"].as_str().context("No endpoint")?;
     let selected = match search_info.as_ref().unwrap_or(catalog).get("endpoint") {
-        Some(value) => value.as_str().context("Invalid catalog endpoint")?,
+        Some(value) => {
+            let raw = value.as_str().context("Invalid catalog endpoint")?;
+            if search_info.is_none() {
+                canonical_catalog_endpoint(endpoint, raw, catalog["protocol"].as_str())
+            } else {
+                raw
+            }
+        }
         None => endpoint,
     };
     scoped_endpoint(endpoint, selected)?;
@@ -1368,16 +1396,20 @@ pub(crate) fn project_claude(state: &mut Value) -> Result<()> {
             continue;
         }
         if let Some(endpoint) = catalog.get("endpoint") {
-            let endpoint = endpoint
+            let raw_endpoint = endpoint
                 .as_str()
                 .context("Invalid Claude catalog endpoint")?;
-            scoped_endpoint(
-                row["endpoint"]
-                    .as_str()
-                    .context("Missing provider endpoint")?,
-                endpoint,
-            )?;
-            row["endpoint"] = json!(endpoint);
+            let base_endpoint = row["endpoint"]
+                .as_str()
+                .context("Missing provider endpoint")?;
+            let healed = canonical_catalog_endpoint(
+                base_endpoint,
+                raw_endpoint,
+                catalog["protocol"].as_str(),
+            )
+            .to_owned();
+            scoped_endpoint(base_endpoint, &healed)?;
+            row["endpoint"] = json!(healed);
         }
     }
     Ok(())
@@ -1741,5 +1773,41 @@ mod unified_catalog_tests {
         let row = effective_provider(&row);
         assert_eq!(row["agentCatalogs"]["dsh"]["endpoint"],"https://opencode.ai/inference/go/v1");
         assert_eq!(row["agentCatalogs"]["dsh"]["models"].as_array().unwrap().len(),1);
+    }
+
+    #[test]
+    fn deepseek_anthropic_catalog_self_heals_root_catalog_endpoint() {
+        let mut state = json!({
+            "providers": {
+                "claude-code": [{
+                    "id": "ds-direct",
+                    "cli": "claude-code",
+                    "name": "DeepSeek Enterprise",
+                    "endpoint": "https://api.deepseek.com/anthropic",
+                    "apiKey": "sk-test",
+                    "model": "deepseek-flash",
+                    "modelMetadata": [{"id": "deepseek-flash", "contextWindow": 1048576}],
+                    "agentCatalogs": {
+                        "claude-code": {
+                            "protocol": "anthropic-messages",
+                            "endpoint": "https://api.deepseek.com/",
+                            "models": [{"id": "deepseek-flash", "contextWindow": 1048576}]
+                        }
+                    }
+                }]
+            }
+        });
+        let target = AgentTarget {
+            source: "claude-code".into(),
+            provider_id: "ds-direct".into(),
+            model: "deepseek-flash".into(),
+        };
+        let route = resolve(&state, "claude-code", &target).unwrap();
+        assert_eq!(route.endpoint, "https://api.deepseek.com/anthropic");
+        project_claude(&mut state).unwrap();
+        assert_eq!(
+            state["providers"]["claude-code"][0]["endpoint"],
+            "https://api.deepseek.com/anthropic"
+        );
     }
 }
