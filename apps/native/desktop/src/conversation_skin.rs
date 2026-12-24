@@ -171,6 +171,14 @@ fn visual_text_units(text: &str) -> f32 {
         .sum()
 }
 
+fn table_column_weight(max_units: f32) -> f32 {
+    // Include fixed cell-padding overhead and compress long prose columns
+    // sublinearly so short label/tag columns in narrow cards never collapse
+    // into single-letter vertical ribbons.
+    let clamped = max_units.clamp(4.0, 64.0);
+    10.0 + (clamped - 4.0).powf(0.58) * 1.35
+}
+
 // The non-scrollable TextView passes is_last=true to every root child.
 // Parse boundaries once per message revision and give TextView the rich text
 // inside each block. A fenced example or a nested list stays inside its parent.
@@ -313,8 +321,12 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 .max(rows.iter().map(Vec::len).max().unwrap_or(0));
             if num_cols > 0 {
                 col_weights.resize(num_cols, 4.0);
-                let sum: f32 = col_weights.iter().sum::<f32>().max(1.0);
-                let column_shares = col_weights.into_iter().map(|w| w / sum).collect();
+                let weights: Vec<f32> = col_weights
+                    .into_iter()
+                    .map(table_column_weight)
+                    .collect();
+                let sum: f32 = weights.iter().sum::<f32>().max(1.0);
+                let column_shares = weights.into_iter().map(|w| w / sum).collect();
                 blocks.push(MarkdownBlock {
                     offset: range.start,
                     text: SharedString::default(),
@@ -442,7 +454,7 @@ fn render_markdown_table(
                     .flex_none()
                     .min_w_0()
                     .h_auto()
-                    .px(px(10.))
+                    .px(px(8.))
                     .py(px(6.))
                     .whitespace_normal()
                     .when(is_header, |cell| cell.font_weight(FontWeight::SEMIBOLD))
@@ -603,6 +615,30 @@ mod tests {
             table.column_shares[1]
         );
         assert!((table.column_shares.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_table_four_column_matrix_keeps_short_edge_columns_readable() {
+        let md = "| 工具 | 权限与环境实测 | 模型与推理强度实测 | 仅菜单可见 |\n| --- | --- | --- | --- |\n| Claude Code | 跳过权限检查，新卡继承。设置新增 DeepSeek 企业直连 `https://api.deepseek.com/anthropic`。 | Opus 对应 Flash，high 答 703，low 答 731。原卡切到 Sonnet medium 后用订阅续答 742。 | xhigh、max |\n| Codex | 完全免审批。登录后斜杠菜单正常。 | 从 `gpt-6.3-astra` high 切到 `gpt-6.2-sol` low 再切 medium。 | xhigh、max、ultra |\n| DSH | 完全免审批。 | `deepseek-flash` 从 high 切到 low 答 416，换 pro 保留 low 再切 high 答 409。 | off、max |";
+        let blocks = markdown_blocks(md);
+        assert_eq!(blocks.len(), 1);
+        let table = blocks[0].table.as_ref().expect("4-col table");
+        assert_eq!(table.column_shares.len(), 4);
+        assert!((table.column_shares.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        // Edge label/tier columns must keep >= 15% each so words like "Codex" / "xhigh"
+        // never collapse into single-letter vertical ribbons inside narrow cards.
+        assert!(
+            table.column_shares[0] >= 0.15,
+            "first column share too narrow: {}",
+            table.column_shares[0]
+        );
+        assert!(
+            table.column_shares[3] >= 0.17,
+            "last column share too narrow: {}",
+            table.column_shares[3]
+        );
+        assert!(table.column_shares[1] > table.column_shares[0]);
+        assert!(table.column_shares[2] > table.column_shares[3]);
     }
 
     #[::core::prelude::v1::test]
