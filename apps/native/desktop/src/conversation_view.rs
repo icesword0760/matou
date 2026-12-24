@@ -1048,6 +1048,7 @@ impl ConversationView {
         let top = self.list.logical_scroll_top();
         let distance = self.distance_from_tail();
         self.set_follow_tail(top.item_ix == self.row_count() || distance < TAIL_THRESHOLD);
+        self.maybe_autoload_earlier(top, cx);
         cx.notify();
     }
 

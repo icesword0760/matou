@@ -176,7 +176,7 @@ impl HistoryPanel {
         let entries = self.entries.project(
             provider,
             page.rows.into_iter().map(Some),
-            page.gap.is_some(),
+            super::replay::has_unlocated_gap(page.gap),
         );
         self.prepend(&page.snapshot, entries, !prepend, cx);
         let later = if prepend {

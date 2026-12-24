@@ -21,6 +21,13 @@ use super::{
 
 const READING_HISTORY: &str = "正在读取会话记录…";
 const HISTORY_GAP: &str = "完整历史暂不可回填";
+const AUTOLOAD_TOP_ROWS: usize = 2;
+
+pub(super) fn has_unlocated_gap(gap: Option<matou_native_runtime::conversation::history::HistoryGapKind>) -> bool {
+    gap.is_some_and(|gap| {
+        gap != matou_native_runtime::conversation::history::HistoryGapKind::TruncatedBackfill
+    })
+}
 
 static NEXT_READ: AtomicU64 = AtomicU64::new(1);
 
@@ -180,6 +187,7 @@ pub(super) struct ReplayTimeline {
     pending: Option<ReplayRequest>,
     retry: Option<ReplayPosition>,
     gap: bool,
+    unlocated_gap: bool,
     disconnected: bool,
     confirmed_empty: bool,
 }
@@ -344,6 +352,7 @@ impl ConversationView {
             self.replay.retry = None;
             self.replay.earlier = None;
             self.replay.gap = true;
+            self.replay.unlocated_gap = true;
             self.splice_history(old_header, 0, offset);
         } else if binding.read_on_mount {
             self.request_timeline_history(ReplayPosition::Latest, cx);
@@ -459,10 +468,11 @@ impl ConversationView {
             if matches!(read.position, ReplayPosition::Latest) {
                 self.replay.final_reply = page.final_reply;
             }
+            let unlocated_gap = has_unlocated_gap(page.gap);
             let entries = self.replay.entries.project(
                 binding.provider,
                 page.rows.into_iter().map(Some),
-                page.gap.is_some(),
+                unlocated_gap,
             );
             inserted = entries.len();
             self.replay.photos.extend(photos);
@@ -471,6 +481,7 @@ impl ConversationView {
                 .prepend(&page.snapshot, entries, |_| GroupDisclosure::new(cx));
             self.replay.earlier = page.earlier;
             self.replay.gap |= page.gap.is_some();
+            self.replay.unlocated_gap |= unlocated_gap;
             self.replay.confirmed_empty = matches!(read.position, ReplayPosition::Latest)
                 && self.replay.entries.rows.is_empty()
                 && self.replay.earlier.is_none()
@@ -478,8 +489,36 @@ impl ConversationView {
         } else {
             self.replay.retry = Some(read.position);
         }
-        self.splice_history(old_header, inserted, offset);
+        let anchor_offset = if old_header != 0 && offset.item_ix < old_header {
+            px(0.)
+        } else {
+            offset.offset_in_item
+        };
+        self.splice_history(
+            old_header,
+            inserted,
+            ListOffset {
+                item_ix: offset.item_ix,
+                offset_in_item: anchor_offset,
+            },
+        );
         self.refresh_local_actions();
+    }
+
+    pub(super) fn maybe_autoload_earlier(&mut self, top: ListOffset, cx: &mut Context<Self>) {
+        if self.follow_tail
+            || self.replay.pending.is_some()
+            || self.replay.retry.is_some()
+            || self.replay.disconnected
+        {
+            return;
+        }
+        let Some(cursor) = self.replay.earlier.clone() else {
+            return;
+        };
+        if top.item_ix <= self.replay.header_len() + AUTOLOAD_TOP_ROWS {
+            self.request_timeline_history(ReplayPosition::Before(cursor), cx);
+        }
     }
 
     fn splice_history(&mut self, old_header: usize, inserted: usize, offset: ListOffset) {
@@ -712,7 +751,10 @@ impl ConversationView {
                 .retry
                 .clone()
                 .or_else(|| self.replay.earlier.clone().map(ReplayPosition::Before));
-            if self.replay.gap || self.replay.retry.is_some() {
+            let show_gap_notice = self.replay.retry.is_some()
+                || self.replay.unlocated_gap
+                || (self.replay.gap && self.replay.earlier.is_none());
+            if show_gap_notice {
                 column =
                     column.child(conversation_text(HISTORY_GAP).text_color(rgba(style.tertiary)));
             }
@@ -933,6 +975,11 @@ impl ConversationView {
                     .get("input")
                     .map(|input| conversation_cards::visible_arguments(input, locale))
                     .unwrap_or_default()
+            } else if payload["matchedCall"] == true {
+                payload["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
             } else {
                 content
                     .lines()
@@ -953,16 +1000,50 @@ impl ConversationView {
                 summary
             };
             if payload["matchedCall"] == true {
-                // This journal contains only the matched name and outcome.
-                // There is no user-facing detail to open.
+                // This journal contains only the matched name, outcome, and
+                // optional redacted single-line summary. No detail drawer.
                 let (glyph, color) = self.tool_glyph(&style, display_status);
                 let row = div()
                     .debug_selector(move || format!("conversation-history-tool-{id}"))
-                    .flex().items_center().min_w_0().h(px(style.tool_row_height))
-                    .text_size(px(13.)).line_height(px(24.)).text_color(rgba(style.secondary))
-                    .child(div().flex_none().w(px(16.)).mr(px(6.)).text_center()
-                        .text_color(rgba(color)).child(glyph))
-                    .child(div().truncate().child(format!("{name} · {summary}")));
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .h(px(style.tool_row_height))
+                    .text_size(px(13.))
+                    .line_height(px(24.))
+                    .text_color(rgba(style.secondary))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(16.))
+                            .mr(px(6.))
+                            .text_center()
+                            .text_color(rgba(color))
+                            .child(glyph),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(relative(0.45))
+                            .truncate()
+                            .child(SharedString::from(name.to_owned())),
+                    )
+                    .child(
+                        div()
+                            .mx(px(8.))
+                            .size(px(2.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgba(style.caption)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(summary)),
+                    );
                 return if inline && !grouped {
                     message_row(&style).child(message_column(&style).child(row))
                 } else { row };
@@ -1971,5 +2052,189 @@ mod tests {
                 "replay width={w}: r4={r4:?} table={tb:?} overlapped after={pb:?}",
             );
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn truncated_backfill_still_collapses_claude_tool_runs_and_preserves_summaries() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(520.), px(520.)));
+
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(
+                ReplayBinding {
+                    provider: ProviderId::Claude,
+                    ..binding("claude-heavy", "session", 5)
+                },
+                cx,
+            );
+            let mut heavy = page("claude-heavy", 10, 41, true);
+            heavy.gap = Some(HistoryGapKind::TruncatedBackfill);
+            for (idx, row) in heavy.rows[..30].iter_mut().enumerate() {
+                row.kind = HistoryItemKind::ToolResult;
+                let (name, summary) = match idx % 3 {
+                    0 => ("Read", "replay.rs"),
+                    1 => ("Bash", "Run desktop tests"),
+                    _ => ("Edit", "claude.rs"),
+                };
+                row.payload = json!({
+                    "name": name,
+                    "matchedCall": true,
+                    "status": "Succeeded",
+                    "summary": summary,
+                });
+            }
+            heavy.rows[30].kind = HistoryItemKind::Assistant;
+            heavy.rows[30].payload = json!("已完成全部修复并验证通过。");
+            deliver(view, heavy, cx);
+
+            // 1 header + 1 collapsed tool group (30 members) + 1 assistant reply = 3 rows.
+            assert_eq!(view.row_count(), 3);
+            assert!(matches!(
+                view.replay.entries.rows.front(),
+                Some(ReplayRow::Group { group, .. }) if group.members.len() == 30
+            ));
+        })
+        .unwrap();
+
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            visual
+                .debug_bounds("conversation-history-process-head-saved:10")
+                .is_some(),
+            "30 consecutive Claude tools under TruncatedBackfill must collapse into one group"
+        );
+        assert!(
+            visual
+                .debug_bounds("conversation-history-tool-saved:10")
+                .is_none(),
+            "member tools must stay folded by default"
+        );
+
+        let head = visual
+            .debug_bounds("conversation-history-process-head-saved:10")
+            .unwrap();
+        visual.simulate_click(head.center(), Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            visual
+                .debug_bounds("conversation-history-tool-saved:10")
+                .is_some(),
+            "clicking the group header expands member tool rows"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn scrolling_near_top_autoloads_earlier_history_without_jumping_anchor_or_looping_on_error() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(300.)));
+
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("auto", "session", 5), cx);
+            deliver(view, page("auto", 20, 40, true), cx);
+            // Initial mount follows tail and must not eagerly trigger earlier pages.
+            assert!(view.follow_tail);
+            assert!(view.replay.pending.is_none());
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        // Scroll partway upward (still far from top): must NOT prematurely trigger.
+        let scroll_up = |visual: &mut VisualTestContext, dy: f32| {
+            visual.simulate_event(ScrollWheelEvent {
+                position: point(px(160.), px(140.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+            visual.update(|window, cx| window.draw(cx).clear());
+        };
+        scroll_up(&mut visual, 260.0);
+        host.update(&mut cx, |view, _, _| {
+            assert!(!view.follow_tail);
+            assert!(
+                view.list.logical_scroll_top().item_ix > view.replay.header_len() + AUTOLOAD_TOP_ROWS,
+                "mid-list scroll should still be away from top"
+            );
+            assert!(
+                view.replay.pending.is_none(),
+                "mid-list scroll must not trigger earlier history prematurely"
+            );
+        })
+        .unwrap();
+
+        // Keep scrolling upward until near the top: must auto-trigger Before(earlier).
+        for _ in 0..12 {
+            let triggered = host
+                .update(&mut cx, |view, _, _| view.replay.pending.is_some())
+                .unwrap();
+            if triggered {
+                break;
+            }
+            scroll_up(&mut visual, 420.0);
+        }
+
+        host.update(&mut cx, |view, _, cx| {
+            assert!(!view.follow_tail);
+            let pending = view
+                .replay
+                .pending
+                .clone()
+                .expect("scrolling near top must auto-trigger earlier history fetch");
+            assert!(matches!(pending.position, ReplayPosition::Before(_)));
+
+            let anchor = view.scroll_anchor.clone().expect("scroll anchor recorded");
+            deliver(view, page("auto", 10, 20, true), cx);
+            assert!(view.replay.pending.is_none());
+            assert_eq!(view.replay.entries.rows.len(), 30);
+            assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
+            assert_eq!(
+                view.list.logical_scroll_top().item_ix,
+                view.anchor_index(&anchor).unwrap(),
+                "prepending earlier rows must keep viewport anchored on the same row"
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        // Scroll to the new top -> auto-triggers again; if it fails, further scrolls must NOT loop.
+        for _ in 0..12 {
+            let triggered = host
+                .update(&mut cx, |view, _, _| view.replay.pending.is_some())
+                .unwrap();
+            if triggered {
+                break;
+            }
+            scroll_up(&mut visual, 420.0);
+        }
+
+        host.update(&mut cx, |view, _, cx| {
+            let pending = view
+                .replay
+                .pending
+                .clone()
+                .expect("second scroll to top auto-triggers next earlier page");
+            view.handle_runtime_update(
+                ConversationUpdate::HistoryResult {
+                    request: pending,
+                    result: HistoryResult::Failed(HistoryGapKind::UnreadableTranscript),
+                },
+                cx,
+            );
+            assert!(view.replay.retry.is_some());
+            assert!(view.replay.pending.is_none());
+        })
+        .unwrap();
+
+        scroll_up(&mut visual, 400.0);
+        host.update(&mut cx, |view, _, _| {
+            assert!(
+                view.replay.pending.is_none(),
+                "must not auto-loop when retry is already pending manual action"
+            );
+        })
+        .unwrap();
     }
 }

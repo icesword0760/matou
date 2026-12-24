@@ -206,8 +206,14 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                             }
                             rows[index].payload["name"] = Value::String(name.into());
                             // This result was paired with its native call. Keep
-                            // the evidence, never the call ID, input or output.
+                            // the evidence and at most a short redacted summary,
+                            // never the call ID, raw input or output.
                             rows[index].payload["matchedCall"] = Value::Bool(true);
+                            if rows[index].kind == Kind::ToolResult
+                                && let Some(summary) = safe_tool_summary(name, &part["input"])
+                            {
+                                rows[index].payload["summary"] = Value::String(summary);
+                            }
                         }
                         continue;
                     }
@@ -324,6 +330,131 @@ fn tool_outcome(record: &Value, part: &Value, part_count: usize) -> (Kind, Value
         return (Kind::Approval, json!({"decision":action}));
     }
     (Kind::ToolResult, json!({"status":"Failed"}))
+}
+
+fn safe_tool_summary(name: &str, input: &Value) -> Option<String> {
+    let args = input.as_object()?;
+    let str_field = |key: &str| args.get(key).and_then(Value::as_str);
+    match name {
+        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+            let path = str_field("file_path").or_else(|| str_field("notebook_path"))?;
+            let leaf = path
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()?;
+            if matches!(leaf, "" | "." | "..") {
+                return None;
+            }
+            clean_summary(leaf, 64)
+        }
+        "Bash" | "Monitor" => {
+            if let Some(desc) = str_field("description").and_then(|s| clean_summary(s, 64)) {
+                return Some(desc);
+            }
+            let cmd = str_field("command")?;
+            let first_line = cmd
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+            if looks_like_multiline_heredoc(first_line) {
+                return None;
+            }
+            let trimmed = strip_leading_cd(first_line);
+            clean_summary(trimmed, 56)
+        }
+        "Grep" | "Glob" => str_field("pattern").and_then(|s| clean_summary(s, 56)),
+        "WebFetch" => str_field("url").and_then(safe_url_host),
+        "WebSearch" => str_field("query").and_then(|s| clean_summary(s, 56)),
+        "Agent" | "Task" => str_field("description").and_then(|s| clean_summary(s, 64)),
+        "Skill" => str_field("skill").and_then(|s| clean_summary(s, 48)),
+        _ => None,
+    }
+}
+
+fn looks_like_multiline_heredoc(line: &str) -> bool {
+    line.contains("<<")
+}
+
+fn strip_leading_cd(line: &str) -> &str {
+    let Some(rest) = line.strip_prefix("cd ") else {
+        return line;
+    };
+    rest.split_once("&&")
+        .map(|(_, after)| after.trim_start())
+        .filter(|after| !after.is_empty())
+        .unwrap_or(line)
+}
+
+fn safe_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    clean_summary(authority, 64)
+}
+
+fn clean_summary(raw: &str, max_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+                continue;
+            }
+            return None;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let text = out.trim();
+    if text.is_empty() || !visible_text(text) || internal(text) || contains_sensitive_marker(text) {
+        return None;
+    }
+    if text.chars().count() <= max_chars {
+        return Some(text.to_owned());
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = text.chars().take(keep).collect();
+    Some(format!("{}…", prefix.trim_end()))
+}
+
+fn contains_sensitive_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "bearer ",
+        "authorization:",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "secret_key",
+        "password",
+        "passwd",
+        "token=",
+        "-----begin ",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "akia",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 #[cfg(test)]
@@ -483,5 +614,40 @@ mod tests {
         assert_eq!(view.rows.len(), 2);
         assert_eq!(view.gap, Some(Gap::InvalidCursor));
         assert!(view.final_reply.is_none());
+    }
+
+    #[test]
+    fn claude_resume_attaches_safe_redacted_tool_summaries_without_leaking_secrets() {
+        let pair = |id: &str, name: &str, input: Value| {
+            [
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}),
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"raw-secret-output"}]}}),
+            ]
+        };
+        let mut recs = Vec::new();
+        recs.extend(pair("t1", "Read", json!({"file_path":"/Users/alice/secret-repo/src/replay.rs"})));
+        recs.extend(pair("t2", "Edit", json!({"file_path":"/Users/alice/secret-repo/src/claude.rs","old_string":"private-old","new_string":"private-new"})));
+        recs.extend(pair("t3", "Bash", json!({"description":"Run desktop tests","command":"export API_KEY=sk-secret && cargo test"})));
+        recs.extend(pair("t4", "Bash", json!({"command":"cd /Users/alice/secret-repo && cargo test --lib"})));
+        recs.extend(pair("t5", "Bash", json!({"command":"curl -H 'Authorization: Bearer sk-12345' https://example.com"})));
+        recs.extend(pair("t6", "WebFetch", json!({"url":"https://github.com/org/private-repo?token=secret-tok"})));
+        recs.extend(pair("t7", "Grep", json!({"pattern":"TruncatedBackfill"})));
+        recs.extend(pair("t8", "mcp__custom__tool", json!({"file_path":"private.txt","command":"private"})));
+
+        let view = messages(recs);
+        assert_eq!(view.rows.len(), 8);
+        assert_eq!(view.rows[0].payload["summary"], "replay.rs");
+        assert_eq!(view.rows[1].payload["summary"], "claude.rs");
+        assert_eq!(view.rows[2].payload["summary"], "Run desktop tests");
+        assert_eq!(view.rows[3].payload["summary"], "cargo test --lib");
+        assert!(view.rows[4].payload.get("summary").is_none());
+        assert_eq!(view.rows[5].payload["summary"], "github.com");
+        assert_eq!(view.rows[6].payload["summary"], "TruncatedBackfill");
+        assert!(view.rows[7].payload.get("summary").is_none());
+
+        let serialized = serde_json::to_string(&view.rows).unwrap();
+        for forbidden in ["secret-repo", "/Users/alice", "private", "sk-secret", "sk-12345", "secret-tok", "raw-secret-output"] {
+            assert!(!serialized.contains(forbidden), "leaked {forbidden} in {serialized}");
+        }
     }
 }
