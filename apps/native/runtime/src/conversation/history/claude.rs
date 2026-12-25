@@ -18,6 +18,19 @@ pub(super) fn project(root: Option<&Path>, cwd: &Path, session: &str) -> Result<
     Ok(project_tail(&bytes, start, session, cwd))
 }
 
+fn record_cwd_within_workspace(record_cwd: Option<&str>, workspace_cwd: &Path) -> bool {
+    let Some(raw) = record_cwd.map(Path::new) else {
+        return false;
+    };
+    if raw.starts_with(workspace_cwd) {
+        return true;
+    }
+    match (raw.canonicalize(), workspace_cwd.canonicalize()) {
+        (Ok(actual), Ok(base)) => actual.starts_with(&base),
+        _ => false,
+    }
+}
+
 // The next native record holds the file or server expansion. Only its
 // correlated short command belongs in the bubble, never the supplied body.
 fn skill_command(wrapper: &str, file: bool) -> Option<String> {
@@ -99,6 +112,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
     let mut skill_parent = None;
     let mut pending_answer = None;
     let mut pending_gap = false;
+    let mut pending_turn_break = false;
     'records: for record in recent_records(bytes, start) {
         let answer = pending_answer.take();
         let (at, record) = match record {
@@ -112,7 +126,8 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         };
         let paired = skill_parent.take().filter(|(id, _): &(String, bool)| record["uuid"] == *id);
         if record["type"] == "user" && record["isMeta"] == true
-            && record["sessionId"] == session && record["cwd"].as_str().map(Path::new) == Some(cwd)
+            && record["sessionId"] == session
+            && record_cwd_within_workspace(record["cwd"].as_str(), cwd)
             && record["isSidechain"] != true && record["isSynthetic"] != true
             && record["message"]["content"][0]["type"] == "text"
             && let Some(body) = record["message"]["content"][0]["text"].as_str().filter(|s| !s.is_empty())
@@ -133,7 +148,9 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         {
             continue;
         }
-        if record["sessionId"] != session || record["cwd"].as_str().map(Path::new) != Some(cwd) {
+        if record["sessionId"] != session
+            || !record_cwd_within_workspace(record["cwd"].as_str(), cwd)
+        {
             gap.get_or_insert(Gap::InvalidCursor);
             pending_gap = true;
             latest = false;
@@ -179,6 +196,15 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                             break 'records;
                         }
                         let (kind, mut payload) = tool_outcome(&record, part, parts.len());
+                        if pending_turn_break {
+                            if let Some(newer) = rows.last_mut().filter(|r| {
+                                matches!(r.kind, Kind::ToolUse | Kind::ToolResult)
+                                    && r.payload.is_object()
+                            }) {
+                                newer.payload["turnStart"] = Value::Bool(true);
+                            }
+                            pending_turn_break = false;
+                        }
                         if pending_gap {
                             if let Some(newer) = rows.last_mut().filter(|r| {
                                 matches!(r.kind, Kind::ToolUse | Kind::ToolResult)
@@ -267,18 +293,21 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                 {
                     pending_answer = Some(record);
                 }
+            } else if user {
+                // Hidden turn wakeups (<task-notification>, [Request interrupted by user],
+                // local slash wrappers) start a distinct turn without rendering a user bubble.
+                pending_turn_break = true;
             }
             continue;
         }
         if clipped.is_some() {
             gap = clipped;
         }
-        let verified_reply = latest
-            && !user
+        let is_end_turn = !user
             && !boundary
             && !has_tool
-            && clipped.is_none()
             && record["message"]["stop_reason"] == "end_turn";
+        let verified_reply = latest && is_end_turn && clipped.is_none();
         let kind = if boundary {
             Kind::Compaction
         } else if user {
@@ -286,9 +315,14 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         } else {
             Kind::Assistant
         };
+        let row_id = if is_end_turn {
+            format!("{id}:end")
+        } else {
+            id
+        };
         let row = HistoryRow {
             timestamp_ms: journal_time_ms(&record["timestamp"]),
-            id,
+            id: row_id,
             kind,
             payload: Value::String(text),
         };
@@ -297,8 +331,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
             gap = Some(Gap::TruncatedBackfill);
             break;
         }
-        if !user && !boundary && !has_tool && clipped.is_none()
-            && record["message"]["stop_reason"] == "end_turn"
+        if is_end_turn && clipped.is_none()
             && let Some(uuid) = record["uuid"].as_str().filter(|s| uuid::Uuid::parse_str(s).is_ok())
         {
             checkpoints.insert(row.id.clone(), uuid.to_owned());
@@ -310,6 +343,14 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         }
         if verified_reply {
             final_reply = Some(row.id.clone());
+        }
+        if pending_turn_break {
+            if let Some(newer) = rows.last_mut().filter(|r| {
+                matches!(r.kind, Kind::ToolUse | Kind::ToolResult) && r.payload.is_object()
+            }) {
+                newer.payload["turnStart"] = Value::Bool(true);
+            }
+            pending_turn_break = false;
         }
         if pending_gap {
             if let Some(newer) = rows.last_mut().filter(|r| {
@@ -681,5 +722,31 @@ mod tests {
         for forbidden in ["secret-repo", "/Users/alice", "private", "sk-secret", "sk-12345", "secret-tok", "raw-secret-output"] {
             assert!(!serialized.contains(forbidden), "leaked {forbidden} in {serialized}");
         }
+    }
+
+    #[test]
+    fn claude_resume_accepts_workspace_subdirectories_and_marks_background_wakeup_turn_boundaries() {
+        let view = messages(vec![
+            json!({"type":"user","message":{"content":"先看配置"}}),
+            json!({"type":"assistant","uuid":"11111111-1111-4111-8111-111111111111",
+                   "message":{"content":"第一轮结论：实际窗口 872K","stop_reason":"end_turn"}}),
+            json!({"type":"user","message":{"content":"<task-notification>\n<task-id>t1</task-id>\n</task-notification>"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"description":"主目录检查"}}],"stop_reason":"tool_use"}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"ok"}]}}),
+            json!({"type":"assistant","cwd":"/project/apps/native",
+                   "message":{"content":[{"type":"text","text":"中间说明：子目录复跑测试"},{"type":"tool_use","id":"c2","name":"Bash","input":{"description":"子目录测试"}}],"stop_reason":"tool_use"}}),
+            json!({"type":"user","cwd":"/project/apps/native",
+                   "message":{"content":[{"type":"tool_result","tool_use_id":"c2","content":"ok"}]}}),
+            json!({"type":"assistant","uuid":"22222222-2222-4222-8222-222222222222",
+                   "message":{"content":"第二轮最终验收结论","stop_reason":"end_turn"}}),
+        ]);
+        assert_eq!(view.gap, None, "subdirectory cwd inside workspace must not punch a fake InvalidCursor gap");
+        assert_eq!(view.rows.len(), 6);
+        assert!(view.rows[1].id.ends_with(":end"), "end_turn reply carries turn-end marker");
+        assert_eq!(view.rows[2].payload["turnStart"], true, "first tool after hidden <task-notification> marks new turn start");
+        assert!(!view.rows[3].id.ends_with(":end"), "mid-turn tool_use commentary must not carry turn-end marker");
+        assert!(view.rows[5].id.ends_with(":end"), "closing end_turn reply carries turn-end marker");
+        assert!(view.checkpoints.contains_key(&view.rows[1].id));
+        assert!(view.checkpoints.contains_key(&view.rows[5].id));
     }
 }
