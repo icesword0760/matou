@@ -69,6 +69,7 @@ pub(super) fn project(turns: &Value) -> Projection {
             .or_else(|| valid_sec(&turn["completedAt"]));
         let turn_interrupted = turn["status"] == "interrupted";
         let mut stamped_turn_end = false;
+        let turn_rows_start = rows.len();
         // Review boundaries are status markers. The native assistant text
         // after an interrupted review is a retry instruction, not a report.
         let mut final_message = false;
@@ -78,9 +79,19 @@ pub(super) fn project(turns: &Value) -> Projection {
                 break 'turns;
             }
             remaining -= 1;
-            // Private reasoning is never a conversation row. Count it against
-            // the scan budget, but not as a missing user-visible message.
-            if item["type"] == "reasoning" || item["type"] == "enteredReviewMode" {
+            // Private reasoning and native lifecycle markers are never conversation rows.
+            // Count them against the scan budget, not as missing user-visible messages.
+            if matches!(
+                item["type"].as_str(),
+                Some(
+                    "reasoning"
+                        | "enteredReviewMode"
+                        | "subAgentActivity"
+                        | "sleep"
+                        | "hookPrompt"
+                        | "functionCallOutput"
+                )
+            ) {
                 continue;
             }
             let stopped_review = turn["status"] != "completed";
@@ -102,25 +113,36 @@ pub(super) fn project(turns: &Value) -> Projection {
             } else {
                 format!("resume:{turn_index}:{index}")
             };
-            let record = if item["type"] == "contextCompaction" {
+            let outcome = if item["type"] == "contextCompaction" {
                 if turn["status"] != "completed" { continue; }
-                Some((Kind::Compaction, json!("对话已压缩")))
+                ItemOutcome::Row(Kind::Compaction, json!("对话已压缩"))
             } else if item["type"] == "exitedReviewMode" {
                 if stopped_review {
                     let status = if turn["status"] == "interrupted" { "Cancelled" } else { "Failed" };
-                    Some((Kind::ToolResult, json!({"name":"review","status":status})))
+                    ItemOutcome::Row(Kind::ToolResult, json!({"name":"review","status":status}))
                 } else if final_message {
                     continue;
                 } else {
-                    item["review"].as_str().filter(|s| super::visible_text(s))
-                        .map(|s| (Kind::Assistant, Value::String(clip(s, ROW_BYTES, &mut gap).to_owned())))
+                    item["review"]
+                        .as_str()
+                        .filter(|s| super::visible_text(s))
+                        .map_or(ItemOutcome::Unsupported, |s| {
+                            ItemOutcome::Row(
+                                Kind::Assistant,
+                                Value::String(clip(s, ROW_BYTES, &mut gap).to_owned()),
+                            )
+                        })
                 }
             } else {
                 visible(item, &mut gap, &id, &mut photos)
             };
-            let Some((kind, mut payload)) = record else {
-                gap.get_or_insert(Gap::TruncatedBackfill);
-                continue;
+            let (kind, mut payload) = match outcome {
+                ItemOutcome::Row(kind, payload) => (kind, payload),
+                ItemOutcome::Skip => continue,
+                ItemOutcome::Unsupported => {
+                    gap.get_or_insert(Gap::TruncatedBackfill);
+                    continue;
+                }
             };
             if !final_message
                 && !is_commentary
@@ -138,9 +160,7 @@ pub(super) fn project(turns: &Value) -> Projection {
                     payload["turnInterrupted"] = Value::Bool(true);
                 }
             }
-            let timestamp_ms = if index == 0 && kind == Kind::User {
-                turn_start_ms
-            } else if !stamped_turn_end && kind != Kind::User {
+            let timestamp_ms = if !stamped_turn_end && kind != Kind::User {
                 stamped_turn_end = true;
                 turn_end_ms
             } else {
@@ -162,6 +182,13 @@ pub(super) fn project(turns: &Value) -> Projection {
             }
             rows.push(row);
         }
+        if let Some(start_ms) = turn_start_ms
+            && let Some(opening_user) = rows[turn_rows_start..]
+                .iter_mut()
+                .rfind(|row| row.kind == Kind::User)
+        {
+            opening_user.timestamp_ms = Some(start_ms);
+        }
     }
     rows.reverse();
     if gap.is_some() {
@@ -175,12 +202,46 @@ pub(super) fn project(turns: &Value) -> Projection {
     Projection { rows, gap, images: photos.items, final_reply, checkpoints }
 }
 
-fn visible(item: &Value, gap: &mut Option<Gap>, row: &str, photos: &mut Photos) -> Option<(Kind, Value)> {
-    match item["type"].as_str()? {
+enum ItemOutcome {
+    Row(Kind, Value),
+    Skip,
+    Unsupported,
+}
+
+fn is_provider_system_context(text: &str) -> bool {
+    [
+        "<environment_context>",
+        "<permissions instructions>",
+        "<skill>",
+        "<system>",
+        "<developer>",
+        "<user_instructions>",
+        "<system-reminder>",
+        "<developer_instructions>",
+        "# AGENTS.md instructions",
+    ]
+    .iter()
+    .any(|tag| text.contains(tag))
+}
+
+fn visible(
+    item: &Value,
+    gap: &mut Option<Gap>,
+    row: &str,
+    photos: &mut Photos,
+) -> ItemOutcome {
+    let Some(item_type) = item["type"].as_str() else {
+        return ItemOutcome::Unsupported;
+    };
+    match item_type {
         "userMessage" => {
-            let parts = item["content"].as_array()?;
+            let Some(parts) = item["content"].as_array() else {
+                return ItemOutcome::Unsupported;
+            };
             let inline = parts.iter().take(128).any(super::super::codex::is_image);
             let mut text = String::new();
+            let mut saw_system_only = false;
+            let mut omitted_user_part = false;
             for (i, part) in parts.iter().take(128).enumerate() {
                 let value = if super::super::codex::is_image(part) {
                     if text.len() + "[图片]".len() <= ROW_BYTES && part["type"] == "image"
@@ -192,16 +253,24 @@ fn visible(item: &Value, gap: &mut Option<Gap>, row: &str, photos: &mut Photos) 
                     }
                     "[图片]"
                 } else if let Some(s) = part["text"].as_str().filter(|_| part["type"] == "text") {
+                    if is_provider_system_context(s) {
+                        saw_system_only = true;
+                        continue;
+                    }
                     s
                 } else {
+                    omitted_user_part = true;
                     gap.get_or_insert(Gap::TruncatedBackfill);
                     continue;
                 };
-                let value = clip(value, ROW_BYTES, gap);
-                if !(super::visible_text(value) || (inline && value.trim().is_empty())) || internal(value) {
+                if !(super::visible_text(value) || (inline && value.trim().is_empty()))
+                    || internal(value)
+                {
+                    omitted_user_part = true;
                     gap.get_or_insert(Gap::TruncatedBackfill);
                     continue;
                 }
+                let value = clip(value, ROW_BYTES, gap);
                 if !inline && !text.is_empty() {
                     text.push('\n');
                 }
@@ -220,15 +289,33 @@ fn visible(item: &Value, gap: &mut Option<Gap>, row: &str, photos: &mut Photos) 
                 && pairs.iter().all(|pair| std::iter::once(pair.prompt.as_str())
                     .chain(pair.answer.as_deref()).all(|s| super::visible_text(s) && !internal(s)))
             {
-                return Some((Kind::User, json!({"questionReply": pairs})));
+                return ItemOutcome::Row(Kind::User, json!({"questionReply": pairs}));
             }
-            (!text.is_empty()).then_some((Kind::User, Value::String(text)))
+            if !text.is_empty() {
+                ItemOutcome::Row(Kind::User, Value::String(text))
+            } else if saw_system_only && !omitted_user_part {
+                ItemOutcome::Skip
+            } else {
+                ItemOutcome::Unsupported
+            }
         }
         "agentMessage" | "plan" => {
-            let text = clip(item["text"].as_str()?, ROW_BYTES, gap);
-            super::visible_text(text).then(|| (Kind::Assistant, Value::String(text.to_owned())))
+            let Some(raw) = item["text"].as_str() else {
+                return ItemOutcome::Unsupported;
+            };
+            let text = clip(raw, ROW_BYTES, gap);
+            if super::visible_text(text) {
+                ItemOutcome::Row(Kind::Assistant, Value::String(text.to_owned()))
+            } else {
+                ItemOutcome::Unsupported
+            }
         }
-        name @ ("commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall") => {
+        name @ ("commandExecution"
+        | "fileChange"
+        | "mcpToolCall"
+        | "dynamicToolCall"
+        | "collabAgentToolCall"
+        | "imageGeneration") => {
             // Only explicit terminal evidence. Raw output can include file bodies.
             let exit = (name == "commandExecution")
                 .then(|| item["exitCode"].as_i64())
@@ -238,18 +325,22 @@ fn visible(item: &Value, gap: &mut Option<Gap>, row: &str, photos: &mut Photos) 
                 Some("failed") => ("Failed", "失败"),
                 Some("completed") if exit.is_some_and(|code| code != 0) => ("Failed", "失败"),
                 Some("completed") => ("Succeeded", "成功"),
-                _ => return None,
+                _ => return ItemOutcome::Unsupported,
             };
             let content = exit.map_or_else(
                 || label.to_owned(),
                 |code| format!("{label}，退出码 {code}"),
             );
-            Some((
+            ItemOutcome::Row(
                 Kind::ToolResult,
                 json!({"name":name,"status":status,"content":content,"exitCode":exit}),
-            ))
+            )
         }
-        _ => None,
+        name @ ("webSearch" | "imageView") => ItemOutcome::Row(
+            Kind::ToolResult,
+            json!({"name":name,"status":"Succeeded","content":"成功"}),
+        ),
+        _ => ItemOutcome::Unsupported,
     }
 }
 
@@ -315,5 +406,71 @@ mod tests {
         );
         assert!(!projected.checkpoints.contains_key("resume:0:1:commentary"));
         assert!(!projected.checkpoints.contains_key("resume:0:3:async"));
+    }
+
+    #[test]
+    fn codex_projection_accepts_web_search_image_view_and_system_context_without_false_gap() {
+        let turns = json!([
+            {
+                "id": "turn-0",
+                "status": "completed",
+                "startedAt": 1_797_395_730u64,
+                "completedAt": 1_797_395_785u64,
+                "durationMs": 55_000u64,
+                "items": [
+                    {
+                        "type": "userMessage",
+                        "content": [
+                            {"type": "text", "text": format!("# AGENTS.md instructions\n{}", "x".repeat(40_000))},
+                            {"type": "text", "text": "<environment_context>\n  <cwd>/private/path</cwd>\n</environment_context>"}
+                        ]
+                    },
+                    {
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": "# 会话交接摘要\n- Agent: claude-code -> codex"}]
+                    },
+                    {
+                        "type": "imageView",
+                        "id": "img-1",
+                        "path": "/private/secret/screenshot.png"
+                    },
+                    {
+                        "type": "webSearch",
+                        "id": "ws-1",
+                        "query": "private search query",
+                        "results": []
+                    },
+                    {
+                        "type": "collabAgentToolCall",
+                        "id": "collab-1",
+                        "status": "completed",
+                        "prompt": "private prompt"
+                    },
+                    {
+                        "type": "subAgentActivity",
+                        "id": "sub-1",
+                        "kind": "completed"
+                    },
+                    {
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": "交接核对完成。"
+                    }
+                ]
+            }
+        ]);
+
+        let projected = project(&turns);
+        assert_eq!(projected.gap, None, "complete thread must not report false TruncatedBackfill");
+        assert_eq!(projected.rows.len(), 5);
+        assert_eq!(projected.rows[0].kind, Kind::User);
+        assert_eq!(projected.rows[0].timestamp_ms, Some(1_797_395_730_000));
+        assert_eq!(projected.rows[1].payload["name"], "imageView");
+        assert_eq!(projected.rows[2].payload["name"], "webSearch");
+        assert_eq!(projected.rows[3].payload["name"], "collabAgentToolCall");
+        assert_eq!(projected.rows[4].kind, Kind::Assistant);
+        let serialized = serde_json::to_string(&projected.rows).unwrap();
+        assert!(!serialized.contains("private"));
+        assert!(!serialized.contains("screenshot.png"));
     }
 }
