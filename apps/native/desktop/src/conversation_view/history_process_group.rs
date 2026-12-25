@@ -263,7 +263,12 @@ fn assistant_phase_and_delivery(
     }
 }
 
-fn codex_turn_index_of_row(provider: ProviderId, row: &HistoryRow) -> Option<u64> {
+pub(super) struct ProjectedTimelineTurn {
+    pub(super) raw_rows: Vec<Option<HistoryRow>>,
+    pub(super) entries: Vec<TimelineEntry>,
+}
+
+pub(super) fn codex_turn_index_of_row(provider: ProviderId, row: &HistoryRow) -> Option<u64> {
     if provider != ProviderId::Codex {
         return None;
     }
@@ -285,13 +290,34 @@ pub(super) fn project_timeline_page(
     project_timeline_page_with_tail(provider, rows, false, false)
 }
 
+pub(super) fn project_timeline_turns(
+    provider: ProviderId,
+    rows: impl IntoIterator<Item = Option<HistoryRow>>,
+) -> Vec<ProjectedTimelineTurn> {
+    project_timeline_turns_with_tail(provider, rows, false, false)
+}
+
 pub(super) fn project_timeline_page_with_tail(
     provider: ProviderId,
     rows: impl IntoIterator<Item = Option<HistoryRow>>,
     tail_continues_turn: bool,
     tail_newer_has_tools: bool,
 ) -> Vec<TimelineEntry> {
-    let mut entries = Vec::new();
+    project_timeline_turns_with_tail(provider, rows, tail_continues_turn, tail_newer_has_tools)
+        .into_iter()
+        .flat_map(|turn| turn.entries)
+        .collect()
+}
+
+fn project_timeline_turns_with_tail(
+    provider: ProviderId,
+    rows: impl IntoIterator<Item = Option<HistoryRow>>,
+    tail_continues_turn: bool,
+    tail_newer_has_tools: bool,
+) -> Vec<ProjectedTimelineTurn> {
+    let mut turns_out: Vec<ProjectedTimelineTurn> = Vec::new();
+    let mut current_raw: Vec<Option<HistoryRow>> = Vec::new();
+    let mut current_entries: Vec<TimelineEntry> = Vec::new();
     let mut opening_user_ts: Option<u64> = None;
     let mut has_opening_user = false;
     let mut codex_turn: Option<u64> = None;
@@ -300,11 +326,13 @@ pub(super) fn project_timeline_page_with_tail(
     let flush_turn = |opening_ts: &mut Option<u64>,
                       has_user: &mut bool,
                       codex_idx: &mut Option<u64>,
+                      raw_buf: &mut Vec<Option<HistoryRow>>,
+                      entry_buf: &mut Vec<TimelineEntry>,
                       items: &mut Vec<HistoryRow>,
                       cut_by_gap: bool,
                       continues_turn: bool,
                       after_has_tools: bool,
-                      out: &mut Vec<TimelineEntry>| {
+                      out: &mut Vec<ProjectedTimelineTurn>| {
         if !items.is_empty() {
             let body = std::mem::take(items);
             project_turn_body(
@@ -315,8 +343,14 @@ pub(super) fn project_timeline_page_with_tail(
                 cut_by_gap,
                 continues_turn,
                 after_has_tools,
-                out,
+                entry_buf,
             );
+        }
+        if !raw_buf.is_empty() || !entry_buf.is_empty() {
+            out.push(ProjectedTimelineTurn {
+                raw_rows: std::mem::take(raw_buf),
+                entries: std::mem::take(entry_buf),
+            });
         }
         *opening_ts = None;
         *has_user = false;
@@ -329,30 +363,40 @@ pub(super) fn project_timeline_page_with_tail(
                 &mut opening_user_ts,
                 &mut has_opening_user,
                 &mut codex_turn,
+                &mut current_raw,
+                &mut current_entries,
                 &mut turn_items,
                 true,
                 false,
                 false,
-                &mut entries,
+                &mut turns_out,
             );
+            turns_out.push(ProjectedTimelineTurn {
+                raw_rows: vec![None],
+                entries: Vec::new(),
+            });
             continue;
         };
         if blank_assistant(&row) {
             continue;
         }
+        let row_codex_turn = codex_turn_index_of_row(provider, &row);
         if matches!(
             row.kind,
             HistoryItemKind::Compaction | HistoryItemKind::CompactionSummary
         ) {
-            let mid_turn_compaction = !turn_items.is_empty()
-                && (turn_items
-                    .last()
-                    .is_some_and(|r| r.kind != HistoryItemKind::Assistant)
+            let same_codex_turn = codex_turn.is_some() && row_codex_turn == codex_turn;
+            let mid_turn_compaction = (!turn_items.is_empty() || same_codex_turn)
+                && (same_codex_turn
+                    || turn_items
+                        .last()
+                        .is_some_and(|r| r.kind != HistoryItemKind::Assistant)
                     || turn_items
                         .iter()
                         .rfind(|r| r.kind == HistoryItemKind::Assistant)
                         .is_some_and(|r| is_known_mid_turn_assistant(provider, r)));
             if mid_turn_compaction {
+                current_raw.push(Some(row.clone()));
                 turn_items.push(row);
                 continue;
             }
@@ -360,15 +404,20 @@ pub(super) fn project_timeline_page_with_tail(
                 &mut opening_user_ts,
                 &mut has_opening_user,
                 &mut codex_turn,
+                &mut current_raw,
+                &mut current_entries,
                 &mut turn_items,
                 false,
                 false,
                 false,
-                &mut entries,
+                &mut turns_out,
             );
-            entries.push(TimelineEntry::Row {
-                row,
-                action_bar: None,
+            turns_out.push(ProjectedTimelineTurn {
+                raw_rows: vec![Some(row.clone())],
+                entries: vec![TimelineEntry::Row {
+                    row,
+                    action_bar: None,
+                }],
             });
             continue;
         }
@@ -376,64 +425,106 @@ pub(super) fn project_timeline_page_with_tail(
             if row.payload.get("questionReply").is_some() {
                 // In-turn answer to AskUserQuestion stays inside the active user
                 // turn as a visible milestone rather than splitting a fake turn.
+                current_raw.push(Some(row.clone()));
                 turn_items.push(row);
+                continue;
+            }
+            if row_codex_turn.is_some() && row_codex_turn == codex_turn {
+                current_raw.push(Some(row.clone()));
+                if turn_items.is_empty() {
+                    if opening_user_ts.is_none() {
+                        opening_user_ts = row.timestamp_ms;
+                    }
+                    has_opening_user = true;
+                    current_entries.push(TimelineEntry::Row {
+                        row,
+                        action_bar: None,
+                    });
+                } else {
+                    // Mid-turn user steer inside an active native turn stays within
+                    // the turn so pre-steer work folds cleanly and post-steer work
+                    // folds under its own "Continued" segment row.
+                    turn_items.push(row);
+                }
                 continue;
             }
             flush_turn(
                 &mut opening_user_ts,
                 &mut has_opening_user,
                 &mut codex_turn,
+                &mut current_raw,
+                &mut current_entries,
                 &mut turn_items,
                 false,
                 false,
                 false,
-                &mut entries,
+                &mut turns_out,
             );
+            current_raw.push(Some(row.clone()));
             opening_user_ts = row.timestamp_ms;
             has_opening_user = true;
-            entries.push(TimelineEntry::Row {
+            codex_turn = row_codex_turn;
+            current_entries.push(TimelineEntry::Row {
                 row,
                 action_bar: None,
             });
             continue;
         }
+        let pure_dialogue_settled_before_new_codex_turn = provider == ProviderId::Codex
+            && row_codex_turn != codex_turn
+            && !turn_items.iter().any(is_timeline_tool)
+            && turn_items.iter().any(|r| {
+                r.kind == HistoryItemKind::Assistant && !is_known_mid_turn_assistant(provider, r)
+            });
         if provider == ProviderId::Codex
-            && !has_opening_user
-            && let Some(turn_idx) = row.payload["turnIndex"].as_u64()
-        {
-            if codex_turn.is_some_and(|prev| prev != turn_idx) {
-                flush_turn(
-                    &mut opening_user_ts,
-                    &mut has_opening_user,
-                    &mut codex_turn,
-                    &mut turn_items,
-                    false,
-                    false,
-                    false,
-                    &mut entries,
-                );
-            }
-            codex_turn = Some(turn_idx);
-        }
-        // Adjacent assistant rows with no tools between them in a promptless
-        // slice belong to separate turns rather than pre-tool commentary.
-        if row.kind == HistoryItemKind::Assistant
-            && !has_opening_user
-            && turn_items
-                .last()
-                .is_some_and(|prev| prev.kind == HistoryItemKind::Assistant)
+            && (pure_dialogue_settled_before_new_codex_turn
+                || (!has_opening_user
+                    && row_codex_turn
+                        .is_some_and(|turn_idx| codex_turn.is_some_and(|prev| prev != turn_idx))))
         {
             flush_turn(
                 &mut opening_user_ts,
                 &mut has_opening_user,
                 &mut codex_turn,
+                &mut current_raw,
+                &mut current_entries,
                 &mut turn_items,
                 false,
                 false,
                 false,
-                &mut entries,
+                &mut turns_out,
             );
         }
+        let same_codex_turn = row_codex_turn.is_some() && row_codex_turn == codex_turn;
+        if let Some(turn_idx) = row_codex_turn {
+            codex_turn = Some(turn_idx);
+        }
+        // Adjacent assistant rows with no tools between them in a promptless
+        // slice belong to separate turns rather than pre-tool commentary,
+        // unless they belong to the same native turn or follow mid-turn commentary.
+        if row.kind == HistoryItemKind::Assistant
+            && !has_opening_user
+            && !same_codex_turn
+            && turn_items.last().is_some_and(|prev| {
+                prev.kind == HistoryItemKind::Assistant
+                    && !is_known_mid_turn_assistant(provider, prev)
+            })
+        {
+            flush_turn(
+                &mut opening_user_ts,
+                &mut has_opening_user,
+                &mut codex_turn,
+                &mut current_raw,
+                &mut current_entries,
+                &mut turn_items,
+                false,
+                false,
+                false,
+                &mut turns_out,
+            );
+            codex_turn = row_codex_turn;
+        }
+        current_raw.push(Some(row.clone()));
         turn_items.push(row);
     }
 
@@ -441,13 +532,15 @@ pub(super) fn project_timeline_page_with_tail(
         &mut opening_user_ts,
         &mut has_opening_user,
         &mut codex_turn,
+        &mut current_raw,
+        &mut current_entries,
         &mut turn_items,
         false,
         tail_continues_turn,
         tail_newer_has_tools,
-        &mut entries,
+        &mut turns_out,
     );
-    entries
+    turns_out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,19 +564,30 @@ fn project_turn_body(
     let has_verified_tools =
         items.iter().any(is_verified_tool) || (continues_turn && after_has_tools);
 
-    // Tool-only slices without an opening user prompt or assistant row keep
-    // per-page process groups (e.g. truncated tool prefix pages).
-    if !any_assistant && !has_opening_user {
+    let is_steer_user = |row: &HistoryRow| {
+        row.kind == HistoryItemKind::User && row.payload.get("questionReply").is_none()
+    };
+    let has_steer_user = items.iter().any(&is_steer_user);
+
+    // Tool-only slices without an opening user prompt, assistant row, or mid-turn
+    // steer keep per-page process groups (e.g. truncated tool prefix pages).
+    if !any_assistant && !has_opening_user && !has_steer_user {
         append_timeline_tool_runs(provider, items, entries);
         return;
     }
 
+    let last_steer_idx = items.iter().rposition(&is_steer_user);
     let last_non_async_asst_idx = items.iter().rposition(|row| {
-        row.kind == HistoryItemKind::Assistant && !assistant_phase_and_delivery(provider, row).1
+        if row.kind != HistoryItemKind::Assistant {
+            return false;
+        }
+        let (phase, async_delivery) = assistant_phase_and_delivery(provider, row);
+        !async_delivery && phase != Some(AssistantMessagePhase::Commentary)
     });
     let terminal_asst_idx = (!continues_turn)
         .then_some(last_non_async_asst_idx)
-        .flatten();
+        .flatten()
+        .filter(|&idx| last_steer_idx.is_none_or(|steer_idx| idx > steer_idx));
 
     let has_commentary_assistant = items
         .iter()
@@ -511,7 +615,7 @@ fn project_turn_body(
     }
 
     let fold_cutoff_exclusive = terminal_asst_idx.map_or(items.len(), |idx| idx + 1);
-    let visible_compaction_idx = items[..fold_cutoff_exclusive].iter().rposition(|row| {
+    let visible_compaction_idx = items.iter().rposition(|row| {
         matches!(
             row.kind,
             HistoryItemKind::Compaction | HistoryItemKind::CompactionSummary
@@ -685,51 +789,47 @@ fn project_turn_body(
 
     let duration_ms = compute_turn_fold_duration(opening_user_ts, &items, &wake_split_indices);
     let interrupted = items.iter().any(|r| r.payload["turnInterrupted"] == true);
-    let first_hidden_idx = hidden_mask.iter().position(|&h| h).expect("hidden item");
-    let first_hidden = &items[first_hidden_idx];
-    let anchor_row = HistoryRow {
-        id: format!("turn-fold:{}", first_hidden.id),
-        kind: HistoryItemKind::ToolResult,
-        payload: serde_json::Value::Null,
-        timestamp_ms: opening_user_ts.or(first_hidden.timestamp_ms),
-    };
-
     let total_len = items.len();
     let closing_has_trailing = terminal_asst_idx.is_some_and(|idx| idx + 1 < total_len);
-    let mut visible_before_fold: Vec<TimelineEntry> = Vec::new();
-    let mut visible_after_fold: Vec<TimelineEntry> = Vec::new();
-    let mut slices: Vec<TimelineTurnFoldSlice> = Vec::new();
-    let mut pending_hidden: Vec<HistoryRow> = Vec::new();
-    let mut fold_placed = false;
-    let mut last_visible_after_fold: Option<String> = None;
-    let mut tail_info: Option<(String, String, Option<u64>, bool)> = None;
 
-    let mut iter = items.into_iter().enumerate();
-    for (idx, row) in iter.by_ref() {
-        if idx >= fold_cutoff_exclusive {
-            panic!("unreachable: loop stops at terminal_asst_idx");
+    // Split emission at each mid-turn steer user message: the top fold keeps the
+    // whole turn's duration ("Worked for X"), while work after each steer folds
+    // under its own independently expandable row below that steer ("Continued").
+    let mut segments: Vec<(Option<HistoryRow>, Vec<(usize, HistoryRow)>)> = Vec::new();
+    let mut current_steer: Option<HistoryRow> = None;
+    let mut current_segment: Vec<(usize, HistoryRow)> = Vec::new();
+    for (idx, row) in items.into_iter().enumerate() {
+        if is_steer_user(&row) {
+            segments.push((current_steer.take(), std::mem::take(&mut current_segment)));
+            current_steer = Some(row);
+        } else {
+            current_segment.push((idx, row));
         }
-        if hidden_mask[idx] {
-            fold_placed = true;
-            pending_hidden.push(row);
-            if idx + 1 == fold_cutoff_exclusive {
-                break;
-            }
+    }
+    segments.push((current_steer.take(), current_segment));
+
+    for (seg_idx, (steer_row, seg_items)) in segments.into_iter().enumerate() {
+        let steer_ts = steer_row.as_ref().and_then(|r| r.timestamp_ms);
+        if let Some(steer) = steer_row {
+            entries.push(TimelineEntry::Row {
+                row: steer,
+                action_bar: None,
+            });
+        }
+        if seg_items.is_empty() {
             continue;
         }
+        let seg_hides_non_compaction = seg_items.iter().any(|(idx, row)| {
+            hidden_mask[*idx]
+                && !matches!(
+                    row.kind,
+                    HistoryItemKind::Compaction | HistoryItemKind::CompactionSummary
+                )
+        });
 
-        if !pending_hidden.is_empty() {
-            let members = group_fold_members(provider, std::mem::take(&mut pending_hidden));
-            if !members.is_empty() {
-                slices.push(TimelineTurnFoldSlice {
-                    after_visible_id: last_visible_after_fold.clone(),
-                    members,
-                });
-            }
-        }
-
-        let is_terminal = Some(idx) == terminal_asst_idx;
-        let entry = if is_terminal && row.kind == HistoryItemKind::Assistant {
+        let emit_closing_row = |row: HistoryRow,
+                                tail_info: &mut Option<(String, String, Option<u64>, bool)>|
+         -> TimelineEntry {
             let suppress_bar = continues_turn
                 || is_known_mid_turn_assistant(provider, &row)
                 || (cut_by_gap && closing_has_trailing);
@@ -743,7 +843,7 @@ fn project_turn_body(
                 }
             } else if closing_has_trailing {
                 let copy_text = assistant_plain_text(&row).unwrap_or_default().to_owned();
-                tail_info = Some((row.id.clone(), copy_text, row.timestamp_ms, unavailable));
+                *tail_info = Some((row.id.clone(), copy_text, row.timestamp_ms, unavailable));
                 TimelineEntry::Row {
                     row,
                     action_bar: None,
@@ -756,58 +856,155 @@ fn project_turn_body(
                     }),
                 }
             }
-        } else {
-            TimelineEntry::Row {
-                row,
-                action_bar: None,
-            }
         };
 
-        if fold_placed {
-            if let TimelineEntry::Row { row, .. } = &entry {
-                last_visible_after_fold = Some(row.id.clone());
+        if !seg_hides_non_compaction {
+            let mut drain = seg_items.into_iter();
+            let mut tail_info: Option<(String, String, Option<u64>, bool)> = None;
+            for (idx, row) in drain.by_ref() {
+                if Some(idx) == terminal_asst_idx && row.kind == HistoryItemKind::Assistant {
+                    let closing = emit_closing_row(row, &mut tail_info);
+                    entries.push(closing);
+                    break;
+                }
+                entries.push(TimelineEntry::Row {
+                    row,
+                    action_bar: None,
+                });
             }
-            visible_after_fold.push(entry);
+            let trailing: Vec<HistoryRow> = drain.map(|(_, r)| r).collect();
+            if !trailing.is_empty() {
+                append_timeline_tool_runs(provider, trailing, entries);
+                if let Some((closing_id, copy_text, timestamp_ms, branch_unavailable)) = tail_info
+                {
+                    entries.push(build_turn_tail(
+                        closing_id,
+                        copy_text,
+                        timestamp_ms,
+                        branch_unavailable,
+                    ));
+                }
+            }
+            continue;
+        }
+
+        let seg_stats = if seg_idx == 0 {
+            TurnFoldStats {
+                duration_ms,
+                interrupted,
+                continued: false,
+            }
         } else {
-            visible_before_fold.push(entry);
+            let seg_earliest =
+                steer_ts.or_else(|| seg_items.iter().filter_map(|(_, r)| r.timestamp_ms).min());
+            let seg_latest = seg_items.iter().filter_map(|(_, r)| r.timestamp_ms).max();
+            TurnFoldStats {
+                duration_ms: bounded_turn_duration(seg_earliest, seg_latest),
+                interrupted: false,
+                continued: true,
+            }
+        };
+        let anchor_ts_fallback = if seg_idx == 0 {
+            opening_user_ts
+        } else {
+            steer_ts
+        };
+        let (_, first_hidden) = seg_items
+            .iter()
+            .find(|(idx, _)| hidden_mask[*idx])
+            .expect("segment hides at least one item");
+        let anchor_row = HistoryRow {
+            id: format!("turn-fold:{}", first_hidden.id),
+            kind: HistoryItemKind::ToolResult,
+            payload: serde_json::Value::Null,
+            timestamp_ms: anchor_ts_fallback.or(first_hidden.timestamp_ms),
+        };
+
+        let mut visible_before_fold: Vec<TimelineEntry> = Vec::new();
+        let mut visible_after_fold: Vec<TimelineEntry> = Vec::new();
+        let mut slices: Vec<TimelineTurnFoldSlice> = Vec::new();
+        let mut pending_hidden: Vec<HistoryRow> = Vec::new();
+        let mut fold_placed = false;
+        let mut last_visible_after_fold: Option<String> = None;
+        let mut tail_info: Option<(String, String, Option<u64>, bool)> = None;
+
+        let mut iter = seg_items.into_iter();
+        for (idx, row) in iter.by_ref() {
+            if idx >= fold_cutoff_exclusive {
+                panic!("unreachable: loop stops at terminal_asst_idx");
+            }
+            if hidden_mask[idx] {
+                fold_placed = true;
+                pending_hidden.push(row);
+                if idx + 1 == fold_cutoff_exclusive {
+                    break;
+                }
+                continue;
+            }
+
+            if !pending_hidden.is_empty() {
+                let members = group_fold_members(provider, std::mem::take(&mut pending_hidden));
+                if !members.is_empty() {
+                    slices.push(TimelineTurnFoldSlice {
+                        after_visible_id: last_visible_after_fold.clone(),
+                        members,
+                    });
+                }
+            }
+
+            let is_terminal = Some(idx) == terminal_asst_idx;
+            let entry = if is_terminal && row.kind == HistoryItemKind::Assistant {
+                emit_closing_row(row, &mut tail_info)
+            } else {
+                TimelineEntry::Row {
+                    row,
+                    action_bar: None,
+                }
+            };
+
+            if fold_placed {
+                if let TimelineEntry::Row { row, .. } = &entry {
+                    last_visible_after_fold = Some(row.id.clone());
+                }
+                visible_after_fold.push(entry);
+            } else {
+                visible_before_fold.push(entry);
+            }
+
+            if idx + 1 == fold_cutoff_exclusive {
+                break;
+            }
         }
 
-        if idx + 1 == fold_cutoff_exclusive {
-            break;
+        if !pending_hidden.is_empty() {
+            let members = group_fold_members(provider, pending_hidden);
+            if !members.is_empty() {
+                slices.push(TimelineTurnFoldSlice {
+                    after_visible_id: last_visible_after_fold,
+                    members,
+                });
+            }
         }
-    }
 
-    if !pending_hidden.is_empty() {
-        let members = group_fold_members(provider, pending_hidden);
-        if !members.is_empty() {
-            slices.push(TimelineTurnFoldSlice {
-                after_visible_id: last_visible_after_fold,
-                members,
-            });
-        }
-    }
+        entries.extend(visible_before_fold);
+        entries.push(TimelineEntry::TurnFold(TimelineTurnFold {
+            anchor_row,
+            stats: seg_stats,
+            slices,
+        }));
+        entries.extend(visible_after_fold);
 
-    entries.extend(visible_before_fold);
-    entries.push(TimelineEntry::TurnFold(TimelineTurnFold {
-        anchor_row,
-        stats: TurnFoldStats {
-            duration_ms,
-            interrupted,
-        },
-        slices,
-    }));
-    entries.extend(visible_after_fold);
-
-    let trailing: Vec<HistoryRow> = iter.map(|(_, r)| r).collect();
-    if !trailing.is_empty() {
-        append_timeline_tool_runs(provider, trailing, entries);
-        if let Some((closing_id, copy_text, timestamp_ms, branch_unavailable)) = tail_info {
-            entries.push(build_turn_tail(
-                closing_id,
-                copy_text,
-                timestamp_ms,
-                branch_unavailable,
-            ));
+        let trailing: Vec<HistoryRow> = iter.map(|(_, r)| r).collect();
+        if !trailing.is_empty() {
+            append_timeline_tool_runs(provider, trailing, entries);
+            if let Some((closing_id, copy_text, timestamp_ms, branch_unavailable)) = tail_info {
+                entries.push(build_turn_tail(
+                    closing_id,
+                    copy_text,
+                    timestamp_ms,
+                    branch_unavailable,
+                ));
+            }
         }
     }
 }
@@ -1497,5 +1694,114 @@ mod tests {
                 "must emit only one closing action bar for {provider:?}"
             );
         }
+    }
+
+    #[test]
+    fn codex_mid_turn_steers_fold_pre_steer_commentary_and_emit_continued_segment_folds() {
+        let entries = project_timeline_page(
+            ProviderId::Codex,
+            [
+                Some(HistoryRow {
+                    id: "resume:21:0".into(),
+                    kind: HistoryItemKind::User,
+                    payload: json!("按这个方案开发 完成后交给反重力审查实现是否符合我们的原始意图"),
+                    timestamp_ms: Some(1_797_407_134_000),
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:81:commentary".into(),
+                    kind: HistoryItemKind::Assistant,
+                    payload: json!("型号确认，并看到输入框重新出现，才恢复显示。我会用连续切换检查是否还有中间画面漏出来。"),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:82".into(),
+                    kind: HistoryItemKind::ToolResult,
+                    payload: json!({"name": "commandExecution", "turnIndex": 21, "status": "Succeeded"}),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:87".into(),
+                    kind: HistoryItemKind::User,
+                    payload: json!("完成后 让反重力模拟真实用户 以用户视角 在各个场景 进行试用 看看有没有问题"),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:89:commentary".into(),
+                    kind: HistoryItemKind::Assistant,
+                    payload: json!("收到，完成后安排真实场景试用。"),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:131".into(),
+                    kind: HistoryItemKind::ToolResult,
+                    payload: json!({"name": "commandExecution", "turnIndex": 21, "status": "Succeeded"}),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:139".into(),
+                    kind: HistoryItemKind::Compaction,
+                    payload: json!("对话已压缩"),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:140".into(),
+                    kind: HistoryItemKind::User,
+                    payload: json!("不止如此 验收的时候 还有设置里 各档位的切换..."),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:142:commentary".into(),
+                    kind: HistoryItemKind::Assistant,
+                    payload: json!("我会同时核验设置默认档位和卡片独立记忆档位。"),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:143".into(),
+                    kind: HistoryItemKind::ToolResult,
+                    payload: json!({"name": "mcpToolCall", "turnIndex": 21, "status": "Succeeded"}),
+                    timestamp_ms: None,
+                }),
+                Some(HistoryRow {
+                    id: "resume:21:579:final".into(),
+                    kind: HistoryItemKind::Assistant,
+                    payload: json!("已完成开发，并交给反重力进行了三轮独立试用和审查。"),
+                    timestamp_ms: Some(1_797_407_134_000 + 3_157_295),
+                }),
+            ],
+        );
+
+        // Expected timeline sequence:
+        // [0] Opening prompt (resume:21:0)
+        // [1] Top TurnFold (duration = 3_157_295ms = 52m 37s, continued = false) folding 81:commentary + 82
+        // [2] Steer #1 user bubble (resume:21:87)
+        // [3] Segment 1 TurnFold (continued = true -> "继续工作") folding 89:commentary + 131
+        // [4] Compaction divider (resume:21:139)
+        // [5] Steer #2 user bubble (resume:21:140)
+        // [6] Segment 2 TurnFold (continued = true -> "继续工作") folding 142:commentary + 143
+        // [7] Final answer (resume:21:579:final) with single turn-tail action bar
+        assert_eq!(entries.len(), 8);
+        assert!(matches!(&entries[0], TimelineEntry::Row { row, action_bar: None } if row.id == "resume:21:0"));
+        assert!(matches!(
+            &entries[1],
+            TimelineEntry::TurnFold(f)
+                if f.stats.duration_ms == Some(3_157_295)
+                    && !f.stats.continued
+                    && f.raw_rows().count() == 2
+        ));
+        assert!(matches!(&entries[2], TimelineEntry::Row { row, action_bar: None } if row.id == "resume:21:87"));
+        assert!(matches!(
+            &entries[3],
+            TimelineEntry::TurnFold(f) if f.stats.continued && f.raw_rows().count() == 2
+        ));
+        assert!(matches!(&entries[4], TimelineEntry::Row { row, action_bar: None } if row.id == "resume:21:139"));
+        assert!(matches!(&entries[5], TimelineEntry::Row { row, action_bar: None } if row.id == "resume:21:140"));
+        assert!(matches!(
+            &entries[6],
+            TimelineEntry::TurnFold(f) if f.stats.continued && f.raw_rows().count() == 2
+        ));
+        assert!(matches!(
+            &entries[7],
+            TimelineEntry::Row { row, action_bar: Some(_) } if row.id == "resume:21:579:final"
+        ));
     }
 }

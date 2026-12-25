@@ -18,6 +18,7 @@ fn final_reply(turns: &[Value], rows: &[HistoryRow]) -> Option<String> {
     (turn["status"] == "completed" && matches!(item["type"].as_str(), Some("agentMessage" | "plan"))
         && matches!(item["phase"].as_str(), None | Some("final_answer"))
         && item["delivery"] != "async"
+        && !super::super::codex::is_browser_complete_directive(text)
         && row.kind == Kind::Assistant && row.payload == text && !text.trim().is_empty()
         && (row.id == base || row.id == format!("{base}:final")))
         .then(|| row.id.clone())
@@ -184,8 +185,8 @@ pub(super) fn project(turns: &Value) -> Projection {
         }
         if let Some(start_ms) = turn_start_ms
             && let Some(opening_user) = rows[turn_rows_start..]
-                .iter_mut()
-                .rfind(|row| row.kind == Kind::User)
+                .last_mut()
+                .filter(|row| row.kind == Kind::User && row.payload.get("questionReply").is_none())
         {
             opening_user.timestamp_ms = Some(start_ms);
         }
@@ -303,6 +304,11 @@ fn visible(
             let Some(raw) = item["text"].as_str() else {
                 return ItemOutcome::Unsupported;
             };
+            if item_type == "agentMessage"
+                && super::super::codex::is_browser_complete_directive(raw)
+            {
+                return ItemOutcome::Skip;
+            }
             let text = clip(raw, ROW_BYTES, gap);
             if super::visible_text(text) {
                 ItemOutcome::Row(Kind::Assistant, Value::String(text.to_owned()))
@@ -472,5 +478,71 @@ mod tests {
         let serialized = serde_json::to_string(&projected.rows).unwrap();
         assert!(!serialized.contains("private"));
         assert!(!serialized.contains("screenshot.png"));
+    }
+
+    #[test]
+    fn codex_projection_skips_browser_complete_directives_and_keeps_mid_turn_steers_unstamped() {
+        let turns = json!([
+            {
+                "id": "turn-21",
+                "status": "completed",
+                "startedAt": 1_797_407_134u64,
+                "completedAt": 1_797_410_292u64,
+                "durationMs": 3_157_295u64,
+                "items": [
+                    {
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": "按这个方案开发"}]
+                    },
+                    {
+                        "type": "agentMessage",
+                        "phase": "commentary",
+                        "text": "我会用连续切换检查是否还有中间画面漏出来。"
+                    },
+                    {
+                        "type": "commandExecution",
+                        "status": "completed",
+                        "exitCode": 0
+                    },
+                    {
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": "完成后模拟真实用户试用"}]
+                    },
+                    {
+                        "type": "agentMessage",
+                        "phase": "commentary",
+                        "text": "::browser-complete{title=\"Prepared isolated Chinese draft\"}"
+                    },
+                    {
+                        "type": "commandExecution",
+                        "status": "completed",
+                        "exitCode": 0
+                    },
+                    {
+                        "type": "contextCompaction"
+                    },
+                    {
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": "已完成开发并通过三轮独立审查。"
+                    }
+                ]
+            }
+        ]);
+
+        let projected = project(&turns);
+        assert_eq!(projected.gap, None);
+        assert!(
+            !projected
+                .rows
+                .iter()
+                .any(|r| r.payload.as_str().is_some_and(|s| s.contains("browser-complete"))),
+            "internal browser-complete marker must be skipped completely"
+        );
+        assert_eq!(projected.rows[0].id, "resume:0:0");
+        assert_eq!(projected.rows[0].timestamp_ms, Some(1_797_407_134_000));
+        let steer = projected.rows.iter().find(|r| r.id == "resume:0:3").unwrap();
+        assert_eq!(steer.kind, Kind::User);
+        assert_eq!(steer.timestamp_ms, None);
     }
 }

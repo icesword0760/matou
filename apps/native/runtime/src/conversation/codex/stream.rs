@@ -14,6 +14,8 @@ pub(super) struct Stream {
     pub(super) completed_turns: HashSet<String>,
     pub(super) completed_items: HashSet<String>,
     started_tools: HashMap<String, Value>,
+    pending_directive_deltas: HashMap<String, String>,
+    streamed_messages: HashSet<String>,
     historical_turns: HashSet<String>,
     terminals: BTreeMap<String, Terminal>,
     background_agents: HashSet<String>,
@@ -267,11 +269,35 @@ impl Stream {
                 }
                 let item_id = field(params, "itemId")?;
                 if !self.completed_items.contains(item_id) {
-                    events.push(Event::MessageDelta {
-                        turn_id: field(params, "turnId")?.into(),
-                        item_id: item_id.into(),
-                        text: field(params, "delta")?.into(),
-                    });
+                    let delta = field(params, "delta")?;
+                    if method == "item/agentMessage/delta"
+                        && !self.streamed_messages.contains(item_id)
+                    {
+                        let buffered = self
+                            .pending_directive_deltas
+                            .entry(item_id.to_owned())
+                            .or_default();
+                        buffered.push_str(delta);
+                        if super::could_be_browser_complete_directive_prefix(buffered) {
+                            return Ok(Some(events));
+                        }
+                        let text = self
+                            .pending_directive_deltas
+                            .remove(item_id)
+                            .unwrap_or_default();
+                        self.streamed_messages.insert(item_id.to_owned());
+                        events.push(Event::MessageDelta {
+                            turn_id: field(params, "turnId")?.into(),
+                            item_id: item_id.into(),
+                            text,
+                        });
+                    } else {
+                        events.push(Event::MessageDelta {
+                            turn_id: field(params, "turnId")?.into(),
+                            item_id: item_id.into(),
+                            text: delta.into(),
+                        });
+                    }
                 }
             }
             "item/commandExecution/outputDelta"
@@ -354,7 +380,17 @@ impl Stream {
             }
             "userMessage" | "agentMessage" | "plan" => {
                 if completed {
+                    let buffered = self.pending_directive_deltas.remove(id);
+                    self.streamed_messages.remove(id);
                     if kind == "agentMessage" {
+                        let raw_text = item["text"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or(buffered.as_deref());
+                        if raw_text.is_some_and(super::is_browser_complete_directive) {
+                            self.completed_items.insert(id.into());
+                            return Ok(true);
+                        }
                         let phase = match item["phase"].as_str() {
                             Some("commentary") => Some(crate::conversation::AssistantMessagePhase::Commentary),
                             Some("partial_answer") => Some(crate::conversation::AssistantMessagePhase::PartialAnswer),
@@ -608,6 +644,45 @@ mod tests {
             [Event::MessageDone { item_id, role: MessageRole::Assistant, text, .. }]
             if item_id == "p" && text == "1. One\n2. Two"));
         assert!(frame("item/plan/delta", &delta).is_empty());
+    }
+
+    #[test]
+    fn browser_complete_directive_is_suppressed_across_deltas_and_completion() {
+        let mut stream = Stream::default();
+        stream.begin("turn-1");
+        let mut notify = |name: &str, params: Value| {
+            stream.notification("t", name, &params).unwrap().unwrap()
+        };
+        assert!(notify(
+            "item/agentMessage/delta",
+            json!({"threadId":"t","turnId":"turn-1","itemId":"m1","delta":"::browser-complete{title=\""})
+        )
+        .is_empty());
+        assert!(notify(
+            "item/agentMessage/delta",
+            json!({"threadId":"t","turnId":"turn-1","itemId":"m1","delta":"Prepared isolated Chinese draft\"}"})
+        )
+        .is_empty());
+        assert!(notify(
+            "item/completed",
+            json!({"threadId":"t","turnId":"turn-1","item":{
+                "id":"m1",
+                "type":"agentMessage",
+                "phase":"commentary",
+                "text":"::browser-complete{title=\"Prepared isolated Chinese draft\"}"
+            }})
+        )
+        .is_empty());
+
+        // Normal text starting with ':' flushes immediately once it diverges from the directive prefix.
+        let flushed = notify(
+            "item/agentMessage/delta",
+            json!({"threadId":"t","turnId":"turn-1","itemId":"m2","delta":":: 普通说明"})
+        );
+        assert!(matches!(
+            flushed.as_slice(),
+            [Event::MessageDelta { item_id, text, .. }] if item_id == "m2" && text == ":: 普通说明"
+        ));
     }
 
     #[test]

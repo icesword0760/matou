@@ -2,8 +2,8 @@ use std::{cell::Cell, rc::Rc};
 
 use matou_native_core::sessions::InterfaceLocale;
 use matou_native_runtime::conversation::{
-    EventMeta, LiveTurnInfo, LiveTurnStatus, ProcessGroup, ProcessGroupId, ProcessGroupStatus,
-    ProviderId,
+    AssistantMessagePhase, EventMeta, LiveTurnInfo, LiveTurnStatus, ProcessGroup, ProcessGroupId,
+    ProcessGroupStatus, ProviderId,
 };
 
 use super::{
@@ -257,12 +257,40 @@ impl LiveRows {
             cursor += 1;
             while cursor < visible_items.len() {
                 let candidate = visible_items[cursor];
+                if let TimelineKind::UserText { turn_id, .. } = &candidate.kind {
+                    if !turn_id.is_empty()
+                        && candidate.id.generation == settled_turn.generation
+                        && *turn_id == settled_turn.turn_id
+                    {
+                        cursor += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if matches!(candidate.kind, TimelineKind::CompactionBoundary) {
+                    let next_in_same_turn = visible_items[cursor + 1..].iter().find(|it| {
+                        !matches!(it.kind, TimelineKind::CompactionBoundary)
+                    });
+                    if next_in_same_turn.is_some_and(|it| match &it.kind {
+                        TimelineKind::UserText { turn_id, .. } => {
+                            !turn_id.is_empty()
+                                && it.id.generation == settled_turn.generation
+                                && *turn_id == settled_turn.turn_id
+                        }
+                        _ => timeline.turn_for_item(it).is_some_and(|t| {
+                            t.generation == settled_turn.generation
+                                && t.status != LiveTurnStatus::Running
+                                && (has_opening_user || t.turn_id == settled_turn.turn_id)
+                        }),
+                    }) {
+                        cursor += 1;
+                        continue;
+                    }
+                    break;
+                }
                 if matches!(
                     candidate.kind,
-                    TimelineKind::UserText { .. }
-                        | TimelineKind::CompactionBoundary
-                        | TimelineKind::Approval { .. }
-                        | TimelineKind::Question { .. }
+                    TimelineKind::Approval { .. } | TimelineKind::Question { .. }
                 ) {
                     break;
                 }
@@ -365,21 +393,35 @@ impl LiveRows {
         let is_tool = |item: &&TimelineItem| matches!(item.kind, TimelineKind::Tool { .. });
         let is_assistant =
             |item: &&TimelineItem| matches!(item.kind, TimelineKind::AssistantText { .. });
+        let is_steer_user =
+            |item: &&TimelineItem| matches!(item.kind, TimelineKind::UserText { .. });
+        let is_compaction =
+            |item: &&TimelineItem| matches!(item.kind, TimelineKind::CompactionBoundary);
 
-        if !segment.iter().any(is_assistant) && !suppress_action_bar {
+        if !segment.iter().any(is_assistant)
+            && !segment.iter().any(is_steer_user)
+            && !suppress_action_bar
+        {
             // Tool-only settled turn: keep existing ProcessGroup projection so
             // failure tooltips, manually opened groups, and category summaries hold.
             self.emit_settled_live_items(timeline, segment, false, rows);
             return;
         }
 
+        let last_steer_idx = segment.iter().rposition(&is_steer_user);
         let last_non_async_asst_idx = segment.iter().rposition(|item| {
-            is_assistant(item) && !timeline.assistant_message_meta(&item.id).1
+            if !is_assistant(item) {
+                return false;
+            }
+            let (phase, async_delivery) = timeline.assistant_message_meta(&item.id);
+            !async_delivery && phase != Some(AssistantMessagePhase::Commentary)
         });
         let terminal_idx = (!suppress_action_bar)
             .then_some(last_non_async_asst_idx)
-            .flatten();
+            .flatten()
+            .filter(|&idx| last_steer_idx.is_none_or(|steer_idx| idx > steer_idx));
         let cutoff = terminal_idx.map_or(segment.len(), |idx| idx + 1);
+        let visible_compaction_idx = segment.iter().rposition(&is_compaction);
 
         let index_keys: Vec<String> = (0..segment.len()).map(|i| i.to_string()).collect();
         let mut reply_entries: Vec<TurnFoldReplyEntry<'_>> = Vec::new();
@@ -395,6 +437,9 @@ impl LiveRows {
                 last_turn_id = Some(item_turn.turn_id.as_str());
             }
             match &item.kind {
+                TimelineKind::UserText { .. } => {
+                    reply_entries.push(TurnFoldReplyEntry::Steer);
+                }
                 TimelineKind::AssistantText { text, .. } => {
                     let (phase, async_delivery) = timeline.assistant_message_meta(&item.id);
                     reply_entries.push(TurnFoldReplyEntry::Assistant {
@@ -430,7 +475,10 @@ impl LiveRows {
 
         let mut hidden_mask = vec![false; segment.len()];
         for (idx, item) in segment[..cutoff].iter().enumerate() {
-            if Some(idx) == terminal_idx {
+            if Some(idx) == terminal_idx
+                || Some(idx) == visible_compaction_idx
+                || is_steer_user(&item)
+            {
                 continue;
             }
             if is_assistant(item) && retained_ids.contains(&index_keys[idx]) {
@@ -475,97 +523,141 @@ impl LiveRows {
                 }
             };
 
-        let Some(first_hidden_idx) = hidden_mask.iter().position(|&h| h) else {
-            for (idx, item) in segment[..cutoff].iter().enumerate() {
-                if Some(idx) == terminal_idx {
-                    emit_closing_and_trailing(self, idx, rows);
-                    return;
-                }
-                let index = rows.len();
-                rows.push(LiveRow::Item(item.id.clone()));
-                self.positions.insert(item.id.clone(), index);
-            }
-            return;
-        };
-
-        let first_hidden = segment[first_hidden_idx];
-        let fold_id = ProcessGroupId {
-            generation: turn.generation,
-            anchor_sequence: first_hidden.sequence,
-        };
-        if !self.promoted_open_folds.contains(&fold_id) {
-            let member_was_open = segment[..cutoff]
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| hidden_mask[*idx])
-                .any(|(_, item)| {
-                    timeline
-                        .process_group_for(&item.id)
-                        .and_then(|g| self.groups.get(&g.id))
-                        .is_some_and(|d| d.open)
-                });
-            if member_was_open {
-                self.promoted_open_folds.insert(fold_id);
-                if let Some(existing) = self.turn_fold_disclosures.get_mut(&fold_id) {
-                    existing.open = true;
-                } else {
-                    self.pre_opened_folds.insert(fold_id);
-                }
-            }
-        }
-        let fold_open = self
-            .turn_fold_disclosures
-            .get(&fold_id)
-            .map_or_else(|| self.pre_opened_folds.contains(&fold_id), |d| d.open);
-
-        let duration_ms = compute_live_turn_fold_duration(timeline, turn, segment, &wake_split_indices);
+        let whole_duration_ms =
+            compute_live_turn_fold_duration(timeline, turn, segment, &wake_split_indices);
         let tail_turn = segment
             .last()
             .and_then(|it| timeline.turn_for_item(it))
             .unwrap_or(turn);
-        let stats = TurnFoldStats {
-            duration_ms,
-            interrupted: tail_turn.status == LiveTurnStatus::Interrupted,
-        };
-        self.turn_folds.insert(fold_id, LiveTurnFold { id: fold_id, stats });
 
-        for item in &segment[..first_hidden_idx] {
-            let index = rows.len();
-            rows.push(LiveRow::Item(item.id.clone()));
-            self.positions.insert(item.id.clone(), index);
+        let mut steer_ranges: Vec<(Option<&TimelineItem>, std::ops::Range<usize>)> = Vec::new();
+        let mut range_start = 0usize;
+        let mut leading_steer: Option<&TimelineItem> = None;
+        for (idx, item) in segment[..cutoff].iter().enumerate() {
+            if is_steer_user(item) {
+                steer_ranges.push((leading_steer.take(), range_start..idx));
+                leading_steer = Some(*item);
+                range_start = idx + 1;
+            }
         }
+        steer_ranges.push((leading_steer.take(), range_start..cutoff));
 
-        let fold_row_index = rows.len();
-        rows.push(LiveRow::TurnFold(fold_id, first_hidden.id.clone()));
-        self.turn_fold_positions.insert(fold_id, fold_row_index);
-
-        let mut cursor = first_hidden_idx;
-        while cursor < cutoff {
-            if hidden_mask[cursor] {
-                let span_start = cursor;
-                while cursor < cutoff && hidden_mask[cursor] {
-                    self.item_turn_folds
-                        .insert(segment[cursor].id.clone(), fold_id);
-                    cursor += 1;
+        for (seg_idx, (steer_item, range)) in steer_ranges.into_iter().enumerate() {
+            if let Some(steer) = steer_item {
+                let index = rows.len();
+                rows.push(LiveRow::Item(steer.id.clone()));
+                self.positions.insert(steer.id.clone(), index);
+            }
+            if range.is_empty() {
+                continue;
+            }
+            let seg_first_hidden_idx = range
+                .clone()
+                .find(|&idx| hidden_mask[idx] && !is_compaction(&segment[idx]));
+            let Some(first_hidden_idx) = seg_first_hidden_idx.and_then(|_| {
+                range.clone().find(|&idx| hidden_mask[idx])
+            }) else {
+                for idx in range {
+                    if Some(idx) == terminal_idx {
+                        emit_closing_and_trailing(self, idx, rows);
+                        return;
+                    }
+                    let index = rows.len();
+                    rows.push(LiveRow::Item(segment[idx].id.clone()));
+                    self.positions.insert(segment[idx].id.clone(), index);
                 }
-                let hidden_span = &segment[span_start..cursor];
-                if fold_open {
-                    self.emit_settled_live_items(timeline, hidden_span, true, rows);
-                } else {
-                    for item in hidden_span {
-                        self.positions.insert(item.id.clone(), fold_row_index);
+                continue;
+            };
+
+            let first_hidden = segment[first_hidden_idx];
+            let fold_id = ProcessGroupId {
+                generation: turn.generation,
+                anchor_sequence: first_hidden.sequence,
+            };
+            if !self.promoted_open_folds.contains(&fold_id) {
+                let member_was_open = range
+                    .clone()
+                    .filter(|&idx| hidden_mask[idx])
+                    .any(|idx| {
+                        timeline
+                            .process_group_for(&segment[idx].id)
+                            .and_then(|g| self.groups.get(&g.id))
+                            .is_some_and(|d| d.open)
+                    });
+                if member_was_open {
+                    self.promoted_open_folds.insert(fold_id);
+                    if let Some(existing) = self.turn_fold_disclosures.get_mut(&fold_id) {
+                        existing.open = true;
+                    } else {
+                        self.pre_opened_folds.insert(fold_id);
                     }
                 }
-            } else {
-                if Some(cursor) == terminal_idx {
-                    emit_closing_and_trailing(self, cursor, rows);
-                    return;
+            }
+            let fold_open = self
+                .turn_fold_disclosures
+                .get(&fold_id)
+                .map_or_else(|| self.pre_opened_folds.contains(&fold_id), |d| d.open);
+
+            let stats = if seg_idx == 0 {
+                TurnFoldStats {
+                    duration_ms: whole_duration_ms,
+                    interrupted: tail_turn.status == LiveTurnStatus::Interrupted,
+                    continued: false,
                 }
-                let item = segment[cursor];
+            } else {
+                let seg_start_ms = steer_item
+                    .and_then(|s| s.observed_at_ms)
+                    .or_else(|| segment[range.clone()].iter().filter_map(|it| it.observed_at_ms).min());
+                let seg_end_ms = segment[range.clone()]
+                    .iter()
+                    .filter_map(|it| it.observed_at_ms)
+                    .max();
+                TurnFoldStats {
+                    duration_ms: bounded_turn_duration(seg_start_ms, seg_end_ms),
+                    interrupted: false,
+                    continued: true,
+                }
+            };
+            self.turn_folds.insert(fold_id, LiveTurnFold { id: fold_id, stats });
+
+            for item in &segment[range.start..first_hidden_idx] {
                 let index = rows.len();
                 rows.push(LiveRow::Item(item.id.clone()));
                 self.positions.insert(item.id.clone(), index);
-                cursor += 1;
+            }
+
+            let fold_row_index = rows.len();
+            rows.push(LiveRow::TurnFold(fold_id, first_hidden.id.clone()));
+            self.turn_fold_positions.insert(fold_id, fold_row_index);
+
+            let mut seg_cursor = first_hidden_idx;
+            while seg_cursor < range.end {
+                if hidden_mask[seg_cursor] {
+                    let span_start = seg_cursor;
+                    while seg_cursor < range.end && hidden_mask[seg_cursor] {
+                        self.item_turn_folds
+                            .insert(segment[seg_cursor].id.clone(), fold_id);
+                        seg_cursor += 1;
+                    }
+                    let hidden_span = &segment[span_start..seg_cursor];
+                    if fold_open {
+                        self.emit_settled_live_items(timeline, hidden_span, true, rows);
+                    } else {
+                        for item in hidden_span {
+                            self.positions.insert(item.id.clone(), fold_row_index);
+                        }
+                    }
+                } else {
+                    if Some(seg_cursor) == terminal_idx {
+                        emit_closing_and_trailing(self, seg_cursor, rows);
+                        return;
+                    }
+                    let item = segment[seg_cursor];
+                    let index = rows.len();
+                    rows.push(LiveRow::Item(item.id.clone()));
+                    self.positions.insert(item.id.clone(), index);
+                    seg_cursor += 1;
+                }
             }
         }
     }
@@ -738,12 +830,25 @@ impl ConversationView {
                 .timeline
                 .process_group_for(first)
                 .map_or_else(div, |group| self.render_group(&group, window, cx)),
-            Some(LiveRow::TurnFold(id, _)) => self
-                .live_rows
-                .turn_folds
-                .get(id)
-                .cloned()
-                .map_or_else(div, |fold| self.render_live_turn_fold(&fold, window, cx)),
+            Some(LiveRow::TurnFold(id, _)) => {
+                let next_is_compaction = self.live_rows.rows.get(index + 1).is_some_and(|next| {
+                    matches!(
+                        next,
+                        LiveRow::Item(next_id)
+                            if matches!(
+                                self.timeline.item(next_id).map(|it| &it.kind),
+                                Some(TimelineKind::CompactionBoundary)
+                            )
+                    )
+                });
+                self.live_rows
+                    .turn_folds
+                    .get(id)
+                    .cloned()
+                    .map_or_else(div, |fold| {
+                        self.render_live_turn_fold(&fold, !next_is_compaction, window, cx)
+                    })
+            }
             Some(LiveRow::TurnTail { closing_id, meta }) => self
                 .timeline
                 .item(closing_id)
@@ -914,6 +1019,7 @@ impl ConversationView {
     fn render_live_turn_fold(
         &self,
         fold: &LiveTurnFold,
+        show_bottom_border: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -924,17 +1030,20 @@ impl ConversationView {
             format!("conversation-turn-fold-head-{}", id.anchor_sequence),
             fold.stats,
             state,
+            show_bottom_border,
             move |view, window, cx| view.toggle_live_turn_fold(id, window, cx),
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_turn_fold_header(
         &self,
         key: SharedString,
         selector: String,
         stats: TurnFoldStats,
         state: &GroupDisclosure,
+        show_bottom_border: bool,
         toggle: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -985,9 +1094,11 @@ impl ConversationView {
                 .id(key)
                 .track_focus(&state.scope)
                 .pt(px(2.))
-                .pb(px(6.))
-                .border_b_1()
-                .border_color(rgba(style.border_l2))
+                .when(show_bottom_border, |col| {
+                    col.pb(px(6.))
+                        .border_b_1()
+                        .border_color(rgba(style.border_l2))
+                })
                 .flex()
                 .items_center()
                 .debug_selector(|| row_selector)

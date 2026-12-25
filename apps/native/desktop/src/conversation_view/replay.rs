@@ -15,8 +15,9 @@ use crate::conversation_materials::{PreviewImage, render_pixels};
 
 use super::{
     history_process_group::{
-        HistoryEntry, HistoryProcessGroup, TimelineEntry, TimelineFoldMember, TimelineTurnFold,
-        TimelineTurnTail, project_page, project_timeline_page_with_tail,
+        HistoryEntry, HistoryProcessGroup, ProjectedTimelineTurn, TimelineEntry,
+        TimelineFoldMember, TimelineTurnFold, TimelineTurnTail, codex_turn_index_of_row,
+        project_page, project_timeline_turns,
     },
     process_group_view::{GroupDisclosure, GroupHeader},
     turn_fold::{ActionBarMeta, TurnFoldStats},
@@ -127,11 +128,73 @@ impl ReplayRow {
     }
 }
 
+struct LeadingTurnState {
+    snapshot: String,
+    raw_stream: Vec<Option<HistoryRow>>,
+    first_sealed_anchor_id: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct ReplayRows {
     pub(super) rows: VecDeque<ReplayRow>,
     positions_from_end: HashMap<String, usize>,
     expanded_children: HashMap<String, ExpandedChildMeta>,
+    leading_turn: Option<LeadingTurnState>,
+}
+
+fn find_first_sealed_turn_index(
+    provider: ProviderId,
+    turns: &[ProjectedTimelineTurn],
+) -> Option<usize> {
+    if turns.len() <= 1 {
+        return None;
+    }
+    let mut saw_gap = turns[0].raw_rows.iter().any(Option::is_none);
+    let mut seen_codex_turns: HashSet<u64> = turns[0]
+        .raw_rows
+        .iter()
+        .flatten()
+        .filter_map(|r| codex_turn_index_of_row(provider, r))
+        .collect();
+    for (idx, turn) in turns.iter().enumerate().skip(1) {
+        if saw_gap || turn.raw_rows.iter().any(Option::is_none) {
+            let seal_at =
+                if turn.entries.is_empty() && turn.raw_rows.iter().all(Option::is_none) {
+                    idx + 1
+                } else {
+                    idx
+                };
+            return (seal_at < turns.len()).then_some(seal_at);
+        }
+        let starts_with_opening_user = turn
+            .raw_rows
+            .iter()
+            .flatten()
+            .next()
+            .is_some_and(|r| {
+                r.kind == HistoryItemKind::User && r.payload.get("questionReply").is_none()
+            });
+        if starts_with_opening_user {
+            if provider != ProviderId::Codex {
+                return Some(idx);
+            }
+            let first_codex_turn = turn
+                .raw_rows
+                .iter()
+                .flatten()
+                .find_map(|r| codex_turn_index_of_row(provider, r));
+            if first_codex_turn.is_none_or(|t| !seen_codex_turns.contains(&t)) {
+                return Some(idx);
+            }
+        }
+        saw_gap |= turn.raw_rows.iter().any(Option::is_none);
+        for row in turn.raw_rows.iter().flatten() {
+            if let Some(t) = codex_turn_index_of_row(provider, row) {
+                seen_codex_turns.insert(t);
+            }
+        }
+    }
+    None
 }
 
 fn expand_localized_seams(rows: Vec<Option<HistoryRow>>) -> Vec<Option<HistoryRow>> {
@@ -190,12 +253,14 @@ impl ReplayRows {
         }
     }
 
-    pub(super) fn project_timeline(
-        &self,
+    pub(super) fn prepend_timeline_page(
+        &mut self,
+        snapshot: &str,
         provider: ProviderId,
         rows: impl IntoIterator<Item = Option<HistoryRow>>,
         unlocated_gap: bool,
-    ) -> Vec<TimelineEntry> {
+        mut disclosure: impl FnMut(&str) -> GroupDisclosure,
+    ) -> (usize, usize) {
         let mut seen = HashSet::new();
         let rows: Vec<Option<HistoryRow>> = rows
             .into_iter()
@@ -205,8 +270,13 @@ impl ReplayRows {
                 })
             })
             .collect();
+        if rows.iter().all(Option::is_none) && rows.is_empty() {
+            return (0, 0);
+        }
         if has_unverified_tool_gap(&rows, unlocated_gap) {
-            rows.into_iter()
+            self.leading_turn = None;
+            let fallback_entries: Vec<TimelineEntry> = rows
+                .into_iter()
                 .flatten()
                 .filter(|row| !super::history_process_group::blank_assistant(row))
                 .map(|row| {
@@ -217,51 +287,310 @@ impl ReplayRows {
                     );
                     TimelineEntry::Row { row, action_bar }
                 })
-                .collect()
-        } else {
-            let is_opening_user = |entry: &ReplayRow| {
-                matches!(
-                    entry,
-                    ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. }
-                        if r.kind == HistoryItemKind::User && r.payload.get("questionReply").is_none()
-                )
-            };
-            let newer_turn_has_tools = self
-                .rows
-                .iter()
-                .take_while(|entry| !is_opening_user(entry))
-                .any(|entry| match entry {
-                    ReplayRow::Group { .. } | ReplayRow::TurnFold { .. } => true,
-                    ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. } => {
-                        matches!(r.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
-                    }
-                    ReplayRow::TurnTail(_) => false,
-                });
-            let front_is_opening_user = self.rows.front().is_some_and(is_opening_user);
-            let front_is_compaction = self.rows.front().is_some_and(|entry| {
-                matches!(
-                    entry,
-                    ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. }
-                        if matches!(r.kind, HistoryItemKind::Compaction | HistoryItemKind::CompactionSummary)
-                )
-            });
-            let page_has_user_or_tools = rows.iter().flatten().any(|r| {
-                (r.kind == HistoryItemKind::User && r.payload.get("questionReply").is_none())
-                    || matches!(r.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
-            });
-            let tail_continues_turn = !self.rows.is_empty()
-                && !front_is_opening_user
-                && (!front_is_compaction || newer_turn_has_tools)
-                && (page_has_user_or_tools || newer_turn_has_tools);
-            let tail_newer_has_tools =
-                tail_continues_turn && !front_is_compaction && newer_turn_has_tools;
-            project_timeline_page_with_tail(
-                provider,
-                expand_localized_seams(rows),
-                tail_continues_turn,
-                tail_newer_has_tools,
-            )
+                .collect();
+            let new_front = self.build_and_prepend_rows(
+                snapshot,
+                fallback_entries,
+                &HashSet::new(),
+                &HashSet::new(),
+                &mut disclosure,
+            );
+            self.rebuild_positions();
+            return (0, new_front);
         }
+
+        let page_stream = expand_localized_seams(rows);
+        if page_stream.is_empty() {
+            return (0, 0);
+        }
+        let has_dialogue = |stream: &[Option<HistoryRow>]| {
+            stream.iter().flatten().any(|r| {
+                matches!(
+                    r.kind,
+                    HistoryItemKind::User
+                        | HistoryItemKind::Assistant
+                        | HistoryItemKind::Compaction
+                        | HistoryItemKind::CompactionSummary
+                )
+            })
+        };
+
+        let can_stitch = self.leading_turn.as_ref().is_some_and(|lt| {
+            lt.snapshot == snapshot && (has_dialogue(&lt.raw_stream) || has_dialogue(&page_stream))
+        });
+
+        let mut open_fold_members: HashSet<String> = HashSet::new();
+        let mut open_group_members: HashSet<String> = HashSet::new();
+        let (replaced_front, existing_sealed_anchor, combined) = if can_stitch {
+            let lt = self.leading_turn.take().unwrap();
+            let replaced = match &lt.first_sealed_anchor_id {
+                Some(anchor_id) => self
+                    .rows
+                    .iter()
+                    .position(|r| r.first().id == *anchor_id)
+                    .unwrap_or(self.rows.len()),
+                None => self.rows.len(),
+            };
+            let mut open_fold_anchors: HashSet<String> = HashSet::new();
+            let mut drained_rows: Vec<ReplayRow> = self.rows.drain(0..replaced).collect();
+            for row in &drained_rows {
+                if let ReplayRow::TurnFold {
+                    anchor_row,
+                    disclosure: disc,
+                    ..
+                } = row
+                    && disc.is_open()
+                {
+                    open_fold_anchors.insert(anchor_row.id.clone());
+                    if let Some(member_id) = anchor_row.id.strip_prefix("turn-fold:") {
+                        open_fold_members.insert(member_id.to_owned());
+                    }
+                }
+            }
+            for row in drained_rows.drain(..) {
+                let first_id = row.first().id.clone();
+                if let Some(meta) = self.expanded_children.remove(&first_id)
+                    && open_fold_anchors.contains(&meta.fold_anchor_id)
+                {
+                    open_fold_members.insert(first_id);
+                }
+                match row {
+                    ReplayRow::Group {
+                        group,
+                        disclosure: disc,
+                        ..
+                    } if disc.is_open() => {
+                        for m in group.members {
+                            open_group_members.insert(m.id);
+                        }
+                    }
+                    ReplayRow::TurnFold {
+                        collapsed_slices, ..
+                    } => {
+                        for slice in collapsed_slices {
+                            for child in slice.rows {
+                                if let ReplayRow::Group {
+                                    group,
+                                    disclosure: disc,
+                                    ..
+                                } = child
+                                    && disc.is_open()
+                                {
+                                    for m in group.members {
+                                        open_group_members.insert(m.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut merged = Vec::with_capacity(page_stream.len() + lt.raw_stream.len());
+            merged.extend(page_stream);
+            merged.extend(lt.raw_stream);
+            (replaced, lt.first_sealed_anchor_id, merged)
+        } else {
+            let existing_anchor = self.rows.front().map(|r| r.first().id.clone());
+            self.leading_turn = None;
+            (0, existing_anchor, page_stream)
+        };
+
+        let mut projected_turns = project_timeline_turns(provider, combined);
+        let split_k = find_first_sealed_turn_index(provider, &projected_turns)
+            .unwrap_or(projected_turns.len());
+        let sealed_turns = projected_turns.split_off(split_k);
+        let unsealed_turns = projected_turns;
+
+        let sealed_entries: Vec<TimelineEntry> =
+            sealed_turns.into_iter().flat_map(|t| t.entries).collect();
+        let sealed_inserted = self.build_and_prepend_rows(
+            snapshot,
+            sealed_entries,
+            &open_fold_members,
+            &open_group_members,
+            &mut disclosure,
+        );
+        let new_sealed_anchor = if sealed_inserted > 0 {
+            self.rows.front().map(|r| r.first().id.clone())
+        } else {
+            existing_sealed_anchor
+        };
+
+        let mut unsealed_raw = Vec::new();
+        let mut unsealed_entries = Vec::new();
+        for turn in unsealed_turns {
+            unsealed_raw.extend(turn.raw_rows);
+            unsealed_entries.extend(turn.entries);
+        }
+        let unsealed_inserted = self.build_and_prepend_rows(
+            snapshot,
+            unsealed_entries,
+            &open_fold_members,
+            &open_group_members,
+            &mut disclosure,
+        );
+        if !unsealed_raw.is_empty() {
+            self.leading_turn = Some(LeadingTurnState {
+                snapshot: snapshot.to_owned(),
+                raw_stream: unsealed_raw,
+                first_sealed_anchor_id: new_sealed_anchor,
+            });
+        } else {
+            self.leading_turn = None;
+        }
+        self.rebuild_positions();
+        (replaced_front, unsealed_inserted + sealed_inserted)
+    }
+
+    fn build_and_prepend_rows(
+        &mut self,
+        snapshot: &str,
+        entries: Vec<TimelineEntry>,
+        open_fold_members: &HashSet<String>,
+        open_group_members: &HashSet<String>,
+        disclosure: &mut impl FnMut(&str) -> GroupDisclosure,
+    ) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let mut built: Vec<ReplayRow> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                TimelineEntry::Row {
+                    row,
+                    action_bar: None,
+                } => built.push(ReplayRow::Plain(row)),
+                TimelineEntry::Row { row, action_bar } => {
+                    built.push(ReplayRow::TimelinePlain { row, action_bar });
+                }
+                TimelineEntry::Group(group) => {
+                    let was_open = group
+                        .members
+                        .iter()
+                        .any(|m| open_group_members.contains(&m.id));
+                    let mut disc = disclosure(&group.members[0].id);
+                    if was_open {
+                        disc.set_open(true);
+                    }
+                    built.push(ReplayRow::Group {
+                        snapshot: snapshot.to_owned(),
+                        disclosure: disc,
+                        group,
+                    });
+                }
+                TimelineEntry::TurnFold(TimelineTurnFold {
+                    anchor_row,
+                    stats,
+                    slices,
+                }) => {
+                    let mut should_expand = anchor_row
+                        .id
+                        .strip_prefix("turn-fold:")
+                        .is_some_and(|id| open_fold_members.contains(id));
+                    let mut collapsed_slices = Vec::with_capacity(slices.len());
+                    for slice in slices {
+                        let mut child_rows = Vec::with_capacity(slice.members.len());
+                        for member in slice.members {
+                            match member {
+                                TimelineFoldMember::Row(row) => {
+                                    should_expand |= open_fold_members.contains(&row.id);
+                                    child_rows.push(ReplayRow::Plain(row));
+                                }
+                                TimelineFoldMember::Group(group) => {
+                                    should_expand |= group
+                                        .members
+                                        .iter()
+                                        .any(|m| open_fold_members.contains(&m.id));
+                                    let was_open = group
+                                        .members
+                                        .iter()
+                                        .any(|m| open_group_members.contains(&m.id));
+                                    let mut disc = disclosure(&group.members[0].id);
+                                    if was_open {
+                                        disc.set_open(true);
+                                    }
+                                    child_rows.push(ReplayRow::Group {
+                                        snapshot: snapshot.to_owned(),
+                                        group,
+                                        disclosure: disc,
+                                    });
+                                }
+                            }
+                        }
+                        collapsed_slices.push(ReplayFoldSlice {
+                            after_visible_id: slice.after_visible_id,
+                            rows: child_rows,
+                        });
+                    }
+                    let mut disc = disclosure(&anchor_row.id);
+                    if should_expand {
+                        disc.set_open(true);
+                    }
+                    built.push(ReplayRow::TurnFold {
+                        snapshot: snapshot.to_owned(),
+                        anchor_row,
+                        stats,
+                        disclosure: disc,
+                        collapsed_slices,
+                    });
+                }
+                TimelineEntry::TurnTail(tail) => built.push(ReplayRow::TurnTail(tail)),
+            }
+        }
+
+        let mut cursor = 0usize;
+        while cursor < built.len() {
+            let expand_anchor = match &built[cursor] {
+                ReplayRow::TurnFold {
+                    anchor_row,
+                    disclosure: disc,
+                    collapsed_slices,
+                    ..
+                } if disc.is_open() && !collapsed_slices.is_empty() => Some(anchor_row.id.clone()),
+                _ => None,
+            };
+            let Some(fold_anchor_id) = expand_anchor else {
+                cursor += 1;
+                continue;
+            };
+            let slices = match &mut built[cursor] {
+                ReplayRow::TurnFold {
+                    collapsed_slices, ..
+                } => std::mem::take(collapsed_slices),
+                _ => unreachable!(),
+            };
+            let mut max_touched = cursor;
+            for slice in slices {
+                let insert_at = match &slice.after_visible_id {
+                    None => cursor + 1,
+                    Some(after_id) => (cursor + 1..built.len())
+                        .find(|&i| built[i].first().id == *after_id)
+                        .map_or(max_touched + 1, |pos| pos + 1),
+                };
+                for (offset, child) in slice.rows.into_iter().enumerate() {
+                    let child_id = child.first().id.clone();
+                    self.expanded_children.insert(
+                        child_id,
+                        ExpandedChildMeta {
+                            snapshot: snapshot.to_owned(),
+                            fold_anchor_id: fold_anchor_id.clone(),
+                            after_visible_id: slice.after_visible_id.clone(),
+                        },
+                    );
+                    let slot = insert_at + offset;
+                    built.insert(slot, child);
+                    max_touched = max_touched.max(slot);
+                }
+            }
+            cursor += 1;
+        }
+
+        let count = built.len();
+        for row in built.into_iter().rev() {
+            self.rows.push_front(row);
+        }
+        count
     }
 
     pub(super) fn prepend(
@@ -292,89 +621,6 @@ impl ReplayRows {
         }
     }
 
-    pub(super) fn prepend_timeline(
-        &mut self,
-        snapshot: &str,
-        entries: Vec<TimelineEntry>,
-        mut disclosure: impl FnMut(&str) -> GroupDisclosure,
-    ) {
-        for entry in entries.into_iter().rev() {
-            let position = self.rows.len();
-            let row = match entry {
-                TimelineEntry::Row {
-                    row,
-                    action_bar: None,
-                } => {
-                    self.positions_from_end.insert(row.id.clone(), position);
-                    ReplayRow::Plain(row)
-                }
-                TimelineEntry::Row { row, action_bar } => {
-                    self.positions_from_end.insert(row.id.clone(), position);
-                    ReplayRow::TimelinePlain { row, action_bar }
-                }
-                TimelineEntry::Group(group) => {
-                    for member in &group.members {
-                        self.positions_from_end.insert(member.id.clone(), position);
-                    }
-                    ReplayRow::Group {
-                        snapshot: snapshot.to_owned(),
-                        disclosure: disclosure(&group.members[0].id),
-                        group,
-                    }
-                }
-                TimelineEntry::TurnFold(TimelineTurnFold {
-                    anchor_row,
-                    stats,
-                    slices,
-                }) => {
-                    self.positions_from_end
-                        .insert(anchor_row.id.clone(), position);
-                    let mut collapsed_slices = Vec::with_capacity(slices.len());
-                    for slice in slices {
-                        let mut child_rows = Vec::with_capacity(slice.members.len());
-                        for member in slice.members {
-                            match member {
-                                TimelineFoldMember::Row(row) => {
-                                    self.positions_from_end.insert(row.id.clone(), position);
-                                    child_rows.push(ReplayRow::Plain(row));
-                                }
-                                TimelineFoldMember::Group(group) => {
-                                    for m in &group.members {
-                                        self.positions_from_end.insert(m.id.clone(), position);
-                                    }
-                                    let disc = disclosure(&group.members[0].id);
-                                    child_rows.push(ReplayRow::Group {
-                                        snapshot: snapshot.to_owned(),
-                                        group,
-                                        disclosure: disc,
-                                    });
-                                }
-                            }
-                        }
-                        collapsed_slices.push(ReplayFoldSlice {
-                            after_visible_id: slice.after_visible_id,
-                            rows: child_rows,
-                        });
-                    }
-                    let disc = disclosure(&anchor_row.id);
-                    ReplayRow::TurnFold {
-                        snapshot: snapshot.to_owned(),
-                        anchor_row,
-                        stats,
-                        disclosure: disc,
-                        collapsed_slices,
-                    }
-                }
-                TimelineEntry::TurnTail(tail) => {
-                    self.positions_from_end
-                        .insert(tail.synthetic_row.id.clone(), position);
-                    ReplayRow::TurnTail(tail)
-                }
-            };
-            self.rows.push_front(row);
-        }
-    }
-
     pub(super) fn latest_action_index(&self) -> Option<usize> {
         self.rows
             .iter()
@@ -384,6 +630,10 @@ impl ReplayRows {
     pub(super) fn index(&self, id: &str) -> Option<usize> {
         self.positions_from_end
             .get(id)
+            .or_else(|| {
+                id.strip_prefix("turn-fold:")
+                    .and_then(|member_id| self.positions_from_end.get(member_id))
+            })
             .map(|end| self.rows.len() - 1 - end)
     }
 
@@ -933,6 +1183,7 @@ impl ConversationView {
         let old_header = self.replay.header_len();
         let offset = self.list.logical_scroll_top();
         self.replay.pending = None;
+        let mut replaced_front = 0;
         let mut inserted = 0;
         if let HistoryResult::Page(page) = result
             && let Some(binding) = self
@@ -950,16 +1201,14 @@ impl ConversationView {
                     matches!(row.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
                         && row.payload["seamChecked"] != true
                 });
-            let entries = self.replay.entries.project_timeline(
+            self.replay.photos.extend(photos);
+            (replaced_front, inserted) = self.replay.entries.prepend_timeline_page(
+                &page.snapshot,
                 binding.provider,
                 page.rows.into_iter().map(Some),
                 unlocated_gap,
+                |_| GroupDisclosure::new(cx),
             );
-            inserted = entries.len();
-            self.replay.photos.extend(photos);
-            self.replay
-                .entries
-                .prepend_timeline(&page.snapshot, entries, |_| GroupDisclosure::new(cx));
             self.replay.earlier = page.earlier;
             self.replay.gap |= page.gap.is_some();
             self.replay.unlocated_gap |= unlocated_gap || truly_unlocated;
@@ -975,8 +1224,9 @@ impl ConversationView {
         } else {
             offset.offset_in_item
         };
-        self.splice_history(
+        self.splice_history_front(
             old_header,
+            replaced_front,
             inserted,
             ListOffset {
                 item_ix: offset.item_ix,
@@ -1028,7 +1278,17 @@ impl ConversationView {
     }
 
     fn splice_history(&mut self, old_header: usize, inserted: usize, offset: ListOffset) {
-        if old_header != self.replay.header_len() || inserted != 0 {
+        self.splice_history_front(old_header, 0, inserted, offset);
+    }
+
+    fn splice_history_front(
+        &mut self,
+        old_header: usize,
+        replaced_front: usize,
+        inserted: usize,
+        offset: ListOffset,
+    ) {
+        if old_header != self.replay.header_len() || replaced_front != 0 || inserted != 0 {
             let header = (0..self.replay.header_len()).map(|_| None);
             let rows = self
                 .replay
@@ -1038,7 +1298,7 @@ impl ConversationView {
                 .take(inserted)
                 .map(ReplayRow::focus_scope);
             self.list
-                .splice_focusable(0..old_header, header.chain(rows));
+                .splice_focusable(0..(old_header + replaced_front), header.chain(rows));
         }
         self.restore_scroll(offset.offset_in_item);
     }
@@ -1158,7 +1418,33 @@ impl ConversationView {
         {
             let is_latest = self.live_rows.rows.is_empty()
                 && self.replay.entries.latest_action_index() == Some(replay_index);
-            return self.render_timeline_replay_row(row, is_latest, window, cx);
+            let next_is_compaction = if let Some(next_row) =
+                self.replay.entries.rows.get(replay_index + 1)
+            {
+                matches!(
+                    next_row,
+                    ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. }
+                        if r.kind == HistoryItemKind::Compaction
+                )
+            } else {
+                self.live_rows.rows.first().is_some_and(|next_live| {
+                    matches!(
+                        next_live,
+                        super::process_group_view::LiveRow::Item(next_id)
+                            if matches!(
+                                self.timeline.item(next_id).map(|it| &it.kind),
+                                Some(TimelineKind::CompactionBoundary)
+                            )
+                    )
+                })
+            };
+            return self.render_timeline_replay_row(
+                row,
+                is_latest,
+                !next_is_compaction,
+                window,
+                cx,
+            );
         }
         index
             .checked_sub(self.replay.prefix_len())
@@ -1196,6 +1482,7 @@ impl ConversationView {
                 &anchor_row.id,
                 *stats,
                 disclosure,
+                true,
                 cx,
             ),
             ReplayRow::TurnTail(tail) => self.render_history_turn_tail(tail, false, cx),
@@ -1206,6 +1493,7 @@ impl ConversationView {
         &self,
         row: &ReplayRow,
         is_latest: bool,
+        show_fold_bottom_border: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1252,6 +1540,7 @@ impl ConversationView {
                 &anchor_row.id,
                 *stats,
                 disclosure,
+                show_fold_bottom_border,
                 cx,
             ),
             ReplayRow::TurnTail(tail) => self.render_history_turn_tail(tail, is_latest, cx),
@@ -1316,6 +1605,7 @@ impl ConversationView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_history_turn_fold(
         &self,
         surface: HistorySurface,
@@ -1323,6 +1613,7 @@ impl ConversationView {
         anchor_id: &str,
         stats: TurnFoldStats,
         disclosure: &GroupDisclosure,
+        show_bottom_border: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let first = anchor_id.to_owned();
@@ -1334,6 +1625,7 @@ impl ConversationView {
             selector,
             stats,
             disclosure,
+            show_bottom_border,
             move |view, window, cx| match surface {
                 HistorySurface::Timeline => {
                     view.toggle_history_group(&snapshot, &first, window, cx)
@@ -3573,6 +3865,177 @@ mod tests {
             interim.top() > fold_row.bottom()
                 && inner_group.top() > interim.bottom()
                 && closing_expanded.top() > inner_group.bottom()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn cross_page_codex_turn_with_mid_turn_steers_stitches_into_single_folds_with_full_duration() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(640.), px(720.)));
+
+        let codex_binding = ReplayBinding {
+            snapshot: "codex-snap".into(),
+            provider: ProviderId::Codex,
+            session_id: "codex-session".into(),
+            generation: 1,
+            read_on_mount: true,
+        };
+
+        // Page 1 (newest slice of Turn 21): cuts right inside Steer #1's work segment!
+        // Contains items 110..579: commentary + tools -> compaction -> Steer #2 -> work -> final_answer.
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(codex_binding.clone(), cx);
+            deliver(
+                view,
+                ReplayPage {
+                    snapshot: "codex-snap".into(),
+                    rows: vec![
+                        HistoryRow {
+                            id: "resume:21:110:commentary".into(),
+                            kind: HistoryItemKind::Assistant,
+                            payload: json!("正在核验中间草稿状态。"),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:131".into(),
+                            kind: HistoryItemKind::ToolResult,
+                            payload: json!({"name": "commandExecution", "turnIndex": 21, "status": "Succeeded"}),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:139".into(),
+                            kind: HistoryItemKind::Compaction,
+                            payload: json!("对话已压缩"),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:140".into(),
+                            kind: HistoryItemKind::User,
+                            payload: json!("不止如此 验收的时候还有设置里各档位的切换"),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:200".into(),
+                            kind: HistoryItemKind::ToolResult,
+                            payload: json!({"name": "mcpToolCall", "turnIndex": 21, "status": "Succeeded"}),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:579:final".into(),
+                            kind: HistoryItemKind::Assistant,
+                            payload: json!("已完成开发并通过三轮独立审查。"),
+                            timestamp_ms: Some(1_797_407_134_000 + 3_157_295),
+                        },
+                    ],
+                    images: Vec::new(),
+                    final_reply: Some("resume:21:579:final".into()),
+                    earlier: Some(cursor("codex-snap", 110)),
+                    later: None,
+                    oldest: None,
+                    gap: None,
+                },
+                cx,
+            );
+        })
+        .unwrap();
+
+        // Page 2 (older slice of Turn 21): brings Opening Prompt (with startedAt), pre-steer commentary + tools,
+        // Steer #1, and earlier tools of Steer #1's segment (items 0..109) across the page seam!
+        host.update(&mut cx, |view, _, cx| {
+            let earlier = view.replay.earlier.clone().unwrap();
+            view.request_timeline_history(ReplayPosition::Before(earlier), cx);
+            deliver(
+                view,
+                ReplayPage {
+                    snapshot: "codex-snap".into(),
+                    rows: vec![
+                        HistoryRow {
+                            id: "resume:21:0".into(),
+                            kind: HistoryItemKind::User,
+                            payload: json!("按这个方案开发 完成后交给反重力审查"),
+                            timestamp_ms: Some(1_797_407_134_000),
+                        },
+                        HistoryRow {
+                            id: "resume:21:81:commentary".into(),
+                            kind: HistoryItemKind::Assistant,
+                            payload: json!("我会用连续切换检查是否还有中间画面漏出来。"),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:82".into(),
+                            kind: HistoryItemKind::ToolResult,
+                            payload: json!({"name": "commandExecution", "turnIndex": 21, "status": "Succeeded"}),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:87".into(),
+                            kind: HistoryItemKind::User,
+                            payload: json!("完成后 让反重力模拟真实用户进行试用"),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:89:commentary".into(),
+                            kind: HistoryItemKind::Assistant,
+                            payload: json!("收到，会在开发完成后启动真实用户试用。"),
+                            timestamp_ms: None,
+                        },
+                        HistoryRow {
+                            id: "resume:21:90".into(),
+                            kind: HistoryItemKind::ToolResult,
+                            payload: json!({"name": "commandExecution", "turnIndex": 21, "status": "Succeeded"}),
+                            timestamp_ms: None,
+                        },
+                    ],
+                    images: Vec::new(),
+                    final_reply: None,
+                    earlier: None,
+                    later: None,
+                    oldest: None,
+                    gap: None,
+                },
+                cx,
+            );
+
+            // Verify stitched replay rows:
+            // [0] resume:21:0 (Opening user)
+            // [1] TurnFold ("已工作 52m 37s", duration_ms = 3_157_295, continued = false)
+            // [2] resume:21:87 (Steer #1)
+            // [3] SINGLE TurnFold ("继续工作", continued = true) — NO duplicate back-to-back TurnFolds across the page seam!
+            // [4] resume:21:139 (Compaction)
+            // [5] resume:21:140 (Steer #2)
+            // [6] SINGLE TurnFold ("继续工作", continued = true)
+            // [7] resume:21:579:final (Closing answer with action bar)
+            assert_eq!(view.replay.entries.rows.len(), 8);
+            assert!(matches!(
+                &view.replay.entries.rows[1],
+                ReplayRow::TurnFold { stats, .. }
+                    if stats.duration_ms == Some(3_157_295) && !stats.continued
+            ));
+            assert!(matches!(
+                &view.replay.entries.rows[3],
+                ReplayRow::TurnFold { stats, .. } if stats.continued
+            ));
+            assert!(matches!(
+                &view.replay.entries.rows[6],
+                ReplayRow::TurnFold { stats, .. } if stats.continued
+            ));
+        })
+        .unwrap();
+
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            visual
+                .debug_bounds("conversation-turn-fold-label:已工作 52m 37s")
+                .is_some(),
+            "stitched cross-page turn must compute full 52m 37s duration on top fold"
+        );
+        assert!(
+            visual
+                .debug_bounds("conversation-turn-fold-label:继续工作")
+                .is_some(),
+            "post-steer work must render under clean Continued fold header"
         );
     }
 }

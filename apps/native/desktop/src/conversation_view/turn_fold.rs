@@ -12,6 +12,7 @@ pub(super) struct ActionBarMeta {
 pub(super) struct TurnFoldStats {
     pub duration_ms: Option<u64>,
     pub interrupted: bool,
+    pub continued: bool,
 }
 
 const MIN_DURATION_MS: u64 = 1_000;
@@ -627,7 +628,14 @@ pub(super) fn format_compact_duration(ms: u64) -> Option<String> {
 impl TurnFoldStats {
     pub(super) fn label(&self, locale: InterfaceLocale) -> String {
         let duration = self.duration_ms.and_then(format_compact_duration);
-        if self.interrupted {
+        if self.continued {
+            match (locale, duration) {
+                (InterfaceLocale::Chinese, Some(d)) => format!("继续工作了 {d}"),
+                (InterfaceLocale::Chinese, None) => "继续工作".into(),
+                (InterfaceLocale::English, Some(d)) => format!("Continued for {d}"),
+                (InterfaceLocale::English, None) => "Continued".into(),
+            }
+        } else if self.interrupted {
             match (locale, duration) {
                 (InterfaceLocale::Chinese, Some(d)) => format!("已停止（{d}）"),
                 (InterfaceLocale::Chinese, None) => "已停止".into(),
@@ -776,6 +784,7 @@ mod tests {
         let worked = TurnFoldStats {
             duration_ms: Some(322_000),
             interrupted: false,
+            continued: false,
         };
         assert_eq!(worked.label(Chinese), "已工作 5m 22s");
         assert_eq!(worked.label(English), "Worked for 5m 22s");
@@ -783,6 +792,7 @@ mod tests {
         let timeless = TurnFoldStats {
             duration_ms: None,
             interrupted: false,
+            continued: false,
         };
         assert_eq!(timeless.label(Chinese), "已工作");
         assert_eq!(timeless.label(English), "Worked");
@@ -790,6 +800,7 @@ mod tests {
         let stopped = TurnFoldStats {
             duration_ms: Some(102_000),
             interrupted: true,
+            continued: false,
         };
         assert_eq!(stopped.label(Chinese), "已停止（1m 42s）");
         assert_eq!(stopped.label(English), "Stopped after 1m 42s");
@@ -797,8 +808,25 @@ mod tests {
         let stopped_timeless = TurnFoldStats {
             duration_ms: None,
             interrupted: true,
+            continued: false,
         };
         assert_eq!(stopped_timeless.label(Chinese), "已停止");
         assert_eq!(stopped_timeless.label(English), "Stopped");
+
+        let continued = TurnFoldStats {
+            duration_ms: Some(85_000),
+            interrupted: false,
+            continued: true,
+        };
+        assert_eq!(continued.label(Chinese), "继续工作了 1m 25s");
+        assert_eq!(continued.label(English), "Continued for 1m 25s");
+
+        let continued_timeless = TurnFoldStats {
+            duration_ms: None,
+            interrupted: false,
+            continued: true,
+        };
+        assert_eq!(continued_timeless.label(Chinese), "继续工作");
+        assert_eq!(continued_timeless.label(English), "Continued");
     }
 }
