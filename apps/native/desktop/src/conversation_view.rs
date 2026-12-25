@@ -209,6 +209,9 @@ pub struct ConversationView {
     pub(super) restore_status: Option<matou_native_runtime::protocol::RestoreStatus>,
     pub(super) state_surface: Option<ConversationStateView>,
     pub(super) last_error_detail: Option<String>,
+    pub(super) reconnect_started_at: Option<std::time::Instant>,
+    pub(super) reconnect_timed_out: bool,
+    reconnect_ticker: Option<Task<()>>,
 }
 
 impl ConversationView {
@@ -261,6 +264,9 @@ impl ConversationView {
             restore_status: None,
             state_surface: None,
             last_error_detail: None,
+            reconnect_started_at: None,
+            reconnect_timed_out: false,
+            reconnect_ticker: None,
             timeline: Timeline::default(),
             copied_message: None,
             live_rows: LiveRows::default(),
@@ -309,6 +315,7 @@ impl ConversationView {
             self.strip_blocked = blocked;
             self.backfill_failed = backfill;
             self.host_statuses = host;
+            self.sync_reconnect_tracking(cx);
             cx.notify();
         }
     }
@@ -527,6 +534,113 @@ impl ConversationView {
         cx.notify();
     }
 
+    pub(crate) const RECONNECT_ESCALATION_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(8);
+
+    pub(crate) fn preseed_starting_if_uninitialized(&mut self, cx: &mut Context<Self>) {
+        if self.engine == EngineState::Stopped
+            && self.restore_status.is_none()
+            && self.state_surface.is_none()
+            && !self.launchpad.awaiting_choice
+        {
+            self.set_engine(EngineState::Starting, cx);
+        }
+    }
+
+    fn is_quiet_reconnect_candidate(&self) -> bool {
+        !self.strip_blocked
+            && !self.retrying
+            && !self.switch_in_progress
+            && self.switch_failure.is_none()
+            && !self.is_choose_agent_stage_visible()
+            && matches!(self.engine, EngineState::Starting | EngineState::Recovering)
+            && !matches!(
+                self.restore_status,
+                Some(
+                    matou_native_runtime::protocol::RestoreStatus::Blocked(_)
+                        | matou_native_runtime::protocol::RestoreStatus::Confirm { .. }
+                )
+            )
+            && !matches!(
+                self.state_surface,
+                Some(
+                    ConversationStateView::RecoveryFailed
+                        | ConversationStateView::NetworkInterrupted
+                        | ConversationStateView::UnsupportedTarget
+                )
+            )
+            && !self.host_statuses.iter().take(1).any(|host| {
+                matches!(
+                    host.state,
+                    ConversationStateView::ProviderRestoring
+                        | ConversationStateView::PathUnavailable
+                        | ConversationStateView::EgressPaused
+                )
+            })
+    }
+
+    pub(crate) fn quiet_reconnecting_elapsed(&self) -> Option<f32> {
+        if self.reconnect_timed_out || !self.is_quiet_reconnect_candidate() {
+            return None;
+        }
+        Some(
+            self.reconnect_started_at
+                .map_or(0.0, |started| started.elapsed().as_secs_f32()),
+        )
+    }
+
+    fn sync_reconnect_tracking(&mut self, cx: &mut Context<Self>) {
+        if !self.is_quiet_reconnect_candidate() {
+            self.reconnect_started_at = None;
+            self.reconnect_timed_out = false;
+            self.reconnect_ticker = None;
+            return;
+        }
+        let started = *self
+            .reconnect_started_at
+            .get_or_insert_with(std::time::Instant::now);
+        if started.elapsed() >= Self::RECONNECT_ESCALATION_TIMEOUT {
+            self.reconnect_timed_out = true;
+            self.reconnect_ticker = None;
+            return;
+        }
+        if !self.reconnect_timed_out && self.reconnect_ticker.is_none() {
+            const TICK: std::time::Duration = std::time::Duration::from_millis(80);
+            self.reconnect_ticker = Some(cx.spawn(async move |this, cx| {
+                let mut ticks: u32 = 0;
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    ticks = ticks.saturating_add(1);
+                    let simulated_elapsed = TICK.saturating_mul(ticks);
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            let wall_elapsed = view
+                                .reconnect_started_at
+                                .map_or(std::time::Duration::ZERO, |t| t.elapsed());
+                            if simulated_elapsed >= Self::RECONNECT_ESCALATION_TIMEOUT
+                                || wall_elapsed >= Self::RECONNECT_ESCALATION_TIMEOUT
+                            {
+                                view.reconnect_timed_out = true;
+                                view.reconnect_ticker = None;
+                                cx.notify();
+                                return false;
+                            }
+                            let active = view.quiet_reconnecting_elapsed().is_some();
+                            if !active {
+                                view.reconnect_ticker = None;
+                            }
+                            cx.notify();
+                            active
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
     fn displayed_state(&self) -> Option<ConversationStateView> {
         if self.strip_blocked {
             return None;
@@ -535,6 +649,15 @@ impl ConversationView {
             && matches!(host.state, ConversationStateView::ProviderRestoring | ConversationStateView::PathUnavailable | ConversationStateView::EgressPaused)
         {
             return Some(host.state);
+        }
+        if self.quiet_reconnecting_elapsed().is_some()
+            && (self.restore_status
+                == Some(matou_native_runtime::protocol::RestoreStatus::Checking)
+                || (self.engine == EngineState::Starting
+                    && self.restore_status.is_none()
+                    && self.state_surface.is_none()))
+        {
+            return None;
         }
         if self.restore_status.is_some() {
             return Some(ConversationStateView::RestoreUnverified);
@@ -628,6 +751,7 @@ impl ConversationView {
         }
         self.input.sync_engine(state);
         self.reconcile_next_setting();
+        self.sync_reconnect_tracking(cx);
         cx.notify();
     }
 
@@ -678,6 +802,7 @@ impl ConversationView {
                             ) => ConversationStateView::RecoveryFailed,
                             _ => ConversationStateView::NetworkInterrupted,
                         });
+                        self.sync_reconnect_tracking(cx);
                     }
                 }
                 cx.notify();
@@ -709,6 +834,7 @@ impl ConversationView {
                         Some(status)
                     }
                 };
+                self.sync_reconnect_tracking(cx);
                 cx.notify();
             }
             ConversationUpdate::Composer(event) => self.receive_composer(event,cx),
@@ -716,6 +842,7 @@ impl ConversationView {
                 let was_awaiting = self.launchpad.awaiting_choice;
                 self.launchpad.awaiting_choice = awaiting;
                 self.launchpad.igniting = false;
+                self.sync_reconnect_tracking(cx);
                 if was_awaiting
                     && !awaiting
                     && let Some(request) = &self.composer.request
@@ -3300,6 +3427,189 @@ mod tests {
             .debug_bounds("conversation-input")
             .expect("composer remains mounted at an extreme height");
         assert!(tiny_input.size.height > px(0.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn quiet_reconnecting_renders_inline_pill_preserves_zero_layout_jump_and_escalates_after_timeout()
+    {
+        use matou_native_runtime::{
+            conversation::history::ReplayBinding,
+            protocol::{RestoreReason, RestoreStatus},
+        };
+
+        let redraw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            });
+        };
+
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            view.send_action = Some(Arc::new(|_| true));
+            view.retry = Some(Arc::new(|| true));
+            view.preseed_starting_if_uninitialized(cx);
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(480.), px(420.)));
+        redraw(&mut visual);
+
+        // Frame 0: pre-seeded Starting shows inline reconnecting pill with no status banner above composer.
+        assert!(visual.debug_bounds("card-status-strip").is_none());
+        assert!(visual.debug_bounds("restore-panel").is_none());
+        let pill_frame0 = visual
+            .debug_bounds("conversation-reconnecting-pill")
+            .expect("Scheme B reconnecting pill renders on frame 0");
+        assert_eq!(pill_frame0.size.height, px(34.));
+        assert!(visual.debug_bounds("conversation-send").is_none());
+
+        // Millisecond 1: Inspect binds local history (generation = 0) + RestoreStatus::Checking.
+        let snapshot_id = "eager-local-snapshot-1".to_owned();
+        host.update(&mut visual, |view, _, cx| {
+            view.handle_runtime_update(
+                ConversationUpdate::HistoryBinding(ReplayBinding {
+                    snapshot: snapshot_id.clone(),
+                    provider: ProviderId::Claude,
+                    session_id: "aa000000-0000-4000-8000-000000000001".into(),
+                    generation: 0,
+                    read_on_mount: false,
+                }),
+                cx,
+            );
+            view.handle_runtime_update(ConversationUpdate::Restore(RestoreStatus::Checking), cx);
+            view.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
+                    text: String::new(),
+                    version: 0,
+                    generation: "g0".into(),
+                }),
+                cx,
+            );
+            assert_eq!(view.displayed_state(), None);
+        })
+        .unwrap();
+        redraw(&mut visual);
+        assert!(visual.debug_bounds("card-status-strip").is_none());
+        assert!(visual.debug_bounds("restore-panel").is_none());
+        assert!(visual.debug_bounds("conversation-placeholder").is_some());
+        let composer_while_connecting = visual
+            .debug_bounds("conversation-input-card")
+            .expect("composer card mounted");
+
+        // User types a draft while reconnecting — draft stays editable.
+        host.update(&mut visual, |view, window, cx| {
+            view.input.draft.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "连接期间先写好的草稿", window, cx);
+            });
+            assert_eq!(view.input.draft.read(cx).text, "连接期间先写好的草稿");
+            cx.notify();
+        })
+        .unwrap();
+        redraw(&mut visual);
+
+        // Ready arrives: inline pill morphs in-place into the 34x34 send button with 0.0px composer jump.
+        host.update(&mut visual, |view, _, cx| {
+            view.handle_runtime_update(
+                ConversationUpdate::HistoryBinding(ReplayBinding {
+                    snapshot: snapshot_id.clone(),
+                    provider: ProviderId::Claude,
+                    session_id: "aa000000-0000-4000-8000-000000000001".into(),
+                    generation: 1,
+                    read_on_mount: false,
+                }),
+                cx,
+            );
+            view.handle_runtime_update(ConversationUpdate::Restore(RestoreStatus::Restored), cx);
+            view.set_engine(READY, cx);
+            assert!(view.quiet_reconnecting_elapsed().is_none());
+            assert_eq!(view.displayed_state(), None);
+        })
+        .unwrap();
+        redraw(&mut visual);
+        assert!(visual.debug_bounds("card-status-strip").is_none());
+        let send_bounds = visual
+            .debug_bounds("conversation-send")
+            .expect("send button replaces reconnecting pill on Ready");
+        assert_eq!(send_bounds.size.height, px(34.));
+        let composer_when_ready = visual.debug_bounds("conversation-input-card").unwrap();
+        assert_eq!(
+            composer_while_connecting.origin.y, composer_when_ready.origin.y,
+            "composer top Y must shift by 0px when Ready arrives"
+        );
+        assert_eq!(
+            composer_while_connecting.size.height, composer_when_ready.size.height,
+            "composer height must shift by 0px when Ready arrives"
+        );
+
+        // Verify the 80ms timer task flips reconnect_timed_out after 8s simulated clock advance.
+        host.update(&mut visual, |view, _, cx| {
+            view.handle_runtime_update(ConversationUpdate::Restore(RestoreStatus::Checking), cx);
+            assert!(view.quiet_reconnecting_elapsed().is_some());
+        })
+        .unwrap();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(9));
+        redraw(&mut visual);
+        host.update(&mut visual, |view, _, _| {
+            assert!(view.reconnect_timed_out);
+            assert_eq!(
+                view.displayed_state(),
+                Some(ConversationStateView::RestoreUnverified)
+            );
+        })
+        .unwrap();
+
+        // Verify on a clean first-draw frame buffer (GPUI Frame::clear retains historical debug_bounds keys)
+        // that non-empty draft omits placeholder and >8s timeout omits pill & escalates to rescue strip.
+        let timeout_host = cx.add_window(|window, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            view.retry = Some(Arc::new(|| true));
+            view.reconnect_started_at =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
+            view.handle_runtime_update(ConversationUpdate::Restore(RestoreStatus::Checking), cx);
+            view.input.draft.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "连接期间草稿", window, cx);
+            });
+            view
+        });
+        let mut timeout_visual = VisualTestContext::from_window(timeout_host.into(), &cx);
+        timeout_visual.simulate_resize(size(px(480.), px(420.)));
+        redraw(&mut timeout_visual);
+        assert!(
+            timeout_visual
+                .debug_bounds("conversation-placeholder")
+                .is_none(),
+            "non-empty draft must not paint placeholder"
+        );
+        assert!(
+            timeout_visual
+                .debug_bounds("conversation-reconnecting-pill")
+                .is_none(),
+            ">8s timeout must hide inline reconnecting pill"
+        );
+        assert!(
+            timeout_visual.debug_bounds("restore-panel").is_some(),
+            ">8s reconnection escalates to rescue strip"
+        );
+
+        // Immediate real failure (e.g. Blocked) surfaces rescue strip immediately without waiting 8s.
+        host.update(&mut visual, |view, _, cx| {
+            view.handle_runtime_update(
+                ConversationUpdate::Restore(RestoreStatus::Blocked(
+                    RestoreReason::IdentityMismatch,
+                )),
+                cx,
+            );
+            assert!(view.quiet_reconnecting_elapsed().is_none());
+        })
+        .unwrap();
+        redraw(&mut visual);
+        assert!(visual.debug_bounds("restore-panel").is_some());
     }
 }
 

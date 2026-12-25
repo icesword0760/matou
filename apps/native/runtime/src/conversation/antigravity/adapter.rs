@@ -342,7 +342,6 @@ impl AntigravityAdapter {
                     let _ = started.try_send(Err(error.clone()));
                     // The owner joins without polling again during shutdown.
                     // A failed job stop must reach it, not just the event queue.
-                    #[cfg(windows)]
                     if error.code == "stop_unconfirmed" {
                         let _ = events.send(WireEvent::Failed(error.clone()));
                         return Err(error);
@@ -900,9 +899,7 @@ async fn run_connection(
     let announcements = command_revision.clone();
     let notifications = events.clone();
     let requests = events.clone();
-    #[cfg(windows)]
     let (launch, process) = process::spawn(launch.config()).map_err(worker_gone)?;
-    #[cfg(windows)]
     let (foreground, finished) = oneshot::channel();
     let protocol = Client
         .v1()
@@ -962,8 +959,7 @@ async fn run_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(launch, async move |connection| {
-            // Dropping this sender starts the Windows output-drain deadline.
-            #[cfg(windows)]
+            // Dropping this sender starts the output-drain deadline.
             let _foreground = foreground;
             let mut shutdown = pin!(shutdown);
             let mut init = pin!(async {
@@ -983,7 +979,6 @@ async fn run_connection(
                 Some(Ok(initialized)) => initialized,
                 Some(Err(error)) => {
                     // Let the process supervisor attach exit status and stderr.
-                    #[cfg(windows)]
                     if error.code == "worker_gone" {
                         return Ok(Err(error));
                     }
@@ -1117,10 +1112,7 @@ async fn run_connection(
             })
             .await)
         });
-    #[cfg(windows)]
-    return process.run(protocol, finished).await;
-    #[cfg(not(windows))]
-    protocol.await.map_err(worker_gone)?
+    process.run(protocol, finished).await
 }
 
 // A command notification replaces slash commands alone. It can arrive
@@ -2216,5 +2208,4 @@ mod checked_tests;
 #[cfg(test)]
 mod process_tests;
 
-#[cfg(any(windows, test))]
 mod process;

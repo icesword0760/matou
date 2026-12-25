@@ -374,7 +374,6 @@ fn prepare_claude(
         binding_metadata = serde_json::json!({ "permissionMode": permission });
     }
     let preferences = host::load_role_preferences(&input.data_root);
-    let catalog = host::native_role_catalog();
     let has_saved_provider_selection = input.binding.is_some()
         && binding_metadata.as_object().is_some_and(|obj| {
             obj.contains_key("providerConfigId")
@@ -386,19 +385,19 @@ fn prepare_claude(
             resume_id: Some(id),
             remembered: false,
             preferences: &preferences,
-            native_catalog: &|| catalog.clone(),
+            native_catalog: &host::native_role_catalog,
         })
     } else if has_saved_provider_selection {
         Some(matou_native_core::provider_launch::ClaudeTarget::Restart {
             resume_id: None,
             remembered: false,
             preferences: &preferences,
-            native_catalog: &|| catalog.clone(),
+            native_catalog: &host::native_role_catalog,
         })
     } else {
         Some(matou_native_core::provider_launch::ClaudeTarget::New {
             assignments: Some(&preferences.assignments),
-            budget_preferences: Some((&preferences, &|| catalog.clone())),
+            budget_preferences: Some((&preferences, &host::native_role_catalog)),
             infer_unmatched_role: true,
         })
     };

@@ -1,9 +1,20 @@
-//! Windows owns the launcher and its descendants. The SDK still owns ACP framing,
-//! request dispatch and the graceful flush/close of the outgoing byte stream.
+//! Cross-platform process supervisor for ACP stdio children.
+//! Owns the launcher and its descendants (Windows Job Object / Unix process group)
+//! while using `blocking::Unblock` (`AtomicWaker`) + `ByteStreams` so `futures::future::Shared`
+//! polling inside the ACP SDK never triggers `async-io`'s replaced-waker busy-spin loop.
 use super::*;
+use crate::conversation::session_process::SessionProcess;
+use agent_client_protocol::{ByteStreams, ConnectTo};
+use blocking::Unblock;
+use std::{
+    io,
+    process::{Command, Stdio},
+};
 use tokio::time::{interval, timeout};
 
 const GRACE: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 type ProtocolResult = Result<Result<(), AdapterError>, AcpError>;
 
 // A launcher can exit while its descendants still own both pipe ends. Conversely,
@@ -42,101 +53,144 @@ pub(super) async fn drive(
         .map_err(worker_gone)?
 }
 
-#[cfg(windows)]
-pub(super) use windows::spawn;
+#[cfg(unix)]
+struct UnixProcessGroup(i32);
 
-#[cfg(windows)]
-mod windows {
-    use super::*;
-    use crate::conversation::session_process::SessionProcess;
-    use agent_client_protocol::{ByteStreams, ConnectTo};
-    use blocking::Unblock;
-    use std::{
-        io,
-        process::{Command, Stdio},
-    };
-
-    pub(in super::super) struct Process {
-        owner: SessionProcess,
-        stderr: blocking::Task<String>,
+#[cfg(unix)]
+impl UnixProcessGroup {
+    fn signal(&self, sig: libc::c_int) {
+        if self.0 > 0 {
+            unsafe {
+                let _ = libc::killpg(self.0, sig);
+            }
+        }
     }
+}
 
-    pub(in super::super) fn spawn(
-        config: &AcpAgentConfig,
-    ) -> io::Result<(impl ConnectTo<Client>, Process)> {
-        let mut owner = SessionProcess::spawn(
-            Command::new(config.command())
-                .args(config.arguments())
-                .envs(config.environment())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?;
-        let stdin = owner
-            .child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("missing ACP stdin"))?;
-        let stdout = owner
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing ACP stdout"))?;
-        let stderr = owner
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("missing ACP stderr"))?;
-        // Bound staging per pipe, not the size of an ACP frame.
-        const PIPE_BUFFER: usize = 64 * 1024;
-        let streams = ByteStreams::new(
-            Unblock::with_capacity(PIPE_BUFFER, stdin),
-            Unblock::with_capacity(PIPE_BUFFER, stdout),
-        );
-        let stderr = blocking::unblock(move || stderr_tail(stderr));
-        Ok((streams, Process { owner, stderr }))
+#[cfg(unix)]
+impl Drop for UnixProcessGroup {
+    fn drop(&mut self) {
+        self.signal(libc::SIGKILL);
     }
+}
 
-    impl Process {
-        pub(in super::super) async fn run(
-            mut self,
-            protocol: impl Future<Output = ProtocolResult>,
-            finished: oneshot::Receiver<()>,
-        ) -> Result<(), AdapterError> {
-            let result = drive(protocol, finished, || {
-                self.owner.child.try_wait().map(|s| s.is_some())
-            })
-            .await;
-            // ByteStreams has closed stdin. Give cooperative agents the SDK's
-            // exit grace, but never treat the wrapper's exit as job completion.
-            let mut check = interval(Duration::from_millis(5));
-            let status = timeout(GRACE, async {
+pub(super) struct Process {
+    owner: SessionProcess,
+    #[cfg(unix)]
+    group: UnixProcessGroup,
+    stderr: blocking::Task<String>,
+}
+
+pub(super) fn spawn(
+    config: &AcpAgentConfig,
+) -> io::Result<(impl ConnectTo<Client>, Process)> {
+    let mut cmd = Command::new(config.command());
+    cmd.args(config.arguments())
+        .envs(config.environment())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Put the child in its own process group so wrapper scripts (`npx`/`uvx`/`sh`)
+        // cannot orphan grandchildren holding inherited stdio pipes open.
+        cmd.process_group(0);
+    }
+    let mut owner = SessionProcess::spawn(&mut cmd)?;
+    #[cfg(unix)]
+    let group = UnixProcessGroup(i32::try_from(owner.child.id()).unwrap_or(0));
+    let stdin = owner
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing ACP stdin"))?;
+    let stdout = owner
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing ACP stdout"))?;
+    let stderr = owner
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing ACP stderr"))?;
+    // Bound staging per pipe, not the size of an ACP frame.
+    const PIPE_BUFFER: usize = 64 * 1024;
+    let streams = ByteStreams::new(
+        Unblock::with_capacity(PIPE_BUFFER, stdin),
+        Unblock::with_capacity(PIPE_BUFFER, stdout),
+    );
+    let stderr = blocking::unblock(move || stderr_tail(stderr));
+    Ok((
+        streams,
+        Process {
+            owner,
+            #[cfg(unix)]
+            group,
+            stderr,
+        },
+    ))
+}
+
+impl Process {
+    pub(super) async fn run(
+        mut self,
+        protocol: impl Future<Output = ProtocolResult>,
+        finished: oneshot::Receiver<()>,
+    ) -> Result<(), AdapterError> {
+        let result = drive(protocol, finished, || {
+            self.owner.child.try_wait().map(|s| s.is_some())
+        })
+        .await;
+        // ByteStreams has closed stdin. Give cooperative agents the SDK's
+        // exit grace, but never treat a wrapper's exit alone as group completion.
+        let mut check = interval(Duration::from_millis(5));
+        let status = timeout(GRACE, async {
+            loop {
+                check.tick().await;
+                if let Some(status) = self.owner.child.try_wait().map_err(worker_gone)? {
+                    return Ok::<_, AdapterError>(status);
+                }
+            }
+        })
+        .await
+        .ok()
+        .transpose();
+
+        #[cfg(unix)]
+        if matches!(status, Ok(None)) {
+            self.group.signal(libc::SIGTERM);
+            let _ = timeout(TERMINATE_GRACE, async {
                 loop {
                     check.tick().await;
-                    if let Some(status) = self.owner.child.try_wait().map_err(worker_gone)? {
-                        return Ok::<_, AdapterError>(status);
+                    if matches!(self.owner.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        break;
                     }
                 }
             })
-            .await
-            .ok()
-            .transpose();
-            let stopped = self.owner.terminate();
-            drop(self.owner); // kill-on-close fallback, before joining the pipe reader
-            let stderr = timeout(GRACE, self.stderr).await.unwrap_or_default();
-            stopped.map_err(stop_unconfirmed)?;
-            if let Some(status) = status?
-                && !status.success()
-            {
-                let detail = if stderr.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {stderr}")
-                };
-                return Err(worker_gone(format!("Process exited with {status}{detail}")));
-            }
-            result
+            .await;
         }
+        #[cfg(unix)]
+        self.group.signal(libc::SIGKILL);
+
+        let stopped = self.owner.terminate();
+        #[cfg(unix)]
+        drop(self.group);
+        drop(self.owner); // kill-on-close fallback, before joining the pipe reader
+        let stderr = timeout(GRACE, self.stderr).await.unwrap_or_default();
+        stopped.map_err(stop_unconfirmed)?;
+        if let Some(status) = status?
+            && !status.success()
+        {
+            let detail = if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr}")
+            };
+            return Err(worker_gone(format!("Process exited with {status}{detail}")));
+        }
+        result
     }
 }
 

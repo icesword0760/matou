@@ -62,7 +62,6 @@ fn stderr_is_drained_past_the_capture_limit_without_a_newline() {
     assert_eq!(tail.split_once('\n').unwrap().1.len(), 64 * 1024);
 }
 
-#[cfg(windows)]
 #[test]
 fn startup_exit_retains_bounded_stderr() {
     let mut agent = adapter(AcpAgentConfig::new("node").args(["-e", r#"
@@ -72,7 +71,7 @@ fn startup_exit_retains_bounded_stderr() {
     "#]));
     let error = agent.initialize().unwrap_err();
     assert_eq!(error.code, "worker_gone");
-    assert!(error.message.contains("exit-detail"), "missing stderr tail");
+    assert!(error.message.contains("exit-detail"), "missing stderr tail: {}", error.message);
     assert!(!error.message.contains("discard-this"));
 }
 
@@ -202,4 +201,54 @@ fn foreground_completion_bounds_a_blocked_protocol_write() {
         .expect("blocked write prevented job cleanup");
         assert_eq!(result.unwrap_err().code, "worker_gone");
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn idle_acp_connection_does_not_busy_spin_cpu() {
+    fn cpu_micros() -> u64 {
+        let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+        let to_us = |tv: libc::timeval| {
+            (tv.tv_sec as u64) * 1_000_000 + (tv.tv_usec as u64)
+        };
+        to_us(usage.ru_utime) + to_us(usage.ru_stime)
+    }
+
+    let mut agent = adapter(AcpAgentConfig::new("node").args([
+        "-e",
+        r#"
+        let buf = '';
+        process.stdin.setEncoding('utf8');
+        process.stdin.on('data', chunk => {
+            buf += chunk;
+            let idx;
+            while ((idx = buf.indexOf('\n')) !== -1) {
+                const line = buf.slice(0, idx).trim();
+                buf = buf.slice(idx + 1);
+                if (!line) continue;
+                const msg = JSON.parse(line);
+                if (msg.method === 'initialize') {
+                    process.stdout.write(JSON.stringify({
+                        jsonrpc: '2.0',
+                        id: msg.id,
+                        result: { protocolVersion: 1, agentCapabilities: {} }
+                    }) + '\n');
+                }
+            }
+        });
+        process.stdin.resume();
+    "#,
+    ]));
+    agent.initialize().unwrap();
+    // Settle initial thread startup, then sample 500ms of pure idle connection time.
+    std::thread::sleep(Duration::from_millis(40));
+    let before = cpu_micros();
+    std::thread::sleep(Duration::from_millis(500));
+    let elapsed_cpu_ms = (cpu_micros().saturating_sub(before)) / 1_000;
+    agent.shutdown().unwrap();
+    assert!(
+        elapsed_cpu_ms < 50,
+        "idle ACP worker busy-spun CPU: {elapsed_cpu_ms}ms CPU used during 500ms idle window"
+    );
 }

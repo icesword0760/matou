@@ -1850,14 +1850,44 @@ impl ConversationCard {
             }
         }
         launch_metadata["provider"] = json!(provider_kind(provider));
-        let replay_source = if provider == ProviderId::Dsh {
-            let environment = plan.environment();
-            let root = dsh_history_root(Some(&environment));
-            Some(ReplaySource::dsh(
-                root.as_deref(),
-                &spec.cwd,
-                resume.as_deref(),
-            ))
+        let confirmed_resume_id = binding
+            .filter(|binding| binding.resumable && !binding.provider_session_id.trim().is_empty())
+            .map(|binding| binding.provider_session_id.as_str())
+            .filter(|expected| resume.as_deref() == Some(*expected));
+        let environment = plan.environment();
+        let replay_source = match provider {
+            ProviderId::Dsh => {
+                let root = dsh_history_root(Some(&environment));
+                Some(ReplaySource::dsh(
+                    root.as_deref(),
+                    &spec.cwd,
+                    resume.as_deref(),
+                ))
+            }
+            ProviderId::Claude if record.continuations.empty() => confirmed_resume_id
+                .map(|expected| {
+                    let root = claude_projects_for(&spec.cwd, &environment);
+                    ReplaySource::claude(root.as_deref(), &spec.cwd, expected).0
+                })
+                .filter(|source| source.has_readable_history()),
+            ProviderId::Antigravity if record.continuations.empty() => confirmed_resume_id
+                .and_then(|expected| {
+                    let home = crate::antigravity_launch::env_value(&environment, "HOME")?;
+                    let root =
+                        crate::antigravity_catalog::catalog_root(Path::new(home), &environment);
+                    root.is_absolute()
+                        .then(|| ReplaySource::antigravity(&root, &spec.cwd, expected))
+                })
+                .filter(|source| source.has_readable_history()),
+            _ => None,
+        };
+        let replay_binding = if record.continuations.empty() {
+            confirmed_resume_id.and_then(|expected| {
+                replay_source
+                    .as_ref()
+                    .filter(|source| source.has_readable_history())
+                    .map(|source| source.binding(expected.to_owned(), 0))
+            })
         } else {
             None
         };
@@ -1932,7 +1962,7 @@ impl ConversationCard {
             resume_history,
             replay_source,
             replay_expected,
-            replay_binding: None,
+            replay_binding,
             replay_first_generation: None,
             recent_live: VecDeque::new(),
             recent_live_bytes: 0,
@@ -2204,14 +2234,31 @@ impl ConversationCard {
                         self.identity = Some(envelope.meta.session_id.clone());
                         self.history.reset_generation();
                         if self.spec.provider.uses_resume_snapshot() {
+                            let reused_eager_source = !self.continuation.launching
+                                && !self.continuation.needs_text()
+                                && !self.quit_draft.resumed_empty
+                                && self.replay_binding.as_ref().is_some_and(|old| {
+                                    old.generation == 0
+                                        && old.provider == envelope.meta.provider
+                                        && old.session_id == envelope.meta.session_id
+                                })
+                                && self
+                                    .replay_source
+                                    .as_ref()
+                                    .is_some_and(|source| source.has_readable_history());
+                            let worker_source = self
+                                .resume_history
+                                .take()
+                                .and_then(|inbox| inbox.try_recv().ok())
+                                .filter(|(ready, _)| *ready == envelope.meta)
+                                .map(|(_, source)| source);
                             self.replay_binding = None;
                             self.replay_first_generation = None;
                             self.recent_live.clear();
                             self.recent_live_bytes = 0;
-                            self.replay_source = self.resume_history.take()
-                                .and_then(|inbox| inbox.try_recv().ok())
-                                .filter(|(ready, _)| *ready == envelope.meta)
-                                .map(|(_, source)| source);
+                            if !(reused_eager_source && worker_source.is_some()) {
+                                self.replay_source = worker_source;
+                            }
                             if self.quit_draft.resumed_empty {
                                 self.quit_draft.resumed_empty = self.resume_expected.as_ref() == self.identity.as_ref()
                                     && self.replay_source.as_ref().is_some_and(|s| s.unwritten_acp()
@@ -2958,6 +3005,7 @@ pub(crate) struct ClaudePermissionState {
 }
 
 pub struct ShellOwner {
+    pub(crate) data_root: Option<PathBuf>,
     conversation_modes: HashSet<String>,
     // Only a live shell promotion may treat its own shell runs as pre-launch.
     // Never infer this from the saved view after a restart.
@@ -3461,6 +3509,7 @@ impl ShellOwner {
         let (egress_rule, protection_enabled) = egress_probe::load_settings(&connection)?;
         let (send, receive) = mpsc::channel();
         let mut owner = Self {
+            data_root: None,
             conversation_modes: HashSet::new(),
             pending_conversation_starts: HashSet::new(),
             fresh_conversation_starts: HashSet::new(),
@@ -3617,17 +3666,70 @@ impl ShellOwner {
         page
     }
 
+    pub(crate) fn projected_card_conversation_mode(
+        &self,
+        root: &Path,
+        id: &str,
+    ) -> (ConversationMode, bool) {
+        if self.starting_agent_terminal(id) || self.has_shell_worker(id) {
+            return (ConversationMode::Terminal, false);
+        }
+        let Ok(record) = ConversationModeRecord::load(root, id) else {
+            return (ConversationMode::agent_launch_mode(root), false);
+        };
+        if self.conversation_modes.contains(id) {
+            return (ConversationMode::Conversation, record.awaiting_agent_choice);
+        }
+        if record.reserving_terminal {
+            return (ConversationMode::Terminal, false);
+        }
+        if record.conversation_mode == ConversationMode::Conversation {
+            return (ConversationMode::Conversation, record.awaiting_agent_choice);
+        }
+        if !self.unified_agent_view()
+            || record.manual_override
+            || record.switching
+            || record.switch_error().is_some()
+        {
+            return (record.conversation_mode, false);
+        }
+        let desired = ConversationMode::agent_launch_mode(root);
+        if desired == ConversationMode::Conversation
+            && (root
+                .join(ConversationMode::AGENT_LAUNCH_PREFERENCE)
+                .is_file()
+                || self.fresh_sibling_session(id).unwrap_or(false))
+        {
+            (ConversationMode::Conversation, false)
+        } else {
+            (record.conversation_mode, false)
+        }
+    }
+
     fn active_resume_snapshot(&self, id: &str) -> Option<&str> {
         let card = self.conversation_cards.get(id)?;
         let binding = card.replay_binding.as_ref()?;
-        (self.conversation_modes.contains(id) && !self.mode_switches.contains_key(id)
-            && !card.gate.locked() && card.binding_recorded && !card.worker_failed
-            && binding.provider.uses_resume_snapshot()
-            && binding.provider == card.spec.provider && card.spec.card_id == id
+        if !self.conversation_modes.contains(id)
+            || self.mode_switches.contains_key(id)
+            || card.worker_failed
+            || !binding.provider.uses_resume_snapshot()
+            || binding.provider != card.spec.provider
+            || card.spec.card_id != id
+            || card.replay_expected.as_ref() != Some(&binding.session_id)
+        {
+            return None;
+        }
+        let verified_live = !card.gate.locked()
+            && card.binding_recorded
             && card.worker_generation == binding.generation
-            && card.identity.as_ref() == Some(&binding.session_id)
-            && card.replay_expected.as_ref() == Some(&binding.session_id))
-            .then_some(binding.snapshot.as_str())
+            && card.identity.as_ref() == Some(&binding.session_id);
+        let eager_local_preview = binding.generation == 0
+            && card.ready_generation.is_none()
+            && card.worker_generation == 0
+            && card.gate.stopping.is_none()
+            && !matches!(card.gate.status, Some(RestoreStatus::Blocked(_)))
+            && card.resume_expected.as_ref() == Some(&binding.session_id);
+        (verified_live || eager_local_preview).then_some(binding.snapshot.as_str())
     }
 
     fn read_replay(
@@ -4381,8 +4483,12 @@ impl ShellOwner {
                 ));
             }
         }
-        if !matches!(action, ConversationAction::Inspect | ConversationAction::Composer(crate::protocol::ComposerAction::Refresh))
-            && self.conversation_cards.get(card_id).is_some_and(|c| c.gate.locked())
+        if !matches!(
+            action,
+            ConversationAction::Inspect
+                | ConversationAction::Composer(crate::protocol::ComposerAction::Refresh)
+                | ConversationAction::EditDraft { .. }
+        ) && self.conversation_cards.get(card_id).is_some_and(|c| c.gate.locked())
         {
             return Ok(vec![ConversationFault::NOT_READY.update()]);
         }
@@ -4582,7 +4688,9 @@ impl ShellOwner {
             return Ok(vec![ConversationUpdate::Composer(crate::protocol::ComposerUpdate::TitleSynced{scope:*scope,confirmed:false})]);
         }
         let card = self.conversation_card(root, card_id)?;
-        if card.gate.locked() {return Ok(vec![ConversationFault::NOT_READY.update()]);}
+        if card.gate.locked() && !matches!(action, ConversationAction::EditDraft { .. }) {
+            return Ok(vec![ConversationFault::NOT_READY.update()]);
+        }
         match action {
             ConversationAction::Composer(request) => Ok(card.composer_request(request)),
             ConversationAction::EditDraft {
@@ -19021,5 +19129,238 @@ mod status_version_tests {
         assert!(!claude_status_version_supported("2.0.99"));
         assert!(!claude_status_version_supported("1.9.9"));
         assert!(!claude_status_version_supported("unknown"));
+    }
+
+    #[cfg(all(unix, feature = "conversation-fake"))]
+    #[test]
+    fn resumed_claude_card_serves_local_transcript_and_draft_edits_before_worker_ready() -> Result<()>
+    {
+        use crate::conversation::{
+            claude::ClaudeLaunch,
+            history::{HistoryResult, ReplayPosition, ReplayRequest, ReplayScope},
+            launch::ConversationLaunchPlan,
+        };
+        use super::switch_fixture::SwitchFixture;
+        use std::ffi::{OsStr, OsString};
+
+        const RESUME_ID: &str = "aa000000-0000-4000-8000-000000000001";
+        let mut fixture = SwitchFixture::new()?;
+        let card_id = fixture.card().to_owned();
+        let root = fixture.path().canonicalize()?;
+        fixture.change_kind("claude-code")?;
+        fixture.insert_resumable_binding("claude-code", RESUME_ID)?;
+        fixture.disable_conversation_fixtures();
+        fixture.owner.composer_v1 = true;
+        fixture.owner.restore_verification_v1 = true;
+        fixture.owner.data_root = Some(root.clone());
+        ConversationMode::enforce_conversation_only(&root)?;
+
+        // Before Inspect runs, frame-0 graph projection must already classify the card as UI Conversation.
+        assert_eq!(
+            fixture
+                .owner
+                .projected_card_conversation_mode(&root, &card_id),
+            (ConversationMode::Conversation, false)
+        );
+
+        let session_cwd = PathBuf::from(fixture.owner.session(&card_id)?.unwrap().cwd);
+        let canonical_cwd = session_cwd.canonicalize()?;
+        let claude_config = session_cwd.clone();
+        let projects_root = claude_config.join("projects");
+        std::fs::create_dir_all(&projects_root)?;
+        let project_name: String = canonical_cwd
+            .to_string_lossy()
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect();
+        let project_dir = projects_root.join(project_name);
+        std::fs::create_dir_all(&project_dir)?;
+        let transcript_lines = [
+            json!({
+                "type": "user",
+                "cwd": session_cwd.to_string_lossy(),
+                "sessionId": RESUME_ID,
+                "message": { "role": "user", "content": "之前的历史提问" }
+            }),
+            json!({
+                "type": "assistant",
+                "cwd": session_cwd.to_string_lossy(),
+                "sessionId": RESUME_ID,
+                "message": { "role": "assistant", "content": "立即可见的历史回答", "stop_reason": "end_turn" }
+            }),
+        ];
+        std::fs::write(
+            project_dir.join(format!("{RESUME_ID}.jsonl")),
+            format!("{}\n{}\n", transcript_lines[0], transcript_lines[1]),
+        )?;
+
+        // Hold the fake Claude subprocess behind a gate file so Inspect happens strictly before Ready.
+        let gate_file = root.join("allow-claude-ready");
+        let delayed_wrapper = root.join("delayed-claude.sh");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude");
+        let fake_sh = fixtures.join("fake-claude.sh");
+        let fake_cjs = fixtures.join("fake-claude.cjs");
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node"))
+            .find(|file| file.is_file())
+            .expect("node binary");
+        std::fs::write(
+            &delayed_wrapper,
+            format!(
+                "#!/bin/sh\nwhile [ ! -f '{}' ]; do /bin/sleep 0.02; done\nexec /bin/sh '{}' \"$@\"\n",
+                gate_file.display(),
+                fake_sh.display()
+            ),
+        )?;
+
+        let launch = ClaudeLaunch {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec![delayed_wrapper.into_os_string()],
+            inherit_env: false,
+            env: [
+                ("MATOU_FIXTURE_SCENARIO", OsStr::new("restore")),
+                ("MATOU_FIXTURE_LOG", root.join("claude-frames.jsonl").as_os_str()),
+                ("MATOU_FIXTURE_NODE", node.as_os_str()),
+                ("MATOU_FIXTURE_SCRIPT", fake_cjs.as_os_str()),
+                ("MATOU_FIXTURE_SETTING", OsStr::new("fixture-setting")),
+                ("ANTHROPIC_BASE_URL", OsStr::new("https://fixture.invalid")),
+                ("ANTHROPIC_AUTH_TOKEN", OsStr::new("fixture-token")),
+                ("ANTHROPIC_API_KEY", OsStr::new("fixture-key")),
+                ("CLAUDE_CONFIG_DIR", claude_config.as_os_str()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), v.to_owned()))
+            .collect(),
+        };
+        fixture.owner.restore_test_plan = Some(ConversationLaunchPlan::Claude {
+            launch,
+            settings: Value::Null,
+            resume_id: Some(RESUME_ID.to_owned()),
+            reserved_id: None,
+            subscriptions: None,
+        });
+
+        // 1. Inspect returns HistoryBinding(generation = 0) immediately while RestoreStatus::Checking is locked.
+        let initial_updates = fixture
+            .owner
+            .apply_conversation_action(&root, &card_id, ConversationAction::Inspect)?;
+        let eager_binding = initial_updates
+            .iter()
+            .find_map(|update| match update {
+                ConversationUpdate::HistoryBinding(binding) => Some(binding.clone()),
+                _ => None,
+            })
+            .expect("eager local HistoryBinding on frame 0");
+        assert_eq!(eager_binding.generation, 0);
+        assert_eq!(eager_binding.session_id, RESUME_ID);
+        assert!(eager_binding.read_on_mount);
+        assert!(initial_updates.iter().any(|u| matches!(
+            u,
+            ConversationUpdate::Restore(RestoreStatus::Checking)
+        )));
+        assert!(fixture.owner.conversation_cards[&card_id].gate.locked());
+
+        // 2. Timeline replay succeeds immediately while worker is still cold-booting.
+        let request = ReplayRequest {
+            id: 1,
+            scope: ReplayScope::Timeline {
+                snapshot: eager_binding.snapshot.clone(),
+            },
+            position: ReplayPosition::Latest,
+        };
+        assert!(fixture
+            .owner
+            .read_replay(&root, &card_id, request)
+            .expect("eager local replay allowed during Checking"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let eager_page = loop {
+            let page = fixture
+                .owner
+                .poll(Duration::from_millis(10))?
+                .into_iter()
+                .find_map(|event| match event {
+                    OwnerEvent::Conversation {
+                        update:
+                            ConversationUpdate::HistoryResult {
+                                result: HistoryResult::Page(page),
+                                ..
+                            },
+                        ..
+                    } => Some(page),
+                    _ => None,
+                });
+            if let Some(page) = page {
+                break page;
+            }
+            ensure!(Instant::now() < deadline, "timed out reading eager local history");
+        };
+        assert_eq!(eager_page.rows.len(), 2);
+        assert_eq!(eager_page.rows[0].payload, "之前的历史提问");
+        assert_eq!(eager_page.rows[1].payload, "立即可见的历史回答");
+
+        // 3. Typing a draft while RestoreStatus::Checking is locked succeeds without CONVERSATION_NOT_READY.
+        let initial_draft = fixture.owner.conversation_cards[&card_id].draft.clone();
+        let edit_updates = fixture.owner.apply_conversation_action(
+            &root,
+            &card_id,
+            ConversationAction::EditDraft {
+                view: Default::default(),
+                request_id: Some(7),
+                edits: None,
+                generation: initial_draft.generation,
+                version: initial_draft.version,
+                text: "连接中预先写好的草稿".into(),
+                composing: false,
+            },
+        )?;
+        assert!(edit_updates.iter().any(|u| matches!(
+            u,
+            ConversationUpdate::DraftEdited {
+                accepted: true,
+                draft,
+                ..
+            } if draft.text == "连接中预先写好的草稿"
+        )));
+
+        // 4. Release the gate so Claude finishes booting; Ready must keep the exact same snapshot UUID & draft!
+        std::fs::write(&gate_file, "ok")?;
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready_binding = None;
+        let mut ready_draft = None;
+        while Instant::now() < ready_deadline {
+            for event in fixture.owner.poll(Duration::from_millis(15))? {
+                if let OwnerEvent::Conversation { update, .. } = event {
+                    match update {
+                        ConversationUpdate::HistoryBinding(binding) if binding.generation >= 1 => {
+                            ready_binding = Some(binding);
+                        }
+                        ConversationUpdate::Draft(draft) => {
+                            ready_draft = Some(draft);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if ready_binding.is_some()
+                && matches!(
+                    fixture.owner.conversation_cards[&card_id].state,
+                    EngineState::Ready { .. }
+                )
+            {
+                break;
+            }
+        }
+        let ready_binding = ready_binding.expect("upgraded HistoryBinding on Ready");
+        assert_eq!(
+            ready_binding.snapshot, eager_binding.snapshot,
+            "Ready must reuse the exact snapshot UUID so Desktop does not reset scroll/timeline"
+        );
+        assert!(ready_binding.generation >= 1);
+        assert_eq!(
+            ready_draft.expect("Ready draft").text,
+            "连接中预先写好的草稿"
+        );
+        fixture.owner.shutdown()?;
+        Ok(())
     }
 }

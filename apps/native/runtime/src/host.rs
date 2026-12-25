@@ -5270,6 +5270,7 @@ fn run_writable(
         now(),
     )?;
     let mut owner = ShellOwner::new(connection, ownership, id)?;
+    owner.data_root = Some(data_root.clone());
     owner.restore_verification_v1 = wiring.restore_verification_v1;
     owner.composer_v1 = wiring.composer_v1;
     if owner.unified_agent_view() {
@@ -15053,7 +15054,22 @@ fn active_graph(
                         .filter(|binding| !binding.provider_session_id.is_empty())
                         .map(|binding| binding.provider_session_id);
                     node["historyProviderSessionId"] = json!(provider_session_id);
-                    node["terminalActive"] = json!(owner.environment_worker_active(&session.id));
+                    let terminal_active = owner.environment_worker_active(&session.id);
+                    node["terminalActive"] = json!(terminal_active);
+                    if owner.unified_agent_view()
+                        && session.kind != "shell"
+                        && !terminal_active
+                        && let Some(root) = owner.data_root.as_deref()
+                    {
+                        let (projected_mode, awaiting_choice) =
+                            owner.projected_card_conversation_mode(root, &session.id);
+                        if projected_mode == crate::owner::ConversationMode::Conversation {
+                            node["conversationMode"] = json!("conversation");
+                            if awaiting_choice {
+                                node["awaitingAgentChoice"] = json!(true);
+                            }
+                        }
+                    }
                     if supports_fresh_permission {
                         node["resumable"] = json!(resumable);
                         if !resumable

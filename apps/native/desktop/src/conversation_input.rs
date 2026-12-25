@@ -747,12 +747,17 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                              "Send now to steer this turn, or use Queue next."))
             }
         });
+    let quiet_reconnecting = view.quiet_reconnecting_elapsed();
     // A receipt must not displace a pending request or an operation failure.
     let receipt = matches!(view.input.notice, Some("已排队到下一回合" | "已插话"));
     let feedback = view.composer_message(notice.filter(|_| !receipt), busy_reason.is_some())
         .or_else(|| notice.map(str::to_owned));
     let engine_busy = matches!(view.engine, EngineState::Ready { idle: false, .. });
-    let trailing_actions = usize::from(engine_busy || view.input.stopping) + usize::from(intent.is_some());
+    let resume_available = view.engine == EngineState::Stopped && view.retry.is_some();
+    let show_reconnect_pill =
+        quiet_reconnecting.is_some() && !(engine_busy || view.input.stopping) && !resume_available;
+    let trailing_actions = usize::from(engine_busy || view.input.stopping)
+        + usize::from(show_reconnect_pill || intent.is_some());
     let stop_enabled = engine_busy && !view.input.stopping && view.composer_can_stop();
     let conflict = view.input.conflict.then(|| {
         div()
@@ -821,7 +826,38 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                 send(view, cx);
             }
         }));
-    let resume = (view.engine == EngineState::Stopped && view.retry.is_some()).then(|| {
+    let reconnecting_pill = quiet_reconnecting.filter(|_| show_reconnect_pill).map(|elapsed| {
+        let pulse = (elapsed * std::f32::consts::TAU / 1.5).sin() * 0.5 + 0.5;
+        let accent: Hsla = rgba(style.send_bg).into();
+        div()
+            .id(("conversation-reconnecting-pill", cx.entity_id()))
+            .debug_selector(|| "conversation-reconnecting-pill".into())
+            .flex_none()
+            .h(px(34.))
+            .px(px(11.))
+            .rounded(px(999.))
+            .bg(accent.opacity(0.10))
+            .border(px(0.5))
+            .border_color(accent.opacity(0.32))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .size(px(6.5))
+                    .rounded(px(999.))
+                    .bg(accent.opacity(0.38 + 0.62 * pulse)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(style.secondary))
+                    .child(locale.text("连接中…", "Connecting…")),
+            )
+    });
+    let resume = resume_available.then(|| {
         Button::new(("resume-conversation", cx.entity_id()))
             .debug_selector(|| "conversation-resume".into())
             .with_size(px(28.))
@@ -932,6 +968,17 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                         .pr(px(4.))
                         .child(view.input.draft.clone())
                         .when(view.input.draft.read(cx).text.is_empty(), |editor| {
+                            let (placeholder, color) = if quiet_reconnecting.is_some() {
+                                (
+                                    locale.text(
+                                        "正在恢复会话连接，可先输入草稿…",
+                                        "Reconnecting session — you can start typing a draft…",
+                                    ),
+                                    style.secondary,
+                                )
+                            } else {
+                                (view.composer_placeholder(), style.caption)
+                            };
                             editor.child(
                                 div()
                                     .absolute()
@@ -942,8 +989,8 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                                     .top(px(4.))
                                     .text_size(px(14.))
                                     .line_height(px(24.))
-                                    .text_color(rgba(style.caption))
-                                    .child(view.composer_placeholder()),
+                                    .text_color(rgba(color))
+                                    .child(placeholder),
                             )
                         })
                         .capture_key_down(cx.listener(
@@ -1003,7 +1050,8 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                                     row.child(stop_button)
                                 })
                                 .children(resume)
-                                .when(intent.is_some(), |row| {
+                                .children(reconnecting_pill)
+                                .when(!show_reconnect_pill && intent.is_some(), |row| {
                                     row.child(
                                         div()
                                             .flex_none()

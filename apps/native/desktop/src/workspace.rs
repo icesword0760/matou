@@ -10075,6 +10075,7 @@ impl Workspace {
                 },
             )
         });
+        let mut preseed_conversations = Vec::new();
         for node in nodes {
             let Some(id) = node["sessionId"].as_str() else {
                 continue;
@@ -10143,7 +10144,16 @@ impl Workspace {
                 self.conversation.remove(id);
             } else {
                 let provider = node["currentMode"].as_str().and_then(|kind| ProviderProfile::for_card_kind(kind).ok());
+                let first_sight = self.conversation.inspected_provider(id) != provider;
                 self.conversation.inspect(&self.commands, self.runtime_generation, id, provider);
+                if first_sight
+                    && provider.is_some()
+                    && node["conversationMode"].as_str() == Some("conversation")
+                {
+                    let awaiting_choice = node["awaitingAgentChoice"].as_bool().unwrap_or(false)
+                        || self.conversation.is_awaiting_choice(id);
+                    preseed_conversations.push((id.to_owned(), awaiting_choice));
+                }
             }
             self.card_controls
                 .entry(id.to_owned())
@@ -10217,6 +10227,21 @@ impl Workspace {
             self.terminals.insert(id.to_owned(), terminal);
             if theme != Theme::default() {
                 self.send_terminal_theme(id, theme);
+            }
+        }
+        for (id, awaiting_choice) in preseed_conversations {
+            self.present_conversation_mode(&id, ConversationMode::Conversation, window, cx);
+            if let Some(surface) = self.conversation.visible_view(&id).cloned() {
+                let launchpad =
+                    awaiting_choice.then(|| self.build_launchpad_state(true, false, None));
+                surface.update(cx, |view, cx| {
+                    if let Some(launchpad) = launchpad {
+                        view.launchpad = launchpad;
+                        cx.notify();
+                    } else {
+                        view.preseed_starting_if_uninitialized(cx);
+                    }
+                });
             }
         }
         if self
