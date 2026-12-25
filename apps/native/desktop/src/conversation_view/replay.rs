@@ -16,7 +16,7 @@ use crate::conversation_materials::{PreviewImage, render_pixels};
 use super::{
     history_process_group::{
         HistoryEntry, HistoryProcessGroup, TimelineEntry, TimelineTurnFold, TimelineTurnTail,
-        project_page, project_timeline_page,
+        project_page, project_timeline_page_with_tail,
     },
     process_group_view::{GroupDisclosure, GroupHeader},
     turn_fold::ActionBarMeta,
@@ -201,7 +201,48 @@ impl ReplayRows {
                 })
                 .collect()
         } else {
-            project_timeline_page(provider, expand_localized_seams(rows))
+            let is_opening_user = |entry: &ReplayRow| {
+                matches!(
+                    entry,
+                    ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. }
+                        if r.kind == HistoryItemKind::User && r.payload.get("questionReply").is_none()
+                )
+            };
+            let newer_turn_has_tools = self
+                .rows
+                .iter()
+                .take_while(|entry| !is_opening_user(entry))
+                .any(|entry| match entry {
+                    ReplayRow::Group { .. } | ReplayRow::TurnFold { .. } => true,
+                    ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. } => {
+                        matches!(r.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+                    }
+                    ReplayRow::TurnTail(_) => false,
+                });
+            let front_is_opening_user = self.rows.front().is_some_and(is_opening_user);
+            let front_is_compaction = self.rows.front().is_some_and(|entry| {
+                matches!(
+                    entry,
+                    ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. }
+                        if matches!(r.kind, HistoryItemKind::Compaction | HistoryItemKind::CompactionSummary)
+                )
+            });
+            let page_has_user_or_tools = rows.iter().flatten().any(|r| {
+                (r.kind == HistoryItemKind::User && r.payload.get("questionReply").is_none())
+                    || matches!(r.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+            });
+            let tail_continues_turn = !self.rows.is_empty()
+                && !front_is_opening_user
+                && (!front_is_compaction || newer_turn_has_tools)
+                && (page_has_user_or_tools || newer_turn_has_tools);
+            let tail_newer_has_tools =
+                tail_continues_turn && !front_is_compaction && newer_turn_has_tools;
+            project_timeline_page_with_tail(
+                provider,
+                expand_localized_seams(rows),
+                tail_continues_turn,
+                tail_newer_has_tools,
+            )
         }
     }
 

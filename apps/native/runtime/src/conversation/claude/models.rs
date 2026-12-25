@@ -78,7 +78,18 @@ impl ClaudeAdapter {
             .ok_or_else(unavailable)?
             .to_owned();
         self.applied_image_model(&current, crate::host::provider_model_discovery::direct_flash_images);
-        let values: Vec<_> = entries.into_iter().map(|(_, id)| id).collect();
+        let all_ids: Vec<&str> = entries.iter().map(|(_, id)| id.as_str()).collect();
+        let values: Vec<_> = entries
+            .iter()
+            .filter(|(_, id)| {
+                if id == &current || !id.starts_with("matou-role/") {
+                    return true;
+                }
+                let base = matou_native_core::model_windows::without_context_suffix(id);
+                base == id || !all_ids.contains(&base)
+            })
+            .map(|(_, id)| id.clone())
+            .collect();
         if values.contains(&current) {
             let effort = self.efforts(&current, &reply["response"]["applied"]["effort"], &id);
             self.menu = Some(Menu {
@@ -221,10 +232,13 @@ impl ClaudeAdapter {
         if result == Applied
             && let CheckedAction::ClaudeSetEffort { effort } = op.action()
             && let Some(lease) = &self._subscriptions
-            && let Some(role) = requested.strip_prefix("matou-role/")
+            && let Some(raw_role) = requested.strip_prefix("matou-role/")
             && lease
                 .gateway
-                .set_session_effort(role, Some(effort.clone()))
+                .set_session_effort(
+                    matou_native_core::model_windows::without_context_suffix(raw_role),
+                    Some(effort.clone()),
+                )
                 .is_err()
         {
             result = Unknown;

@@ -225,10 +225,15 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
         if clipped.is_some() {
             gap = clipped;
         }
+        let row_id = if !user && (!tools.is_empty() || record["status"] != "DONE") {
+            format!("{id}:mid")
+        } else {
+            id
+        };
         let row = HistoryRow {
             timestamp_ms: super::journal_time_ms(&record["created_at"])
                 .or_else(|| super::journal_time_ms(&record["timestamp"])),
-            id,
+            id: row_id,
             kind: if user { Kind::User } else { Kind::Assistant },
             payload: if missing_reply && content.starts_with("<USER_REQUEST>") {
                 json!({"content": text, "noRecordedReply": true})

@@ -66,7 +66,13 @@ pub(super) fn project(turns: &Value) -> Projection {
                 && items[index - 1]["type"] == "exitedReviewMode" {
                 continue;
             }
-            let id = format!("resume:{turn_index}:{index}");
+            let is_commentary =
+                item["type"] == "agentMessage" && item["phase"] == "commentary";
+            let id = if is_commentary {
+                format!("resume:{turn_index}:{index}:commentary")
+            } else {
+                format!("resume:{turn_index}:{index}")
+            };
             let record = if item["type"] == "contextCompaction" {
                 if turn["status"] != "completed" { continue; }
                 Some((Kind::Compaction, json!("对话已压缩")))
@@ -87,12 +93,15 @@ pub(super) fn project(turns: &Value) -> Projection {
                 gap.get_or_insert(Gap::TruncatedBackfill);
                 continue;
             };
-            if !final_message && kind == Kind::Assistant && turn["status"] == "completed"
+            if !final_message
+                && !is_commentary
+                && kind == Kind::Assistant
+                && turn["status"] == "completed"
                 && let Some(native) = turn["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256)
             {
                 checkpoints.insert(id.clone(), native.to_owned());
             }
-            final_message |= kind == Kind::Assistant;
+            final_message |= kind == Kind::Assistant && !is_commentary;
             if kind == Kind::ToolResult && item["type"] != "exitedReviewMode" {
                 payload["turnIndex"] = json!(turn_index);
             }

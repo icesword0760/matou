@@ -112,6 +112,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
     let mut skill_parent = None;
     let mut pending_answer = None;
     let mut pending_gap = false;
+    let mut claimed_parents = std::collections::HashSet::<String>::new();
     'records: for record in recent_records(bytes, start) {
         let answer = pending_answer.take();
         let (at, record) = match record {
@@ -167,6 +168,25 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_else(|| std::slice::from_ref(content));
+            let has_tool_part = parts
+                .iter()
+                .take(128)
+                .any(|p| matches!(p["type"].as_str(), Some("tool_result" | "tool_use")));
+            if let Some(parent) = record["parentUuid"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+            {
+                if user && !has_tool_part {
+                    if !claimed_parents.insert(parent.to_owned()) {
+                        continue;
+                    }
+                } else if !user {
+                    claimed_parents.insert(parent.to_owned());
+                }
+            }
+            let has_image_block =
+                user && parts.iter().take(128).any(|p| p["type"] == "image");
+            let paste_ids = record["imagePasteIds"].as_array().map(Vec::as_slice);
             if parts.len() > 128 {
                 clipped = Some(Gap::TruncatedBackfill);
             }
@@ -270,8 +290,13 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                 let HistoryText::Plain(plain) = history_text(fragment, source) else {
                     continue;
                 };
-                if visible_text(&plain) && !internal(&plain) {
-                    text.push_str(clip(&plain, ROW_BYTES - text.len(), &mut clipped));
+                let cleaned = if has_image_block {
+                    std::borrow::Cow::Owned(strip_pasted_image_markers(&plain, paste_ids))
+                } else {
+                    plain
+                };
+                if visible_text(&cleaned) && !internal(&cleaned) {
+                    text.push_str(clip(&cleaned, ROW_BYTES - text.len(), &mut clipped));
                 }
             }
         }
@@ -359,6 +384,44 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         final_reply,
         images: photos.items,
     }
+}
+
+fn strip_pasted_image_markers(text: &str, paste_ids: Option<&[Value]>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && bytes.get(i..i + 8).is_some_and(|p| p.eq_ignore_ascii_case(b"[image #"))
+        {
+            let digits_start = i + 8;
+            let mut digits_end = digits_start;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            if digits_end > digits_start
+                && bytes.get(digits_end) == Some(&b']')
+                && let Ok(num) = text[digits_start..digits_end].parse::<u64>()
+                && paste_ids
+                    .filter(|ids| !ids.is_empty())
+                    .is_none_or(|ids| ids.iter().any(|v| v.as_u64() == Some(num)))
+            {
+                let mut next = digits_end + 1;
+                if bytes.get(next) == Some(&b' ') {
+                    next += 1;
+                }
+                i = next;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if out.ends_with(' ') && !text.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn tool_outcome(record: &Value, part: &Value, part_count: usize) -> (Kind, Value) {
@@ -726,5 +789,68 @@ mod tests {
         assert!(view.rows[5].id.ends_with(":end"), "closing end_turn reply carries turn-end marker");
         assert!(view.checkpoints.contains_key(&view.rows[1].id));
         assert!(view.checkpoints.contains_key(&view.rows[5].id));
+    }
+
+    #[test]
+    fn claude_resume_filters_abandoned_sibling_prompts_and_strips_pasted_image_markers() {
+        let tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let view = messages(vec![
+            // Abandoned earlier retry from the exact same parentUuid ("root-leaf"):
+            json!({
+                "type": "user",
+                "uuid": "dead-branch-prompt",
+                "parentUuid": "root-leaf",
+                "imagePasteIds": [1],
+                "message": {"content": [
+                    {"type": "text", "text": "[Image #1] 设置里改了 6.3 为什么还是 6.2"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_png}}
+                ]}
+            }),
+            // Active main-branch prompt sharing parentUuid "root-leaf":
+            json!({
+                "type": "user",
+                "uuid": "active-prompt-1",
+                "parentUuid": "root-leaf",
+                "imagePasteIds": [1],
+                "message": {"content": [
+                    {"type": "text", "text": "[Image #1] 设置里改了 6.3 为什么还是 6.2"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_png}}
+                ]}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "reply-1",
+                "parentUuid": "active-prompt-1",
+                "message": {"content": "排查结论一", "stop_reason": "end_turn"}
+            }),
+            // Mid-sentence pasted image marker `[Image #2] ` stripped cleanly:
+            json!({
+                "type": "user",
+                "uuid": "active-prompt-2",
+                "parentUuid": "reply-1",
+                "imagePasteIds": [2],
+                "message": {"content": [
+                    {"type": "text", "text": "先改本机配置，发现[Image #2] 设置和切换模型名对不上"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_png}}
+                ]}
+            }),
+            // Text-only literal `[Image #1]` without an image block stays untouched:
+            json!({
+                "type": "user",
+                "uuid": "text-only-literal",
+                "parentUuid": "active-prompt-2",
+                "message": {"content": "日志里的字面量 [Image #1] 要保留"}
+            }),
+        ]);
+
+        assert_eq!(view.rows.len(), 4, "abandoned sibling prompt must be dropped");
+        assert_eq!(view.images.len(), 2, "abandoned prompt must not consume image slots");
+        assert_eq!(view.rows[0].payload, json!("设置里改了 6.3 为什么还是 6.2[图片]"));
+        assert_eq!(view.images[1].row, view.rows[0].id);
+        assert_eq!(view.images[1].offset, "设置里改了 6.3 为什么还是 6.2".len());
+        assert_eq!(view.rows[2].payload, json!("先改本机配置，发现设置和切换模型名对不上[图片]"));
+        assert_eq!(view.images[0].row, view.rows[2].id);
+        assert_eq!(view.images[0].offset, "先改本机配置，发现设置和切换模型名对不上".len());
+        assert_eq!(view.rows[3].payload, json!("日志里的字面量 [Image #1] 要保留"));
     }
 }

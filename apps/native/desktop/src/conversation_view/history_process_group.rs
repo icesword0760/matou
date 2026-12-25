@@ -214,11 +214,14 @@ fn is_explicit_turn_end_assistant(row: &HistoryRow) -> bool {
     row.kind == HistoryItemKind::Assistant && row.id.ends_with(":end")
 }
 
-fn is_known_mid_turn_claude_assistant(provider: ProviderId, row: &HistoryRow) -> bool {
-    provider == ProviderId::Claude
-        && row.kind == HistoryItemKind::Assistant
-        && row.id.starts_with("history:")
-        && !row.id.ends_with(":end")
+fn is_known_mid_turn_assistant(provider: ProviderId, row: &HistoryRow) -> bool {
+    row.kind == HistoryItemKind::Assistant
+        && match provider {
+            ProviderId::Claude => row.id.starts_with("history:") && !row.id.ends_with(":end"),
+            ProviderId::Codex => row.id.ends_with(":commentary"),
+            ProviderId::Antigravity => row.id.ends_with(":mid"),
+            _ => false,
+        }
 }
 
 fn row_is_failed_tool(row: &HistoryRow) -> bool {
@@ -233,6 +236,15 @@ pub(super) fn project_timeline_page(
     provider: ProviderId,
     rows: impl IntoIterator<Item = Option<HistoryRow>>,
 ) -> Vec<TimelineEntry> {
+    project_timeline_page_with_tail(provider, rows, false, false)
+}
+
+pub(super) fn project_timeline_page_with_tail(
+    provider: ProviderId,
+    rows: impl IntoIterator<Item = Option<HistoryRow>>,
+    tail_continues_turn: bool,
+    tail_newer_has_tools: bool,
+) -> Vec<TimelineEntry> {
     let mut entries = Vec::new();
     let mut opening_user_ts: Option<u64> = None;
     let mut has_opening_user = false;
@@ -244,10 +256,21 @@ pub(super) fn project_timeline_page(
                       codex_idx: &mut Option<u64>,
                       items: &mut Vec<HistoryRow>,
                       cut_by_gap: bool,
+                      continues_turn: bool,
+                      after_has_tools: bool,
                       out: &mut Vec<TimelineEntry>| {
         if !items.is_empty() {
             let body = std::mem::take(items);
-            project_turn_body(provider, *opening_ts, *has_user, body, cut_by_gap, out);
+            project_turn_body(
+                provider,
+                *opening_ts,
+                *has_user,
+                body,
+                cut_by_gap,
+                continues_turn,
+                after_has_tools,
+                out,
+            );
         }
         *opening_ts = None;
         *has_user = false;
@@ -262,6 +285,8 @@ pub(super) fn project_timeline_page(
                 &mut codex_turn,
                 &mut turn_items,
                 true,
+                false,
+                false,
                 &mut entries,
             );
             continue;
@@ -273,14 +298,40 @@ pub(super) fn project_timeline_page(
             row.kind,
             HistoryItemKind::Compaction | HistoryItemKind::CompactionSummary
         ) {
-            flush_turn(
-                &mut opening_user_ts,
-                &mut has_opening_user,
-                &mut codex_turn,
-                &mut turn_items,
-                false,
-                &mut entries,
-            );
+            let mid_turn_compaction = !turn_items.is_empty()
+                && (turn_items
+                    .last()
+                    .is_some_and(|r| r.kind != HistoryItemKind::Assistant)
+                    || turn_items
+                        .iter()
+                        .rfind(|r| r.kind == HistoryItemKind::Assistant)
+                        .is_some_and(|r| is_known_mid_turn_assistant(provider, r)));
+            if mid_turn_compaction {
+                let body = std::mem::take(&mut turn_items);
+                project_turn_body(
+                    provider,
+                    opening_user_ts,
+                    has_opening_user,
+                    body,
+                    false,
+                    true,
+                    false,
+                    &mut entries,
+                );
+                opening_user_ts = None;
+                codex_turn = None;
+            } else {
+                flush_turn(
+                    &mut opening_user_ts,
+                    &mut has_opening_user,
+                    &mut codex_turn,
+                    &mut turn_items,
+                    false,
+                    false,
+                    false,
+                    &mut entries,
+                );
+            }
             entries.push(TimelineEntry::Row {
                 row,
                 action_bar: None,
@@ -288,18 +339,24 @@ pub(super) fn project_timeline_page(
             continue;
         }
         if row.kind == HistoryItemKind::User {
+            if row.payload.get("questionReply").is_some() {
+                // In-turn answer to AskUserQuestion stays inside the active user
+                // turn as a visible milestone rather than splitting a fake turn.
+                turn_items.push(row);
+                continue;
+            }
             flush_turn(
                 &mut opening_user_ts,
                 &mut has_opening_user,
                 &mut codex_turn,
                 &mut turn_items,
                 false,
+                false,
+                false,
                 &mut entries,
             );
-            if row.payload.get("questionReply").is_none() {
-                opening_user_ts = row.timestamp_ms;
-                has_opening_user = true;
-            }
+            opening_user_ts = row.timestamp_ms;
+            has_opening_user = true;
             entries.push(TimelineEntry::Row {
                 row,
                 action_bar: None,
@@ -316,6 +373,8 @@ pub(super) fn project_timeline_page(
                     &mut has_opening_user,
                     &mut codex_turn,
                     &mut turn_items,
+                    false,
+                    false,
                     false,
                     &mut entries,
                 );
@@ -336,6 +395,8 @@ pub(super) fn project_timeline_page(
                 &mut codex_turn,
                 &mut turn_items,
                 false,
+                false,
+                false,
                 &mut entries,
             );
         }
@@ -348,20 +409,25 @@ pub(super) fn project_timeline_page(
         &mut codex_turn,
         &mut turn_items,
         false,
+        tail_continues_turn,
+        tail_newer_has_tools,
         &mut entries,
     );
     entries
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_turn_body(
     provider: ProviderId,
     opening_user_ts: Option<u64>,
     has_opening_user: bool,
     items: Vec<HistoryRow>,
     cut_by_gap: bool,
+    continues_turn: bool,
+    after_has_tools: bool,
     entries: &mut Vec<TimelineEntry>,
 ) {
-    let Some(closing_idx) = items
+    let Some(last_asst_idx) = items
         .iter()
         .rposition(|row| row.kind == HistoryItemKind::Assistant)
     else {
@@ -369,9 +435,12 @@ fn project_turn_body(
         return;
     };
 
-    let has_verified_tools = items
-        .iter()
-        .any(|row| is_timeline_tool(row) && (row.kind == HistoryItemKind::ToolUse || combined_call(provider, row)));
+    let is_verified_tool = |row: &HistoryRow| {
+        is_timeline_tool(row)
+            && (row.kind == HistoryItemKind::ToolUse || combined_call(provider, row))
+    };
+    let has_verified_tools =
+        items.iter().any(is_verified_tool) || (continues_turn && after_has_tools);
 
     if !has_verified_tools {
         // Pure dialogue or orphaned output-only fixtures: do not fold into a
@@ -379,9 +448,10 @@ fn project_turn_body(
         let total_len = items.len();
         for (idx, row) in items.into_iter().enumerate() {
             let is_turn_end_assistant = row.kind == HistoryItemKind::Assistant
-                && (idx == closing_idx || !has_opening_user)
-                && !is_known_mid_turn_claude_assistant(provider, &row);
-            let has_trailing = idx == closing_idx && idx + 1 < total_len;
+                && (idx == last_asst_idx || !has_opening_user)
+                && !continues_turn
+                && !is_known_mid_turn_assistant(provider, &row);
+            let has_trailing = idx == last_asst_idx && idx + 1 < total_len;
             let action_bar = (is_turn_end_assistant && !has_trailing).then(|| ActionBarMeta {
                 branch_unavailable: (is_error_assistant(&row) || cut_by_gap)
                     && !is_explicit_turn_end_assistant(&row),
@@ -391,47 +461,56 @@ fn project_turn_body(
         return;
     }
 
-    // Partition `0..=closing_idx` right-to-left at every assistant message that
-    // must remain visible in the main stream. A pre-closing assistant message
-    // folds into the upcoming phase summary only when it matches the short
-    // transitional commentary shape AND precedes at least one verified tool
-    // before the next visible milestone. All non-closing visible milestones
-    // stay completely clean (no action bar); only `closing_idx` carries the
-    // single turn-tail action bar.
-    let is_verified_tool = |row: &HistoryRow| {
-        is_timeline_tool(row)
-            && (row.kind == HistoryItemKind::ToolUse || combined_call(provider, row))
-    };
-    let mut milestones = vec![closing_idx];
-    let mut next_milestone = closing_idx;
-    for idx in (0..closing_idx).rev() {
+    // Partition `0..items.len()` right-to-left at every row that must remain
+    // visible in the main stream (`questionReply` cards and substantive or
+    // turn-closing assistant messages). Short transitional commentary folds
+    // into the upcoming phase summary whenever verified tools follow it in the
+    // same phase (including across pagination seams or before mid-turn compaction).
+    let mut milestones = Vec::new();
+    let mut next_boundary = items.len();
+    let mut after_boundary_has_verified_tool = continues_turn && after_has_tools;
+    for idx in (0..items.len()).rev() {
+        if items[idx].kind == HistoryItemKind::User {
+            milestones.push(idx);
+            next_boundary = idx;
+            after_boundary_has_verified_tool = false;
+            continue;
+        }
         if items[idx].kind != HistoryItemKind::Assistant {
             continue;
         }
-        let followed_by_verified_tool =
-            items[idx + 1..next_milestone].iter().any(is_verified_tool);
-        let foldable = followed_by_verified_tool
+        let slice_has_verified_tool = items[idx + 1..next_boundary]
+            .iter()
+            .any(is_verified_tool)
+            || after_boundary_has_verified_tool;
+        let allow_fold = if idx == last_asst_idx {
+            continues_turn || is_known_mid_turn_assistant(provider, &items[idx])
+        } else {
+            true
+        };
+        let foldable = allow_fold
+            && slice_has_verified_tool
             && assistant_plain_text(&items[idx]).is_some_and(is_foldable_interim_reply);
         if !foldable {
             milestones.push(idx);
-            next_milestone = idx;
+            next_boundary = idx;
+            after_boundary_has_verified_tool = false;
         }
     }
     milestones.reverse();
 
-    let mut items = items;
-    let trailing = items.split_off(closing_idx + 1);
-    let has_trailing = !trailing.is_empty();
+    let total_items_len = items.len();
+    let closing_has_trailing = last_asst_idx + 1 < total_items_len;
     let milestone_count = milestones.len();
     let mut drain = items.into_iter();
     let mut consumed = 0usize;
     let mut tail_info: Option<(String, String, Option<u64>, bool)> = None;
 
     for (phase_idx, milestone_idx) in milestones.into_iter().enumerate() {
-        let is_closing = phase_idx + 1 == milestone_count;
+        let is_last_assistant = milestone_idx == last_asst_idx;
         let work_len = milestone_idx - consumed;
         let work_slice: Vec<HistoryRow> = drain.by_ref().take(work_len).collect();
-        let milestone_row = drain.next().expect("milestone assistant row");
+        let milestone_row = drain.next().expect("milestone row");
         consumed = milestone_idx + 1;
 
         if !work_slice.is_empty() {
@@ -458,18 +537,19 @@ fn project_turn_body(
             }
         }
 
-        if is_closing {
-            let suppress_mid_turn_bar = is_known_mid_turn_claude_assistant(provider, &milestone_row)
-                || (cut_by_gap && has_trailing);
+        if is_last_assistant && milestone_row.kind == HistoryItemKind::Assistant {
+            let suppress_mid_turn_bar = continues_turn
+                || is_known_mid_turn_assistant(provider, &milestone_row)
+                || (cut_by_gap && closing_has_trailing);
             let unavailable = is_error_assistant(&milestone_row)
-                || has_trailing
+                || closing_has_trailing
                 || (cut_by_gap && !is_explicit_turn_end_assistant(&milestone_row));
             if suppress_mid_turn_bar {
                 entries.push(TimelineEntry::Row {
                     row: milestone_row,
                     action_bar: None,
                 });
-            } else if has_trailing {
+            } else if closing_has_trailing {
                 let copy_text = assistant_plain_text(&milestone_row)
                     .unwrap_or_default()
                     .to_owned();
@@ -499,22 +579,40 @@ fn project_turn_body(
         }
     }
 
-    if has_trailing {
-        append_timeline_tool_runs(provider, trailing, entries);
-        if let Some((closing_id, copy_text, timestamp_ms, branch_unavailable)) = tail_info {
-            let anchor_id = format!("{closing_id}:turn-tail");
-            entries.push(TimelineEntry::TurnTail(TimelineTurnTail {
-                synthetic_row: HistoryRow {
-                    id: anchor_id,
-                    kind: HistoryItemKind::Assistant,
-                    payload: serde_json::Value::String(String::new()),
+    let trailing: Vec<HistoryRow> = drain.collect();
+    if !trailing.is_empty() {
+        let trailing_has_folded_assistant =
+            trailing.iter().any(|r| r.kind == HistoryItemKind::Assistant);
+        if trailing_has_folded_assistant {
+            let earliest_ts = if milestone_count == 0 {
+                opening_user_ts
+            } else {
+                None
+            }
+            .or_else(|| trailing.iter().filter_map(|r| r.timestamp_ms).min());
+            let latest_ts = trailing.iter().filter_map(|r| r.timestamp_ms).max();
+            let duration_ms = bounded_turn_duration(earliest_ts, latest_ts);
+            match build_turn_fold(provider, trailing, duration_ms, false) {
+                Ok(turn_fold) => entries.push(turn_fold),
+                Err(unfolded) => append_timeline_tool_runs(provider, unfolded, entries),
+            }
+        } else {
+            append_timeline_tool_runs(provider, trailing, entries);
+            if let Some((closing_id, copy_text, timestamp_ms, branch_unavailable)) = tail_info {
+                let anchor_id = format!("{closing_id}:turn-tail");
+                entries.push(TimelineEntry::TurnTail(TimelineTurnTail {
+                    synthetic_row: HistoryRow {
+                        id: anchor_id,
+                        kind: HistoryItemKind::Assistant,
+                        payload: serde_json::Value::String(String::new()),
+                        timestamp_ms,
+                    },
+                    closing_assistant_id: closing_id,
+                    copy_text,
                     timestamp_ms,
-                },
-                closing_assistant_id: closing_id,
-                copy_text,
-                timestamp_ms,
-                meta: ActionBarMeta { branch_unavailable },
-            }));
+                    meta: ActionBarMeta { branch_unavailable },
+                }));
+            }
         }
     }
 }
@@ -1114,6 +1212,132 @@ mod tests {
                 !entries.iter().any(|e| matches!(e, TimelineEntry::TurnTail(_))),
                 "must never emit floating TurnTail bars below mid-turn tools"
             );
+        }
+    }
+
+    #[test]
+    fn cross_page_pagination_mid_turn_compaction_and_question_reply_never_emit_fake_bars() {
+        for provider in [
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::Antigravity,
+        ] {
+            let commentary_id = |n: usize| match provider {
+                ProviderId::Claude => format!("history:{n}"),
+                ProviderId::Codex => format!("resume:0:{n}:commentary"),
+                _ => format!("history:{n}:mid"),
+            };
+            let final_id = match provider {
+                ProviderId::Claude => "history:999:end".to_owned(),
+                ProviderId::Codex => "resume:0:99".to_owned(),
+                _ => "history:999".to_owned(),
+            };
+            let mk_tool = |id: &str, failed: bool| {
+                let status = if failed { "Failed" } else { "Succeeded" };
+                let (kind, payload) = match provider {
+                    ProviderId::Claude => (
+                        HistoryItemKind::ToolResult,
+                        json!({"name": "Bash", "matchedCall": true, "status": status}),
+                    ),
+                    ProviderId::Codex => (
+                        HistoryItemKind::ToolResult,
+                        json!({"name": "commandExecution", "turnIndex": 0, "status": status}),
+                    ),
+                    _ => (
+                        HistoryItemKind::ToolUse,
+                        json!({"id": id, "name": "run_command", "status": status}),
+                    ),
+                };
+                Some(HistoryRow {
+                    id: id.into(),
+                    kind,
+                    payload,
+                    timestamp_ms: None,
+                })
+            };
+
+            // 1. Mid-turn auto-compaction + in-turn AskUserQuestion reply:
+            let page_older = project_timeline_page_with_tail(
+                provider,
+                [
+                    row("u1", HistoryItemKind::User, json!("结论交给反重力独立审查")),
+                    row(
+                        &commentary_id(1),
+                        HistoryItemKind::Assistant,
+                        json!("我会把原话和实测证据交给反重力独立判断。"),
+                    ),
+                    mk_tool("pre-compact-cmd", false),
+                    row("compact", HistoryItemKind::Compaction, json!("对话已压缩")),
+                    mk_tool("post-1", true),
+                    row(
+                        &commentary_id(2),
+                        HistoryItemKind::Assistant,
+                        json!("::browser-complete{title=\"Checked native selection and busy controls\"}"),
+                    ),
+                    mk_tool("post-2", false),
+                ],
+                true,
+                true,
+            );
+            // Expected: u1, pre-compaction TurnFold (1 tool + 1 interim), Compaction, post-compaction TurnFold (2 tools + 1 interim).
+            // ZERO action bars anywhere on the incomplete older page!
+            assert_eq!(page_older.len(), 4, "provider={provider:?}");
+            assert!(matches!(
+                &page_older[1],
+                TimelineEntry::TurnFold(f) if f.stats.tool_calls == 1 && f.stats.interim_messages == 1
+            ));
+            assert!(matches!(
+                &page_older[3],
+                TimelineEntry::TurnFold(f) if f.stats.tool_calls == 2 && f.stats.interim_messages == 1
+            ));
+            assert!(
+                !page_older.iter().any(|e| matches!(
+                    e,
+                    TimelineEntry::Row { action_bar: Some(_), .. } | TimelineEntry::TurnTail(_)
+                )),
+                "older page continuing into newer turn must never emit fake action bars for {provider:?}"
+            );
+
+            // 2. In-turn AskUserQuestion answer (`questionReply`) folds pre-question interim commentary
+            //    and emits only ONE closing action bar at the end of the turn:
+            let with_question = project_timeline_page(
+                provider,
+                [
+                    row("u2", HistoryItemKind::User, json!("为什么派活还是 6.2")),
+                    mk_tool("q-t1", false),
+                    row(
+                        &commentary_id(10),
+                        HistoryItemKind::Assistant,
+                        json!("我先查一下终端和派活记录，不会打断正在跑的任务。"),
+                    ),
+                    mk_tool("q-t2", false),
+                    row(
+                        "q-reply",
+                        HistoryItemKind::User,
+                        json!({"questionReply": [{"prompt": "范围？", "answer": "全部处理"}]}),
+                    ),
+                    mk_tool("q-t3", false),
+                    row(
+                        &final_id,
+                        HistoryItemKind::Assistant,
+                        json!("**先说结论**：设置页和派活用的是两份目录。"),
+                    ),
+                ],
+            );
+            // Expected: u2, pre-question TurnFold (2 tools + 1 interim), q-reply, post-question TurnFold (1 tool), final reply (1 bar)
+            assert_eq!(with_question.len(), 5, "provider={provider:?}");
+            assert!(matches!(
+                &with_question[1],
+                TimelineEntry::TurnFold(f) if f.stats.tool_calls == 2 && f.stats.interim_messages == 1
+            ));
+            assert!(matches!(
+                &with_question[2],
+                TimelineEntry::Row { row, action_bar: None } if row.id == "q-reply"
+            ));
+            assert!(matches!(
+                &with_question[4],
+                TimelineEntry::Row { row, action_bar: Some(_) } if row.id == final_id
+            ));
         }
     }
 }

@@ -168,7 +168,20 @@ impl LiveRows {
                 continue;
             }
             if matches!(item.kind, TimelineKind::CompactionBoundary) {
-                has_opening_user = false;
+                let post_compaction_continues = has_opening_user
+                    && (visible_items[cursor + 1..]
+                        .iter()
+                        .take_while(|it| !matches!(it.kind, TimelineKind::UserText { .. }))
+                        .any(|it| {
+                            matches!(
+                                it.kind,
+                                TimelineKind::AssistantText { .. } | TimelineKind::Tool { .. }
+                            )
+                        })
+                        || (cursor + 1 == visible_items.len() && has_running_tail));
+                if !post_compaction_continues {
+                    has_opening_user = false;
+                }
                 let index = rows.len();
                 rows.push(LiveRow::Item(item.id.clone()));
                 self.positions.insert(item.id.clone(), index);
@@ -248,12 +261,9 @@ impl LiveRows {
                 }
                 cursor += 1;
             }
-            let remaining_in_user_turn = visible_items[cursor..].iter().take_while(|it| {
-                !matches!(
-                    it.kind,
-                    TimelineKind::UserText { .. } | TimelineKind::CompactionBoundary
-                )
-            });
+            let remaining_in_user_turn = visible_items[cursor..]
+                .iter()
+                .take_while(|it| !matches!(it.kind, TimelineKind::UserText { .. }));
             let has_later_turn_activity = has_opening_user
                 && (remaining_in_user_turn.clone().any(|it| {
                     matches!(
