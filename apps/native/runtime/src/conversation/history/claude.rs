@@ -2,7 +2,10 @@
 //! transcript. The full read-only panel keeps its native file cursors.
 use super::{
     AnsweredQuestion, HistoryGapKind as Gap, HistoryItemKind as Kind, HistoryRow, journal_time_ms,
-    projection::{Photos, Projection, clip, internal, read_tail, recent_records},
+    projection::{
+        MAX_DIALOGUE_ROWS, MAX_PROJECTION_BYTES, MAX_TOTAL_ROWS, Photos, Projection, clip,
+        internal, read_tail, recent_records,
+    },
     replay::ROW_BYTES,
     visible_text,
 };
@@ -104,6 +107,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
     let mut gap = (start != 0).then_some(Gap::TruncatedBackfill);
     let mut checkpoints = HashMap::new();
     let mut rows = Vec::<HistoryRow>::new();
+    let mut dialogue_rows = 0usize;
     let mut photos = Photos::new();
     let mut calls = HashMap::<String, usize>::new();
     let mut size = 0;
@@ -210,7 +214,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                         else {
                             continue;
                         };
-                        if rows.len() >= 500 {
+                        if rows.len() >= MAX_TOTAL_ROWS || size + 256 > MAX_PROJECTION_BYTES {
                             gap = Some(Gap::TruncatedBackfill);
                             break 'records;
                         }
@@ -248,11 +252,15 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                                 && let Some(payload) = question_reply(&record, part, reply)
                             {
                                 let bytes = serde_json::to_vec(&payload).map_or(ROW_BYTES + 1, |v| v.len());
-                                if bytes <= ROW_BYTES && size + bytes <= 1024 * 1024 {
+                                if bytes <= ROW_BYTES
+                                    && size + bytes <= MAX_PROJECTION_BYTES
+                                    && dialogue_rows < MAX_DIALOGUE_ROWS
+                                {
                                     rows[index].kind = Kind::User;
                                     rows[index].timestamp_ms = journal_time_ms(&reply["timestamp"]);
                                     rows[index].payload = payload;
                                     size += bytes;
+                                    dialogue_rows += 1;
                                     continue;
                                 }
                                 gap = Some(Gap::TruncatedBackfill);
@@ -337,11 +345,15 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
             kind,
             payload: Value::String(text),
         };
-        size += serde_json::to_vec(&row).map_or(1024 * 1024 + 1, |v| v.len());
-        if size > 1024 * 1024 || rows.len() >= 500 {
+        size += serde_json::to_vec(&row).map_or(MAX_PROJECTION_BYTES + 1, |v| v.len());
+        if size > MAX_PROJECTION_BYTES
+            || dialogue_rows >= MAX_DIALOGUE_ROWS
+            || rows.len() >= MAX_TOTAL_ROWS
+        {
             gap = Some(Gap::TruncatedBackfill);
             break;
         }
+        dialogue_rows += 1;
         if is_end_turn && clipped.is_none()
             && let Some(uuid) = record["uuid"].as_str().filter(|s| uuid::Uuid::parse_str(s).is_ok())
         {

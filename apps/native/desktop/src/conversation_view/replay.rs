@@ -397,6 +397,12 @@ pub(super) struct ReplayTimeline {
 }
 
 impl ReplayTimeline {
+    pub(in crate::conversation_view) fn pending_before_autoload(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|req| matches!(req.position, ReplayPosition::Before(_)))
+    }
+
     pub(in crate::conversation_view) fn has_history_binding(&self) -> bool {
         self.pending.is_some()
             || (!self.confirmed_empty
@@ -740,6 +746,31 @@ impl ConversationView {
         if top.item_ix <= self.replay.header_len() + AUTOLOAD_TOP_ROWS {
             self.request_timeline_history(ReplayPosition::Before(cursor), cx);
         }
+    }
+
+    pub(super) fn autoload_earlier_on_upward_wheel(&mut self, cx: &mut Context<Self>) {
+        if self.replay.pending.is_some()
+            || self.replay.retry.is_some()
+            || self.replay.disconnected
+        {
+            return;
+        }
+        let Some(cursor) = self.replay.earlier.clone() else {
+            return;
+        };
+        let top = self.list.logical_scroll_top();
+        if top.item_ix > self.replay.header_len() + AUTOLOAD_TOP_ROWS {
+            return;
+        }
+        if self.follow_tail {
+            let anchor_ix = top.item_ix.max(self.replay.header_len());
+            if let Some(anchor) = self.anchor_at(anchor_ix) {
+                self.follow_tail = false;
+                self.scroll_anchor = Some(anchor);
+                self.anchor_offset = px(0.);
+            }
+        }
+        self.request_timeline_history(ReplayPosition::Before(cursor), cx);
     }
 
     fn splice_history(&mut self, old_header: usize, inserted: usize, offset: ListOffset) {
@@ -2723,6 +2754,72 @@ mod tests {
                 view.replay.pending.is_none(),
                 "must not auto-loop when retry is already pending manual action"
             );
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn upward_wheel_autoloads_earlier_page_even_when_folded_turn_is_shorter_than_viewport() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(640.), px(720.)));
+
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(
+                ReplayBinding {
+                    provider: ProviderId::Codex,
+                    ..binding("short-folded", "session", 5)
+                },
+                cx,
+            );
+            // 95 tool rows + 1 short reply collapse into 2 short rows (<120px inside 720px viewport).
+            let mut latest_page = page("short-folded", 100, 196, true);
+            for row in &mut latest_page.rows[..95] {
+                row.kind = HistoryItemKind::ToolResult;
+                row.payload = json!({
+                    "name": "commandExecution",
+                    "turnIndex": 2,
+                    "status": "Succeeded",
+                    "content": "成功",
+                });
+            }
+            latest_page.rows[95].kind = HistoryItemKind::Assistant;
+            latest_page.rows[95].payload = json!("全部验证通过。");
+            deliver(view, latest_page, cx);
+
+            assert_eq!(view.row_count(), 3);
+            assert!(view.follow_tail);
+            assert!(view.replay.pending.is_none());
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        // Scroll upward once: even though content does not overflow the 720px viewport,
+        // upward wheel must disengage follow_tail and autoload Before(earlier).
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(px(240.), px(200.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            ..Default::default()
+        });
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        host.update(&mut cx, |view, _, cx| {
+            assert!(!view.follow_tail);
+            let pending = view
+                .replay
+                .pending
+                .clone()
+                .expect("upward wheel on short folded viewport must autoload earlier history");
+            assert!(matches!(pending.position, ReplayPosition::Before(_)));
+
+            let mut older = page("short-folded", 98, 100, false);
+            older.rows[0].kind = HistoryItemKind::User;
+            older.rows[0].payload = json!("更早的一轮提问");
+            older.rows[1].kind = HistoryItemKind::Assistant;
+            older.rows[1].payload = json!("更早的一轮答复");
+            deliver(view, older, cx);
+            assert_eq!(view.replay.entries.rows.len(), 4);
         })
         .unwrap();
     }

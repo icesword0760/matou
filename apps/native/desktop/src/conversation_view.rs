@@ -1175,7 +1175,11 @@ impl ConversationView {
     fn record_user_scroll(&mut self, cx: &mut Context<Self>) {
         let top = self.list.logical_scroll_top();
         let distance = self.distance_from_tail();
-        self.set_follow_tail(top.item_ix == self.row_count() || distance < TAIL_THRESHOLD);
+        let loading_earlier_history = !self.follow_tail
+            && self.replay.pending_before_autoload();
+        if !loading_earlier_history {
+            self.set_follow_tail(top.item_ix == self.row_count() || distance < TAIL_THRESHOLD);
+        }
         self.maybe_autoload_earlier(top, cx);
         cx.notify();
     }
@@ -2001,8 +2005,16 @@ impl Render for ConversationView {
                     }))
                     .min_w_0()
                     // The list has already handled this wheel in the bubble phase.
-                    // Keep the surrounding horizontal scroller from using it again.
-                    .on_scroll_wheel(stop_vertical_scroll)
+                    // Keep the surrounding horizontal scroller from using it again,
+                    // and allow upward wheel gestures to autoload earlier history
+                    // even when heavy tool folding leaves the loaded rows shorter
+                    // than the viewport height.
+                    .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, window, cx| {
+                        stop_vertical_scroll(event, window, cx);
+                        if event.delta.pixel_delta(px(20.)).y > px(0.) {
+                            view.autoload_earlier_on_upward_wheel(cx);
+                        }
+                    }))
                     .child(
                         canvas(
                             move |bounds, _, cx| {

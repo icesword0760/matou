@@ -2,7 +2,10 @@
 //! displayable records from the same catalog used by the full history panel.
 use super::{
     HistoryGapKind as Gap, HistoryItemKind as Kind, HistoryRow,
-    projection::{Photos, Projection, ReplayImage, clip, internal, read_tail, recent_records},
+    projection::{
+        MAX_DIALOGUE_ROWS, MAX_PROJECTION_BYTES, MAX_TOTAL_ROWS, Photos, Projection, ReplayImage,
+        clip, internal, read_tail, recent_records,
+    },
     replay::ROW_BYTES,
     visible_text,
 };
@@ -66,6 +69,7 @@ fn user_text(content: &str) -> Option<Cow<'_, str>> {
 fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
     let mut gap = (start != 0).then_some(Gap::TruncatedBackfill);
     let mut rows = Vec::new();
+    let mut dialogue_rows = 0usize;
     let mut size = 0;
     let mut final_reply = None;
     let mut latest = true;
@@ -104,10 +108,14 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
         if record["source"] == "SYSTEM" && record["status"] == "DONE" {
             if record["type"] == "CHECKPOINT" {
                 no_reply = false;
-                if rows.len() >= 500 || size + 128 > 1024 * 1024 {
+                if dialogue_rows >= MAX_DIALOGUE_ROWS
+                    || rows.len() >= MAX_TOTAL_ROWS
+                    || size + 128 > MAX_PROJECTION_BYTES
+                {
                     gap = Some(Gap::TruncatedBackfill);
                     break;
                 }
+                dialogue_rows += 1;
                 before_checkpoint = index.and_then(|i| i.checked_sub(1));
                 answered = newer_planner.is_some_and(|i| i.checked_sub(1) == index);
                 rows.push(HistoryRow {
@@ -150,7 +158,7 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
                 else {
                     continue;
                 };
-                if rows.len() >= 500 || size + 1024 > 1024 * 1024 {
+                if rows.len() >= MAX_TOTAL_ROWS || size + 1024 > MAX_PROJECTION_BYTES {
                     gap = Some(Gap::TruncatedBackfill);
                     break 'records;
                 }
@@ -241,11 +249,15 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
                 Value::String(text.to_owned())
             },
         };
-        size += serde_json::to_vec(&row).map_or(1024 * 1024 + 1, |v| v.len());
-        if rows.len() >= 500 || size > 1024 * 1024 {
+        size += serde_json::to_vec(&row).map_or(MAX_PROJECTION_BYTES + 1, |v| v.len());
+        if dialogue_rows >= MAX_DIALOGUE_ROWS
+            || rows.len() >= MAX_TOTAL_ROWS
+            || size > MAX_PROJECTION_BYTES
+        {
             gap = Some(Gap::TruncatedBackfill);
             break;
         }
+        dialogue_rows += 1;
         if is_latest && !user && tools.is_empty() && clipped.is_none() && record["status"] == "DONE"
         {
             final_reply = Some(row.id.clone());

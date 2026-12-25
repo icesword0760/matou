@@ -8,7 +8,10 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
-const SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const SCAN_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_DIALOGUE_ROWS: usize = 500;
+pub(super) const MAX_TOTAL_ROWS: usize = 10_000;
+pub(super) const MAX_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn read_tail(mut file: File) -> Result<(Vec<u8>, u64), Gap> {
     let end = file.metadata().map_err(|e| super::gap_for_io(&e))?.len();

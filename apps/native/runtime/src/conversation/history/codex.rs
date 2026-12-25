@@ -1,7 +1,9 @@
 //! A read-only projection of the verified thread/resume reply. Never retain
 //! native objects, tool arguments, paths, credentials or external URLs.
 use super::{HistoryGapKind as Gap, HistoryItemKind as Kind, HistoryRow, replay::ROW_BYTES};
-use super::projection::{Photos, Projection, clip, internal};
+use super::projection::{
+    MAX_DIALOGUE_ROWS, MAX_PROJECTION_BYTES, MAX_TOTAL_ROWS, Photos, Projection, clip, internal,
+};
 use serde_json::{Value, json};
 
 /// Only the exact final item of a completed native turn is eligible. An
@@ -26,9 +28,10 @@ pub(super) fn project(turns: &Value) -> Projection {
     let mut checkpoints = std::collections::HashMap::new();
     let mut photos = Photos::new();
     let mut rows = Vec::new();
+    let mut dialogue_rows = 0usize;
     let mut gap = None;
     let mut bytes = 0;
-    let mut remaining = 4096usize;
+    let mut remaining = 32_768usize;
     // Prefer the newest rows even when a large thread exceeds the cache.
     'turns: for (turn_index, turn) in turns.iter().enumerate().rev() {
         if remaining == 0 {
@@ -51,7 +54,7 @@ pub(super) fn project(turns: &Value) -> Projection {
         // after an interrupted review is a retry instruction, not a report.
         let mut final_message = false;
         for (index, item) in items.iter().enumerate().rev() {
-            if remaining == 0 || rows.len() == 500 {
+            if remaining == 0 || dialogue_rows >= MAX_DIALOGUE_ROWS || rows.len() >= MAX_TOTAL_ROWS {
                 gap = Some(Gap::TruncatedBackfill);
                 break 'turns;
             }
@@ -116,10 +119,13 @@ pub(super) fn project(turns: &Value) -> Projection {
                 kind,
                 payload,
             };
-            bytes += serde_json::to_vec(&row).map_or(1024 * 1024 + 1, |data| data.len());
-            if bytes > 1024 * 1024 {
+            bytes += serde_json::to_vec(&row).map_or(MAX_PROJECTION_BYTES + 1, |data| data.len());
+            if bytes > MAX_PROJECTION_BYTES {
                 gap = Some(Gap::TruncatedBackfill);
                 break 'turns;
+            }
+            if !matches!(row.kind, Kind::ToolUse | Kind::ToolResult) {
+                dialogue_rows += 1;
             }
             rows.push(row);
         }
