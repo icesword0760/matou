@@ -1,14 +1,18 @@
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use gpui::{prelude::*, *};
 use gpui_component::{
+    Sizable,
+    button::{Button, ButtonVariants},
     highlighter::HighlightTheme,
     text::TextViewStyle,
     theme::{Theme, ThemeMode},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    conversation_style::{ConversationStyle, RADIUS_LG},
+    conversation_style::{ConversationStyle, RADIUS_LG, RADIUS_SM},
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
 
@@ -35,6 +39,7 @@ pub(super) fn apply(skin: &ResolvedSkin) -> ComponentTheme {
     };
     theme.highlight_theme = Arc::new(highlight);
     theme.font_size = px(13.);
+    theme.mono_font_size = px(12.5);
     theme.radius = px(colors.radius_sm);
     theme.radius_lg = px(colors.radius_md);
     theme.shadow = false;
@@ -128,9 +133,10 @@ pub(super) fn markdown_style(skin: &ResolvedSkin, cx: &App) -> TextViewStyle {
         .code_block(
             div()
                 .bg(rgba(style.code_bg))
-                .border_color(rgba(style.border_l1))
-                .rounded(px(RADIUS_LG))
-                .p(px(16.))
+                .border_1()
+                .border_color(rgba(style.border_l2))
+                .rounded(px(RADIUS_SM))
+                .p(px(12.))
                 .style()
                 .clone(),
         );
@@ -148,6 +154,22 @@ struct MarkdownTable {
     column_shares: Vec<f32>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct MarkdownCodeBlock {
+    language: SharedString,
+    fence_title: Option<SharedString>,
+    highlight_lang: Option<&'static str>,
+    code: SharedString,
+    diagram_code: Option<SharedString>,
+}
+
+#[derive(Default)]
+struct CodeBlockUiState {
+    wrap_override: Option<bool>,
+    copied: bool,
+    copied_epoch: u64,
+}
+
 struct MarkdownBlock {
     offset: usize,
     text: SharedString,
@@ -155,6 +177,391 @@ struct MarkdownBlock {
     marker: Option<String>,
     heading_size: Option<f32>,
     table: Option<MarkdownTable>,
+    code_block: Option<MarkdownCodeBlock>,
+}
+
+fn normalize_highlight_language(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "text" | "txt" | "plain" | "plaintext" | "ascii" | "diagram" | "tree" | "log"
+        | "output" | "raw" => None,
+        "bash" | "sh" | "zsh" | "shell" | "console" => Some("bash"),
+        "c" | "h" => Some("c"),
+        "cmake" => Some("cmake"),
+        "cpp" | "c++" | "cc" | "cxx" | "hpp" => Some("cpp"),
+        "csharp" | "cs" | "c#" => Some("csharp"),
+        "css" | "scss" | "less" => Some("css"),
+        "diff" | "patch" => Some("diff"),
+        "ejs" => Some("ejs"),
+        "elixir" | "ex" | "exs" => Some("elixir"),
+        "erb" => Some("erb"),
+        "go" | "golang" => Some("go"),
+        "graphql" | "gql" => Some("graphql"),
+        "html" | "htm" | "xml" | "svg" => Some("html"),
+        "java" => Some("java"),
+        "javascript" | "js" | "mjs" | "cjs" => Some("javascript"),
+        "jsx" | "tsx" => Some("tsx"),
+        "jsdoc" => Some("jsdoc"),
+        "json" | "jsonc" | "jsonl" => Some("json"),
+        "make" | "makefile" => Some("make"),
+        "markdown" | "md" | "mdx" => Some("markdown"),
+        "proto" | "protobuf" => Some("proto"),
+        "python" | "py" => Some("python"),
+        "ruby" | "rb" => Some("ruby"),
+        "rust" | "rs" => Some("rust"),
+        "scala" => Some("scala"),
+        "sql" | "sqlite" | "postgres" | "postgresql" | "mysql" => Some("sql"),
+        "swift" => Some("swift"),
+        "toml" => Some("toml"),
+        "typescript" | "ts" | "mts" | "cts" => Some("typescript"),
+        "yaml" | "yml" => Some("yaml"),
+        "zig" => Some("zig"),
+        _ => None,
+    }
+}
+
+fn looks_like_filename_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.starts_with('-') {
+        return false;
+    }
+    if let Some(dot_pos) = trimmed.rfind('.') {
+        let base = &trimmed[..dot_pos];
+        let ext = &trimmed[dot_pos + 1..];
+        let valid_ext = !ext.is_empty()
+            && ext.len() <= 10
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic());
+        let valid_base = !base.is_empty()
+            && !base.ends_with('/')
+            && base.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '@' | '+' | '[' | ']' | '(' | ')')
+            });
+        valid_ext && valid_base
+    } else {
+        false
+    }
+}
+
+fn extract_fence_title_attr(meta: &str) -> Option<String> {
+    for key in ["title=", "filename=", "file="] {
+        for (idx, _) in meta.match_indices(key) {
+            if idx > 0 && !meta.as_bytes()[idx - 1].is_ascii_whitespace() {
+                continue;
+            }
+            let rest = &meta[idx + key.len()..];
+            if let Some(quoted) = rest.strip_prefix('"') {
+                if let Some(end) = quoted.find('"') {
+                    let val = quoted[..end].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_owned());
+                    }
+                }
+            } else if let Some(quoted) = rest.strip_prefix('\'') {
+                if let Some(end) = quoted.find('\'') {
+                    let val = quoted[..end].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_owned());
+                    }
+                }
+            } else {
+                let val = rest.split_whitespace().next().unwrap_or("");
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    meta.split_whitespace()
+        .find(|tok| looks_like_filename_token(tok))
+        .map(|tok| tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',')).to_owned())
+}
+
+fn parse_code_fence_info(info: &str) -> (SharedString, Option<SharedString>, Option<&'static str>) {
+    let trimmed = info.trim();
+    if trimmed.is_empty() {
+        return ("text".into(), None, None);
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+
+    if first.starts_with("title=") || first.starts_with("file=") || first.starts_with("filename=") {
+        let title = extract_fence_title_attr(trimmed).map(SharedString::from);
+        let inferred = title
+            .as_ref()
+            .and_then(|t| t.rsplit_once('.').map(|(_, ext)| ext))
+            .and_then(normalize_highlight_language);
+        return ("text".into(), title, inferred);
+    }
+
+    let clean_first = first.trim_matches(',');
+    if looks_like_filename_token(clean_first) {
+        let ext = clean_first.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let hl = normalize_highlight_language(ext);
+        let lang_label = if ext.is_empty() {
+            "text".into()
+        } else {
+            ext.to_ascii_lowercase().into()
+        };
+        return (lang_label, Some(clean_first.to_owned().into()), hl);
+    }
+
+    let lang_lower = clean_first.to_ascii_lowercase();
+    let hl = normalize_highlight_language(&lang_lower);
+    let title = if rest.is_empty() {
+        None
+    } else {
+        extract_fence_title_attr(rest).map(SharedString::from)
+    };
+    (lang_lower.into(), title, hl)
+}
+
+const DIAGRAM_TAB_COLUMNS: usize = 4;
+
+fn is_zero_width_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+fn is_wide_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F000..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+fn char_display_columns(ch: char) -> usize {
+    let code = ch as u32;
+    if code < 0x20 || (0x7F..=0x9F).contains(&code) {
+        return 0;
+    }
+    if ch == '\t' {
+        return DIAGRAM_TAB_COLUMNS;
+    }
+    if is_zero_width_char(ch) {
+        return 0;
+    }
+    if is_wide_char(ch) { 2 } else { 1 }
+}
+
+fn grapheme_display_columns(grapheme: &str) -> usize {
+    grapheme.chars().map(char_display_columns).sum()
+}
+
+fn line_display_columns(line: &str) -> usize {
+    line.graphemes(true).map(grapheme_display_columns).sum()
+}
+
+fn expand_diagram_tabs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut col = 0usize;
+    for g in text.graphemes(true) {
+        if g == "\n" || g == "\r\n" {
+            out.push('\n');
+            col = 0;
+        } else if g == "\t" {
+            let spaces = DIAGRAM_TAB_COLUMNS - (col % DIAGRAM_TAB_COLUMNS);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push_str(g);
+            col += grapheme_display_columns(g);
+        }
+    }
+    out
+}
+
+fn is_diagram_code_block(code: &str, highlight_lang: Option<&str>) -> bool {
+    if highlight_lang.is_some() {
+        return false;
+    }
+    let has_box_drawing = code.chars().any(|c| ('\u{2500}'..='\u{257F}').contains(&c));
+    if has_box_drawing {
+        return true;
+    }
+    code.chars().any(is_wide_char)
+        && code
+            .lines()
+            .any(|l| matches!(l.trim_start().chars().next(), Some('↓' | '↑')))
+}
+
+#[derive(Clone, Copy)]
+struct SimpleBoxFrame {
+    indent: usize,
+    horiz: char,
+    vert: char,
+    bot_left: char,
+    bot_right: char,
+    tee_left: char,
+    tee_right: char,
+}
+
+fn parse_simple_box_top(line: &str) -> Option<SimpleBoxFrame> {
+    let trimmed = line.trim_end_matches(' ');
+    let indent = trimmed.bytes().take_while(|&b| b == b' ').count();
+    let body = &trimmed[indent..];
+    let mut chars = body.chars();
+    let tl = chars.next()?;
+    let tr = chars.next_back()?;
+    let (horiz, vert, bot_left, bot_right, tee_left, tee_right) = match (tl, tr) {
+        ('┌', '┐') => ('─', '│', '└', '┘', '├', '┤'),
+        ('╭', '╮') => ('─', '│', '╰', '╯', '├', '┤'),
+        ('╔', '╗') => ('═', '║', '╚', '╝', '╠', '╣'),
+        _ => return None,
+    };
+    let mut count = 0usize;
+    for c in chars {
+        if c != horiz {
+            return None;
+        }
+        count += 1;
+    }
+    (count >= 2).then_some(SimpleBoxFrame {
+        indent,
+        horiz,
+        vert,
+        bot_left,
+        bot_right,
+        tee_left,
+        tee_right,
+    })
+}
+
+fn matches_horiz_span(line: &str, indent: usize, left: char, horiz: char, right: char) -> bool {
+    let trimmed = line.trim_end_matches(' ');
+    let leading = trimmed.bytes().take_while(|&b| b == b' ').count();
+    if leading != indent {
+        return false;
+    }
+    let mut chars = trimmed[indent..].chars();
+    if chars.next() != Some(left) || chars.next_back() != Some(right) {
+        return false;
+    }
+    let mut count = 0usize;
+    for c in chars {
+        if c != horiz {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn matches_box_content_row(line: &str, indent: usize, vert: char) -> bool {
+    let trimmed = line.trim_end_matches(' ');
+    let leading = trimmed.bytes().take_while(|&b| b == b' ').count();
+    if leading != indent {
+        return false;
+    }
+    let mut chars = trimmed[indent..].chars();
+    if chars.next() != Some(vert) || chars.next_back() != Some(vert) {
+        return false;
+    }
+    chars.all(|c| c != vert)
+}
+
+fn equalize_closed_boxes(code: &str) -> String {
+    let expanded = expand_diagram_tabs(code);
+    let mut lines: Vec<String> = expanded
+        .split('\n')
+        .map(|l| l.trim_end_matches(' ').to_owned())
+        .collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some(frame) = parse_simple_box_top(&lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut bottom = None;
+        let mut j = i + 1;
+        while j < lines.len() {
+            if matches_horiz_span(
+                &lines[j],
+                frame.indent,
+                frame.bot_left,
+                frame.horiz,
+                frame.bot_right,
+            ) {
+                if j > i + 1 {
+                    bottom = Some(j);
+                }
+                break;
+            }
+            if matches_box_content_row(&lines[j], frame.indent, frame.vert)
+                || matches_horiz_span(
+                    &lines[j],
+                    frame.indent,
+                    frame.tee_left,
+                    frame.horiz,
+                    frame.tee_right,
+                )
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(bot_idx) = bottom else {
+            i += 1;
+            continue;
+        };
+        let widths: Vec<usize> = (i..=bot_idx)
+            .map(|k| line_display_columns(&lines[k]))
+            .collect();
+        let min_w = widths.iter().copied().min().unwrap_or(0);
+        let max_w = widths.iter().copied().max().unwrap_or(0);
+        if max_w > min_w && max_w - min_w <= 8 {
+            for (offset, k) in (i..=bot_idx).enumerate() {
+                let deficit = max_w - widths[offset];
+                if deficit == 0 {
+                    continue;
+                }
+                let is_horiz = k == i
+                    || k == bot_idx
+                    || matches_horiz_span(
+                        &lines[k],
+                        frame.indent,
+                        frame.tee_left,
+                        frame.horiz,
+                        frame.tee_right,
+                    );
+                let fill = if is_horiz { frame.horiz } else { ' ' };
+                if let Some((last_idx, _)) = lines[k].char_indices().next_back() {
+                    let pad: String = std::iter::repeat_n(fill, deficit).collect();
+                    lines[k].insert_str(last_idx, &pad);
+                }
+            }
+        }
+        i = bot_idx + 1;
+    }
+    lines.join("\n")
 }
 
 fn visual_text_units(text: &str) -> f32 {
@@ -239,6 +646,7 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     marker: Some(marker),
                     heading_size: None,
                     table: None,
+                    code_block: None,
                 });
                 number = number.map(|n| n.saturating_add(1));
                 item_gap = 6.;
@@ -339,8 +747,50 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                         rows,
                         column_shares,
                     }),
+                    code_block: None,
                 });
             }
+            continue;
+        }
+
+        if let Event::Start(Tag::CodeBlock(kind)) = event {
+            let info = match &kind {
+                pulldown_cmark::CodeBlockKind::Fenced(info) => info.as_ref(),
+                pulldown_cmark::CodeBlockKind::Indented => "",
+            };
+            let (language, fence_title, highlight_lang) = parse_code_fence_info(info);
+            let mut code_buf = String::new();
+            for (nested, span) in events.by_ref() {
+                if nested == Event::End(TagEnd::CodeBlock) && span == range {
+                    break;
+                }
+                if let Event::Text(chunk) = nested {
+                    code_buf.push_str(&chunk);
+                }
+            }
+            let clean_code = code_buf
+                .strip_suffix("\r\n")
+                .or_else(|| code_buf.strip_suffix('\n'))
+                .unwrap_or(&code_buf)
+                .to_owned();
+            let diagram_code = is_diagram_code_block(&clean_code, highlight_lang)
+                .then(|| equalize_closed_boxes(&clean_code).into());
+            let raw = source[range.clone()].trim_end();
+            blocks.push(MarkdownBlock {
+                offset: range.start,
+                text: format!("{raw}{references}").into(),
+                top_gap: gap,
+                marker: None,
+                heading_size: None,
+                table: None,
+                code_block: Some(MarkdownCodeBlock {
+                    language,
+                    fence_title,
+                    highlight_lang,
+                    code: clean_code.into(),
+                    diagram_code,
+                }),
+            });
             continue;
         }
 
@@ -375,6 +825,7 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             marker: None,
             heading_size,
             table: None,
+            code_block: None,
         });
     }
     blocks
@@ -503,6 +954,352 @@ fn render_markdown_table(
         .children(rendered_rows)
 }
 
+fn longest_backtick_run(text: &str) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+fn measure_mono_cell_width(
+    mono_family: &SharedString,
+    font_size: Pixels,
+    color: u32,
+    window: &Window,
+) -> Pixels {
+    let mut font = window.text_style().font();
+    font.family = mono_family.clone();
+    let run = TextRun {
+        len: 1,
+        font,
+        color: rgba(color).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let measured = window
+        .text_system()
+        .shape_line("0".into(), font_size, &[run], None)
+        .width;
+    if measured > px(2.) {
+        measured
+    } else {
+        px(7.5)
+    }
+}
+
+fn render_diagram_grid(
+    offset: usize,
+    text: &str,
+    mono_family: SharedString,
+    font_size: Pixels,
+    line_height: Pixels,
+    text_color: u32,
+    cell_width: Pixels,
+) -> Div {
+    let mut rows = Vec::new();
+    for (line_ix, line) in text.split('\n').enumerate() {
+        let mut cells = Vec::new();
+        let mut ascii_start = 0usize;
+        for (byte_ix, grapheme) in line.grapheme_indices(true) {
+            if grapheme.is_ascii() {
+                continue;
+            }
+            if ascii_start < byte_ix {
+                let run = &line[ascii_start..byte_ix];
+                cells.push(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .w(cell_width * run.len() as f32)
+                        .child(run.to_owned()),
+                );
+            }
+            let cols = grapheme_display_columns(grapheme).max(1);
+            cells.push(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .w(cell_width * cols as f32)
+                    .when(cols >= 2, |cell| cell.flex().justify_center())
+                    .child(grapheme.to_owned()),
+            );
+            ascii_start = byte_ix + grapheme.len();
+        }
+        if ascii_start < line.len() {
+            let run = &line[ascii_start..];
+            cells.push(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .w(cell_width * run.len() as f32)
+                    .child(run.to_owned()),
+            );
+        }
+        rows.push(
+            div()
+                .debug_selector(move || {
+                    format!("conversation-md-diagram-{offset}-r{line_ix}")
+                })
+                .flex()
+                .items_center()
+                .h(line_height)
+                .whitespace_nowrap()
+                .children(cells),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .font_family(mono_family)
+        .text_size(font_size)
+        .line_height(line_height)
+        .text_color(rgba(text_color))
+        .children(rows)
+}
+
+fn render_markdown_code_block(
+    key: &SharedString,
+    offset: usize,
+    block: &MarkdownCodeBlock,
+    base_style: &TextViewStyle,
+    skin: &ResolvedSkin,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    use gpui_component::text::TextView;
+
+    let style = ConversationStyle::resolve(skin);
+    let mono_family = Theme::global(cx).mono_font_family.clone();
+    let mono_size = Theme::global(cx).mono_font_size;
+    let line_height = px(19.);
+
+    let ui_state = window.use_keyed_state(
+        SharedString::from(format!("{key}:codeblock-ui:{offset}")),
+        cx,
+        |_, _| CodeBlockUiState::default(),
+    );
+    let is_diagram = block.diagram_code.is_some();
+    let wrapped = ui_state.read(cx).wrap_override.unwrap_or(!is_diagram);
+    let copied = ui_state.read(cx).copied;
+
+    let title_label = block
+        .fence_title
+        .clone()
+        .unwrap_or_else(|| block.language.clone());
+
+    let copy_code = block.code.clone();
+    let ui_for_copy = ui_state.clone();
+    let copy_tip = if copied { "已复制" } else { "复制代码" };
+    let copy_button = Button::new(SharedString::from(format!("{key}:codecopy:{offset}")))
+        .debug_selector(move || format!("conversation-md-codecopy-{offset}"))
+        .ghost()
+        .with_size(px(24.))
+        .size(px(24.))
+        .rounded(px(6.))
+        .p_0()
+        .tooltip(copy_tip)
+        .child(
+            svg()
+                .size(px(13.5))
+                .text_color(rgba(if copied { style.text } else { style.tertiary }))
+                .path(if copied {
+                    "icons/check.svg"
+                } else {
+                    "icons/copy.svg"
+                }),
+        )
+        .on_click(move |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_code.to_string()));
+            let next_epoch = ui_for_copy.read(cx).copied_epoch.wrapping_add(1);
+            ui_for_copy.update(cx, |s, _| {
+                s.copied = true;
+                s.copied_epoch = next_epoch;
+            });
+            window.refresh();
+            let ui_reset = ui_for_copy.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                let _ = cx.update(|cx| {
+                    let changed = ui_reset.update(cx, |s, _| {
+                        if s.copied_epoch == next_epoch {
+                            s.copied = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        cx.refresh_windows();
+                    }
+                });
+            })
+            .detach();
+        });
+
+    let mut actions = div().flex().flex_none().items_center().gap(px(3.));
+    if !is_diagram {
+        let ui_for_wrap = ui_state.clone();
+        let wrap_tip = if wrapped {
+            "取消自动换行"
+        } else {
+            "自动换行"
+        };
+        let wrap_btn = Button::new(SharedString::from(format!("{key}:codewrap:{offset}")))
+            .debug_selector(move || format!("conversation-md-codewrap-{offset}"))
+            .ghost()
+            .with_size(px(24.))
+            .size(px(24.))
+            .rounded(px(6.))
+            .p_0()
+            .tooltip(wrap_tip)
+            .when(wrapped, |btn| btn.bg(rgba(style.selector_bg)))
+            .child(
+                div()
+                    .font_family(mono_family.clone())
+                    .text_size(px(12.))
+                    .line_height(px(14.))
+                    .text_color(rgba(if wrapped { style.text } else { style.tertiary }))
+                    .child("↵"),
+            )
+            .on_click(move |_, window, cx| {
+                ui_for_wrap.update(cx, |s, _| {
+                    let cur = s.wrap_override.unwrap_or(true);
+                    s.wrap_override = Some(!cur);
+                });
+                window.refresh();
+            });
+        actions = actions.child(wrap_btn);
+    }
+    actions = actions.child(copy_button);
+
+    let header = div()
+        .debug_selector(move || format!("conversation-md-codeheader-{offset}"))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .pt(px(6.))
+        .pb(px(2.))
+        .pl(px(12.))
+        .pr(px(6.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(mono_family.clone())
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(rgba(style.tertiary))
+                .debug_selector(move || format!("conversation-md-codelang-{offset}"))
+                .child(title_label),
+        )
+        .child(actions);
+
+    let cell_width = measure_mono_cell_width(&mono_family, mono_size, style.text, window);
+
+    let body = if let Some(diagram_text) = &block.diagram_code {
+        div()
+            .id(SharedString::from(format!("{key}:codediagram:{offset}")))
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .px(px(12.))
+            .pt(px(4.))
+            .pb(px(12.))
+            .child(render_diagram_grid(
+                offset,
+                diagram_text,
+                mono_family,
+                mono_size,
+                line_height,
+                style.text,
+                cell_width,
+            ))
+    } else {
+        let ticks = "`".repeat(longest_backtick_run(&block.code).max(2) + 1);
+        let fenced_md: SharedString = match block.highlight_lang {
+            Some(hl) => format!("{ticks}{hl}\n{}\n{ticks}", block.code).into(),
+            None => format!("{ticks}\n{}\n{ticks}", block.code).into(),
+        };
+        let mut inner_style = base_style.clone().paragraph_gap(rems(0.)).code_block(
+            div()
+                .bg(rgba(style.code_bg))
+                .p(px(0.))
+                .rounded(px(0.))
+                .style()
+                .clone(),
+        );
+        inner_style.heading_base_font_size = base_style.heading_base_font_size;
+
+        let rich = TextView::markdown(
+            SharedString::from(format!("{key}:codebody:{offset}")),
+            fenced_md,
+            window,
+            cx,
+        )
+        .style(inner_style)
+        .selectable(true)
+        .min_w_0()
+        .w_full()
+        .h_auto();
+
+        if wrapped {
+            div()
+                .id(SharedString::from(format!("{key}:codewrapbody:{offset}")))
+                .w_full()
+                .min_w_0()
+                .px(px(12.))
+                .pt(px(4.))
+                .pb(px(12.))
+                .child(rich)
+        } else {
+            let max_cols = block
+                .code
+                .lines()
+                .map(line_display_columns)
+                .max()
+                .unwrap_or(20);
+            let unwrapped_width = cell_width * (max_cols as f32) + px(28.);
+            div()
+                .id(SharedString::from(format!("{key}:codescroll:{offset}")))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .px(px(12.))
+                .pt(px(4.))
+                .pb(px(12.))
+                .child(div().min_w_full().w(unwrapped_width).flex_none().child(rich))
+        }
+    };
+
+    div()
+        .debug_selector(move || format!("conversation-md-codeblock-{offset}"))
+        .w_full()
+        .min_w_0()
+        .h_auto()
+        .flex()
+        .flex_col()
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(rgba(style.border_l2))
+        .bg(rgba(style.code_bg))
+        .overflow_hidden()
+        .child(header)
+        .child(body)
+}
+
 pub(super) fn assistant_markdown(
     key: SharedString,
     source: &str,
@@ -536,6 +1333,19 @@ pub(super) fn assistant_markdown(
                         &key,
                         block.offset,
                         table,
+                        &style,
+                        skin,
+                        window,
+                        cx,
+                    ));
+            }
+            if let Some(code_block) = &block.code_block {
+                return row
+                    .debug_selector(|| format!("conversation-md-block-{}", block.offset))
+                    .child(render_markdown_code_block(
+                        &key,
+                        block.offset,
+                        code_block,
                         &style,
                         skin,
                         window,
@@ -752,5 +1562,118 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn code_fence_parsing_separates_plaintext_diagrams_from_typed_languages_and_titles() {
+        let md = "```text\n底栏\nDeepSeek-V4.1-Flash ▾\n        ↓\n┌─────────────────────────────┐\n│ 模型                         │\n│ ✓ DeepSeek-V4.1-Flash    1M │\n│   DeepSeek-V4-Pro        1M │\n│                             │\n│ 推理强度                     │\n│ 默认   none   low  high  max │\n└─────────────────────────────┘\n        ↓ 点击 Pro\nDeepSeek-V4-Pro ▾\n```\n\n```rust title=\"src/main.rs\"\nfn main() {\n    println!(\"ok\");\n}\n```\n\n```\nplain unlabeled\n```";
+        let blocks = markdown_blocks(md);
+        assert_eq!(blocks.len(), 3);
+
+        let diagram = blocks[0].code_block.as_ref().expect("diagram code block");
+        assert_eq!(diagram.language.as_str(), "text");
+        assert_eq!(diagram.fence_title, None);
+        assert_eq!(diagram.highlight_lang, None);
+        let equalized = diagram.diagram_code.as_ref().expect("equalized diagram");
+        let box_lines: Vec<&str> = equalized.lines().skip(3).take(8).collect();
+        assert_eq!(box_lines.len(), 8);
+        for line in &box_lines {
+            assert_eq!(
+                line_display_columns(line),
+                32,
+                "every row of the closed CJK box must align to 32 columns: {line:?}"
+            );
+        }
+
+        let rust_block = blocks[1].code_block.as_ref().expect("rust code block");
+        assert_eq!(rust_block.language.as_str(), "rust");
+        assert_eq!(
+            rust_block.fence_title.as_ref().map(|s| s.as_str()),
+            Some("src/main.rs")
+        );
+        assert_eq!(rust_block.highlight_lang, Some("rust"));
+        assert!(rust_block.diagram_code.is_none());
+
+        let unlabeled = blocks[2].code_block.as_ref().expect("unlabeled block");
+        assert_eq!(unlabeled.language.as_str(), "text");
+        assert_eq!(unlabeled.highlight_lang, None);
+        assert!(unlabeled.diagram_code.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn code_block_frame_renders_header_copy_action_and_straight_cjk_diagram_borders() {
+        use matou_native_runtime::conversation::{
+            ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+        };
+        let mut cx = TestAppContext::single();
+        let light = resolve_builtin_skin(AppTheme::Light, 1);
+        let md = "### 正常切换\n\n```text\n底栏\nDeepSeek-V4.1-Flash ▾\n        ↓\n┌─────────────────────────────┐\n│ 模型                         │\n│ ✓ DeepSeek-V4.1-Flash    1M │\n│   DeepSeek-V4-Pro        1M │\n│                             │\n│ 推理强度                     │\n│ 默认   none   low  high  max │\n└─────────────────────────────┘\n        ↓ 点击 Pro\nDeepSeek-V4-Pro ▾\n```";
+        let blocks = markdown_blocks(md);
+        let code_offset = blocks[1].offset;
+
+        let host = cx.add_window(|_, cx| {
+            let mut v = ConversationView::new(light.clone(), cx);
+            v.apply(
+                EventEnvelope {
+                    meta: EventMeta {
+                        provider: ProviderId::Codex,
+                        card_id: "card".into(),
+                        session_id: "session".into(),
+                        generation: 1,
+                        sequence: 1,
+                    },
+                    event: ConversationEvent::MessageDone {
+                        turn_id: "t1".into(),
+                        item_id: "m1".into(),
+                        role: matou_native_runtime::conversation::MessageRole::Assistant,
+                        text: md.into(),
+                    },
+                },
+                cx,
+            );
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(640.), px(900.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let frame_sel: &'static str =
+            Box::leak(format!("conversation-md-codeblock-{code_offset}").into_boxed_str());
+        let header_sel: &'static str =
+            Box::leak(format!("conversation-md-codeheader-{code_offset}").into_boxed_str());
+        let copy_sel: &'static str =
+            Box::leak(format!("conversation-md-codecopy-{code_offset}").into_boxed_str());
+        assert!(visual.debug_bounds(frame_sel).is_some());
+        assert!(visual.debug_bounds(header_sel).is_some());
+
+        // Rows 3..=10 are the closed box rows; all 8 rendered row widths must match within 0.5px!
+        let mut box_rights = Vec::new();
+        for r in 3..=10 {
+            let sel: &'static str =
+                Box::leak(format!("conversation-md-diagram-{code_offset}-r{r}").into_boxed_str());
+            let row_bounds = visual.debug_bounds(sel).expect("diagram box row bounds");
+            box_rights.push(row_bounds.right());
+        }
+        let first_right = box_rights[0];
+        for (idx, right) in box_rights.iter().enumerate() {
+            assert!(
+                (*right - first_right).abs() <= px(0.5),
+                "box row {} right edge {:?} misaligned from top border {:?}",
+                idx + 3,
+                right,
+                first_right
+            );
+        }
+
+        // Clicking the header Copy button copies the clean raw code block without fences.
+        let copy_bounds = visual.debug_bounds(copy_sel).expect("copy button bounds");
+        visual.simulate_click(copy_bounds.center(), Modifiers::none());
+        let clipped = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(clipped.starts_with("底栏\nDeepSeek-V4.1-Flash ▾"));
+        assert!(clipped.ends_with("DeepSeek-V4-Pro ▾"));
+        assert!(!clipped.contains("```"));
     }
 }

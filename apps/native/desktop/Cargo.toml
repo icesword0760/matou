@@ -11,7 +11,7 @@ conversation-fake = ["matou-native-runtime/conversation-fake"]
 [dependencies]
 anyhow = "1"
 async-channel = "2"
-gpui-component = { version = "=0.5.1", default-features = false }
+gpui-component = { version = "=0.5.1", default-features = false, features = ["tree-sitter-languages"] }
 matou-native-core = { path = "../core" }
 matou-native-terminal = { path = "../terminal" }
 matou-native-runtime = { path = "../runtime" }
