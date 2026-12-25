@@ -2,11 +2,13 @@ use std::{cell::Cell, rc::Rc};
 
 use matou_native_core::sessions::InterfaceLocale;
 use matou_native_runtime::conversation::{
-    EventMeta, ProcessGroup, ProcessGroupId, ProcessGroupStatus, ProviderId,
+    EventMeta, LiveTurnInfo, LiveTurnStatus, ProcessGroup, ProcessGroupId, ProcessGroupStatus,
+    ProviderId,
 };
 
 use super::{
-    process_group::{GroupActivity, group_activity},
+    process_group::{Category, GroupActivity, classify, group_activity},
+    turn_fold::{ActionBarMeta, TurnFoldStats, bounded_turn_duration, is_foldable_interim_reply},
     *,
 };
 
@@ -14,6 +16,21 @@ use super::{
 pub(super) enum LiveRow {
     Item(TimelineItemId),
     Group(ProcessGroupId, TimelineItemId),
+    TurnFold(ProcessGroupId, TimelineItemId),
+    TurnTail {
+        closing_id: TimelineItemId,
+        meta: ActionBarMeta,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct LiveTurnFold {
+    pub(super) id: ProcessGroupId,
+    pub(super) members: Vec<TimelineItemId>,
+    pub(super) status: ProcessGroupStatus,
+    pub(super) stats: TurnFoldStats,
+    pub(super) reason: Option<String>,
+    pub(super) full_reason: Option<String>,
 }
 
 pub(super) struct GroupDisclosure {
@@ -69,6 +86,7 @@ pub(super) struct GroupHeader<'a> {
     pub(super) selector: String,
     pub(super) status: ProcessGroupStatus,
     pub(super) activity: &'a GroupActivity,
+    pub(super) hybrid_stats: Option<TurnFoldStats>,
     pub(super) reason: Option<&'a str>,
     pub(super) full_reason: Option<&'a str>,
 }
@@ -81,6 +99,9 @@ pub(super) struct LiveRows {
     pub(super) positions: HashMap<TimelineItemId, usize>,
     pub(super) group_positions: HashMap<ProcessGroupId, usize>,
     groups: HashMap<ProcessGroupId, GroupDisclosure>,
+    turn_folds: HashMap<ProcessGroupId, LiveTurnFold>,
+    action_bars: HashMap<TimelineItemId, ActionBarMeta>,
+    pub(super) latest_action_index: Option<usize>,
     pub(super) viewport: Rc<Cell<Size<Pixels>>>,
 }
 
@@ -108,6 +129,7 @@ impl LiveRows {
     fn update(
         &mut self,
         timeline: &Timeline,
+        provider: Option<ProviderId>,
     ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         let revision = timeline.live_layout_revision();
         if revision == self.revision {
@@ -115,57 +137,411 @@ impl LiveRows {
         }
         self.revision = revision;
         let mut rows = Vec::new();
+        let prev_action_bars = std::mem::take(&mut self.action_bars);
         self.positions.clear();
         self.group_positions.clear();
-        for item in timeline.items() {
-            if self.positions.contains_key(&item.id)
-                || timeline.tool_is_represented_by_request(&item.id)
-                || matches!(&item.kind, TimelineKind::AssistantText { text, .. } if text.trim().is_empty())
-            {
-                continue;
-            }
-            let index = rows.len();
-            if let Some(group) = timeline.process_group_for(&item.id) {
-                rows.push(LiveRow::Group(group.id, item.id.clone()));
-                self.group_positions.insert(group.id, index);
-                self.positions.extend(
-                    group
-                        .members
-                        .iter()
-                        .map(|member| (member.item_id.clone(), index)),
-                );
-            } else {
+        self.turn_folds.clear();
+
+        let visible_items: Vec<&TimelineItem> = timeline
+            .items()
+            .iter()
+            .filter(|item| {
+                !timeline.tool_is_represented_by_request(&item.id)
+                    && !matches!(&item.kind, TimelineKind::AssistantText { text, .. } if text.trim().is_empty())
+            })
+            .collect();
+
+        let mut cursor = 0usize;
+        while cursor < visible_items.len() {
+            let item = visible_items[cursor];
+            if matches!(
+                item.kind,
+                TimelineKind::UserText { .. }
+                    | TimelineKind::CompactionBoundary
+                    | TimelineKind::Approval { .. }
+                    | TimelineKind::Question { .. }
+            ) {
+                let index = rows.len();
                 rows.push(LiveRow::Item(item.id.clone()));
                 self.positions.insert(item.id.clone(), index);
+                cursor += 1;
+                continue;
             }
+
+            let turn = timeline.turn_for_item(item);
+            let Some(settled_turn) = turn.filter(|t| t.status != LiveTurnStatus::Running) else {
+                // Active/running turn or untracked standalone item: keep open
+                // for real-time observation and suppress premature action bars.
+                if let Some(group) = timeline.process_group_for(&item.id) {
+                    if !self.group_positions.contains_key(&group.id) {
+                        let index = rows.len();
+                        rows.push(LiveRow::Group(group.id, item.id.clone()));
+                        self.group_positions.insert(group.id, index);
+                        self.positions.extend(
+                            group
+                                .members
+                                .iter()
+                                .map(|member| (member.item_id.clone(), index)),
+                        );
+                    }
+                } else if !self.positions.contains_key(&item.id) {
+                    if turn.is_none()
+                        && matches!(&item.kind, TimelineKind::AssistantText { text, streaming: false } if is_live_error_text(text))
+                    {
+                        self.action_bars.insert(
+                            item.id.clone(),
+                            ActionBarMeta {
+                                branch_unavailable: true,
+                            },
+                        );
+                    }
+                    let index = rows.len();
+                    rows.push(LiveRow::Item(item.id.clone()));
+                    self.positions.insert(item.id.clone(), index);
+                }
+                cursor += 1;
+                continue;
+            };
+
+            // Collect contiguous items belonging to this settled turn segment.
+            let start = cursor;
+            cursor += 1;
+            while cursor < visible_items.len() {
+                let candidate = visible_items[cursor];
+                if matches!(
+                    candidate.kind,
+                    TimelineKind::UserText { .. }
+                        | TimelineKind::CompactionBoundary
+                        | TimelineKind::Approval { .. }
+                        | TimelineKind::Question { .. }
+                ) {
+                    break;
+                }
+                let same_turn = timeline
+                    .turn_for_item(candidate)
+                    .is_some_and(|t| {
+                        t.generation == settled_turn.generation
+                            && t.turn_id == settled_turn.turn_id
+                    });
+                if !same_turn {
+                    break;
+                }
+                cursor += 1;
+            }
+            self.project_settled_live_segment(
+                timeline,
+                provider,
+                settled_turn,
+                &visible_items[start..cursor],
+                &mut rows,
+            );
         }
+
+        let has_running_tail = timeline
+            .turns()
+            .last()
+            .is_some_and(|t| t.status == LiveTurnStatus::Running);
+        self.latest_action_index = if has_running_tail {
+            None
+        } else {
+            rows.iter().rposition(|row| match row {
+                LiveRow::Item(id) => self.action_bars.contains_key(id),
+                LiveRow::TurnTail { .. } => true,
+                _ => false,
+            })
+        };
+
+        let same_row = |old: &LiveRow, new: &LiveRow| -> bool {
+            old == new
+                && match (old, new) {
+                    (LiveRow::Item(old_id), LiveRow::Item(new_id)) => {
+                        prev_action_bars.get(old_id) == self.action_bars.get(new_id)
+                    }
+                    _ => true,
+                }
+        };
+
         let prefix = self
             .rows
             .iter()
             .zip(&rows)
-            .take_while(|(old, new)| old == new)
+            .take_while(|(old, new)| same_row(old, new))
             .count();
         let suffix = self.rows[prefix..]
             .iter()
             .rev()
             .zip(rows[prefix..].iter().rev())
-            .take_while(|(old, new)| old == new)
+            .take_while(|(old, new)| same_row(old, new))
             .count();
         let old_changed = prefix..self.rows.len() - suffix;
         let new_changed = prefix..rows.len() - suffix;
         self.rows = rows;
         (!old_changed.is_empty() || !new_changed.is_empty()).then_some((old_changed, new_changed))
     }
+
+    fn project_settled_live_segment(
+        &mut self,
+        timeline: &Timeline,
+        provider: Option<ProviderId>,
+        turn: &LiveTurnInfo,
+        segment: &[&TimelineItem],
+        rows: &mut Vec<LiveRow>,
+    ) {
+        let is_tool = |item: &&TimelineItem| matches!(item.kind, TimelineKind::Tool { .. });
+        let is_assistant =
+            |item: &&TimelineItem| matches!(item.kind, TimelineKind::AssistantText { .. });
+
+        let Some(closing_idx) = segment.iter().rposition(is_assistant) else {
+            // Tool-only settled turn: keep existing ProcessGroup projection so
+            // failure tooltips, manually opened groups, and category summaries hold.
+            self.emit_settled_live_items(timeline, segment, false, rows);
+            return;
+        };
+
+        let has_tools = segment.iter().any(is_tool);
+        if !has_tools {
+            for (idx, item) in segment.iter().enumerate() {
+                if idx == closing_idx {
+                    let branch_unavailable =
+                        live_branch_unavailable(timeline, provider, turn, item, false);
+                    self.action_bars
+                        .insert(item.id.clone(), ActionBarMeta { branch_unavailable });
+                }
+                let index = rows.len();
+                rows.push(LiveRow::Item(item.id.clone()));
+                self.positions.insert(item.id.clone(), index);
+            }
+            return;
+        }
+
+        let mut fold_end = closing_idx;
+        for idx in 0..closing_idx {
+            let TimelineKind::AssistantText { text, .. } = &segment[idx].kind else {
+                continue;
+            };
+            let next_assistant = segment[idx + 1..=closing_idx]
+                .iter()
+                .position(is_assistant)
+                .map(|offset| idx + 1 + offset)
+                .unwrap_or(closing_idx);
+            let followed_by_tool = segment[idx + 1..next_assistant].iter().any(is_tool);
+            if !(followed_by_tool && is_foldable_interim_reply(text)) {
+                fold_end = idx;
+                break;
+            }
+        }
+
+        let fold_slice = &segment[..fold_end];
+        if fold_slice.iter().any(is_tool) {
+            let first = fold_slice[0];
+            let fold_id = ProcessGroupId {
+                generation: turn.generation,
+                anchor_sequence: first.sequence,
+            };
+            // Preserve user-expanded state if any member tool group was opened while running.
+            let was_open = fold_slice.iter().any(|item| {
+                timeline
+                    .process_group_for(&item.id)
+                    .and_then(|g| self.groups.get(&g.id))
+                    .is_some_and(|d| d.open)
+            });
+            if was_open && let Some(existing) = self.groups.get_mut(&fold_id) {
+                existing.open = true;
+            }
+
+            let mut tool_calls = 0usize;
+            let mut subagent_calls = 0usize;
+            let mut failed_calls = 0usize;
+            let mut all_settled = true;
+            let mut interim_messages = 0usize;
+            let mut reason: Option<String> = None;
+            let mut full_reason: Option<String> = None;
+
+            for item in fold_slice {
+                match &item.kind {
+                    TimelineKind::Tool {
+                        name,
+                        status,
+                        detail,
+                        ..
+                    } => {
+                        let (category, _) = classify(name, detail);
+                        if category == Category::Subagents {
+                            subagent_calls += 1;
+                        } else {
+                            tool_calls += 1;
+                        }
+                        if *status == Some(ToolStatus::Failed) {
+                            failed_calls += 1;
+                        }
+                        if !matches!(status, Some(ToolStatus::Succeeded | ToolStatus::Failed)) {
+                            all_settled = false;
+                        }
+                        if reason.is_none()
+                            && let Some(pg) = timeline.process_group_for(&item.id)
+                        {
+                            reason = pg.reason.map(str::to_owned);
+                            full_reason = pg.full_reason.map(str::to_owned);
+                        }
+                    }
+                    TimelineKind::AssistantText { .. } => {
+                        interim_messages += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            let closing_is_error = matches!(
+                &segment[closing_idx].kind,
+                TimelineKind::AssistantText { text, .. } if is_live_error_text(text)
+            );
+            let status = if turn.status == LiveTurnStatus::Failed || closing_is_error {
+                ProcessGroupStatus::Failed
+            } else if turn.status == LiveTurnStatus::Interrupted {
+                ProcessGroupStatus::Interrupted
+            } else if all_settled {
+                ProcessGroupStatus::Completed
+            } else {
+                ProcessGroupStatus::Unknown
+            };
+            let stats = TurnFoldStats {
+                duration_ms: bounded_turn_duration(turn.started_at_ms, turn.ended_at_ms),
+                tool_calls,
+                subagent_calls,
+                interim_messages,
+                failed_calls,
+                interrupted: turn.status == LiveTurnStatus::Interrupted,
+            };
+            let index = rows.len();
+            rows.push(LiveRow::TurnFold(fold_id, first.id.clone()));
+            self.group_positions.insert(fold_id, index);
+            for item in fold_slice {
+                self.positions.insert(item.id.clone(), index);
+            }
+            self.turn_folds.insert(
+                fold_id,
+                LiveTurnFold {
+                    id: fold_id,
+                    members: fold_slice.iter().map(|item| item.id.clone()).collect(),
+                    status,
+                    stats,
+                    reason,
+                    full_reason,
+                },
+            );
+        } else {
+            self.emit_settled_live_items(timeline, fold_slice, true, rows);
+        }
+
+        let mid_slice = &segment[fold_end..closing_idx];
+        self.emit_settled_live_items(timeline, mid_slice, true, rows);
+
+        let closing_item = segment[closing_idx];
+        let trailing_slice = &segment[closing_idx + 1..];
+        let has_trailing_tools = trailing_slice.iter().any(is_tool);
+        let branch_unavailable =
+            live_branch_unavailable(timeline, provider, turn, closing_item, has_trailing_tools);
+
+        if has_trailing_tools {
+            let closing_index = rows.len();
+            rows.push(LiveRow::Item(closing_item.id.clone()));
+            self.positions.insert(closing_item.id.clone(), closing_index);
+            self.emit_settled_live_items(timeline, trailing_slice, true, rows);
+            rows.push(LiveRow::TurnTail {
+                closing_id: closing_item.id.clone(),
+                meta: ActionBarMeta { branch_unavailable },
+            });
+        } else {
+            self.action_bars.insert(
+                closing_item.id.clone(),
+                ActionBarMeta { branch_unavailable },
+            );
+            let closing_index = rows.len();
+            rows.push(LiveRow::Item(closing_item.id.clone()));
+            self.positions.insert(closing_item.id.clone(), closing_index);
+            self.emit_settled_live_items(timeline, trailing_slice, true, rows);
+        }
+    }
+
+    fn emit_settled_live_items(
+        &mut self,
+        timeline: &Timeline,
+        slice: &[&TimelineItem],
+        unwrap_single_completed_tool: bool,
+        rows: &mut Vec<LiveRow>,
+    ) {
+        for item in slice {
+            if self.positions.contains_key(&item.id) {
+                continue;
+            }
+            if let Some(group) = timeline.process_group_for(&item.id) {
+                let already_open = self.groups.get(&group.id).is_some_and(|d| d.open);
+                if unwrap_single_completed_tool
+                    && group.members.len() == 1
+                    && group.status == ProcessGroupStatus::Completed
+                    && group.reason.is_none()
+                    && !already_open
+                {
+                    let index = rows.len();
+                    rows.push(LiveRow::Item(item.id.clone()));
+                    self.positions.insert(item.id.clone(), index);
+                } else {
+                    let index = rows.len();
+                    rows.push(LiveRow::Group(group.id, item.id.clone()));
+                    self.group_positions.insert(group.id, index);
+                    self.positions.extend(
+                        group
+                            .members
+                            .iter()
+                            .map(|member| (member.item_id.clone(), index)),
+                    );
+                }
+            } else {
+                let index = rows.len();
+                rows.push(LiveRow::Item(item.id.clone()));
+                self.positions.insert(item.id.clone(), index);
+            }
+        }
+    }
+}
+
+fn is_live_error_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("错误：") || trimmed.starts_with("Error:")
+}
+
+fn live_branch_unavailable(
+    timeline: &Timeline,
+    provider: Option<ProviderId>,
+    turn: &LiveTurnInfo,
+    closing_item: &TimelineItem,
+    has_trailing_tools: bool,
+) -> bool {
+    if has_trailing_tools || turn.status != LiveTurnStatus::Completed {
+        return true;
+    }
+    if let TimelineKind::AssistantText { text, .. } = &closing_item.kind
+        && is_live_error_text(text)
+    {
+        return true;
+    }
+    if matches!(provider, Some(ProviderId::Claude | ProviderId::Codex))
+        && !timeline.has_checkpoint(&closing_item.id)
+    {
+        return true;
+    }
+    false
 }
 
 impl ConversationView {
     pub(super) fn sync_live_rows(&mut self, prefix: usize, cx: &mut Context<Self>) {
-        let Some((old, new)) = self.live_rows.update(&self.timeline) else {
+        let provider = self.provider.map(|p| p.id());
+        let Some((old, new)) = self.live_rows.update(&self.timeline, provider) else {
             return;
         };
         let focusable = self.live_rows.rows[new].iter().map(|row| match row {
-            LiveRow::Item(_) => None,
-            LiveRow::Group(id, _) => Some(
+            LiveRow::Item(_) | LiveRow::TurnTail { .. } => None,
+            LiveRow::Group(id, _) | LiveRow::TurnFold(id, _) => Some(
                 self.live_rows
                     .groups
                     .entry(*id)
@@ -184,22 +560,40 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let is_latest = self.live_rows.latest_action_index == Some(index);
         match self.live_rows.rows.get(index) {
-            Some(LiveRow::Item(id)) => self
-                .timeline
-                .item(id)
-                .map_or_else(div, |item| self.render_row(item, window, cx)),
+            Some(LiveRow::Item(id)) => {
+                let action_bar = self.live_rows.action_bars.get(id).copied();
+                self.timeline
+                    .item(id)
+                    .map_or_else(div, |item| {
+                        self.render_row(item, action_bar, is_latest, window, cx)
+                    })
+            }
             Some(LiveRow::Group(_, first)) => self
                 .timeline
                 .process_group_for(first)
                 .map_or_else(div, |group| self.render_group(&group, window, cx)),
+            Some(LiveRow::TurnFold(id, _)) => self
+                .live_rows
+                .turn_folds
+                .get(id)
+                .cloned()
+                .map_or_else(div, |fold| self.render_live_turn_fold(&fold, window, cx)),
+            Some(LiveRow::TurnTail { closing_id, meta }) => self
+                .timeline
+                .item(closing_id)
+                .map_or_else(div, |item| {
+                    self.render_live_turn_tail(item, *meta, is_latest, cx)
+                }),
             None => div(),
         }
     }
 
     pub(super) fn live_flow_kind(&self, index: usize) -> FlowKind {
         match self.live_rows.rows.get(index) {
-            Some(LiveRow::Group(..)) => FlowKind::Tool,
+            Some(LiveRow::Group(..) | LiveRow::TurnFold(..)) => FlowKind::Tool,
+            Some(LiveRow::TurnTail { .. }) => FlowKind::Other,
             Some(LiveRow::Item(id)) => match self.timeline.item(id).map(|item| &item.kind) {
                 Some(TimelineKind::AssistantText { .. }) => FlowKind::Assistant,
                 Some(TimelineKind::UserText { .. }) => FlowKind::User,
@@ -216,6 +610,15 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(&index) = self.live_rows.positions.get(item)
+            && let Some(LiveRow::TurnFold(id, _)) = self.live_rows.rows.get(index)
+        {
+            let id = *id;
+            if self.live_rows.groups.get(&id).is_some_and(|g| !g.open) {
+                self.toggle_process_group(id, false, window, cx);
+            }
+            return;
+        }
         let Some(group) = self.timeline.process_group_for(item) else {
             return;
         };
@@ -293,6 +696,7 @@ impl ConversationView {
                 selector: format!("conversation-process-head-{}", id.anchor_sequence),
                 status: group.status,
                 activity: &activity,
+                hybrid_stats: None,
                 reason: group.reason.or(fallback_reason),
                 full_reason: group.full_reason,
             },
@@ -302,6 +706,122 @@ impl ConversationView {
             move |view, window, cx| view.toggle_process_group(id, running, window, cx),
             |style, window, cx| self.render_group_body(group, state, style, window, cx),
         )
+    }
+
+    fn render_live_turn_fold(
+        &self,
+        fold: &LiveTurnFold,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = &self.live_rows.groups[&fold.id];
+        let mut categories = Vec::new();
+        for member_id in &fold.members {
+            if let Some(TimelineKind::Tool { name, detail, .. }) =
+                self.timeline.item(member_id).map(|item| &item.kind)
+            {
+                categories.push(classify(name, detail).0);
+            }
+        }
+        let activity = GroupActivity::completed(categories);
+        let fallback_reason = terminal_group_label(fold.status, self.strip_locale);
+        let id = fold.id;
+        let members = fold.members.clone();
+        self.render_process_group(
+            GroupHeader {
+                key: format!("turn-fold:{}:{}", id.generation, id.anchor_sequence).into(),
+                selector: format!("conversation-process-head-{}", id.anchor_sequence),
+                status: fold.status,
+                activity: &activity,
+                hybrid_stats: Some(fold.stats),
+                reason: fold.reason.as_deref().or(fallback_reason),
+                full_reason: fold.full_reason.as_deref(),
+            },
+            state,
+            window,
+            cx,
+            move |view, window, cx| view.toggle_process_group(id, false, window, cx),
+            |style, window, cx| {
+                let items = members.iter().filter_map(|member_id| {
+                    let item = self.timeline.item(member_id)?;
+                    let key = format!("turn-fold-member:{:?}", item.id).into();
+                    Some((key, item))
+                });
+                self.render_process_members(state, items, window, cx, |item, scroll, window, cx| {
+                    match &item.kind {
+                        TimelineKind::Tool { .. } => (
+                            self.render_live_tool(item, style, Some(scroll), window, cx),
+                            self.expanded_tools.contains(&item.id),
+                        ),
+                        TimelineKind::AssistantText { text, .. } => {
+                            let md_key = SharedString::from(format!(
+                                "{:?}:fold-note:{:?}",
+                                cx.entity_id(),
+                                item.id
+                            ));
+                            let note = div()
+                                .debug_selector(|| {
+                                    format!("conversation-folded-note-{}", item.sequence)
+                                })
+                                .w_full()
+                                .min_w_0()
+                                .my(px(2.))
+                                .pl(px(10.))
+                                .border_l_2()
+                                .border_color(rgba(style.border_l2))
+                                .text_size(px(13.))
+                                .line_height(px(20.))
+                                .text_color(rgba(style.secondary))
+                                .child(conversation_skin::assistant_markdown(
+                                    md_key,
+                                    text,
+                                    &self.skin,
+                                    window,
+                                    cx,
+                                ));
+                            (note, false)
+                        }
+                        _ => (div(), false),
+                    }
+                })
+            },
+        )
+    }
+
+    fn render_live_turn_tail(
+        &self,
+        closing_item: &TimelineItem,
+        meta: ActionBarMeta,
+        is_latest: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let style = ConversationStyle::resolve(&self.skin);
+        let TimelineKind::AssistantText { text, .. } = &closing_item.kind else {
+            return div();
+        };
+        let key = SharedString::from(format!("{:?}:{:?}:tail", cx.entity_id(), closing_item.id));
+        let position = format!("live:{}:{}", closing_item.id.generation, closing_item.sequence);
+        let copied = self.copied_message.as_ref().is_some_and(|(id, _)| id == &key);
+        let bar = self
+            .turn_tail_actions(
+                key,
+                closing_item.observed_at_ms,
+                position,
+                meta.branch_unavailable,
+                text.clone(),
+                style,
+                cx,
+            )
+            .debug_selector(|| format!("conversation-turn-tail-{}", closing_item.sequence))
+            .opacity(if copied {
+                1.
+            } else if is_latest {
+                0.78
+            } else {
+                0.6
+            })
+            .hover(|row| row.opacity(1.));
+        message_row(&style).child(message_column(&style).child(bar))
     }
 
     fn process_viewport(&self) -> Size<Pixels> {
@@ -327,6 +847,7 @@ impl ConversationView {
             selector,
             status,
             activity,
+            hybrid_stats,
             reason,
             full_reason,
         } = header;
@@ -363,6 +884,37 @@ impl ConversationView {
             let detail =
                 detail.filter(|detail| text_width(&format!("{label} · {detail}")) <= width);
             (label.to_owned(), detail, width)
+        } else if let Some(stats) = hybrid_stats {
+            let candidates = stats.summary_candidates(locale);
+            let activity_hint = (stats.duration_ms.is_none()
+                && stats.interim_messages == 0
+                && stats.failed_calls == 0
+                && (stats.tool_calls + stats.subagent_calls) > 0)
+                .then(|| activity.completed_label(locale, 2));
+            let detail = reason.map(|reason| {
+                let richest = &candidates[0];
+                if text_width(&format!("{richest} · {reason}")) <= width {
+                    reason
+                } else {
+                    terminal_label.unwrap_or(reason)
+                }
+            });
+            let summary_width =
+                width - detail.map_or(px(0.), |detail| text_width(&format!(" · {detail}")).ceil());
+            let chosen = candidates
+                .iter()
+                .find(|label| text_width(label) <= summary_width)
+                .cloned()
+                .unwrap_or_else(|| candidates.last().cloned().unwrap_or_default());
+            if detail.is_none()
+                && let Some(ref hint) = activity_hint
+                && text_width(&format!("{chosen} · {hint}")) <= width
+            {
+                let combined = format!("{chosen} · {hint}");
+                (combined, None, width)
+            } else {
+                (chosen, detail, summary_width)
+            }
         } else {
             let full_summary = activity.completed_label(locale, 3);
             let detail = reason.map(|reason| {
@@ -387,7 +939,11 @@ impl ConversationView {
         };
         // Never suppress a failure, an interrupted operation or a pending
         // request. The disclosure keeps its original children and focus.
-        let reduced=self.preferences.compact_tools && status==Completed && !state.open && reason.is_none();
+        let reduced = self.preferences.compact_tools
+            && status == Completed
+            && !state.open
+            && reason.is_none()
+            && hybrid_stats.is_none();
         let summary=if reduced { locale.text("已完成 · 查看过程","Completed · Show steps").to_owned() } else {summary};
         let detail=if reduced {None}else{detail};
         let tip = detail.and_then(|display| {
@@ -484,7 +1040,13 @@ impl ConversationView {
                     .flex()
                     .justify_center()
                     .text_color(rgba(style.tertiary))
-                    .opacity(if focused { 1. } else { 0. })
+                    .opacity(if focused {
+                        1.
+                    } else if hybrid_stats.is_some() {
+                        0.62
+                    } else {
+                        0.
+                    })
                     .group_hover(key.clone(), |arrow| arrow.opacity(1.))
                     .debug_selector(|| "conversation-process-arrow".into())
                     .child(if state.open { "⌄" } else { "›" }),
@@ -728,11 +1290,11 @@ mod tests {
     }
 
     fn group(view: &ConversationView) -> (&GroupDisclosure, ProcessGroupId) {
-        let LiveRow::Group(id, _) = view
+        let (LiveRow::Group(id, _) | LiveRow::TurnFold(id, _)) = view
             .live_rows
             .rows
             .iter()
-            .find(|row| matches!(row, LiveRow::Group(..)))
+            .find(|row| matches!(row, LiveRow::Group(..) | LiveRow::TurnFold(..)))
             .unwrap()
         else {
             unreachable!()

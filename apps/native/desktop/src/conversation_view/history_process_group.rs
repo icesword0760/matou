@@ -5,7 +5,10 @@ use matou_native_runtime::conversation::{
     history::{HistoryItemKind, HistoryRow},
 };
 
-use super::process_group::{GroupActivity, historical_category};
+use super::{
+    process_group::{Category, GroupActivity, historical_category},
+    turn_fold::{ActionBarMeta, TurnFoldStats, bounded_turn_duration, is_foldable_interim_reply},
+};
 
 pub(super) enum HistoryEntry {
     Row(HistoryRow),
@@ -16,6 +19,31 @@ pub(super) struct HistoryProcessGroup {
     pub(super) members: Vec<HistoryRow>,
     pub(super) activity: GroupActivity,
     pub(super) status: ProcessGroupStatus,
+}
+
+pub(super) struct TimelineTurnFold {
+    pub(super) members: Vec<HistoryRow>,
+    pub(super) activity: GroupActivity,
+    pub(super) status: ProcessGroupStatus,
+    pub(super) stats: TurnFoldStats,
+}
+
+pub(super) struct TimelineTurnTail {
+    pub(super) synthetic_row: HistoryRow,
+    pub(super) closing_assistant_id: String,
+    pub(super) copy_text: String,
+    pub(super) timestamp_ms: Option<u64>,
+    pub(super) meta: ActionBarMeta,
+}
+
+pub(super) enum TimelineEntry {
+    Row {
+        row: HistoryRow,
+        action_bar: Option<ActionBarMeta>,
+    },
+    Group(HistoryProcessGroup),
+    TurnFold(TimelineTurnFold),
+    TurnTail(TimelineTurnTail),
 }
 
 pub(super) fn blank_assistant(row: &HistoryRow) -> bool {
@@ -162,6 +190,496 @@ fn group_status(
     } else {
         ProcessGroupStatus::Unknown
     }
+}
+
+fn is_timeline_tool(row: &HistoryRow) -> bool {
+    matches!(row.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+        && row.payload.get("taskId").is_none()
+}
+
+fn assistant_plain_text(row: &HistoryRow) -> Option<&str> {
+    (row.kind == HistoryItemKind::Assistant)
+        .then(|| row.payload.as_str())
+        .flatten()
+}
+
+fn is_error_assistant(row: &HistoryRow) -> bool {
+    assistant_plain_text(row).is_some_and(|text| {
+        let trimmed = text.trim_start();
+        trimmed.starts_with("错误：") || trimmed.starts_with("Error:")
+    })
+}
+
+fn row_is_failed_tool(row: &HistoryRow) -> bool {
+    row.payload["status"] == "Failed"
+        || row.payload["is_error"] == true
+        || row.payload["isError"] == true
+}
+
+/// Project one page of the main card conversation timeline with turn-level
+/// process folding, single-tool unwrapping, and turn-tail-only action bars.
+pub(super) fn project_timeline_page(
+    provider: ProviderId,
+    rows: impl IntoIterator<Item = Option<HistoryRow>>,
+) -> Vec<TimelineEntry> {
+    let mut entries = Vec::new();
+    let mut opening_user_ts: Option<u64> = None;
+    let mut has_opening_user = false;
+    let mut codex_turn: Option<u64> = None;
+    let mut turn_items: Vec<HistoryRow> = Vec::new();
+
+    let flush_turn = |opening_ts: &mut Option<u64>,
+                      has_user: &mut bool,
+                      codex_idx: &mut Option<u64>,
+                      items: &mut Vec<HistoryRow>,
+                      cut_by_gap: bool,
+                      out: &mut Vec<TimelineEntry>| {
+        if !items.is_empty() {
+            let body = std::mem::take(items);
+            project_turn_body(provider, *opening_ts, *has_user, body, cut_by_gap, out);
+        }
+        *opening_ts = None;
+        *has_user = false;
+        *codex_idx = None;
+    };
+
+    for maybe_row in rows {
+        let Some(row) = maybe_row else {
+            flush_turn(
+                &mut opening_user_ts,
+                &mut has_opening_user,
+                &mut codex_turn,
+                &mut turn_items,
+                true,
+                &mut entries,
+            );
+            continue;
+        };
+        if blank_assistant(&row) {
+            continue;
+        }
+        if matches!(
+            row.kind,
+            HistoryItemKind::Compaction | HistoryItemKind::CompactionSummary
+        ) {
+            flush_turn(
+                &mut opening_user_ts,
+                &mut has_opening_user,
+                &mut codex_turn,
+                &mut turn_items,
+                false,
+                &mut entries,
+            );
+            entries.push(TimelineEntry::Row {
+                row,
+                action_bar: None,
+            });
+            continue;
+        }
+        if row.kind == HistoryItemKind::User {
+            flush_turn(
+                &mut opening_user_ts,
+                &mut has_opening_user,
+                &mut codex_turn,
+                &mut turn_items,
+                false,
+                &mut entries,
+            );
+            if row.payload.get("questionReply").is_none() {
+                opening_user_ts = row.timestamp_ms;
+                has_opening_user = true;
+            }
+            entries.push(TimelineEntry::Row {
+                row,
+                action_bar: None,
+            });
+            continue;
+        }
+        if provider == ProviderId::Codex
+            && let Some(turn_idx) = row.payload["turnIndex"].as_u64()
+        {
+            if codex_turn.is_some_and(|prev| prev != turn_idx) {
+                flush_turn(
+                    &mut opening_user_ts,
+                    &mut has_opening_user,
+                    &mut codex_turn,
+                    &mut turn_items,
+                    false,
+                    &mut entries,
+                );
+            }
+            codex_turn = Some(turn_idx);
+        }
+        // Adjacent assistant rows with no tools between them in a promptless
+        // slice belong to separate turns rather than pre-tool commentary.
+        if row.kind == HistoryItemKind::Assistant
+            && !has_opening_user
+            && turn_items
+                .last()
+                .is_some_and(|prev| prev.kind == HistoryItemKind::Assistant)
+        {
+            flush_turn(
+                &mut opening_user_ts,
+                &mut has_opening_user,
+                &mut codex_turn,
+                &mut turn_items,
+                false,
+                &mut entries,
+            );
+        }
+        turn_items.push(row);
+    }
+
+    flush_turn(
+        &mut opening_user_ts,
+        &mut has_opening_user,
+        &mut codex_turn,
+        &mut turn_items,
+        false,
+        &mut entries,
+    );
+    entries
+}
+
+fn project_turn_body(
+    provider: ProviderId,
+    opening_user_ts: Option<u64>,
+    has_opening_user: bool,
+    items: Vec<HistoryRow>,
+    cut_by_gap: bool,
+    entries: &mut Vec<TimelineEntry>,
+) {
+    let Some(closing_idx) = items
+        .iter()
+        .rposition(|row| row.kind == HistoryItemKind::Assistant)
+    else {
+        append_timeline_tool_runs(provider, items, entries);
+        return;
+    };
+
+    let has_verified_tools = items
+        .iter()
+        .any(|row| is_timeline_tool(row) && (row.kind == HistoryItemKind::ToolUse || combined_call(provider, row)));
+
+    if !has_verified_tools {
+        // Pure dialogue or orphaned output-only fixtures: do not fold into a
+        // work summary; attach action bars only on turn-ending assistant rows.
+        let total_len = items.len();
+        for (idx, row) in items.into_iter().enumerate() {
+            let is_turn_end_assistant = row.kind == HistoryItemKind::Assistant
+                && (idx == closing_idx || !has_opening_user);
+            let has_trailing = idx == closing_idx && idx + 1 < total_len;
+            let action_bar = (is_turn_end_assistant && !has_trailing).then(|| ActionBarMeta {
+                branch_unavailable: is_error_assistant(&row) || cut_by_gap,
+            });
+            entries.push(TimelineEntry::Row { row, action_bar });
+        }
+        return;
+    }
+
+    // Find the first assistant message that must stay outside the turn fold.
+    // An assistant message before `closing_idx` folds only when it precedes at
+    // least one tool step and matches the short transitional commentary shape.
+    let mut fold_end = closing_idx;
+    for idx in 0..closing_idx {
+        if items[idx].kind != HistoryItemKind::Assistant {
+            continue;
+        }
+        let next_assistant = items[idx + 1..=closing_idx]
+            .iter()
+            .position(|r| r.kind == HistoryItemKind::Assistant)
+            .map(|offset| idx + 1 + offset)
+            .unwrap_or(closing_idx);
+        let followed_by_tool = items[idx + 1..next_assistant].iter().any(is_timeline_tool);
+        let foldable = followed_by_tool
+            && assistant_plain_text(&items[idx]).is_some_and(is_foldable_interim_reply);
+        if !foldable {
+            fold_end = idx;
+            break;
+        }
+    }
+
+    let mut iter = items.into_iter();
+    let fold_candidates: Vec<HistoryRow> = iter.by_ref().take(fold_end).collect();
+    let middle_and_closing: Vec<HistoryRow> = iter.by_ref().take(closing_idx - fold_end + 1).collect();
+    let trailing: Vec<HistoryRow> = iter.collect();
+
+    let closing_ts = middle_and_closing.last().and_then(|r| r.timestamp_ms);
+    let earliest_ts = opening_user_ts.or_else(|| {
+        fold_candidates
+            .iter()
+            .chain(middle_and_closing.iter())
+            .filter_map(|r| r.timestamp_ms)
+            .min()
+    });
+    let latest_ts = closing_ts.or_else(|| {
+        fold_candidates
+            .iter()
+            .chain(middle_and_closing.iter())
+            .filter_map(|r| r.timestamp_ms)
+            .max()
+    });
+    let duration_ms = bounded_turn_duration(earliest_ts, latest_ts);
+
+    let turn_failed = middle_and_closing.last().is_some_and(is_error_assistant);
+    if let Some(turn_fold) = build_turn_fold(provider, fold_candidates, duration_ms, turn_failed) {
+        entries.push(turn_fold);
+    }
+
+    let has_trailing = !trailing.is_empty();
+    let mid_len = middle_and_closing.len();
+    let mut mid_tools = Vec::new();
+    let mut tail_info: Option<(String, String, Option<u64>, bool)> = None;
+
+    for (offset, row) in middle_and_closing.into_iter().enumerate() {
+        let is_closing = offset + 1 == mid_len;
+        if is_timeline_tool(&row) {
+            mid_tools.push(row);
+            continue;
+        }
+        if !mid_tools.is_empty() {
+            append_timeline_tool_runs(provider, std::mem::take(&mut mid_tools), entries);
+        }
+        if is_closing && row.kind == HistoryItemKind::Assistant {
+            let unavailable = is_error_assistant(&row) || cut_by_gap || has_trailing;
+            if has_trailing {
+                let copy_text = assistant_plain_text(&row).unwrap_or_default().to_owned();
+                tail_info = Some((row.id.clone(), copy_text, row.timestamp_ms, unavailable));
+                entries.push(TimelineEntry::Row {
+                    row,
+                    action_bar: None,
+                });
+            } else {
+                entries.push(TimelineEntry::Row {
+                    row,
+                    action_bar: Some(ActionBarMeta {
+                        branch_unavailable: unavailable,
+                    }),
+                });
+            }
+        } else {
+            entries.push(TimelineEntry::Row {
+                row,
+                action_bar: None,
+            });
+        }
+    }
+    if !mid_tools.is_empty() {
+        append_timeline_tool_runs(provider, mid_tools, entries);
+    }
+
+    if has_trailing {
+        append_timeline_tool_runs(provider, trailing, entries);
+        if let Some((closing_id, copy_text, timestamp_ms, branch_unavailable)) = tail_info {
+            let anchor_id = format!("{closing_id}:turn-tail");
+            entries.push(TimelineEntry::TurnTail(TimelineTurnTail {
+                synthetic_row: HistoryRow {
+                    id: anchor_id,
+                    kind: HistoryItemKind::Assistant,
+                    payload: serde_json::Value::String(String::new()),
+                    timestamp_ms,
+                },
+                closing_assistant_id: closing_id,
+                copy_text,
+                timestamp_ms,
+                meta: ActionBarMeta { branch_unavailable },
+            }));
+        }
+    }
+}
+
+fn build_turn_fold(
+    provider: ProviderId,
+    candidates: Vec<HistoryRow>,
+    duration_ms: Option<u64>,
+    turn_failed: bool,
+) -> Option<TimelineEntry> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let has_tool_use_rows = candidates
+        .iter()
+        .any(|row| row.kind == HistoryItemKind::ToolUse);
+    let verified_calls: Vec<&HistoryRow> = candidates
+        .iter()
+        .filter(|row| row.kind == HistoryItemKind::ToolUse || combined_call(provider, row))
+        .collect();
+    if verified_calls.is_empty() {
+        return None;
+    }
+
+    let mut seen_calls = HashSet::new();
+    let mut categories = Vec::new();
+    let mut tool_calls = 0usize;
+    let mut subagent_calls = 0usize;
+    for row in &verified_calls {
+        if !call_id(row).is_none_or(|id| seen_calls.insert(id)) {
+            continue;
+        }
+        let category = historical_category(
+            provider,
+            row.payload["name"].as_str().unwrap_or_default(),
+            &row.payload["input"],
+        );
+        categories.push(category);
+        if category == Category::Subagents {
+            subagent_calls += 1;
+        } else {
+            tool_calls += 1;
+        }
+    }
+    // Count unmatched result rows (e.g. a result whose call fell outside the
+    // scan window) when the provider emits combined result records rather than
+    // separate ToolUse + ToolResult pairs.
+    if !has_tool_use_rows {
+        let extra_unmatched = candidates
+            .iter()
+            .filter(|row| {
+                is_timeline_tool(row)
+                    && row.kind == HistoryItemKind::ToolResult
+                    && !combined_call(provider, row)
+            })
+            .count();
+        tool_calls += extra_unmatched;
+    }
+
+    let mut failed_ids = HashSet::new();
+    let mut failed_calls = 0usize;
+    for row in candidates.iter().filter(|r| is_timeline_tool(r) && row_is_failed_tool(r)) {
+        if call_id(row).is_none_or(|id| failed_ids.insert(id)) {
+            failed_calls += 1;
+        }
+    }
+
+    let interim_messages = candidates
+        .iter()
+        .filter(|row| row.kind == HistoryItemKind::Assistant)
+        .count();
+
+    let tool_only_rows: Vec<&HistoryRow> =
+        candidates.iter().filter(|r| is_timeline_tool(r)).collect();
+    let status = turn_fold_status(provider, &tool_only_rows, &verified_calls, turn_failed);
+    let activity = GroupActivity::completed(categories);
+    let stats = TurnFoldStats {
+        duration_ms,
+        tool_calls,
+        subagent_calls,
+        interim_messages,
+        failed_calls,
+        interrupted: status == ProcessGroupStatus::Interrupted,
+    };
+
+    Some(TimelineEntry::TurnFold(TimelineTurnFold {
+        members: candidates,
+        activity,
+        status,
+        stats,
+    }))
+}
+
+fn turn_fold_status(
+    provider: ProviderId,
+    tool_rows: &[&HistoryRow],
+    calls: &[&HistoryRow],
+    turn_failed: bool,
+) -> ProcessGroupStatus {
+    if turn_failed {
+        return ProcessGroupStatus::Failed;
+    }
+    let mut confirmed = HashSet::new();
+    let mut paired = HashSet::new();
+    for row in tool_rows {
+        if let Some(id) = call_id(row) {
+            if explicit_success(row) || row_is_failed_tool(row) {
+                confirmed.insert(id);
+            } else if row.kind == HistoryItemKind::ToolResult
+                && row.payload["status"] != "Cancelled"
+                && !combined_call(provider, row)
+            {
+                paired.insert(id);
+            }
+        }
+    }
+    let settled = calls.iter().all(|row| {
+        row.payload["status"] != "Cancelled"
+            && (explicit_success(row)
+                || row_is_failed_tool(row)
+                || call_id(row).is_some_and(|id| {
+                    confirmed.contains(id)
+                        || (row.kind == HistoryItemKind::ToolUse && paired.contains(id))
+                }))
+    });
+    if settled {
+        ProcessGroupStatus::Completed
+    } else {
+        ProcessGroupStatus::Unknown
+    }
+}
+
+fn append_timeline_tool_runs(
+    provider: ProviderId,
+    items: Vec<HistoryRow>,
+    entries: &mut Vec<TimelineEntry>,
+) {
+    let mut run = Vec::new();
+    for row in items {
+        if is_timeline_tool(&row) {
+            run.push(row);
+        } else {
+            flush_timeline_tool_run(provider, &mut run, entries);
+            entries.push(TimelineEntry::Row {
+                row,
+                action_bar: None,
+            });
+        }
+    }
+    flush_timeline_tool_run(provider, &mut run, entries);
+}
+
+fn flush_timeline_tool_run(
+    provider: ProviderId,
+    run: &mut Vec<HistoryRow>,
+    entries: &mut Vec<TimelineEntry>,
+) {
+    if run.is_empty() {
+        return;
+    }
+    let calls: Vec<_> = run
+        .iter()
+        .filter(|row| row.kind == HistoryItemKind::ToolUse || combined_call(provider, row))
+        .collect();
+    let mut unique_ids = HashSet::new();
+    let distinct_calls = calls
+        .iter()
+        .filter(|row| call_id(row).is_none_or(|id| unique_ids.insert(id)))
+        .count();
+    // Single standalone tool renders flat on one line without a group wrapper.
+    if calls.is_empty() || (distinct_calls <= 1 && run.len() == 1) {
+        entries.extend(run.drain(..).map(|row| TimelineEntry::Row {
+            row,
+            action_bar: None,
+        }));
+        return;
+    }
+    let mut seen_calls = HashSet::new();
+    let activity = GroupActivity::completed(
+        calls
+            .iter()
+            .filter(|row| call_id(row).is_none_or(|id| seen_calls.insert(id)))
+            .map(|row| {
+                historical_category(
+                    provider,
+                    row.payload["name"].as_str().unwrap_or_default(),
+                    &row.payload["input"],
+                )
+            }),
+    );
+    let status = group_status(provider, run, &calls);
+    entries.push(TimelineEntry::Group(HistoryProcessGroup {
+        members: std::mem::take(run),
+        activity,
+        status,
+    }));
 }
 
 #[cfg(test)]

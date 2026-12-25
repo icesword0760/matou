@@ -116,6 +116,13 @@ pub(super) fn project(turns: &Value) -> Projection {
         }
     }
     rows.reverse();
+    if gap.is_some() {
+        for row in &mut rows {
+            if matches!(row.kind, Kind::ToolUse | Kind::ToolResult) && row.payload.is_object() {
+                row.payload["seamChecked"] = Value::Bool(true);
+            }
+        }
+    }
     let final_reply = final_reply(turns, &rows);
     Projection { rows, gap, images: photos.items, final_reply, checkpoints }
 }

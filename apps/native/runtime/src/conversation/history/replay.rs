@@ -254,6 +254,10 @@ impl ReplaySource {
         })
     }
 
+    pub(crate) fn has_readable_history(&self) -> bool {
+        matches!(self.source, Source::Rows(_) | Source::Dsh(_))
+    }
+
     pub(crate) fn binding(&self, session_id: String, generation: u64) -> ReplayBinding {
         ReplayBinding {
             snapshot: self.id.clone(),
@@ -516,10 +520,11 @@ fn read_page(
         return HistoryResult::Failed(HistoryGapKind::InvalidCursor);
     }
     let origin = boundary;
-    let mut rows = Vec::new();
+    let mut rows: Vec<HistoryRow> = Vec::new();
     let mut bytes = PAGE_BYTES - 2048;
     let mut gap = source_gap.or(snapshot.live_gap);
     let mut read_bytes = 0;
+    let mut skipped_since_last = false;
     for _ in 0..PAGE_SCAN_ROWS {
         if rows.len() == PAGE_ROWS
             || (backwards && boundary == 0)
@@ -562,9 +567,38 @@ fn read_page(
                 }
                 if size > PAGE_BYTES - 2048 {
                     gap.get_or_insert(HistoryGapKind::OversizedRecord);
+                    skipped_since_last = true;
                 } else if size > bytes {
                     break;
                 } else {
+                    if skipped_since_last {
+                        if backwards {
+                            if let Some(newer) = rows.last_mut().filter(|r| {
+                                matches!(r.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+                                    && r.payload.is_object()
+                            }) {
+                                newer.payload["gapBefore"] = Value::Bool(true);
+                            }
+                            if matches!(row.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+                                && row.payload.is_object()
+                            {
+                                row.payload["gapAfter"] = Value::Bool(true);
+                            }
+                        } else {
+                            if let Some(older) = rows.last_mut().filter(|r| {
+                                matches!(r.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+                                    && r.payload.is_object()
+                            }) {
+                                older.payload["gapAfter"] = Value::Bool(true);
+                            }
+                            if matches!(row.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+                                && row.payload.is_object()
+                            {
+                                row.payload["gapBefore"] = Value::Bool(true);
+                            }
+                        }
+                        skipped_since_last = false;
+                    }
                     bytes -= size;
                     rows.push(row);
                 }
@@ -572,6 +606,7 @@ fn read_page(
             Ok(None) => {}
             Err(CatalogError::ReadLimit) => {
                 gap.get_or_insert(HistoryGapKind::OversizedRecord);
+                skipped_since_last = true;
             }
             Err(error) => {
                 if position.cursor().is_some() {
@@ -591,6 +626,15 @@ fn read_page(
     }
     if backwards {
         rows.reverse();
+    }
+    if gap.is_some() {
+        for row in &mut rows {
+            if matches!(row.kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+                && row.payload.is_object()
+            {
+                row.payload["seamChecked"] = Value::Bool(true);
+            }
+        }
     }
     let (start, end) = if backwards {
         (boundary, origin)

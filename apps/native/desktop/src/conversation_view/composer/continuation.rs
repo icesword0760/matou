@@ -617,6 +617,36 @@ impl ConversationView {
         edit: bool,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        self.row_action_with_state(id, edit, false, cx)
+    }
+
+    #[cfg(test)]
+    pub(in crate::conversation_view) fn enable_branch_actions_for_test(
+        &mut self,
+        provider: ProviderId,
+    ) {
+        self.agent_card_action = Some(std::rc::Rc::new(|_, _, _| {}));
+        self.composer.connection = 1;
+        self.composer.install(ComposerSnapshot {
+            connection: 1,
+            provider,
+            scope: 1,
+            revision: 1,
+            status: Status::Ready,
+            entries: Vec::new(),
+            dollar: provider == ProviderId::Codex,
+            references: false,
+            control: Default::default(),
+        });
+    }
+
+    pub(in crate::conversation_view) fn row_action_with_state(
+        &self,
+        id: String,
+        edit: bool,
+        unavailable: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.composer.catalog.is_none()
             || self.agent_card_action.is_none()
             || self.strip_read_only
@@ -631,6 +661,15 @@ impl ConversationView {
                 "icons/pencil.svg",
                 Purpose::Edit,
             )
+        } else if unavailable {
+            (
+                l.text(
+                    "仅可从已完成轮次的最终回复创建分支",
+                    "Branch is only available on the final reply of a completed turn",
+                ),
+                "icons/git-branch.svg",
+                Purpose::Branch,
+            )
         } else {
             (
                 l.text("从这条回答创建分支", "Branch from this reply"),
@@ -638,29 +677,54 @@ impl ConversationView {
                 Purpose::Branch,
             )
         };
-        Some(
-            Button::new(SharedString::from(format!("cut:{id}")))
-                .debug_selector(move || {
-                    if edit {
-                        "message-edit".into()
-                    } else {
-                        "message-branch".into()
-                    }
-                })
-                .ghost()
-                .with_size(px(26.))
-                .size(px(26.))
-                .rounded(px(8.))
-                .p_0()
-                .tooltip(tip)
-                .child(
-                    svg()
-                        .size(px(15.))
-                        .text_color(rgba(style.tertiary))
-                        .path(icon),
-                )
-                .on_click(cx.listener(move |v, _, _, cx| v.point(purpose, Some(id.clone()), cx))),
-        )
+        let icon_color = if unavailable {
+            style.caption
+        } else {
+            style.tertiary
+        };
+        if unavailable {
+            Some(
+                div()
+                    .id(SharedString::from(format!("cut-disabled:{id}")))
+                    .debug_selector(|| "message-branch-unavailable".into())
+                    .size(px(26.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(0.42)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                    })
+                    .child(svg().size(px(15.)).text_color(rgba(icon_color)).path(icon))
+                    .into_any_element(),
+            )
+        } else {
+            Some(
+                Button::new(SharedString::from(format!("cut:{id}")))
+                    .debug_selector(move || {
+                        if edit {
+                            "message-edit".into()
+                        } else {
+                            "message-branch".into()
+                        }
+                    })
+                    .ghost()
+                    .with_size(px(26.))
+                    .size(px(26.))
+                    .rounded(px(8.))
+                    .p_0()
+                    .tooltip(tip)
+                    .child(
+                        svg()
+                            .size(px(15.))
+                            .text_color(rgba(icon_color))
+                            .path(icon),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| v.point(purpose, Some(id.clone()), cx)))
+                    .into_any_element(),
+            )
+        }
     }
 
     pub(crate) fn continuation_bar(&self, cx: &mut Context<Self>) -> Option<Div> {

@@ -111,10 +111,30 @@ pub struct TimelineRequest {
     pub cancel_supported: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTurnStatus {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTurnInfo {
+    pub generation: u64,
+    pub turn_id: String,
+    pub start_sequence: u64,
+    pub end_sequence: Option<u64>,
+    pub started_at_ms: Option<u64>,
+    pub ended_at_ms: Option<u64>,
+    pub status: LiveTurnStatus,
+}
+
 #[derive(Default)]
 pub struct Timeline {
     latest_replies: HashMap<(u64, String), TimelineItemId>,
     checkpoints: HashMap<TimelineItemId, String>,
+    turns: Vec<LiveTurnInfo>,
     items: Vec<TimelineItem>,
     positions: HashMap<TimelineItemId, usize>,
     seen: BTreeSet<(u64, u64)>,
@@ -167,6 +187,7 @@ impl Timeline {
         if let TurnStoppedLocally { turn_id } = event {
             // A local event can share a sequence number with the later native
             // end. Keep it out of the provider's sequence deduplication set.
+            self.stop_live_turn_locally(&meta, &turn_id);
             self.process_groups.stop_turn_locally(&meta, turn_id);
             return;
         }
@@ -177,7 +198,10 @@ impl Timeline {
         self.process_groups.observe_generation(meta.generation);
 
         match event {
-            TurnStarted { turn_id } => self.process_groups.start_turn(&meta, turn_id),
+            TurnStarted { turn_id } => {
+                self.observe_turn_started(&meta, &turn_id);
+                self.process_groups.start_turn(&meta, turn_id);
+            }
             TurnEnded {
                 turn_id,
                 reason,
@@ -205,6 +229,7 @@ impl Timeline {
                     };
                     self.checkpoints.insert(id, native);
                 }
+                self.observe_turn_ended(&meta, &turn_id, reason);
                 self.process_groups.end_turn(&meta, turn_id, reason, detail);
             }
             CompactionBoundary => self.insert_compaction_boundary(&meta),
@@ -223,10 +248,11 @@ impl Timeline {
                 }
             }
             MessageDelta {
+                turn_id,
                 item_id,
                 text: delta,
-                ..
             } => {
+                self.ensure_turn_for_message(&meta, &turn_id);
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
                 if !delta.trim().is_empty() {
                     self.process_groups.assistant_visible(&id, &meta);
@@ -262,6 +288,7 @@ impl Timeline {
                 if role == MessageRole::System {
                     return;
                 }
+                self.ensure_turn_for_message(&meta, &turn_id);
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
                 if role == MessageRole::Assistant {
                     self.latest_replies.insert((meta.generation, turn_id.clone()), id.clone());
@@ -488,6 +515,131 @@ impl Timeline {
 
     pub fn items(&self) -> &[TimelineItem] {
         &self.items
+    }
+
+    pub fn turns(&self) -> &[LiveTurnInfo] {
+        &self.turns
+    }
+
+    pub fn has_checkpoint(&self, id: &TimelineItemId) -> bool {
+        self.checkpoints.contains_key(id)
+    }
+
+    pub fn turn_for_item(&self, item: &TimelineItem) -> Option<&LiveTurnInfo> {
+        self.turns
+            .iter()
+            .rev()
+            .find(|turn| {
+                turn.generation == item.id.generation
+                    && turn.start_sequence <= item.sequence
+                    && turn.end_sequence.is_none_or(|end| item.sequence <= end)
+            })
+    }
+
+    fn observe_turn_started(&mut self, meta: &EventMeta, turn_id: &str) {
+        let now = now_unix_ms();
+        for existing in &mut self.turns {
+            if existing.status == LiveTurnStatus::Running
+                && (existing.generation < meta.generation
+                    || (existing.generation == meta.generation && existing.turn_id != turn_id))
+            {
+                existing.status = LiveTurnStatus::Interrupted;
+                existing.end_sequence.get_or_insert(meta.sequence.saturating_sub(1));
+                existing.ended_at_ms.get_or_insert_with(|| now.unwrap_or(0));
+            }
+        }
+        if let Some(turn) = self
+            .turns
+            .iter_mut()
+            .find(|t| t.generation == meta.generation && t.turn_id == turn_id)
+        {
+            turn.start_sequence = turn.start_sequence.min(meta.sequence);
+            if turn.started_at_ms.is_none() {
+                turn.started_at_ms = now;
+            }
+        } else {
+            self.turns.push(LiveTurnInfo {
+                generation: meta.generation,
+                turn_id: turn_id.to_owned(),
+                start_sequence: meta.sequence,
+                end_sequence: None,
+                started_at_ms: now,
+                ended_at_ms: None,
+                status: LiveTurnStatus::Running,
+            });
+        }
+        self.row_revision += 1;
+    }
+
+    fn ensure_turn_for_message(&mut self, meta: &EventMeta, turn_id: &str) {
+        if turn_id.is_empty() {
+            return;
+        }
+        if let Some(turn) = self
+            .turns
+            .iter_mut()
+            .find(|t| t.generation == meta.generation && t.turn_id == turn_id)
+        {
+            turn.start_sequence = turn.start_sequence.min(meta.sequence);
+        } else {
+            self.turns.push(LiveTurnInfo {
+                generation: meta.generation,
+                turn_id: turn_id.to_owned(),
+                start_sequence: meta.sequence,
+                end_sequence: None,
+                started_at_ms: now_unix_ms(),
+                ended_at_ms: None,
+                status: LiveTurnStatus::Running,
+            });
+        }
+    }
+
+    fn stop_live_turn_locally(&mut self, meta: &EventMeta, turn_id: &str) {
+        if let Some(turn) = self
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|t| t.generation == meta.generation && (t.turn_id == turn_id || turn_id.is_empty()))
+            && turn.status == LiveTurnStatus::Running
+        {
+            turn.status = LiveTurnStatus::Interrupted;
+            turn.end_sequence = Some(meta.sequence);
+            turn.ended_at_ms = now_unix_ms();
+            self.row_revision += 1;
+        }
+    }
+
+    fn observe_turn_ended(&mut self, meta: &EventMeta, turn_id: &str, reason: super::TurnEndReason) {
+        let status = match reason {
+            super::TurnEndReason::Completed => LiveTurnStatus::Completed,
+            super::TurnEndReason::Interrupted => LiveTurnStatus::Interrupted,
+            super::TurnEndReason::Failed => LiveTurnStatus::Failed,
+        };
+        let now = now_unix_ms();
+        if let Some(turn) = self
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|t| t.generation == meta.generation && t.turn_id == turn_id)
+        {
+            turn.status = status;
+            turn.end_sequence = Some(turn.end_sequence.map_or(meta.sequence, |e| e.max(meta.sequence)));
+            if turn.ended_at_ms.is_none() {
+                turn.ended_at_ms = now;
+            }
+            self.row_revision += 1;
+        } else {
+            self.turns.push(LiveTurnInfo {
+                generation: meta.generation,
+                turn_id: turn_id.to_owned(),
+                start_sequence: 0,
+                end_sequence: Some(meta.sequence),
+                started_at_ms: None,
+                ended_at_ms: now,
+                status,
+            });
+            self.row_revision += 1;
+        }
     }
 
     /// Changes when live row order or process membership can change. Text,
@@ -838,6 +990,13 @@ fn request_tool(provider: ProviderId, name: &str) -> bool {
 
 fn item_order(item: &TimelineItem) -> (u64, u64) {
     (item.id.generation, item.sequence)
+}
+
+fn now_unix_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_millis() as u64)
 }
 
 fn finished_text(role: MessageRole, text: String, turn_id: String) -> TimelineKind {

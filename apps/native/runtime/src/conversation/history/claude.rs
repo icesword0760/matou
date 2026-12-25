@@ -98,12 +98,14 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
     let mut latest = true;
     let mut skill_parent = None;
     let mut pending_answer = None;
+    let mut pending_gap = false;
     'records: for record in recent_records(bytes, start) {
         let answer = pending_answer.take();
         let (at, record) = match record {
             Ok(record) => record,
             Err(error) => {
                 gap.get_or_insert(error);
+                pending_gap = true;
                 latest = false;
                 continue;
             }
@@ -133,6 +135,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         }
         if record["sessionId"] != session || record["cwd"].as_str().map(Path::new) != Some(cwd) {
             gap.get_or_insert(Gap::InvalidCursor);
+            pending_gap = true;
             latest = false;
             continue;
         }
@@ -175,10 +178,24 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                             gap = Some(Gap::TruncatedBackfill);
                             break 'records;
                         }
-                        let (kind, payload) = tool_outcome(&record, part, parts.len());
+                        let (kind, mut payload) = tool_outcome(&record, part, parts.len());
+                        if pending_gap {
+                            if let Some(newer) = rows.last_mut().filter(|r| {
+                                matches!(r.kind, Kind::ToolUse | Kind::ToolResult)
+                                    && r.payload.is_object()
+                            }) {
+                                newer.payload["gapBefore"] = Value::Bool(true);
+                            }
+                            if matches!(kind, Kind::ToolUse | Kind::ToolResult)
+                                && payload.is_object()
+                            {
+                                payload["gapAfter"] = Value::Bool(true);
+                            }
+                            pending_gap = false;
+                        }
                         calls.insert(call.to_owned(), rows.len());
                         rows.push(HistoryRow {
-                            timestamp_ms: None,
+                            timestamp_ms: journal_time_ms(&record["timestamp"]),
                             id: format!("{id}:{n}"),
                             kind,
                             payload,
@@ -294,10 +311,25 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         if verified_reply {
             final_reply = Some(row.id.clone());
         }
+        if pending_gap {
+            if let Some(newer) = rows.last_mut().filter(|r| {
+                matches!(r.kind, Kind::ToolUse | Kind::ToolResult) && r.payload.is_object()
+            }) {
+                newer.payload["gapBefore"] = Value::Bool(true);
+            }
+            pending_gap = false;
+        }
         rows.push(row);
         latest = false;
     }
     rows.reverse();
+    if gap.is_some() {
+        for row in &mut rows {
+            if matches!(row.kind, Kind::ToolUse | Kind::ToolResult) && row.payload.is_object() {
+                row.payload["seamChecked"] = Value::Bool(true);
+            }
+        }
+    }
     photos
         .items
         .retain(|image| rows.iter().any(|r| r.id == image.row));

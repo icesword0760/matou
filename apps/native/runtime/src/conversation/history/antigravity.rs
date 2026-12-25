@@ -80,6 +80,7 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
     // Never attach a later turn's reply to this input, even
     // if the user explicitly retries the exact same text.
     let mut no_reply = true;
+    let mut pending_gap = false;
     'records: for record in recent_records(bytes, start) {
         let (at, record) = match record {
             Ok(record) => record,
@@ -88,6 +89,7 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
                 before_checkpoint = None;
                 planner_index = None;
                 gap.get_or_insert(error);
+                pending_gap = true;
                 latest = false;
                 continue;
             }
@@ -152,11 +154,22 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
                     gap = Some(Gap::TruncatedBackfill);
                     break 'records;
                 }
+                let mut payload = json!({"name":name});
+                if pending_gap {
+                    if let Some(newer) = rows.last_mut().filter(|r| {
+                        matches!(r.kind, Kind::ToolUse | Kind::ToolResult) && r.payload.is_object()
+                    }) {
+                        newer.payload["gapBefore"] = Value::Bool(true);
+                    }
+                    payload["gapAfter"] = Value::Bool(true);
+                    pending_gap = false;
+                }
                 rows.push(HistoryRow {
-                    timestamp_ms: None,
+                    timestamp_ms: super::journal_time_ms(&record["created_at"])
+                        .or_else(|| super::journal_time_ms(&record["timestamp"])),
                     id: format!("history:{at}:{n}"),
                     kind: Kind::ToolUse,
-                    payload: json!({"name":name}),
+                    payload,
                 });
                 size += 1024;
             }
@@ -232,6 +245,14 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
         {
             final_reply = Some(row.id.clone());
         }
+        if pending_gap {
+            if let Some(newer) = rows.last_mut().filter(|r| {
+                matches!(r.kind, Kind::ToolUse | Kind::ToolResult) && r.payload.is_object()
+            }) {
+                newer.payload["gapBefore"] = Value::Bool(true);
+            }
+            pending_gap = false;
+        }
         rows.push(row);
         if follow_up {
             // Preserve the visible order: checkpoint, new task, answer.
@@ -240,6 +261,13 @@ fn project_tail(bytes: &[u8], start: u64, uploads: &Path) -> Projection {
         }
     }
     rows.reverse();
+    if gap.is_some() {
+        for row in &mut rows {
+            if matches!(row.kind, Kind::ToolUse | Kind::ToolResult) && row.payload.is_object() {
+                row.payload["seamChecked"] = Value::Bool(true);
+            }
+        }
+    }
     Projection {
         rows,
         checkpoints: Default::default(),

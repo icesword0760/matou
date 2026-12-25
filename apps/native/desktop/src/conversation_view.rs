@@ -47,6 +47,7 @@ mod process_group_view;
 use process_group_view::LiveRows;
 mod replay;
 use replay::{HistorySurface, ReplayTimeline, RowAnchor};
+mod turn_fold;
 
 const TAIL_THRESHOLD: Pixels = px(24.);
 
@@ -1357,6 +1358,70 @@ impl ConversationView {
             .child(self.strip_locale.text("未记录回复", "No recorded reply"))
     }
 
+    fn turn_tail_actions(
+        &self,
+        key: SharedString,
+        timestamp_ms: Option<u64>,
+        position_id: String,
+        branch_unavailable: bool,
+        text: String,
+        style: ConversationStyle,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let copied = self.copied_message.as_ref().is_some_and(|(id, _)| id == &key);
+        let tip = if copied {
+            self.strip_locale.text("已复制", "Copied")
+        } else {
+            self.strip_locale.text("复制原文", "Copy original text")
+        };
+        let time = timestamp_ms.and_then(|ms| message_time(ms, self.strip_locale));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_color(rgba(style.tertiary))
+            .text_size(px(13.))
+            .line_height(px(24.))
+            .children(self.row_action_with_state(position_id, false, branch_unavailable, cx))
+            .when(!text.is_empty(), |row| {
+                row.child(
+                    Button::new(SharedString::from(format!("{key}:copy")))
+                        .debug_selector(|| "conversation-message-copy".into())
+                        .ghost()
+                        .with_size(px(28.))
+                        .size(px(28.))
+                        .rounded(px(8.))
+                        .p_0()
+                        .tooltip(tip)
+                        .child(
+                            svg()
+                                .size(px(15.))
+                                .text_color(rgba(style.tertiary))
+                                .path(if copied {
+                                    "icons/check.svg"
+                                } else {
+                                    "icons/copy.svg"
+                                }),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            let task = cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(1500))
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    view.copied_message = None;
+                                    cx.notify();
+                                });
+                            });
+                            view.copied_message = Some((key.clone(), task));
+                            cx.notify();
+                        })),
+                )
+            })
+            .children(time)
+    }
+
     fn message_actions(
         &self,
         key: SharedString,
@@ -1487,7 +1552,14 @@ impl ConversationView {
             .child(self.message_actions(key, reply.timestamp_ms, None, false, reply.clipboard_text(self.strip_locale), style, cx))
     }
 
-    fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_row(
+        &self,
+        item: &TimelineItem,
+        assistant_action_bar: Option<turn_fold::ActionBarMeta>,
+        is_latest_turn: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let style = ConversationStyle::resolve(&self.skin);
         let row = message_row(&style);
         if matches!(
@@ -1506,27 +1578,56 @@ impl ConversationView {
                     .unwrap_or_else(|| (text.clone(), Vec::new()));
                 self.user_message(style, item_key, &body, format!("live:{}:{}",item.id.generation,item.sequence), images, item.observed_at_ms, *unanswered, window, cx)
             }
-            TimelineKind::AssistantText { text, streaming } => assistant_row(
-                column,
-                style,
-                div()
-                    .debug_selector(|| {
-                        format!("conversation-assistant-{}", item.sequence)
-                    })
-                    .w_full()
-                    .min_w_0()
-                    .child(conversation_skin::assistant_markdown(
-                        item_key.clone(),
-                        text,
-                        &self.skin,
-                        window,
-                        cx,
-                    ))
-                    .when(!*streaming && !text.trim().is_empty(), |r|r.child(
-                        self.message_actions(item_key, None, Some((format!("live:{}:{}",item.id.generation,item.sequence), false)),
-                            false,text.clone(),style,cx)
-                    )),
-            ),
+            TimelineKind::AssistantText { text, streaming } => {
+                let hover_group = SharedString::from(format!("{item_key}:assistant-group"));
+                let copied = self
+                    .copied_message
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &item_key);
+                assistant_row(
+                    column,
+                    style,
+                    div()
+                        .id(SharedString::from(format!("{item_key}:assistant-wrap")))
+                        .group(hover_group.clone())
+                        .debug_selector(|| {
+                            format!("conversation-assistant-{}", item.sequence)
+                        })
+                        .w_full()
+                        .min_w_0()
+                        .child(conversation_skin::assistant_markdown(
+                            item_key.clone(),
+                            text,
+                            &self.skin,
+                            window,
+                            cx,
+                        ))
+                        .when(!*streaming && !text.trim().is_empty(), |r| {
+                            r.when_some(assistant_action_bar, |r, meta| {
+                                let rest_opacity = if copied {
+                                    1.
+                                } else if is_latest_turn {
+                                    0.72
+                                } else {
+                                    0.
+                                };
+                                r.child(
+                                    self.turn_tail_actions(
+                                        item_key,
+                                        item.observed_at_ms,
+                                        format!("live:{}:{}", item.id.generation, item.sequence),
+                                        meta.branch_unavailable,
+                                        text.clone(),
+                                        style,
+                                        cx,
+                                    )
+                                    .opacity(rest_opacity)
+                                    .group_hover(hover_group, |bar| bar.opacity(1.)),
+                                )
+                            })
+                        }),
+                )
+            }
             TimelineKind::Tool { .. } => {
                 column.child(self.render_live_tool(item, &style, None, window, cx))
             }
