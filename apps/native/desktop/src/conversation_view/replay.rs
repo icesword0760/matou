@@ -15,11 +15,11 @@ use crate::conversation_materials::{PreviewImage, render_pixels};
 
 use super::{
     history_process_group::{
-        HistoryEntry, HistoryProcessGroup, TimelineEntry, TimelineTurnFold, TimelineTurnTail,
-        project_page, project_timeline_page_with_tail,
+        HistoryEntry, HistoryProcessGroup, TimelineEntry, TimelineFoldMember, TimelineTurnFold,
+        TimelineTurnTail, project_page, project_timeline_page_with_tail,
     },
     process_group_view::{GroupDisclosure, GroupHeader},
-    turn_fold::ActionBarMeta,
+    turn_fold::{ActionBarMeta, TurnFoldStats},
     *,
 };
 
@@ -51,6 +51,21 @@ pub(super) enum RowAnchor {
         matou_native_runtime::conversation::ProcessGroupId,
         TimelineItemId,
     ),
+    TurnFold(
+        matou_native_runtime::conversation::ProcessGroupId,
+        TimelineItemId,
+    ),
+}
+
+pub(super) struct ReplayFoldSlice {
+    pub(super) after_visible_id: Option<String>,
+    pub(super) rows: Vec<ReplayRow>,
+}
+
+struct ExpandedChildMeta {
+    snapshot: String,
+    fold_anchor_id: String,
+    after_visible_id: Option<String>,
 }
 
 pub(super) enum ReplayRow {
@@ -66,8 +81,10 @@ pub(super) enum ReplayRow {
     },
     TurnFold {
         snapshot: String,
-        fold: TimelineTurnFold,
+        anchor_row: HistoryRow,
+        stats: TurnFoldStats,
         disclosure: GroupDisclosure,
+        collapsed_slices: Vec<ReplayFoldSlice>,
     },
     TurnTail(TimelineTurnTail),
 }
@@ -77,7 +94,7 @@ impl ReplayRow {
         match self {
             Self::Plain(row) | Self::TimelinePlain { row, .. } => row,
             Self::Group { group, .. } => &group.members[0],
-            Self::TurnFold { fold, .. } => &fold.members[0],
+            Self::TurnFold { anchor_row, .. } => anchor_row,
             Self::TurnTail(tail) => &tail.synthetic_row,
         }
     }
@@ -114,6 +131,7 @@ impl ReplayRow {
 pub(super) struct ReplayRows {
     pub(super) rows: VecDeque<ReplayRow>,
     positions_from_end: HashMap<String, usize>,
+    expanded_children: HashMap<String, ExpandedChildMeta>,
 }
 
 fn expand_localized_seams(rows: Vec<Option<HistoryRow>>) -> Vec<Option<HistoryRow>> {
@@ -304,14 +322,47 @@ impl ReplayRows {
                         group,
                     }
                 }
-                TimelineEntry::TurnFold(fold) => {
-                    for member in &fold.members {
-                        self.positions_from_end.insert(member.id.clone(), position);
+                TimelineEntry::TurnFold(TimelineTurnFold {
+                    anchor_row,
+                    stats,
+                    slices,
+                }) => {
+                    self.positions_from_end
+                        .insert(anchor_row.id.clone(), position);
+                    let mut collapsed_slices = Vec::with_capacity(slices.len());
+                    for slice in slices {
+                        let mut child_rows = Vec::with_capacity(slice.members.len());
+                        for member in slice.members {
+                            match member {
+                                TimelineFoldMember::Row(row) => {
+                                    self.positions_from_end.insert(row.id.clone(), position);
+                                    child_rows.push(ReplayRow::Plain(row));
+                                }
+                                TimelineFoldMember::Group(group) => {
+                                    for m in &group.members {
+                                        self.positions_from_end.insert(m.id.clone(), position);
+                                    }
+                                    let disc = disclosure(&group.members[0].id);
+                                    child_rows.push(ReplayRow::Group {
+                                        snapshot: snapshot.to_owned(),
+                                        group,
+                                        disclosure: disc,
+                                    });
+                                }
+                            }
+                        }
+                        collapsed_slices.push(ReplayFoldSlice {
+                            after_visible_id: slice.after_visible_id,
+                            rows: child_rows,
+                        });
                     }
+                    let disc = disclosure(&anchor_row.id);
                     ReplayRow::TurnFold {
                         snapshot: snapshot.to_owned(),
-                        disclosure: disclosure(&fold.members[0].id),
-                        fold,
+                        anchor_row,
+                        stats,
+                        disclosure: disc,
+                        collapsed_slices,
                     }
                 }
                 TimelineEntry::TurnTail(tail) => {
@@ -336,6 +387,64 @@ impl ReplayRows {
             .map(|end| self.rows.len() - 1 - end)
     }
 
+    fn rebuild_positions(&mut self) {
+        self.positions_from_end.clear();
+        let len = self.rows.len();
+        for (idx, row) in self.rows.iter().enumerate() {
+            let pos = len - 1 - idx;
+            match row {
+                ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. } => {
+                    self.positions_from_end.insert(r.id.clone(), pos);
+                }
+                ReplayRow::Group { group, .. } => {
+                    for m in &group.members {
+                        self.positions_from_end.insert(m.id.clone(), pos);
+                    }
+                }
+                ReplayRow::TurnFold {
+                    anchor_row,
+                    collapsed_slices,
+                    ..
+                } => {
+                    self.positions_from_end.insert(anchor_row.id.clone(), pos);
+                    for slice in collapsed_slices {
+                        for child in &slice.rows {
+                            match child {
+                                ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. } => {
+                                    self.positions_from_end.insert(r.id.clone(), pos);
+                                }
+                                ReplayRow::Group { group, .. } => {
+                                    for m in &group.members {
+                                        self.positions_from_end.insert(m.id.clone(), pos);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ReplayRow::TurnTail(tail) => {
+                    self.positions_from_end
+                        .insert(tail.synthetic_row.id.clone(), pos);
+                }
+            }
+        }
+    }
+
+    pub(super) fn owns_expanded_child_of_fold(
+        &self,
+        row_index: usize,
+        snapshot: &str,
+        fold_anchor_id: &str,
+    ) -> bool {
+        self.rows
+            .get(row_index)
+            .and_then(|row| self.expanded_children.get(&row.first().id))
+            .is_some_and(|meta| {
+                meta.snapshot == snapshot && meta.fold_anchor_id == fold_anchor_id
+            })
+    }
+
     pub(super) fn toggle(
         &mut self,
         snapshot: &str,
@@ -353,15 +462,129 @@ impl ReplayRows {
                 let closed = disclosure.toggle(false, window, cx);
                 Some((index, disclosure.scope(), closed))
             }
+            _ => None,
+        }
+    }
+
+    pub(super) fn toggle_timeline(
+        &mut self,
+        snapshot: &str,
+        first: &str,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, bool)> {
+        let index = self.index(first)?;
+        match &mut self.rows[index] {
+            ReplayRow::Group {
+                snapshot: current,
+                group,
+                disclosure,
+            } if snapshot == current && group.members[0].id == first => {
+                let closed = disclosure.toggle(false, window, cx);
+                return Some((index..index + 1, index..index + 1, closed));
+            }
             ReplayRow::TurnFold {
                 snapshot: current,
-                fold,
-                disclosure,
-            } if snapshot == current && fold.members[0].id == first => {
-                let closed = disclosure.toggle(false, window, cx);
-                Some((index, disclosure.scope(), closed))
+                anchor_row,
+                ..
+            } if snapshot == current && anchor_row.id == first => {}
+            _ => return None,
+        }
+
+        let closed = match &mut self.rows[index] {
+            ReplayRow::TurnFold { disclosure, .. } => disclosure.toggle(false, window, cx),
+            _ => unreachable!(),
+        };
+
+        if !closed {
+            // Expanding: splice stored slices out into `self.rows` at their chronological slots.
+            let slices = match &mut self.rows[index] {
+                ReplayRow::TurnFold {
+                    collapsed_slices, ..
+                } => std::mem::take(collapsed_slices),
+                _ => unreachable!(),
+            };
+            let mut max_touched_ix = index;
+            let mut inserted_count = 0usize;
+            for slice in slices {
+                let insert_at = match &slice.after_visible_id {
+                    None => index + 1,
+                    Some(after_id) => (index + 1..self.rows.len())
+                        .find(|&i| self.rows[i].first().id == *after_id)
+                        .map_or(max_touched_ix + 1, |pos| pos + 1),
+                };
+                for (offset, child) in slice.rows.into_iter().enumerate() {
+                    let child_id = child.first().id.clone();
+                    self.expanded_children.insert(
+                        child_id,
+                        ExpandedChildMeta {
+                            snapshot: snapshot.to_owned(),
+                            fold_anchor_id: first.to_owned(),
+                            after_visible_id: slice.after_visible_id.clone(),
+                        },
+                    );
+                    let slot = insert_at + offset;
+                    self.rows.insert(slot, child);
+                    max_touched_ix = max_touched_ix.max(slot);
+                    inserted_count += 1;
+                }
             }
-            _ => None,
+            self.rebuild_positions();
+            let old_end = max_touched_ix + 1 - inserted_count;
+            let new_end = max_touched_ix + 1;
+            Some((index..old_end, index..new_end, false))
+        } else {
+            // Collapsing: gather expanded children belonging to this fold back into `collapsed_slices`.
+            let mut last_removed_ix = index;
+            for i in index + 1..self.rows.len() {
+                if self
+                    .expanded_children
+                    .get(&self.rows[i].first().id)
+                    .is_some_and(|m| m.snapshot == snapshot && m.fold_anchor_id == first)
+                {
+                    last_removed_ix = i;
+                }
+            }
+            let mut restored: Vec<ReplayFoldSlice> = Vec::new();
+            let mut removed_count = 0usize;
+            let mut cursor = index + 1;
+            let mut scanned = index;
+            while scanned < last_removed_ix {
+                scanned += 1;
+                let first_id = self.rows[cursor].first().id.clone();
+                let belongs = self
+                    .expanded_children
+                    .get(&first_id)
+                    .is_some_and(|m| m.snapshot == snapshot && m.fold_anchor_id == first);
+                if belongs {
+                    let meta = self.expanded_children.remove(&first_id).unwrap();
+                    let child = self.rows.remove(cursor).unwrap();
+                    removed_count += 1;
+                    if let Some(last_slice) = restored
+                        .last_mut()
+                        .filter(|s| s.after_visible_id == meta.after_visible_id)
+                    {
+                        last_slice.rows.push(child);
+                    } else {
+                        restored.push(ReplayFoldSlice {
+                            after_visible_id: meta.after_visible_id,
+                            rows: vec![child],
+                        });
+                    }
+                } else {
+                    cursor += 1;
+                }
+            }
+            if let ReplayRow::TurnFold {
+                collapsed_slices, ..
+            } = &mut self.rows[index]
+            {
+                *collapsed_slices = restored;
+            }
+            self.rebuild_positions();
+            let old_end = last_removed_ix + 1;
+            let new_end = old_end - removed_count;
+            Some((index..old_end, index..new_end, true))
         }
     }
 }
@@ -419,28 +642,59 @@ fn replay_text(row: &HistoryRow) -> Option<&str> {
 }
 
 impl ReplayTimeline {
-    pub(super) fn loaded_messages(&self, locale: matou_native_core::sessions::InterfaceLocale) -> impl Iterator<Item = (HistoryItemKind, Cow<'_, str>)> {
-        self.entries.rows.iter().flat_map(move |entry| {
-            let slice: &[HistoryRow] = match entry {
+    pub(super) fn loaded_messages<'a>(&'a self, locale: matou_native_core::sessions::InterfaceLocale) -> impl Iterator<Item = (HistoryItemKind, Cow<'a, str>)> {
+        fn push_child<'a>(child: &'a ReplayRow, out: &mut Vec<&'a HistoryRow>) {
+            if let ReplayRow::Plain(r) | ReplayRow::TimelinePlain { row: r, .. } = child {
+                out.push(r);
+            }
+        }
+        let mut ordered_rows: Vec<&'a HistoryRow> = Vec::new();
+        let mut deferred_after: HashMap<&'a str, Vec<&'a HistoryRow>> = HashMap::new();
+        for entry in &self.entries.rows {
+            match entry {
                 ReplayRow::Plain(row) | ReplayRow::TimelinePlain { row, .. } => {
-                    std::slice::from_ref(row)
-                }
-                ReplayRow::TurnFold { fold, .. } => fold.members.as_slice(),
-                ReplayRow::Group { .. } | ReplayRow::TurnTail(_) => &[],
-            };
-            slice.iter().filter_map(move |row| {
-                if !matches!(row.kind, HistoryItemKind::User | HistoryItemKind::Assistant) {
-                    return None;
-                }
-                let text = match replay_text(row) {
-                    Some(text) => Cow::Borrowed(text),
-                    None if row.kind == HistoryItemKind::User => {
-                        Cow::Owned(conversation_cards::QuestionReply::from_history(row)?.text(locale))
+                    ordered_rows.push(row);
+                    if let Some(after_rows) = deferred_after.remove(row.id.as_str()) {
+                        ordered_rows.extend(after_rows);
                     }
-                    None => return None,
-                };
-                Some((row.kind, text))
-            })
+                }
+                ReplayRow::TurnFold {
+                    collapsed_slices, ..
+                } => {
+                    for slice in collapsed_slices {
+                        match &slice.after_visible_id {
+                            None => {
+                                for child in &slice.rows {
+                                    push_child(child, &mut ordered_rows);
+                                }
+                            }
+                            Some(after_id) => {
+                                let bucket = deferred_after.entry(after_id.as_str()).or_default();
+                                for child in &slice.rows {
+                                    push_child(child, bucket);
+                                }
+                            }
+                        }
+                    }
+                }
+                ReplayRow::Group { .. } | ReplayRow::TurnTail(_) => {}
+            }
+        }
+        for (_, remaining) in deferred_after {
+            ordered_rows.extend(remaining);
+        }
+        ordered_rows.into_iter().filter_map(move |row| {
+            if !matches!(row.kind, HistoryItemKind::User | HistoryItemKind::Assistant) {
+                return None;
+            }
+            let text = match replay_text(row) {
+                Some(text) => Cow::Borrowed(text),
+                None if row.kind == HistoryItemKind::User => {
+                    Cow::Owned(conversation_cards::QuestionReply::from_history(row)?.text(locale))
+                }
+                None => return None,
+            };
+            Some((row.kind, text))
         })
     }
 
@@ -806,9 +1060,11 @@ impl ConversationView {
                 .get(index - self.replay.prefix_len())
                 .map(|row| match row {
                     super::process_group_view::LiveRow::Item(id) => RowAnchor::Live(id.clone()),
-                    super::process_group_view::LiveRow::Group(group, first)
-                    | super::process_group_view::LiveRow::TurnFold(group, first) => {
+                    super::process_group_view::LiveRow::Group(group, first) => {
                         RowAnchor::Process(*group, first.clone())
+                    }
+                    super::process_group_view::LiveRow::TurnFold(fold, first) => {
+                        RowAnchor::TurnFold(*fold, first.clone())
                     }
                     super::process_group_view::LiveRow::TurnTail { closing_id, .. } => {
                         RowAnchor::Live(closing_id.clone())
@@ -833,6 +1089,12 @@ impl ConversationView {
                 .live_rows
                 .group_positions
                 .get(group)
+                .or_else(|| self.live_rows.positions.get(first))
+                .map(|index| self.replay.prefix_len() + index),
+            RowAnchor::TurnFold(fold, first) => self
+                .live_rows
+                .turn_fold_positions
+                .get(fold)
                 .or_else(|| self.live_rows.positions.get(first))
                 .map(|index| self.replay.prefix_len() + index),
         }
@@ -924,9 +1186,18 @@ impl ConversationView {
             } => self.render_history_group(surface, snapshot, group, disclosure, window, cx),
             ReplayRow::TurnFold {
                 snapshot,
-                fold,
+                anchor_row,
+                stats,
                 disclosure,
-            } => self.render_history_turn_fold(surface, snapshot, fold, disclosure, window, cx),
+                ..
+            } => self.render_history_turn_fold(
+                surface,
+                snapshot,
+                &anchor_row.id,
+                *stats,
+                disclosure,
+                cx,
+            ),
             ReplayRow::TurnTail(tail) => self.render_history_turn_tail(tail, false, cx),
         }
     }
@@ -971,14 +1242,16 @@ impl ConversationView {
             ),
             ReplayRow::TurnFold {
                 snapshot,
-                fold,
+                anchor_row,
+                stats,
                 disclosure,
+                ..
             } => self.render_history_turn_fold(
                 HistorySurface::Timeline,
                 snapshot,
-                fold,
+                &anchor_row.id,
+                *stats,
                 disclosure,
-                window,
                 cx,
             ),
             ReplayRow::TurnTail(tail) => self.render_history_turn_tail(tail, is_latest, cx),
@@ -1002,7 +1275,6 @@ impl ConversationView {
                 selector: format!("conversation-history-process-head-{first}"),
                 status: group.status,
                 activity: &group.activity,
-                hybrid_stats: None,
                 reason: None,
                 full_reason: None,
             },
@@ -1048,90 +1320,27 @@ impl ConversationView {
         &self,
         surface: HistorySurface,
         snapshot: &str,
-        fold: &TimelineTurnFold,
+        anchor_id: &str,
+        stats: TurnFoldStats,
         disclosure: &GroupDisclosure,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let first = fold.members[0].id.clone();
+        let first = anchor_id.to_owned();
+        let selector_suffix = anchor_id.strip_prefix("turn-fold:").unwrap_or(anchor_id);
+        let selector = format!("conversation-history-turn-fold-head-{selector_suffix}");
         let snapshot = snapshot.to_owned();
-        self.render_process_group(
-            GroupHeader {
-                key: format!("history-turn-fold:{surface:?}:{snapshot}:{first}").into(),
-                selector: format!("conversation-history-process-head-{first}"),
-                status: fold.status,
-                activity: &fold.activity,
-                hybrid_stats: Some(fold.stats),
-                reason: None,
-                full_reason: None,
-            },
+        self.render_turn_fold_header(
+            format!("history-turn-fold:{surface:?}:{snapshot}:{first}").into(),
+            selector,
+            stats,
             disclosure,
-            window,
-            cx,
             move |view, window, cx| match surface {
                 HistorySurface::Timeline => {
                     view.toggle_history_group(&snapshot, &first, window, cx)
                 }
                 HistorySurface::Panel => view.toggle_panel_group(&snapshot, &first, window, cx),
             },
-            |style, window, cx| {
-                let members = fold
-                    .members
-                    .iter()
-                    .map(|row| (format!("history-turn-fold-member:{}", row.id).into(), row));
-                self.render_process_members(
-                    disclosure,
-                    members,
-                    window,
-                    cx,
-                    |row, scroll, window, cx| {
-                        if row.kind == HistoryItemKind::Assistant
-                            && let Some(text) = replay_text(row)
-                        {
-                            let md_key = SharedString::from(format!(
-                                "{:?}:history-fold-note:{}",
-                                cx.entity_id(),
-                                row.id
-                            ));
-                            let note = div()
-                                .debug_selector({
-                                    let id = row.id.clone();
-                                    move || format!("conversation-history-folded-note-{id}")
-                                })
-                                .w_full()
-                                .min_w_0()
-                                .my(px(2.))
-                                .pl(px(10.))
-                                .border_l_2()
-                                .border_color(rgba(style.border_l2))
-                                .text_size(px(13.))
-                                .line_height(px(20.))
-                                .text_color(rgba(style.secondary))
-                                .child(conversation_skin::assistant_markdown(
-                                    md_key,
-                                    text,
-                                    &self.skin,
-                                    window,
-                                    cx,
-                                ));
-                            (note, false)
-                        } else {
-                            (
-                                self.render_history_content(
-                                    surface,
-                                    row,
-                                    Some(scroll),
-                                    None,
-                                    false,
-                                    window,
-                                    cx,
-                                ),
-                                self.history_detail_expanded(surface, &row.id),
-                            )
-                        }
-                    },
-                )
-            },
+            cx,
         )
     }
 
@@ -1178,11 +1387,56 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((index, scope, closed)) =
-            self.replay.entries.toggle(snapshot, first, window, cx)
-        {
-            self.refresh_process_row(self.replay.header_len() + index, scope, closed, cx);
+        let header = self.replay.header_len();
+        let mut offset = self.list.logical_scroll_top();
+        let pre_anchor = self.anchor_at(offset.item_ix);
+        let top_belongs_to_collapsing_fold = offset
+            .item_ix
+            .checked_sub(header)
+            .is_some_and(|local_ix| {
+                self.replay
+                    .entries
+                    .owns_expanded_child_of_fold(local_ix, snapshot, first)
+            });
+        let Some((old_range, new_range, closed)) =
+            self.replay.entries.toggle_timeline(snapshot, first, window, cx)
+        else {
+            return;
+        };
+        if old_range.len() == 1 && new_range.len() == 1 && old_range == new_range {
+            if let Some(scope) = self.replay.entries.rows[new_range.start].focus_scope() {
+                self.refresh_process_row(header + new_range.start, scope, closed, cx);
+            }
+            return;
         }
+        if closed {
+            if top_belongs_to_collapsing_fold {
+                offset.item_ix = header + new_range.start;
+                offset.offset_in_item = px(0.);
+            } else if offset.item_ix == header + new_range.start && offset.offset_in_item > px(24.)
+            {
+                offset.offset_in_item = px(0.);
+            }
+        }
+        let anchor = if closed && top_belongs_to_collapsing_fold {
+            self.anchor_at(header + new_range.start)
+        } else {
+            pre_anchor
+        };
+        let focusables: Vec<Option<FocusHandle>> = self
+            .replay
+            .entries
+            .rows
+            .range(new_range.clone())
+            .map(ReplayRow::focus_scope)
+            .collect();
+        self.list
+            .splice_focusable((header + old_range.start)..(header + old_range.end), focusables);
+        self.follow_tail = false;
+        self.anchor_offset = offset.offset_in_item;
+        self.scroll_anchor = anchor.or_else(|| self.scroll_anchor.clone());
+        self.restore_scroll(offset.offset_in_item);
+        cx.notify();
     }
 
     fn render_timeline_history_control(&self, cx: &mut Context<Self>) -> Div {
@@ -2609,11 +2863,16 @@ mod tests {
             heavy.rows[30].payload = json!("已完成全部修复并验证通过。");
             deliver(view, heavy, cx);
 
-            // 1 header + 1 collapsed turn fold (30 members) + 1 assistant reply = 3 rows.
+            // 1 header + 1 collapsed turn fold + 1 assistant reply = 3 rows.
             assert_eq!(view.row_count(), 3);
             assert!(matches!(
                 view.replay.entries.rows.front(),
-                Some(ReplayRow::TurnFold { fold, .. }) if fold.members.len() == 30
+                Some(ReplayRow::TurnFold { collapsed_slices, .. })
+                    if collapsed_slices.len() == 1
+                        && matches!(
+                            collapsed_slices[0].rows.as_slice(),
+                            [ReplayRow::Group { group, .. }] if group.members.len() == 30
+                        )
             ));
         })
         .unwrap();
@@ -2621,9 +2880,9 @@ mod tests {
         visual.update(|window, cx| window.draw(cx).clear());
         assert!(
             visual
-                .debug_bounds("conversation-history-process-head-saved:10")
+                .debug_bounds("conversation-history-turn-fold-head-saved:10")
                 .is_some(),
-            "30 consecutive Claude tools under TruncatedBackfill must collapse into one group"
+            "30 consecutive Claude tools before an assistant reply fold under a turn-fold header"
         );
         assert!(
             visual
@@ -2632,16 +2891,30 @@ mod tests {
             "member tools must stay folded by default"
         );
 
-        let head = visual
-            .debug_bounds("conversation-history-process-head-saved:10")
+        // Layer 1: clicking the TurnFold header reveals the collapsed inner ProcessGroup inline.
+        let fold_head = visual
+            .debug_bounds("conversation-history-turn-fold-head-saved:10")
             .unwrap();
-        visual.simulate_click(head.center(), Modifiers::none());
+        visual.simulate_click(fold_head.center(), Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
+        let group_head = visual
+            .debug_bounds("conversation-history-process-head-saved:10")
+            .expect("expanding turn fold reveals the inner collapsed tool group");
+        assert!(
+            visual
+                .debug_bounds("conversation-history-tool-saved:10")
+                .is_none(),
+            "inner tool group starts collapsed until clicked"
+        );
+
+        // Layer 2: clicking the inner ProcessGroup header expands the 30 member tool rows.
+        visual.simulate_click(group_head.center(), Modifiers::none());
         visual.update(|window, cx| window.draw(cx).clear());
         assert!(
             visual
                 .debug_bounds("conversation-history-tool-saved:10")
                 .is_some(),
-            "clicking the group header expands member tool rows"
+            "clicking the inner tool group header expands member tool rows"
         );
     }
 
@@ -2922,7 +3195,7 @@ mod tests {
                 cx,
             );
 
-            // 1 gap header + 1 user + 1 turn fold (14 members) + 1 final assistant = 4 rows.
+            // 1 gap header + 1 user + 1 turn fold + 1 final assistant = 4 rows when collapsed.
             assert_eq!(view.row_count(), 4);
             assert_eq!(
                 view.replay
@@ -2934,25 +3207,36 @@ mod tests {
                 1,
                 "only the closing reply may carry an assistant action bar"
             );
-            let Some(ReplayRow::TurnFold { fold, .. }) = view.replay.entries.rows.get(1) else {
+            let Some(ReplayRow::TurnFold {
+                stats,
+                collapsed_slices,
+                ..
+            }) = view.replay.entries.rows.get(1)
+            else {
                 panic!("expected TurnFold row after user prompt");
             };
-            assert_eq!(fold.members.len(), 14);
-            assert_eq!(fold.stats.tool_calls, 12);
-            assert_eq!(fold.stats.interim_messages, 2);
-            assert_eq!(fold.stats.failed_calls, 1);
-            assert_eq!(fold.stats.duration_ms, Some(18_000));
+            assert_eq!(stats.duration_ms, Some(18_000));
+            assert!(!stats.interrupted);
+            assert_eq!(collapsed_slices.len(), 1);
+            // Expected inner two-layer structure:
+            // [0] Plain(a-interim-1)
+            // [1] Group(tool-batch-0..=10: 11 consecutive tools)
+            // [2] Plain(a-interim-2)
+            // [3] Plain(tool-final: single unwrapped tool)
+            assert_eq!(collapsed_slices[0].rows.len(), 4);
+            assert!(matches!(&collapsed_slices[0].rows[0], ReplayRow::Plain(r) if r.id == "a-interim-1"));
+            assert!(matches!(&collapsed_slices[0].rows[1], ReplayRow::Group { group, .. } if group.members.len() == 11));
+            assert!(matches!(&collapsed_slices[0].rows[2], ReplayRow::Plain(r) if r.id == "a-interim-2"));
+            assert!(matches!(&collapsed_slices[0].rows[3], ReplayRow::Plain(r) if r.id == "tool-final"));
         })
         .unwrap();
 
         visual.update(|window, cx| window.draw(cx).clear());
         assert!(
             visual
-                .debug_bounds(
-                    "conversation-process-summary:已工作 18s · 12 次工具调用 · 2 条中间说明 · 含 1 项失败"
-                )
+                .debug_bounds("conversation-turn-fold-label:已工作 18s")
                 .is_some(),
-            "hybrid summary header must combine duration, tool count, interim count, and failure notice"
+            "turn fold header must display clean Worked-for duration without tool/interim counts"
         );
         assert!(
             visual.debug_bounds("message-branch").is_some(),
@@ -2960,22 +3244,47 @@ mod tests {
         );
 
         let head = visual
-            .debug_bounds("conversation-history-process-head-a-interim-1")
+            .debug_bounds("conversation-history-turn-fold-head-a-interim-1")
             .expect("turn fold header");
         visual.simulate_click(head.center(), Modifiers::none());
         visual.update(|window, cx| window.draw(cx).clear());
 
+        // Expanded TurnFold splices the 4 inner rows directly into the main virtualized list
+        // (1 gap header + 1 user + 1 turn fold + 4 inner rows + 1 final assistant = 8 rows),
+        // with commentary rendered as normal assistant prose (not grey folded-note quotes),
+        // consecutive tool bursts collapsed into a ProcessGroup, and lone tools flat!
+        host.update(&mut cx, |view, _, _| {
+            assert_eq!(view.row_count(), 8);
+            assert_eq!(
+                view.replay
+                    .entries
+                    .rows
+                    .iter()
+                    .filter(|r| r.carries_turn_action_bar())
+                    .count(),
+                1,
+                "expanded interim commentary must carry no action bar"
+            );
+        })
+        .unwrap();
+        let group1 = visual
+            .debug_bounds("conversation-history-process-head-tool-batch-0")
+            .expect("consecutive tool burst must render as a collapsed process group");
         assert!(
             visual
-                .debug_bounds("conversation-history-folded-note-a-interim-1")
+                .debug_bounds("conversation-history-tool-tool-final")
                 .is_some(),
-            "expanding turn fold reveals folded interim commentary"
+            "single tool between commentary and final reply must render flat without a group wrapper"
         );
+
+        // Clicking the first inner ProcessGroup reveals the unmatched metadata-only result row.
+        visual.simulate_click(group1.center(), Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
         assert!(
             visual
                 .debug_bounds("conversation-history-tool-tool-batch-6")
                 .is_some(),
-            "unmatched metadata-only result row renders inside expanded fold"
+            "unmatched metadata-only result row renders inside expanded inner tool group"
         );
         assert!(
             visual
@@ -3212,12 +3521,58 @@ mod tests {
         visual.update(|window, cx| window.draw(cx).clear());
         assert!(
             visual
-                .debug_bounds("conversation-process-summary:2 次工具调用 · 1 条中间说明")
+                .debug_bounds("conversation-turn-fold-label:已工作")
                 .is_some(),
-            "settled live turn must fold interim note + tools into hybrid summary"
+            "settled live turn must fold interim note + tools under clean Worked header"
         );
-        assert!(visual.debug_bounds("conversation-assistant-7").is_some());
+        host.update(&mut cx, |view, _, _| {
+            assert!(
+                !view
+                    .live_rows
+                    .rows
+                    .iter()
+                    .any(|row| matches!(
+                        row,
+                        super::process_group_view::LiveRow::Item(id) if id.native_id == "interim"
+                    )),
+                "settled live turn must remove interim commentary from top-level live rows while collapsed"
+            );
+        })
+        .unwrap();
+        let fold_row = visual
+            .debug_bounds("conversation-turn-fold-head-2-row")
+            .expect("settled turn fold row");
+        let closing_collapsed = visual
+            .debug_bounds("conversation-assistant-7")
+            .expect("closing assistant row");
+        assert_eq!(
+            closing_collapsed.top() - fold_row.bottom(),
+            px(12.),
+            "closing reply must sit directly below the collapsed turn fold header"
+        );
         assert!(visual.debug_bounds("conversation-message-copy").is_some());
         assert!(visual.debug_bounds("message-branch").is_some());
+
+        // Expanding the settled live TurnFold restores interim commentary inline
+        // as a normal assistant message alongside the collapsed inner ProcessGroup.
+        let fold_head = visual
+            .debug_bounds("conversation-turn-fold-head-2")
+            .expect("live turn fold header");
+        visual.simulate_click(fold_head.center(), Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
+        let interim = visual
+            .debug_bounds("conversation-assistant-2")
+            .expect("expanded interim commentary");
+        let inner_group = visual
+            .debug_bounds("conversation-process-head-3")
+            .expect("expanded inner process group");
+        let closing_expanded = visual
+            .debug_bounds("conversation-assistant-7")
+            .expect("closing assistant row after expand");
+        assert!(
+            interim.top() > fold_row.bottom()
+                && inner_group.top() > interim.bottom()
+                && closing_expanded.top() > inner_group.bottom()
+        );
     }
 }

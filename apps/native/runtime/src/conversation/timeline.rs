@@ -7,8 +7,8 @@ use super::history::{
 };
 use super::process_groups::{Boundary, ProcessGroups};
 use super::{
-    ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProcessGroup, ProviderId,
-    RequestKind, RequestOutcome, RequestState, ToolActivityMetadata, ToolStatus,
+    AssistantMessagePhase, ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProcessGroup,
+    ProviderId, RequestKind, RequestOutcome, RequestState, ToolActivityMetadata, ToolStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -133,6 +133,7 @@ pub struct LiveTurnInfo {
 #[derive(Default)]
 pub struct Timeline {
     latest_replies: HashMap<(u64, String), TimelineItemId>,
+    assistant_phases: HashMap<TimelineItemId, (Option<AssistantMessagePhase>, bool)>,
     checkpoints: HashMap<TimelineItemId, String>,
     turns: Vec<LiveTurnInfo>,
     items: Vec<TimelineItem>,
@@ -279,6 +280,24 @@ impl Timeline {
                 }
                 self.move_to_earlier_sequence(&id, sequence);
             }
+            MessagePhaseRecorded {
+                turn_id,
+                item_id,
+                phase,
+                async_delivery,
+            } => {
+                let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
+                self.assistant_phases.insert(id.clone(), (phase, async_delivery));
+                if (phase == Some(AssistantMessagePhase::Commentary) || async_delivery)
+                    && self
+                        .latest_replies
+                        .get(&(meta.generation, turn_id.clone()))
+                        == Some(&id)
+                {
+                    self.latest_replies.remove(&(meta.generation, turn_id));
+                }
+                self.row_revision += 1;
+            }
             MessageDone {
                 turn_id,
                 item_id,
@@ -290,7 +309,12 @@ impl Timeline {
                 }
                 self.ensure_turn_for_message(&meta, &turn_id);
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
-                if role == MessageRole::Assistant {
+                if role == MessageRole::Assistant
+                    && !self
+                        .assistant_phases
+                        .get(&id)
+                        .is_some_and(|(p, a)| *p == Some(AssistantMessagePhase::Commentary) || *a)
+                {
                     self.latest_replies.insert((meta.generation, turn_id.clone()), id.clone());
                 }
                 if role == MessageRole::Assistant && !text.trim().is_empty() {
@@ -519,6 +543,16 @@ impl Timeline {
 
     pub fn turns(&self) -> &[LiveTurnInfo] {
         &self.turns
+    }
+
+    pub fn assistant_message_meta(
+        &self,
+        id: &TimelineItemId,
+    ) -> (Option<AssistantMessagePhase>, bool) {
+        self.assistant_phases
+            .get(id)
+            .copied()
+            .unwrap_or((None, false))
     }
 
     pub fn has_checkpoint(&self, id: &TimelineItemId) -> bool {

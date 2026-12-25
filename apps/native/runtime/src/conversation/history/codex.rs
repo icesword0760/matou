@@ -14,10 +14,12 @@ fn final_reply(turns: &[Value], rows: &[HistoryRow]) -> Option<String> {
     let item = items.last()?;
     let row = rows.last()?;
     let text = item["text"].as_str()?;
+    let base = format!("resume:{}:{}", turns.len() - 1, items.len() - 1);
     (turn["status"] == "completed" && matches!(item["type"].as_str(), Some("agentMessage" | "plan"))
         && matches!(item["phase"].as_str(), None | Some("final_answer"))
+        && item["delivery"] != "async"
         && row.kind == Kind::Assistant && row.payload == text && !text.trim().is_empty()
-        && row.id == format!("resume:{}:{}", turns.len() - 1, items.len() - 1))
+        && (row.id == base || row.id == format!("{base}:final")))
         .then(|| row.id.clone())
 }
 
@@ -50,6 +52,23 @@ pub(super) fn project(turns: &Value) -> Projection {
             gap = Some(Gap::TruncatedBackfill);
             continue;
         }
+        let valid_sec = |v: &Value| {
+            v.as_u64()
+                .filter(|s| (1_000_000_000..253_402_300_800).contains(s))
+                .map(|seconds| seconds * 1000)
+        };
+        let turn_start_ms = valid_sec(&turn["startedAt"]);
+        let turn_end_ms = turn_start_ms
+            .and_then(|start| {
+                turn["durationMs"]
+                    .as_u64()
+                    .filter(|&d| d <= 12 * 3600 * 1_000)
+                    .and_then(|d| start.checked_add(d))
+                    .or_else(|| valid_sec(&turn["completedAt"]).filter(|&end| end >= start))
+            })
+            .or_else(|| valid_sec(&turn["completedAt"]));
+        let turn_interrupted = turn["status"] == "interrupted";
+        let mut stamped_turn_end = false;
         // Review boundaries are status markers. The native assistant text
         // after an interrupted review is a retry instruction, not a report.
         let mut final_message = false;
@@ -69,10 +88,17 @@ pub(super) fn project(turns: &Value) -> Projection {
                 && items[index - 1]["type"] == "exitedReviewMode" {
                 continue;
             }
+            let is_async = item["type"] == "agentMessage" && item["delivery"] == "async";
             let is_commentary =
                 item["type"] == "agentMessage" && item["phase"] == "commentary";
-            let id = if is_commentary {
+            let is_final_phase =
+                item["type"] == "agentMessage" && item["phase"] == "final_answer";
+            let id = if is_async {
+                format!("resume:{turn_index}:{index}:async")
+            } else if is_commentary {
                 format!("resume:{turn_index}:{index}:commentary")
+            } else if is_final_phase {
+                format!("resume:{turn_index}:{index}:final")
             } else {
                 format!("resume:{turn_index}:{index}")
             };
@@ -98,23 +124,30 @@ pub(super) fn project(turns: &Value) -> Projection {
             };
             if !final_message
                 && !is_commentary
+                && !is_async
                 && kind == Kind::Assistant
                 && turn["status"] == "completed"
                 && let Some(native) = turn["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256)
             {
                 checkpoints.insert(id.clone(), native.to_owned());
             }
-            final_message |= kind == Kind::Assistant && !is_commentary;
+            final_message |= kind == Kind::Assistant && !is_commentary && !is_async;
             if kind == Kind::ToolResult && item["type"] != "exitedReviewMode" {
                 payload["turnIndex"] = json!(turn_index);
+                if turn_interrupted {
+                    payload["turnInterrupted"] = Value::Bool(true);
+                }
             }
+            let timestamp_ms = if index == 0 && kind == Kind::User {
+                turn_start_ms
+            } else if !stamped_turn_end && kind != Kind::User {
+                stamped_turn_end = true;
+                turn_end_ms
+            } else {
+                None
+            };
             let row = HistoryRow {
-                // The turn clock is in seconds. Do not use it for later
-                // steering messages or for an assistant's response.
-                timestamp_ms: if index == 0 && kind == Kind::User {
-                    turn["startedAt"].as_u64().filter(|s| (1_000_000_000..253_402_300_800).contains(s))
-                        .map(|seconds| seconds * 1000)
-                } else { None },
+                timestamp_ms,
                 id,
                 kind,
                 payload,
@@ -217,5 +250,70 @@ fn visible(item: &Value, gap: &mut Option<Gap>, row: &str, photos: &mut Photos) 
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_projection_stamps_turn_duration_and_assistant_phases() {
+        let turns = json!([
+            {
+                "id": "turn-review",
+                "status": "completed",
+                "startedAt": 1_797_406_201u64,
+                "completedAt": 1_797_406_523u64,
+                "durationMs": 322_434u64,
+                "items": [
+                    {
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": "请独立复核当前结论"}]
+                    },
+                    {
+                        "type": "agentMessage",
+                        "phase": "commentary",
+                        "text": "我会先独立复核源码和公开资料，只做审阅，不改代码。"
+                    },
+                    {
+                        "type": "commandExecution",
+                        "status": "completed",
+                        "exitCode": 0
+                    },
+                    {
+                        "type": "agentMessage",
+                        "delivery": "async",
+                        "text": "后台任务完成回调摘要"
+                    },
+                    {
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": "已经完成独立复核：\n\n| 模块 | 结果 |\n| --- | --- |\n| 控制通道 | 通过 |"
+                    }
+                ]
+            }
+        ]);
+
+        let projected = project(&turns);
+        assert!(projected.gap.is_none());
+        assert_eq!(projected.rows.len(), 5);
+        assert_eq!(projected.rows[0].id, "resume:0:0");
+        assert_eq!(projected.rows[0].timestamp_ms, Some(1_797_406_201_000));
+        assert_eq!(projected.rows[1].id, "resume:0:1:commentary");
+        assert_eq!(projected.rows[2].id, "resume:0:2");
+        assert_eq!(projected.rows[3].id, "resume:0:3:async");
+        assert_eq!(projected.rows[4].id, "resume:0:4:final");
+        assert_eq!(
+            projected.rows[4].timestamp_ms,
+            Some(1_797_406_201_000 + 322_434)
+        );
+        assert_eq!(projected.final_reply.as_deref(), Some("resume:0:4:final"));
+        assert_eq!(
+            projected.checkpoints.get("resume:0:4:final").map(String::as_str),
+            Some("turn-review")
+        );
+        assert!(!projected.checkpoints.contains_key("resume:0:1:commentary"));
+        assert!(!projected.checkpoints.contains_key("resume:0:3:async"));
     }
 }

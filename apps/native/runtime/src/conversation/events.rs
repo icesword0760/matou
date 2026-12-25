@@ -38,6 +38,13 @@ pub(super) fn token_counts(value: &Value) -> Option<(u64, u64)> {
     (input.checked_add(output)? > 0).then_some((input, output))
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum AssistantMessagePhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ConversationEvent {
     Ready,
@@ -59,6 +66,15 @@ pub enum ConversationEvent {
         item_id: String,
         role: MessageRole,
         text: String,
+    },
+    /// Optional provider-tagged delivery metadata for an assistant message.
+    MessagePhaseRecorded {
+        turn_id: String,
+        item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<AssistantMessagePhase>,
+        #[serde(default)]
+        async_delivery: bool,
     },
     ToolStarted {
         tool_id: String,

@@ -354,6 +354,23 @@ impl Stream {
             }
             "userMessage" | "agentMessage" | "plan" => {
                 if completed {
+                    if kind == "agentMessage" {
+                        let phase = match item["phase"].as_str() {
+                            Some("commentary") => Some(crate::conversation::AssistantMessagePhase::Commentary),
+                            Some("partial_answer") => Some(crate::conversation::AssistantMessagePhase::PartialAnswer),
+                            Some("final_answer") => Some(crate::conversation::AssistantMessagePhase::FinalAnswer),
+                            _ => None,
+                        };
+                        let async_delivery = item["delivery"] == "async";
+                        if phase.is_some() || async_delivery {
+                            events.push(Event::MessagePhaseRecorded {
+                                turn_id: turn.into(),
+                                item_id: id.into(),
+                                phase,
+                                async_delivery,
+                            });
+                        }
+                    }
                     let (role, text) = if kind != "userMessage" {
                         (MessageRole::Assistant, field(item, "text")?.to_owned())
                     } else {

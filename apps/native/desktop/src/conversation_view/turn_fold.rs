@@ -1,4 +1,7 @@
+use std::collections::HashSet;
+
 use matou_native_core::sessions::InterfaceLocale;
+use matou_native_runtime::conversation::AssistantMessagePhase;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ActionBarMeta {
@@ -8,68 +11,565 @@ pub(super) struct ActionBarMeta {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct TurnFoldStats {
     pub duration_ms: Option<u64>,
-    pub tool_calls: usize,
-    pub subagent_calls: usize,
-    pub interim_messages: usize,
-    pub failed_calls: usize,
     pub interrupted: bool,
 }
 
-const MAX_INTERIM_CHARS: usize = 320;
 const MIN_DURATION_MS: u64 = 1_000;
 const MAX_DURATION_MS: u64 = 12 * 3600 * 1_000;
 
-/// Decide whether a pre-tool intermediate assistant message is short
-/// transitional narration that can fold into the settled turn header, versus a
-/// substantive deliverable that must remain visible in the main stream.
-pub(super) fn is_foldable_interim_reply(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with("错误：") || trimmed.starts_with("Error:") {
-        return false;
-    }
-    if trimmed.chars().count() >= MAX_INTERIM_CHARS {
-        return false;
-    }
-    if trimmed.contains("```") || trimmed.contains("\n\n") || trimmed.contains("\r\n\r\n") {
-        return false;
-    }
+const MAX_SHORT_INTERIM_CHARS: usize = 320;
+const MAX_THIN_REPLY_CHARS: usize = 260;
+const MIN_SUBSTANTIVE_CHARS: usize = 120;
+const MIN_SIGN_OFF_ANSWER_CHARS: usize = 180;
+const TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS: usize = 400;
+const MAX_HOUSEKEEPING_TOOLS: usize = 4;
+const MAX_WORK_AFTER_LONG_ANSWER: usize = 1;
 
-    let mut list_items = 0usize;
-    let mut table_rows = 0usize;
-    for raw_line in trimmed.lines() {
-        let line = raw_line.trim_start();
-        if line.starts_with("# ")
-            || line.starts_with("## ")
-            || line.starts_with("### ")
-            || line.starts_with("#### ")
-        {
-            return false;
-        }
-        if is_list_line(line) {
-            list_items += 1;
-            if list_items >= 2 {
-                return false;
-            }
-        }
-        if line.starts_with('|') && line.ends_with('|') && line.len() >= 3 {
-            table_rows += 1;
-            if table_rows >= 2 {
-                return false;
-            }
-        }
-    }
-    true
+/// Reduced sequence of one settled turn used to decide which intermediate
+/// assistant replies remain visible outside the collapsed turn fold.
+#[derive(Debug, Clone)]
+pub(super) enum TurnFoldReplyEntry<'a> {
+    Assistant {
+        id: &'a str,
+        text: &'a str,
+        phase: Option<AssistantMessagePhase>,
+        async_delivery: bool,
+    },
+    Steer,
+    Wake,
+    QuestionAnswer,
+    InteractivePause,
+    Reasoning,
+    Work {
+        tool_name: Option<&'a str>,
+    },
+}
+
+pub(super) fn is_error_reply_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("错误：") || trimmed.starts_with("Error:")
 }
 
 fn is_list_line(line: &str) -> bool {
-    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+    let rest = if let Some(rest) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+    {
+        rest
+    } else {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        let Some(rest) = line[digits..].strip_prefix(". ") else {
+            return false;
+        };
+        rest
+    };
+    !rest.trim().is_empty()
+}
+
+fn is_heading_line(line: &str) -> bool {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && line[hashes..].starts_with(char::is_whitespace)
+        && !line[hashes..].trim().is_empty()
+}
+
+fn has_rich_structure(trimmed: &str) -> bool {
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim_start();
+        if is_heading_line(line) || line.starts_with("```") {
+            return true;
+        }
+        let right_trimmed = line.trim_end();
+        if right_trimmed.starts_with('|')
+            && right_trimmed.ends_with('|')
+            && right_trimmed.len() >= 3
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn list_item_count(trimmed: &str) -> usize {
+    trimmed
+        .lines()
+        .filter(|raw| is_list_line(raw.trim_start()))
+        .count()
+}
+
+const EN_ACTION_VERBS: &[&str] = &[
+    "check",
+    "read",
+    "look",
+    "inspect",
+    "run",
+    "search",
+    "edit",
+    "update",
+    "fix",
+    "test",
+    "verify",
+    "start",
+    "open",
+    "create",
+    "write",
+    "build",
+    "investigate",
+    "fetch",
+    "pull",
+    "push",
+    "commit",
+    "wait",
+    "watch",
+    "review",
+    "compare",
+    "trace",
+    "find",
+    "grep",
+    "scan",
+    "query",
+    "continue",
+    "proceed",
+    "try",
+    "clean",
+    "kill",
+    "stop",
+];
+
+const EN_PROGRESS_VERBS: &[&str] = &[
+    "checking",
+    "reading",
+    "looking",
+    "inspecting",
+    "running",
+    "searching",
+    "editing",
+    "updating",
+    "fixing",
+    "testing",
+    "verifying",
+    "starting",
+    "opening",
+    "creating",
+    "writing",
+    "building",
+    "investigating",
+    "fetching",
+    "pulling",
+    "pushing",
+    "committing",
+    "waiting",
+    "watching",
+    "reviewing",
+    "comparing",
+    "tracing",
+    "finding",
+    "grepping",
+    "scanning",
+    "querying",
+    "continuing",
+    "proceeding",
+    "trying",
+    "cleaning",
+    "killing",
+    "stopping",
+];
+
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    s[..prefix.len()]
+        .eq_ignore_ascii_case(prefix)
+        .then_some(&s[prefix.len()..])
+}
+
+fn starts_with_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let rest = strip_ascii_prefix(s, word)?;
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn starts_with_any_word(s: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| starts_with_word(s, w).is_some())
+}
+
+fn is_english_answer_opener(s: &str) -> bool {
+    let s = strip_ascii_prefix(s, "now ").unwrap_or(s);
+    let Some(mut rest) = starts_with_word(s, "let me") else {
+        return false;
+    };
+    rest = rest.trim_start();
+    for opt in ["just ", "briefly "] {
+        if let Some(next) = strip_ascii_prefix(rest, opt) {
+            rest = next.trim_start();
+            break;
+        }
+    }
+    for opt in ["take a moment to ", "take a second to "] {
+        if let Some(next) = strip_ascii_prefix(rest, opt) {
+            rest = next.trim_start();
+            break;
+        }
+    }
+    if starts_with_any_word(
+        rest,
+        &[
+            "know",
+            "summarize",
+            "summarise",
+            "explain",
+            "clarify",
+            "recap",
+            "answer",
+            "restate",
+            "reiterate",
+        ],
+    ) {
         return true;
     }
-    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && line[digits..].starts_with(". ")
+    if let Some(after_be) = strip_ascii_prefix(rest, "be ") {
+        return starts_with_any_word(
+            after_be.trim_start(),
+            &["clear", "honest", "direct", "upfront", "explicit"],
+        );
+    }
+    false
+}
+
+fn looks_like_english_interim_narration(trimmed: &str) -> bool {
+    if is_english_answer_opener(trimmed) {
+        return false;
+    }
+    let s = strip_ascii_prefix(trimmed, "now ").unwrap_or(trimmed);
+    if starts_with_word(s, "let me").is_some() {
+        return true;
+    }
+    for future_prefix in ["i'll ", "i’ll ", "i will ", "i am ", "i'm ", "i’m "] {
+        if let Some(mut rest) = strip_ascii_prefix(s, future_prefix) {
+            rest = strip_ascii_prefix(rest, "now ").unwrap_or(rest);
+            rest = strip_ascii_prefix(rest, "going to ").unwrap_or(rest);
+            if starts_with_any_word(rest, EN_ACTION_VERBS) {
+                return true;
+            }
+        }
+    }
+    for prog_prefix in ["i'm ", "i’m ", "i am "] {
+        if let Some(mut rest) = strip_ascii_prefix(s, prog_prefix) {
+            for adv in ["now ", "still ", "currently "] {
+                if let Some(next) = strip_ascii_prefix(rest, adv) {
+                    rest = next;
+                    break;
+                }
+            }
+            if starts_with_any_word(rest, EN_PROGRESS_VERBS) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_chinese_interim_narration(trimmed: &str) -> bool {
+    const ANSWER_OPENERS: &[&str] = &[
+        "让我总结",
+        "让我先总结",
+        "让我解释",
+        "让我说明",
+        "我先说结论",
+        "先说结论",
+    ];
+    if ANSWER_OPENERS.iter().any(|p| trimmed.starts_with(p)) {
+        return false;
+    }
+    const PROGRESS_OPENERS: &[&str] = &[
+        "让我先",
+        "让我查",
+        "让我看",
+        "让我核对",
+        "让我检查",
+        "我先",
+        "我会先",
+        "我来先",
+        "接下来我",
+        "现在我先",
+        "正在检查",
+        "正在核对",
+        "正在查看",
+        "正在读取",
+        "正在搜索",
+        "正在运行",
+    ];
+    PROGRESS_OPENERS.iter().any(|p| trimmed.starts_with(p))
+}
+
+/// First-person transitional progress notes such as "Let me check..." or "我先检查...".
+pub(super) fn looks_like_interim_narration(text: &str) -> bool {
+    let trimmed = text.trim();
+    looks_like_english_interim_narration(trimmed) || looks_like_chinese_interim_narration(trimmed)
+}
+
+fn is_short_interim_narration(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.chars().count() < MAX_SHORT_INTERIM_CHARS
+        && !trimmed.contains("\n\n")
+        && !trimmed.contains("\r\n\r\n")
+        && !has_rich_structure(trimmed)
+        && list_item_count(trimmed) == 0
+        && looks_like_interim_narration(trimmed)
+}
+
+fn is_thin_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.chars().count() <= MAX_THIN_REPLY_CHARS
+        && !has_rich_structure(trimmed)
+        && list_item_count(trimmed) < 2
+}
+
+/// Whether an untagged reply before a steer or wake is a substantive answer
+/// rather than short transitional narration.
+pub(super) fn is_substantive_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_short_interim_narration(trimmed) {
+        return false;
+    }
+    trimmed.chars().count() >= MIN_SUBSTANTIVE_CHARS
+        || has_rich_structure(trimmed)
+        || list_item_count(trimmed) >= 2
+}
+
+fn tool_leaf_name(name: &str) -> &str {
+    name.rsplit([' ', '.', '_', ':', '/', '-'])
+        .next()
+        .unwrap_or(name)
+}
+
+fn is_question_tool(tool_name: Option<&str>) -> bool {
+    let Some(raw) = tool_name else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.ends_with("askuserquestion") || lower.ends_with("ask_question")
+}
+
+fn is_interactive_pause_tool(tool_name: Option<&str>) -> bool {
+    let Some(raw) = tool_name else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    is_question_tool(Some(&lower)) || lower.ends_with("request_secret")
+}
+
+fn is_housekeeping_tool(tool_name: Option<&str>) -> bool {
+    let Some(raw) = tool_name else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        tool_leaf_name(&lower),
+        "taskstop"
+    ) || lower.ends_with("watch_pull_request")
+        || lower.ends_with("unwatch_pull_request")
+        || lower.ends_with("link_pull_request")
+        || lower.ends_with("link_pull_requests")
+        || lower.ends_with("link_issue")
+        || lower.ends_with("manage_task")
+        || lower.ends_with("preview_close")
+        || lower.ends_with("device_close")
+}
+
+fn is_async_assistant(entry: &TurnFoldReplyEntry<'_>) -> bool {
+    matches!(
+        entry,
+        TurnFoldReplyEntry::Assistant {
+            async_delivery: true,
+            ..
+        }
+    )
+}
+
+struct MatchedReply<'a> {
+    id: &'a str,
+    text: &'a str,
+    phase: Option<AssistantMessagePhase>,
+}
+
+fn reply_before<'a>(
+    entries: &[TurnFoldReplyEntry<'a>],
+    index: usize,
+    mut skip: impl FnMut(&TurnFoldReplyEntry<'a>) -> bool,
+) -> Option<MatchedReply<'a>> {
+    for cursor in (0..index).rev() {
+        let entry = &entries[cursor];
+        if matches!(entry, TurnFoldReplyEntry::Reasoning) || skip(entry) {
+            continue;
+        }
+        return match entry {
+            TurnFoldReplyEntry::Assistant {
+                id, text, phase, ..
+            } => Some(MatchedReply {
+                id,
+                text,
+                phase: *phase,
+            }),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Index of the turn's terminal assistant reply, excluding async notifications.
+pub(super) fn find_terminal_turn_fold_assistant_index(
+    entries: &[TurnFoldReplyEntry<'_>],
+) -> Option<usize> {
+    entries.iter().rposition(|entry| {
+        matches!(
+            entry,
+            TurnFoldReplyEntry::Assistant {
+                async_delivery: false,
+                ..
+            }
+        )
+    })
+}
+
+/// Replies a collapsed settled turn keeps visible besides its terminal answer:
+/// explicit `FinalAnswer` / `async` / error replies, the reply before an
+/// answered question, the reply a user steer responded to, the substantive
+/// answer before a background wakeup, and the long answer followed by a thin
+/// closing sign-off.
+pub(super) fn select_retained_turn_fold_assistant_ids(
+    entries: &[TurnFoldReplyEntry<'_>],
+    has_terminal: bool,
+) -> HashSet<String> {
+    let mut retained = HashSet::new();
+
+    for (index, entry) in entries.iter().enumerate() {
+        match entry {
+            TurnFoldReplyEntry::Assistant {
+                id,
+                text,
+                phase,
+                async_delivery,
+            } => {
+                if *async_delivery
+                    || *phase == Some(AssistantMessagePhase::FinalAnswer)
+                    || is_error_reply_text(text)
+                {
+                    retained.insert((*id).to_owned());
+                }
+            }
+            TurnFoldReplyEntry::QuestionAnswer => {
+                let reply = reply_before(entries, index, |skipped| {
+                    is_async_assistant(skipped)
+                        || matches!(skipped, TurnFoldReplyEntry::Work { tool_name } if is_question_tool(*tool_name))
+                });
+                if let Some(reply) = reply
+                    && reply.phase != Some(AssistantMessagePhase::Commentary)
+                {
+                    retained.insert(reply.id.to_owned());
+                }
+            }
+            TurnFoldReplyEntry::Steer => {
+                let mut crossed_pause = false;
+                let reply = reply_before(entries, index, |skipped| {
+                    if is_async_assistant(skipped) {
+                        return true;
+                    }
+                    let pause = matches!(
+                        skipped,
+                        TurnFoldReplyEntry::InteractivePause | TurnFoldReplyEntry::QuestionAnswer
+                    ) || matches!(
+                        skipped,
+                        TurnFoldReplyEntry::Work { tool_name } if is_interactive_pause_tool(*tool_name)
+                    );
+                    crossed_pause |= pause;
+                    pause
+                });
+                if let Some(reply) = reply
+                    && reply.phase != Some(AssistantMessagePhase::Commentary)
+                    && (crossed_pause || is_substantive_reply(reply.text))
+                {
+                    retained.insert(reply.id.to_owned());
+                }
+            }
+            TurnFoldReplyEntry::Wake => {
+                let reply = reply_before(entries, index, is_async_assistant);
+                if let Some(reply) = reply
+                    && reply.phase != Some(AssistantMessagePhase::Commentary)
+                    && is_substantive_reply(reply.text)
+                {
+                    retained.insert(reply.id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !has_terminal {
+        return retained;
+    }
+    let Some(terminal_index) = find_terminal_turn_fold_assistant_index(entries) else {
+        return retained;
+    };
+    let TurnFoldReplyEntry::Assistant {
+        text: terminal_raw, ..
+    } = &entries[terminal_index]
+    else {
+        return retained;
+    };
+    let terminal_text = terminal_raw.trim();
+    if !is_thin_reply(terminal_text) {
+        return retained;
+    }
+
+    let mut housekeeping_tools = 0usize;
+    let mut work_items = 0usize;
+    let reply = reply_before(entries, terminal_index, |skipped| match skipped {
+        TurnFoldReplyEntry::Wake => true,
+        TurnFoldReplyEntry::Assistant {
+            text,
+            async_delivery,
+            ..
+        } => *async_delivery || text.trim().chars().count() < MIN_SIGN_OFF_ANSWER_CHARS,
+        TurnFoldReplyEntry::Work { tool_name } if is_housekeeping_tool(*tool_name) => {
+            housekeeping_tools += 1;
+            housekeeping_tools <= MAX_HOUSEKEEPING_TOOLS
+        }
+        TurnFoldReplyEntry::Work { .. } => {
+            work_items += 1;
+            work_items <= MAX_WORK_AFTER_LONG_ANSWER
+        }
+        _ => false,
+    });
+    let Some(reply) = reply else {
+        return retained;
+    };
+    if reply.phase.is_some() {
+        return retained;
+    }
+    let reply_text = reply.text.trim();
+    let reply_chars = reply_text.chars().count();
+    let terminal_chars = terminal_text.chars().count();
+    if work_items > 0 && reply_chars < TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS {
+        return retained;
+    }
+    if reply_chars * 2 >= terminal_chars * 3 && !is_short_interim_narration(reply_text) {
+        retained.insert(reply.id.to_owned());
+    }
+    retained
 }
 
 pub(super) fn bounded_turn_duration(start_ms: Option<u64>, end_ms: Option<u64>) -> Option<u64> {
@@ -78,6 +578,24 @@ pub(super) fn bounded_turn_duration(start_ms: Option<u64>, end_ms: Option<u64>) 
     (MIN_DURATION_MS..=MAX_DURATION_MS)
         .contains(&elapsed)
         .then_some(elapsed)
+}
+
+pub(super) fn sum_turn_span_durations(spans: &[(Option<u64>, Option<u64>)]) -> Option<u64> {
+    if spans.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    for &(start, end) in spans {
+        let (s, e) = (start?, end?);
+        let elapsed = e.checked_sub(s)?;
+        if elapsed > MAX_DURATION_MS {
+            return None;
+        }
+        total = total.checked_add(elapsed)?;
+    }
+    (MIN_DURATION_MS..=MAX_DURATION_MS)
+        .contains(&total)
+        .then_some(total)
 }
 
 pub(super) fn format_compact_duration(ms: u64) -> Option<String> {
@@ -107,215 +625,180 @@ pub(super) fn format_compact_duration(ms: u64) -> Option<String> {
 }
 
 impl TurnFoldStats {
-    fn duration_part(&self, locale: InterfaceLocale) -> Option<String> {
-        let d = self.duration_ms.and_then(format_compact_duration)?;
-        Some(if self.interrupted {
-            match locale {
-                InterfaceLocale::Chinese => format!("已停止（{d}）"),
-                InterfaceLocale::English => format!("Stopped after {d}"),
+    pub(super) fn label(&self, locale: InterfaceLocale) -> String {
+        let duration = self.duration_ms.and_then(format_compact_duration);
+        if self.interrupted {
+            match (locale, duration) {
+                (InterfaceLocale::Chinese, Some(d)) => format!("已停止（{d}）"),
+                (InterfaceLocale::Chinese, None) => "已停止".into(),
+                (InterfaceLocale::English, Some(d)) => format!("Stopped after {d}"),
+                (InterfaceLocale::English, None) => "Stopped".into(),
             }
         } else {
-            match locale {
-                InterfaceLocale::Chinese => format!("已工作 {d}"),
-                InterfaceLocale::English => format!("Worked for {d}"),
+            match (locale, duration) {
+                (InterfaceLocale::Chinese, Some(d)) => format!("已工作 {d}"),
+                (InterfaceLocale::Chinese, None) => "已工作".into(),
+                (InterfaceLocale::English, Some(d)) => format!("Worked for {d}"),
+                (InterfaceLocale::English, None) => "Worked".into(),
             }
-        })
-    }
-
-    fn tools_part(&self, locale: InterfaceLocale) -> Option<String> {
-        (self.tool_calls > 0).then(|| match locale {
-            InterfaceLocale::Chinese => format!("{} 次工具调用", self.tool_calls),
-            InterfaceLocale::English if self.tool_calls == 1 => "1 tool call".into(),
-            InterfaceLocale::English => format!("{} tool calls", self.tool_calls),
-        })
-    }
-
-    fn subagents_part(&self, locale: InterfaceLocale) -> Option<String> {
-        (self.subagent_calls > 0).then(|| match locale {
-            InterfaceLocale::Chinese => format!("{} 个子代理", self.subagent_calls),
-            InterfaceLocale::English if self.subagent_calls == 1 => "1 subagent".into(),
-            InterfaceLocale::English => format!("{} subagents", self.subagent_calls),
-        })
-    }
-
-    fn interim_part(&self, locale: InterfaceLocale) -> Option<String> {
-        (self.interim_messages > 0).then(|| match locale {
-            InterfaceLocale::Chinese => format!("{} 条中间说明", self.interim_messages),
-            InterfaceLocale::English if self.interim_messages == 1 => "1 interim note".into(),
-            InterfaceLocale::English => format!("{} interim notes", self.interim_messages),
-        })
-    }
-
-    fn failure_part(&self, locale: InterfaceLocale) -> Option<String> {
-        (self.failed_calls > 0).then(|| match locale {
-            InterfaceLocale::Chinese => format!("含 {} 项失败", self.failed_calls),
-            InterfaceLocale::English => format!("{} failed", self.failed_calls),
-        })
-    }
-
-    /// Ordered summary candidates from richest to most compact so narrow cards
-    /// shed lower-priority counts before ever clipping failure cues or arrows.
-    pub(super) fn summary_candidates(&self, locale: InterfaceLocale) -> Vec<String> {
-        let duration = self.duration_part(locale);
-        let tools = self.tools_part(locale);
-        let subagents = self.subagents_part(locale);
-        let interim = self.interim_part(locale);
-        let failure = self.failure_part(locale);
-
-        let fallback = locale.text("已思考", "Thought");
-        let join = |parts: &[Option<&str>]| -> String {
-            let active: Vec<&str> = parts.iter().copied().flatten().collect();
-            if active.is_empty() {
-                fallback.into()
-            } else {
-                active.join(" · ")
-            }
-        };
-
-        let mut candidates = Vec::with_capacity(4);
-        let push_unique = |list: &mut Vec<String>, item: String| {
-            if !list.contains(&item) {
-                list.push(item);
-            }
-        };
-
-        // 1. Full hybrid summary: duration + tools + subagents + interim + failure
-        push_unique(
-            &mut candidates,
-            join(&[
-                duration.as_deref(),
-                tools.as_deref(),
-                subagents.as_deref(),
-                interim.as_deref(),
-                failure.as_deref(),
-            ]),
-        );
-
-        // 2. Drop interim message count if tools/subagents already quantify the work
-        if tools.is_some() || subagents.is_some() {
-            push_unique(
-                &mut candidates,
-                join(&[
-                    duration.as_deref(),
-                    tools.as_deref(),
-                    subagents.as_deref(),
-                    failure.as_deref(),
-                ]),
-            );
         }
-
-        // 3. Drop duration on very narrow cards while preserving work count + failure
-        if tools.is_some() || subagents.is_some() {
-            push_unique(
-                &mut candidates,
-                join(&[
-                    tools.as_deref(),
-                    subagents.as_deref(),
-                    failure.as_deref(),
-                ]),
-            );
-        }
-
-        // 4. Minimal core count + failure
-        let primary_work = tools
-            .as_deref()
-            .or(subagents.as_deref())
-            .or(interim.as_deref())
-            .or(duration.as_deref());
-        push_unique(&mut candidates, join(&[primary_work, failure.as_deref()]));
-
-        candidates
-    }
-
-    #[cfg(test)]
-    pub(super) fn primary_summary(&self, locale: InterfaceLocale) -> String {
-        self.summary_candidates(locale)
-            .into_iter()
-            .next()
-            .unwrap_or_default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use AssistantMessagePhase::{Commentary, FinalAnswer};
     use InterfaceLocale::{Chinese, English};
 
     #[test]
-    fn classifies_short_transitional_notes_versus_substantive_replies() {
-        assert!(is_foldable_interim_reply(
-            "基线也复现了同一个缓存测试失败，说明它是仓库里既有的问题，不是这次菜单改动引入的。继续核对菜单实现。"
-        ));
-        assert!(is_foldable_interim_reply(
-            "Opus · GPT-6.3-Astra (启动时)\n描述: ChatGPT · gpt-6.3-astra · 872K"
-        ));
-        assert!(!is_foldable_interim_reply(""));
-        assert!(!is_foldable_interim_reply("   \n  "));
-        assert!(!is_foldable_interim_reply("错误：模型连接中断"));
-        assert!(!is_foldable_interim_reply("Error: stream closed"));
-        assert!(!is_foldable_interim_reply(&"长段落排查结论。".repeat(45)));
-        assert!(!is_foldable_interim_reply("第一段结论。\n\n第二段补充说明。"));
-        assert!(!is_foldable_interim_reply("修复代码如下：\n```rust\nfn main() {}\n```"));
-        assert!(!is_foldable_interim_reply("## 核对结果\n一致"));
-        assert!(!is_foldable_interim_reply("- 第一项通过\n- 第二项通过"));
-        assert!(!is_foldable_interim_reply("1. 检查配置\n2. 复跑单测"));
-        assert!(!is_foldable_interim_reply("| 模块 | 状态 |\n|---|---|\n| HUD | 通过 |"));
+    fn commentary_never_retains_while_collapsed_and_final_answer_always_retains() {
+        let entries = vec![
+            TurnFoldReplyEntry::Assistant {
+                id: "c1",
+                text: "我会用码头派活请反重力独立复核：\n\n1. 找反例\n2. 核实接口",
+                phase: Some(Commentary),
+                async_delivery: false,
+            },
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("commandExecution"),
+            },
+            TurnFoldReplyEntry::Wake,
+            TurnFoldReplyEntry::Assistant {
+                id: "c2",
+                text: "反重力已完成源码和公开资料核对，正在整理结论。",
+                phase: Some(Commentary),
+                async_delivery: false,
+            },
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("commandExecution"),
+            },
+            TurnFoldReplyEntry::Assistant {
+                id: "f1",
+                text: "已经通过派活完成独立审查。",
+                phase: Some(FinalAnswer),
+                async_delivery: false,
+            },
+        ];
+        let retained = select_retained_turn_fold_assistant_ids(&entries, true);
+        assert!(!retained.contains("c1"));
+        assert!(!retained.contains("c2"));
+        assert!(retained.contains("f1"));
     }
 
     #[test]
-    fn formats_hybrid_turn_summary_in_both_locales_and_degrades_gracefully() {
-        let full = TurnFoldStats {
-            duration_ms: Some(18_200),
-            tool_calls: 12,
-            subagent_calls: 0,
-            interim_messages: 2,
-            failed_calls: 1,
+    fn retains_pre_question_pre_wake_substantive_and_long_answer_before_thin_sign_off() {
+        // 1. Pre-question untagged reply is retained, whereas commentary before question is not.
+        let question_turn = vec![
+            TurnFoldReplyEntry::Assistant {
+                id: "q-explain",
+                text: "有两个候选目录，请确认你要处理哪一个：",
+                phase: None,
+                async_delivery: false,
+            },
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("AskUserQuestion"),
+            },
+            TurnFoldReplyEntry::QuestionAnswer,
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("Bash"),
+            },
+            TurnFoldReplyEntry::Assistant {
+                id: "q-done",
+                text: "已按你的选择处理完成。",
+                phase: None,
+                async_delivery: false,
+            },
+        ];
+        let retained_q = select_retained_turn_fold_assistant_ids(&question_turn, true);
+        assert!(retained_q.contains("q-explain"));
+
+        // 2. Pre-wake substantive answer is retained, while short interim narration is folded.
+        let wake_turn = vec![
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("Bash"),
+            },
+            TurnFoldReplyEntry::Assistant {
+                id: "wake-answer",
+                text: "第一阶段答复：\n\n- 默认窗口 272K\n- 当前实际生效 872K",
+                phase: None,
+                async_delivery: false,
+            },
+            TurnFoldReplyEntry::Wake,
+            TurnFoldReplyEntry::Assistant {
+                id: "wake-note",
+                text: "基线测试复现了既有失败，继续核对菜单实现。",
+                phase: None,
+                async_delivery: false,
+            },
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("Bash"),
+            },
+            TurnFoldReplyEntry::Assistant {
+                id: "wake-close",
+                text: "菜单这块做完了，代码和测试都过了验收。",
+                phase: None,
+                async_delivery: false,
+            },
+        ];
+        let retained_w = select_retained_turn_fold_assistant_ids(&wake_turn, true);
+        assert!(retained_w.contains("wake-answer"));
+        assert!(!retained_w.contains("wake-note"));
+
+        // 3. Long answer followed by 1 cleanup tool call and a thin sign-off stays visible.
+        let long_body = "排查结论与完整修复说明。".repeat(36); // > 400 chars
+        let sign_off_turn = vec![
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("Read"),
+            },
+            TurnFoldReplyEntry::Assistant {
+                id: "main-deliverable",
+                text: &long_body,
+                phase: None,
+                async_delivery: false,
+            },
+            TurnFoldReplyEntry::Work {
+                tool_name: Some("Bash"),
+            },
+            TurnFoldReplyEntry::Assistant {
+                id: "thin-sign-off",
+                text: "临时测试文件已顺手清理干净。",
+                phase: None,
+                async_delivery: false,
+            },
+        ];
+        let retained_s = select_retained_turn_fold_assistant_ids(&sign_off_turn, true);
+        assert!(retained_s.contains("main-deliverable"));
+    }
+
+    #[test]
+    fn formats_clean_turn_fold_labels_in_both_locales() {
+        let worked = TurnFoldStats {
+            duration_ms: Some(322_000),
             interrupted: false,
         };
-        assert_eq!(
-            full.primary_summary(Chinese),
-            "已工作 18s · 12 次工具调用 · 2 条中间说明 · 含 1 项失败"
-        );
-        assert_eq!(
-            full.primary_summary(English),
-            "Worked for 18s · 12 tool calls · 2 interim notes · 1 failed"
-        );
-        let candidates = full.summary_candidates(Chinese);
-        assert_eq!(
-            candidates,
-            vec![
-                "已工作 18s · 12 次工具调用 · 2 条中间说明 · 含 1 项失败",
-                "已工作 18s · 12 次工具调用 · 含 1 项失败",
-                "12 次工具调用 · 含 1 项失败",
-            ]
-        );
+        assert_eq!(worked.label(Chinese), "已工作 5m 22s");
+        assert_eq!(worked.label(English), "Worked for 5m 22s");
 
         let timeless = TurnFoldStats {
             duration_ms: None,
-            tool_calls: 5,
-            subagent_calls: 1,
-            interim_messages: 1,
-            failed_calls: 0,
             interrupted: false,
         };
-        assert_eq!(
-            timeless.primary_summary(Chinese),
-            "5 次工具调用 · 1 个子代理 · 1 条中间说明"
-        );
-        assert_eq!(
-            timeless.primary_summary(English),
-            "5 tool calls · 1 subagent · 1 interim note"
-        );
+        assert_eq!(timeless.label(Chinese), "已工作");
+        assert_eq!(timeless.label(English), "Worked");
 
         let stopped = TurnFoldStats {
             duration_ms: Some(102_000),
-            tool_calls: 3,
-            subagent_calls: 0,
-            interim_messages: 0,
-            failed_calls: 0,
             interrupted: true,
         };
-        assert_eq!(stopped.primary_summary(Chinese), "已停止（1m 42s） · 3 次工具调用");
-        assert_eq!(stopped.primary_summary(English), "Stopped after 1m 42s · 3 tool calls");
+        assert_eq!(stopped.label(Chinese), "已停止（1m 42s）");
+        assert_eq!(stopped.label(English), "Stopped after 1m 42s");
+
+        let stopped_timeless = TurnFoldStats {
+            duration_ms: None,
+            interrupted: true,
+        };
+        assert_eq!(stopped_timeless.label(Chinese), "已停止");
+        assert_eq!(stopped_timeless.label(English), "Stopped");
     }
 }
