@@ -151,15 +151,33 @@ impl LiveRows {
             })
             .collect();
 
+        let has_running_tail = timeline
+            .turns()
+            .last()
+            .is_some_and(|t| t.status == LiveTurnStatus::Running);
         let mut cursor = 0usize;
+        let mut has_opening_user = false;
         while cursor < visible_items.len() {
             let item = visible_items[cursor];
+            if matches!(item.kind, TimelineKind::UserText { .. }) {
+                has_opening_user = true;
+                let index = rows.len();
+                rows.push(LiveRow::Item(item.id.clone()));
+                self.positions.insert(item.id.clone(), index);
+                cursor += 1;
+                continue;
+            }
+            if matches!(item.kind, TimelineKind::CompactionBoundary) {
+                has_opening_user = false;
+                let index = rows.len();
+                rows.push(LiveRow::Item(item.id.clone()));
+                self.positions.insert(item.id.clone(), index);
+                cursor += 1;
+                continue;
+            }
             if matches!(
                 item.kind,
-                TimelineKind::UserText { .. }
-                    | TimelineKind::CompactionBoundary
-                    | TimelineKind::Approval { .. }
-                    | TimelineKind::Question { .. }
+                TimelineKind::Approval { .. } | TimelineKind::Question { .. }
             ) {
                 let index = rows.len();
                 rows.push(LiveRow::Item(item.id.clone()));
@@ -203,7 +221,8 @@ impl LiveRows {
                 continue;
             };
 
-            // Collect contiguous items belonging to this settled turn segment.
+            // Collect contiguous settled items belonging to this user turn (or
+            // standalone native turn when no opening UserText precedes it).
             let start = cursor;
             cursor += 1;
             while cursor < visible_items.len() {
@@ -217,30 +236,54 @@ impl LiveRows {
                 ) {
                     break;
                 }
-                let same_turn = timeline
+                let joinable = timeline
                     .turn_for_item(candidate)
                     .is_some_and(|t| {
                         t.generation == settled_turn.generation
-                            && t.turn_id == settled_turn.turn_id
+                            && t.status != LiveTurnStatus::Running
+                            && (has_opening_user || t.turn_id == settled_turn.turn_id)
                     });
-                if !same_turn {
+                if !joinable {
                     break;
                 }
                 cursor += 1;
             }
+            let remaining_in_user_turn = visible_items[cursor..].iter().take_while(|it| {
+                !matches!(
+                    it.kind,
+                    TimelineKind::UserText { .. } | TimelineKind::CompactionBoundary
+                )
+            });
+            let has_later_turn_activity = has_opening_user
+                && (remaining_in_user_turn.clone().any(|it| {
+                    matches!(
+                        it.kind,
+                        TimelineKind::AssistantText { .. }
+                            | TimelineKind::Tool { .. }
+                            | TimelineKind::Approval {
+                                state: matou_native_runtime::conversation::RequestState::Pending
+                                    | matou_native_runtime::conversation::RequestState::Responding
+                                    | matou_native_runtime::conversation::RequestState::DeliveryUnknown,
+                                ..
+                            }
+                            | TimelineKind::Question {
+                                state: matou_native_runtime::conversation::RequestState::Pending
+                                    | matou_native_runtime::conversation::RequestState::Responding
+                                    | matou_native_runtime::conversation::RequestState::DeliveryUnknown,
+                                ..
+                            }
+                    )
+                }) || (cursor == visible_items.len() && has_running_tail));
             self.project_settled_live_segment(
                 timeline,
                 provider,
                 settled_turn,
                 &visible_items[start..cursor],
+                has_later_turn_activity,
                 &mut rows,
             );
         }
 
-        let has_running_tail = timeline
-            .turns()
-            .last()
-            .is_some_and(|t| t.status == LiveTurnStatus::Running);
         self.latest_action_index = if has_running_tail {
             None
         } else {
@@ -285,6 +328,7 @@ impl LiveRows {
         provider: Option<ProviderId>,
         turn: &LiveTurnInfo,
         segment: &[&TimelineItem],
+        suppress_action_bar: bool,
         rows: &mut Vec<LiveRow>,
     ) {
         let is_tool = |item: &&TimelineItem| matches!(item.kind, TimelineKind::Tool { .. });
@@ -301,9 +345,10 @@ impl LiveRows {
         let has_tools = segment.iter().any(is_tool);
         if !has_tools {
             for (idx, item) in segment.iter().enumerate() {
-                if idx == closing_idx {
+                if idx == closing_idx && !suppress_action_bar {
+                    let closing_turn = timeline.turn_for_item(item).unwrap_or(turn);
                     let branch_unavailable =
-                        live_branch_unavailable(timeline, provider, turn, item, false);
+                        live_branch_unavailable(timeline, provider, closing_turn, item, false);
                     self.action_bars
                         .insert(item.id.clone(), ActionBarMeta { branch_unavailable });
                 }
@@ -314,152 +359,176 @@ impl LiveRows {
             return;
         }
 
-        let mut fold_end = closing_idx;
-        for idx in 0..closing_idx {
+        // Partition `0..=closing_idx` right-to-left at visible milestones so
+        // multi-wakeup user turns fold each pre-reply work phase while keeping
+        // substantive intermediate deliverables clean (no mid-turn action bar).
+        let mut milestones = vec![closing_idx];
+        let mut next_milestone = closing_idx;
+        for idx in (0..closing_idx).rev() {
             let TimelineKind::AssistantText { text, .. } = &segment[idx].kind else {
                 continue;
             };
-            let next_assistant = segment[idx + 1..=closing_idx]
-                .iter()
-                .position(is_assistant)
-                .map(|offset| idx + 1 + offset)
-                .unwrap_or(closing_idx);
-            let followed_by_tool = segment[idx + 1..next_assistant].iter().any(is_tool);
+            let followed_by_tool = segment[idx + 1..next_milestone].iter().any(is_tool);
             if !(followed_by_tool && is_foldable_interim_reply(text)) {
-                fold_end = idx;
-                break;
+                milestones.push(idx);
+                next_milestone = idx;
             }
         }
+        milestones.reverse();
 
-        let fold_slice = &segment[..fold_end];
-        if fold_slice.iter().any(is_tool) {
-            let first = fold_slice[0];
-            let fold_id = ProcessGroupId {
-                generation: turn.generation,
-                anchor_sequence: first.sequence,
-            };
-            // Preserve user-expanded state if any member tool group was opened while running.
-            let was_open = fold_slice.iter().any(|item| {
-                timeline
-                    .process_group_for(&item.id)
-                    .and_then(|g| self.groups.get(&g.id))
-                    .is_some_and(|d| d.open)
-            });
-            if was_open && let Some(existing) = self.groups.get_mut(&fold_id) {
-                existing.open = true;
-            }
+        let milestone_count = milestones.len();
+        let mut phase_start = 0usize;
+        for (phase_idx, milestone_idx) in milestones.into_iter().enumerate() {
+            let is_closing = phase_idx + 1 == milestone_count;
+            let fold_slice = &segment[phase_start..milestone_idx];
+            let milestone_item = segment[milestone_idx];
+            let milestone_turn = timeline.turn_for_item(milestone_item).unwrap_or(turn);
 
-            let mut tool_calls = 0usize;
-            let mut subagent_calls = 0usize;
-            let mut failed_calls = 0usize;
-            let mut all_settled = true;
-            let mut interim_messages = 0usize;
-            let mut reason: Option<String> = None;
-            let mut full_reason: Option<String> = None;
-
-            for item in fold_slice {
-                match &item.kind {
-                    TimelineKind::Tool {
-                        name,
-                        status,
-                        detail,
-                        ..
-                    } => {
-                        let (category, _) = classify(name, detail);
-                        if category == Category::Subagents {
-                            subagent_calls += 1;
-                        } else {
-                            tool_calls += 1;
-                        }
-                        if *status == Some(ToolStatus::Failed) {
-                            failed_calls += 1;
-                        }
-                        if !matches!(status, Some(ToolStatus::Succeeded | ToolStatus::Failed)) {
-                            all_settled = false;
-                        }
-                        if reason.is_none()
-                            && let Some(pg) = timeline.process_group_for(&item.id)
-                        {
-                            reason = pg.reason.map(str::to_owned);
-                            full_reason = pg.full_reason.map(str::to_owned);
-                        }
-                    }
-                    TimelineKind::AssistantText { .. } => {
-                        interim_messages += 1;
-                    }
-                    _ => {}
+            if fold_slice.iter().any(is_tool) {
+                let first = fold_slice[0];
+                let first_turn = timeline.turn_for_item(first).unwrap_or(milestone_turn);
+                let fold_id = ProcessGroupId {
+                    generation: milestone_turn.generation,
+                    anchor_sequence: first.sequence,
+                };
+                // Preserve user-expanded state if any member tool group was opened while running.
+                let was_open = fold_slice.iter().any(|item| {
+                    timeline
+                        .process_group_for(&item.id)
+                        .and_then(|g| self.groups.get(&g.id))
+                        .is_some_and(|d| d.open)
+                });
+                if was_open && let Some(existing) = self.groups.get_mut(&fold_id) {
+                    existing.open = true;
                 }
-            }
 
-            let closing_is_error = matches!(
-                &segment[closing_idx].kind,
-                TimelineKind::AssistantText { text, .. } if is_live_error_text(text)
-            );
-            let status = if turn.status == LiveTurnStatus::Failed || closing_is_error {
-                ProcessGroupStatus::Failed
-            } else if turn.status == LiveTurnStatus::Interrupted {
-                ProcessGroupStatus::Interrupted
-            } else if all_settled {
-                ProcessGroupStatus::Completed
+                let mut tool_calls = 0usize;
+                let mut subagent_calls = 0usize;
+                let mut failed_calls = 0usize;
+                let mut all_settled = true;
+                let mut interim_messages = 0usize;
+                let mut reason: Option<String> = None;
+                let mut full_reason: Option<String> = None;
+
+                for item in fold_slice {
+                    match &item.kind {
+                        TimelineKind::Tool {
+                            name,
+                            status,
+                            detail,
+                            ..
+                        } => {
+                            let (category, _) = classify(name, detail);
+                            if category == Category::Subagents {
+                                subagent_calls += 1;
+                            } else {
+                                tool_calls += 1;
+                            }
+                            if *status == Some(ToolStatus::Failed) {
+                                failed_calls += 1;
+                            }
+                            if !matches!(status, Some(ToolStatus::Succeeded | ToolStatus::Failed)) {
+                                all_settled = false;
+                            }
+                            if reason.is_none()
+                                && let Some(pg) = timeline.process_group_for(&item.id)
+                            {
+                                reason = pg.reason.map(str::to_owned);
+                                full_reason = pg.full_reason.map(str::to_owned);
+                            }
+                        }
+                        TimelineKind::AssistantText { .. } => {
+                            interim_messages += 1;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let milestone_is_error = matches!(
+                    &milestone_item.kind,
+                    TimelineKind::AssistantText { text, .. } if is_live_error_text(text)
+                );
+                let status =
+                    if milestone_turn.status == LiveTurnStatus::Failed || milestone_is_error {
+                        ProcessGroupStatus::Failed
+                    } else if milestone_turn.status == LiveTurnStatus::Interrupted {
+                        ProcessGroupStatus::Interrupted
+                    } else if all_settled {
+                        ProcessGroupStatus::Completed
+                    } else {
+                        ProcessGroupStatus::Unknown
+                    };
+                let stats = TurnFoldStats {
+                    duration_ms: bounded_turn_duration(
+                        first_turn.started_at_ms,
+                        milestone_turn.ended_at_ms,
+                    ),
+                    tool_calls,
+                    subagent_calls,
+                    interim_messages,
+                    failed_calls,
+                    interrupted: milestone_turn.status == LiveTurnStatus::Interrupted,
+                };
+                let index = rows.len();
+                rows.push(LiveRow::TurnFold(fold_id, first.id.clone()));
+                self.group_positions.insert(fold_id, index);
+                for item in fold_slice {
+                    self.positions.insert(item.id.clone(), index);
+                }
+                self.turn_folds.insert(
+                    fold_id,
+                    LiveTurnFold {
+                        id: fold_id,
+                        members: fold_slice.iter().map(|item| item.id.clone()).collect(),
+                        status,
+                        stats,
+                        reason,
+                        full_reason,
+                    },
+                );
             } else {
-                ProcessGroupStatus::Unknown
-            };
-            let stats = TurnFoldStats {
-                duration_ms: bounded_turn_duration(turn.started_at_ms, turn.ended_at_ms),
-                tool_calls,
-                subagent_calls,
-                interim_messages,
-                failed_calls,
-                interrupted: turn.status == LiveTurnStatus::Interrupted,
-            };
-            let index = rows.len();
-            rows.push(LiveRow::TurnFold(fold_id, first.id.clone()));
-            self.group_positions.insert(fold_id, index);
-            for item in fold_slice {
-                self.positions.insert(item.id.clone(), index);
+                self.emit_settled_live_items(timeline, fold_slice, true, rows);
             }
-            self.turn_folds.insert(
-                fold_id,
-                LiveTurnFold {
-                    id: fold_id,
-                    members: fold_slice.iter().map(|item| item.id.clone()).collect(),
-                    status,
-                    stats,
-                    reason,
-                    full_reason,
-                },
-            );
-        } else {
-            self.emit_settled_live_items(timeline, fold_slice, true, rows);
-        }
 
-        let mid_slice = &segment[fold_end..closing_idx];
-        self.emit_settled_live_items(timeline, mid_slice, true, rows);
+            if is_closing {
+                let trailing_slice = &segment[closing_idx + 1..];
+                let has_trailing_tools = trailing_slice.iter().any(is_tool);
+                let branch_unavailable = live_branch_unavailable(
+                    timeline,
+                    provider,
+                    milestone_turn,
+                    milestone_item,
+                    has_trailing_tools,
+                );
 
-        let closing_item = segment[closing_idx];
-        let trailing_slice = &segment[closing_idx + 1..];
-        let has_trailing_tools = trailing_slice.iter().any(is_tool);
-        let branch_unavailable =
-            live_branch_unavailable(timeline, provider, turn, closing_item, has_trailing_tools);
+                if has_trailing_tools && !suppress_action_bar {
+                    let closing_index = rows.len();
+                    rows.push(LiveRow::Item(milestone_item.id.clone()));
+                    self.positions.insert(milestone_item.id.clone(), closing_index);
+                    self.emit_settled_live_items(timeline, trailing_slice, true, rows);
+                    rows.push(LiveRow::TurnTail {
+                        closing_id: milestone_item.id.clone(),
+                        meta: ActionBarMeta { branch_unavailable },
+                    });
+                } else {
+                    if !suppress_action_bar {
+                        self.action_bars.insert(
+                            milestone_item.id.clone(),
+                            ActionBarMeta { branch_unavailable },
+                        );
+                    }
+                    let closing_index = rows.len();
+                    rows.push(LiveRow::Item(milestone_item.id.clone()));
+                    self.positions.insert(milestone_item.id.clone(), closing_index);
+                    self.emit_settled_live_items(timeline, trailing_slice, true, rows);
+                }
+            } else {
+                let mid_index = rows.len();
+                rows.push(LiveRow::Item(milestone_item.id.clone()));
+                self.positions.insert(milestone_item.id.clone(), mid_index);
+            }
 
-        if has_trailing_tools {
-            let closing_index = rows.len();
-            rows.push(LiveRow::Item(closing_item.id.clone()));
-            self.positions.insert(closing_item.id.clone(), closing_index);
-            self.emit_settled_live_items(timeline, trailing_slice, true, rows);
-            rows.push(LiveRow::TurnTail {
-                closing_id: closing_item.id.clone(),
-                meta: ActionBarMeta { branch_unavailable },
-            });
-        } else {
-            self.action_bars.insert(
-                closing_item.id.clone(),
-                ActionBarMeta { branch_unavailable },
-            );
-            let closing_index = rows.len();
-            rows.push(LiveRow::Item(closing_item.id.clone()));
-            self.positions.insert(closing_item.id.clone(), closing_index);
-            self.emit_settled_live_items(timeline, trailing_slice, true, rows);
+            phase_start = milestone_idx + 1;
         }
     }
 
@@ -1967,5 +2036,168 @@ mod tests {
         });
         host.update(&mut cx, |view, _, _| assert!(view.follows_tail()))
             .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn live_background_wakeup_within_one_user_prompt_merges_phases_with_single_tail_action_bar() {
+        use matou_native_runtime::conversation::{MessageRole, TurnEndReason};
+
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.enable_branch_actions_for_test(ProviderId::Dsh);
+            emit(
+                &mut view,
+                cx,
+                1,
+                ConversationEvent::MessageDone {
+                    turn_id: "t1".into(),
+                    item_id: "u1".into(),
+                    role: MessageRole::User,
+                    text: "为啥是 272 不是 872 吗".into(),
+                },
+            );
+            emit(
+                &mut view,
+                cx,
+                2,
+                ConversationEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                },
+            );
+            emit(&mut view, cx, 3, tool(3, "bash", json!({"command": "env"})));
+            emit(
+                &mut view,
+                cx,
+                4,
+                ConversationEvent::ToolEnded {
+                    tool_id: "3".into(),
+                    status: ToolStatus::Succeeded,
+                    output: Some(json!("872000")),
+                },
+            );
+            emit(
+                &mut view,
+                cx,
+                5,
+                ConversationEvent::MessageDone {
+                    turn_id: "t1".into(),
+                    item_id: "a1".into(),
+                    role: MessageRole::Assistant,
+                    text: "第一阶段答复：\n\n- 默认 272K\n- 实际生效 872K".into(),
+                },
+            );
+            emit(
+                &mut view,
+                cx,
+                6,
+                ConversationEvent::TurnEnded {
+                    turn_id: "t1".into(),
+                    reason: TurnEndReason::Completed,
+                    detail: None,
+                },
+            );
+            // Background wakeup sub-turn t2 starts before user speaks again:
+            emit(
+                &mut view,
+                cx,
+                7,
+                ConversationEvent::TurnStarted {
+                    turn_id: "t2".into(),
+                },
+            );
+            emit(
+                &mut view,
+                cx,
+                8,
+                ConversationEvent::MessageDone {
+                    turn_id: "t2".into(),
+                    item_id: "interim".into(),
+                    role: MessageRole::Assistant,
+                    text: "基线测试复现了既有失败，继续核对菜单。".into(),
+                },
+            );
+            emit(
+                &mut view,
+                cx,
+                9,
+                tool(9, "bash", json!({"command": "cargo test"})),
+            );
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(720.), px(620.)));
+        draw(&mut window);
+
+        // While background sub-turn t2 is running, t1's mid-turn reply must carry NO action bar.
+        host.update(&mut cx, |view, _, _| {
+            assert!(
+                view.live_rows.action_bars.is_empty(),
+                "no assistant action bar may appear while background follow-up turn is still running"
+            );
+        })
+        .unwrap();
+        assert!(
+            window.debug_bounds("message-branch").is_none(),
+            "mid-turn assistant reply must not paint a branch action button while t2 runs"
+        );
+
+        // Settle background sub-turn t2 with a closing reply.
+        host.update(&mut cx, |view, _, cx| {
+            emit(
+                view,
+                cx,
+                10,
+                ConversationEvent::ToolEnded {
+                    tool_id: "9".into(),
+                    status: ToolStatus::Succeeded,
+                    output: Some(json!("ok")),
+                },
+            );
+            emit(
+                view,
+                cx,
+                11,
+                ConversationEvent::MessageDone {
+                    turn_id: "t2".into(),
+                    item_id: "a2".into(),
+                    role: MessageRole::Assistant,
+                    text: "菜单这块做完了，代码和测试都过了验收。".into(),
+                },
+            );
+            emit(
+                view,
+                cx,
+                12,
+                ConversationEvent::TurnEnded {
+                    turn_id: "t2".into(),
+                    reason: TurnEndReason::Completed,
+                    detail: None,
+                },
+            );
+            // Expected rows: [0] u1, [1] Phase1 TurnFold, [2] a1 (no bar), [3] Phase2 TurnFold (interim+tool), [4] a2 (single bar)
+            assert_eq!(view.row_count(), 5);
+            assert_eq!(
+                view.live_rows.action_bars.len(),
+                1,
+                "merged multi-wakeup user turn must retain exactly one turn-tail action bar"
+            );
+            let only_bar_id = view.live_rows.action_bars.keys().next().unwrap();
+            assert_eq!(
+                only_bar_id.native_id, "a2",
+                "only the closing reply at the end of the user turn may carry the action bar"
+            );
+        })
+        .unwrap();
+        draw(&mut window);
+        assert!(
+            window
+                .debug_bounds("conversation-process-summary:1 次工具调用 · 1 条中间说明")
+                .is_some()
+        );
+        assert!(
+            window.debug_bounds("message-branch").is_some(),
+            "closing reply at the tail of the user turn must expose the branch button"
+        );
     }
 }

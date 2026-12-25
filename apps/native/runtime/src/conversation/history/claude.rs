@@ -112,7 +112,6 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
     let mut skill_parent = None;
     let mut pending_answer = None;
     let mut pending_gap = false;
-    let mut pending_turn_break = false;
     'records: for record in recent_records(bytes, start) {
         let answer = pending_answer.take();
         let (at, record) = match record {
@@ -196,15 +195,6 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                             break 'records;
                         }
                         let (kind, mut payload) = tool_outcome(&record, part, parts.len());
-                        if pending_turn_break {
-                            if let Some(newer) = rows.last_mut().filter(|r| {
-                                matches!(r.kind, Kind::ToolUse | Kind::ToolResult)
-                                    && r.payload.is_object()
-                            }) {
-                                newer.payload["turnStart"] = Value::Bool(true);
-                            }
-                            pending_turn_break = false;
-                        }
                         if pending_gap {
                             if let Some(newer) = rows.last_mut().filter(|r| {
                                 matches!(r.kind, Kind::ToolUse | Kind::ToolResult)
@@ -293,10 +283,6 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                 {
                     pending_answer = Some(record);
                 }
-            } else if user {
-                // Hidden turn wakeups (<task-notification>, [Request interrupted by user],
-                // local slash wrappers) start a distinct turn without rendering a user bubble.
-                pending_turn_break = true;
             }
             continue;
         }
@@ -343,14 +329,6 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
         }
         if verified_reply {
             final_reply = Some(row.id.clone());
-        }
-        if pending_turn_break {
-            if let Some(newer) = rows.last_mut().filter(|r| {
-                matches!(r.kind, Kind::ToolUse | Kind::ToolResult) && r.payload.is_object()
-            }) {
-                newer.payload["turnStart"] = Value::Bool(true);
-            }
-            pending_turn_break = false;
         }
         if pending_gap {
             if let Some(newer) = rows.last_mut().filter(|r| {
@@ -725,11 +703,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_resume_accepts_workspace_subdirectories_and_marks_background_wakeup_turn_boundaries() {
+    fn claude_resume_accepts_workspace_subdirectories_and_keeps_hidden_wakeups_in_user_turn() {
         let view = messages(vec![
             json!({"type":"user","message":{"content":"先看配置"}}),
             json!({"type":"assistant","uuid":"11111111-1111-4111-8111-111111111111",
-                   "message":{"content":"第一轮结论：实际窗口 872K","stop_reason":"end_turn"}}),
+                   "message":{"content":"第一阶段结论：实际窗口 872K","stop_reason":"end_turn"}}),
             json!({"type":"user","message":{"content":"<task-notification>\n<task-id>t1</task-id>\n</task-notification>"}}),
             json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"description":"主目录检查"}}],"stop_reason":"tool_use"}}),
             json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"ok"}]}}),
@@ -738,12 +716,12 @@ mod tests {
             json!({"type":"user","cwd":"/project/apps/native",
                    "message":{"content":[{"type":"tool_result","tool_use_id":"c2","content":"ok"}]}}),
             json!({"type":"assistant","uuid":"22222222-2222-4222-8222-222222222222",
-                   "message":{"content":"第二轮最终验收结论","stop_reason":"end_turn"}}),
+                   "message":{"content":"最终验收结论","stop_reason":"end_turn"}}),
         ]);
         assert_eq!(view.gap, None, "subdirectory cwd inside workspace must not punch a fake InvalidCursor gap");
         assert_eq!(view.rows.len(), 6);
         assert!(view.rows[1].id.ends_with(":end"), "end_turn reply carries turn-end marker");
-        assert_eq!(view.rows[2].payload["turnStart"], true, "first tool after hidden <task-notification> marks new turn start");
+        assert!(view.rows[2].payload.get("turnStart").is_none(), "hidden <task-notification> must not split user turn");
         assert!(!view.rows[3].id.ends_with(":end"), "mid-turn tool_use commentary must not carry turn-end marker");
         assert!(view.rows[5].id.ends_with(":end"), "closing end_turn reply carries turn-end marker");
         assert!(view.checkpoints.contains_key(&view.rows[1].id));

@@ -307,6 +307,7 @@ pub(super) fn project_timeline_page(
             continue;
         }
         if provider == ProviderId::Codex
+            && !has_opening_user
             && let Some(turn_idx) = row.payload["turnIndex"].as_u64()
         {
             if codex_turn.is_some_and(|prev| prev != turn_idx) {
@@ -320,23 +321,6 @@ pub(super) fn project_timeline_page(
                 );
             }
             codex_turn = Some(turn_idx);
-        }
-        // A completed `end_turn` reply or an explicit hidden-wakeup `turnStart`
-        // marker closes the preceding turn cleanly before background-triggered
-        // follow-up tools or replies begin.
-        if row.payload["turnStart"] == true
-            || turn_items
-                .last()
-                .is_some_and(is_explicit_turn_end_assistant)
-        {
-            flush_turn(
-                &mut opening_user_ts,
-                &mut has_opening_user,
-                &mut codex_turn,
-                &mut turn_items,
-                false,
-                &mut entries,
-            );
         }
         // Adjacent assistant rows with no tools between them in a promptless
         // slice belong to separate turns rather than pre-tool commentary.
@@ -407,90 +391,101 @@ fn project_turn_body(
         return;
     }
 
-    // Find the first assistant message that must stay outside the turn fold.
-    // An assistant message before `closing_idx` folds only when it precedes at
-    // least one tool step and matches the short transitional commentary shape.
-    let mut fold_end = closing_idx;
-    for idx in 0..closing_idx {
+    // Partition `0..=closing_idx` right-to-left at every assistant message that
+    // must remain visible in the main stream. A pre-closing assistant message
+    // folds into the upcoming phase summary only when it matches the short
+    // transitional commentary shape AND precedes at least one verified tool
+    // before the next visible milestone. All non-closing visible milestones
+    // stay completely clean (no action bar); only `closing_idx` carries the
+    // single turn-tail action bar.
+    let is_verified_tool = |row: &HistoryRow| {
+        is_timeline_tool(row)
+            && (row.kind == HistoryItemKind::ToolUse || combined_call(provider, row))
+    };
+    let mut milestones = vec![closing_idx];
+    let mut next_milestone = closing_idx;
+    for idx in (0..closing_idx).rev() {
         if items[idx].kind != HistoryItemKind::Assistant {
             continue;
         }
-        let next_assistant = items[idx + 1..=closing_idx]
-            .iter()
-            .position(|r| r.kind == HistoryItemKind::Assistant)
-            .map(|offset| idx + 1 + offset)
-            .unwrap_or(closing_idx);
-        let followed_by_tool = items[idx + 1..next_assistant].iter().any(is_timeline_tool);
-        let foldable = followed_by_tool
+        let followed_by_verified_tool =
+            items[idx + 1..next_milestone].iter().any(is_verified_tool);
+        let foldable = followed_by_verified_tool
             && assistant_plain_text(&items[idx]).is_some_and(is_foldable_interim_reply);
         if !foldable {
-            fold_end = idx;
-            break;
+            milestones.push(idx);
+            next_milestone = idx;
         }
     }
+    milestones.reverse();
 
-    let mut iter = items.into_iter();
-    let fold_candidates: Vec<HistoryRow> = iter.by_ref().take(fold_end).collect();
-    let middle_and_closing: Vec<HistoryRow> = iter.by_ref().take(closing_idx - fold_end + 1).collect();
-    let trailing: Vec<HistoryRow> = iter.collect();
-
-    let closing_ts = middle_and_closing.last().and_then(|r| r.timestamp_ms);
-    let earliest_ts = opening_user_ts.or_else(|| {
-        fold_candidates
-            .iter()
-            .chain(middle_and_closing.iter())
-            .filter_map(|r| r.timestamp_ms)
-            .min()
-    });
-    let latest_ts = closing_ts.or_else(|| {
-        fold_candidates
-            .iter()
-            .chain(middle_and_closing.iter())
-            .filter_map(|r| r.timestamp_ms)
-            .max()
-    });
-    let duration_ms = bounded_turn_duration(earliest_ts, latest_ts);
-
-    let turn_failed = middle_and_closing.last().is_some_and(is_error_assistant);
-    if let Some(turn_fold) = build_turn_fold(provider, fold_candidates, duration_ms, turn_failed) {
-        entries.push(turn_fold);
-    }
-
+    let mut items = items;
+    let trailing = items.split_off(closing_idx + 1);
     let has_trailing = !trailing.is_empty();
-    let mid_len = middle_and_closing.len();
-    let mut mid_tools = Vec::new();
+    let milestone_count = milestones.len();
+    let mut drain = items.into_iter();
+    let mut consumed = 0usize;
     let mut tail_info: Option<(String, String, Option<u64>, bool)> = None;
 
-    for (offset, row) in middle_and_closing.into_iter().enumerate() {
-        let is_closing = offset + 1 == mid_len;
-        if is_timeline_tool(&row) {
-            mid_tools.push(row);
-            continue;
+    for (phase_idx, milestone_idx) in milestones.into_iter().enumerate() {
+        let is_closing = phase_idx + 1 == milestone_count;
+        let work_len = milestone_idx - consumed;
+        let work_slice: Vec<HistoryRow> = drain.by_ref().take(work_len).collect();
+        let milestone_row = drain.next().expect("milestone assistant row");
+        consumed = milestone_idx + 1;
+
+        if !work_slice.is_empty() {
+            let milestone_ts = milestone_row.timestamp_ms;
+            let earliest_ts = if phase_idx == 0 {
+                opening_user_ts
+            } else {
+                None
+            }
+            .or_else(|| {
+                work_slice
+                    .iter()
+                    .chain(std::iter::once(&milestone_row))
+                    .filter_map(|r| r.timestamp_ms)
+                    .min()
+            });
+            let latest_ts = milestone_ts
+                .or_else(|| work_slice.iter().filter_map(|r| r.timestamp_ms).max());
+            let duration_ms = bounded_turn_duration(earliest_ts, latest_ts);
+            let phase_failed = is_error_assistant(&milestone_row);
+            match build_turn_fold(provider, work_slice, duration_ms, phase_failed) {
+                Ok(turn_fold) => entries.push(turn_fold),
+                Err(unfolded) => append_timeline_tool_runs(provider, unfolded, entries),
+            }
         }
-        if !mid_tools.is_empty() {
-            append_timeline_tool_runs(provider, std::mem::take(&mut mid_tools), entries);
-        }
-        if is_closing && row.kind == HistoryItemKind::Assistant {
-            let suppress_mid_turn_bar = is_known_mid_turn_claude_assistant(provider, &row)
+
+        if is_closing {
+            let suppress_mid_turn_bar = is_known_mid_turn_claude_assistant(provider, &milestone_row)
                 || (cut_by_gap && has_trailing);
-            let unavailable = is_error_assistant(&row)
+            let unavailable = is_error_assistant(&milestone_row)
                 || has_trailing
-                || (cut_by_gap && !is_explicit_turn_end_assistant(&row));
+                || (cut_by_gap && !is_explicit_turn_end_assistant(&milestone_row));
             if suppress_mid_turn_bar {
                 entries.push(TimelineEntry::Row {
-                    row,
+                    row: milestone_row,
                     action_bar: None,
                 });
             } else if has_trailing {
-                let copy_text = assistant_plain_text(&row).unwrap_or_default().to_owned();
-                tail_info = Some((row.id.clone(), copy_text, row.timestamp_ms, unavailable));
+                let copy_text = assistant_plain_text(&milestone_row)
+                    .unwrap_or_default()
+                    .to_owned();
+                tail_info = Some((
+                    milestone_row.id.clone(),
+                    copy_text,
+                    milestone_row.timestamp_ms,
+                    unavailable,
+                ));
                 entries.push(TimelineEntry::Row {
-                    row,
+                    row: milestone_row,
                     action_bar: None,
                 });
             } else {
                 entries.push(TimelineEntry::Row {
-                    row,
+                    row: milestone_row,
                     action_bar: Some(ActionBarMeta {
                         branch_unavailable: unavailable,
                     }),
@@ -498,13 +493,10 @@ fn project_turn_body(
             }
         } else {
             entries.push(TimelineEntry::Row {
-                row,
+                row: milestone_row,
                 action_bar: None,
             });
         }
-    }
-    if !mid_tools.is_empty() {
-        append_timeline_tool_runs(provider, mid_tools, entries);
     }
 
     if has_trailing {
@@ -532,9 +524,9 @@ fn build_turn_fold(
     candidates: Vec<HistoryRow>,
     duration_ms: Option<u64>,
     turn_failed: bool,
-) -> Option<TimelineEntry> {
+) -> Result<TimelineEntry, Vec<HistoryRow>> {
     if candidates.is_empty() {
-        return None;
+        return Err(candidates);
     }
     let has_tool_use_rows = candidates
         .iter()
@@ -544,7 +536,7 @@ fn build_turn_fold(
         .filter(|row| row.kind == HistoryItemKind::ToolUse || combined_call(provider, row))
         .collect();
     if verified_calls.is_empty() {
-        return None;
+        return Err(candidates);
     }
 
     let mut seen_calls = HashSet::new();
@@ -608,7 +600,7 @@ fn build_turn_fold(
         interrupted: status == ProcessGroupStatus::Interrupted,
     };
 
-    Some(TimelineEntry::TurnFold(TimelineTurnFold {
+    Ok(TimelineEntry::TurnFold(TimelineTurnFold {
         members: candidates,
         activity,
         status,
@@ -1001,84 +993,127 @@ mod tests {
     }
 
     #[test]
-    fn background_wakeup_turn_splits_cleanly_without_stranding_trailing_tools_or_mid_turn_bars() {
-        let entries = project_timeline_page(
+    fn multi_wakeup_user_turn_folds_each_work_phase_and_keeps_only_one_final_action_bar() {
+        for provider in [
             ProviderId::Claude,
-            [
-                row("u1", HistoryItemKind::User, json!("检查菜单默认窗口")),
-                row(
-                    "t1",
-                    HistoryItemKind::ToolResult,
-                    json!({"name": "Edit", "matchedCall": true, "status": "Succeeded"}),
-                ),
+            ProviderId::Codex,
+            ProviderId::Antigravity,
+        ] {
+            let mk_tool = |id: &str, ts: u64, turn_idx: u64, failed: bool| {
+                let status = if failed { "Failed" } else { "Succeeded" };
+                let payload = match provider {
+                    ProviderId::Claude => {
+                        json!({"name": "Bash", "matchedCall": true, "status": status})
+                    }
+                    ProviderId::Codex => {
+                        json!({"name": "commandExecution", "turnIndex": turn_idx, "status": status})
+                    }
+                    _ => json!({"id": id, "name": "run_command", "status": status}),
+                };
+                let kind = if provider == ProviderId::Antigravity {
+                    HistoryItemKind::ToolUse
+                } else {
+                    HistoryItemKind::ToolResult
+                };
                 Some(HistoryRow {
-                    id: "history:1449:end".into(),
-                    kind: HistoryItemKind::Assistant,
-                    payload: json!("第一轮答复：\n\n真正生效的是 872K。"),
-                    timestamp_ms: Some(1_000_000),
-                }),
-                // Turn 2 woken by hidden <task-notification>:
-                Some(HistoryRow {
-                    id: "history:1465:0".into(),
-                    kind: HistoryItemKind::ToolResult,
-                    payload: json!({
-                        "name": "Bash",
-                        "matchedCall": true,
-                        "status": "Succeeded",
-                        "turnStart": true
-                    }),
-                    timestamp_ms: Some(1_300_000),
-                }),
-                Some(HistoryRow {
-                    id: "history:1569".into(),
-                    kind: HistoryItemKind::Assistant,
-                    payload: json!("基线也复现了同一个缓存测试失败，继续核对菜单实现。"),
-                    timestamp_ms: Some(1_420_000),
-                }),
-                Some(HistoryRow {
-                    id: "history:1570:0".into(),
-                    kind: HistoryItemKind::ToolResult,
-                    payload: json!({
-                        "name": "Bash",
-                        "matchedCall": true,
-                        "status": "Succeeded",
-                        "summary": "查看更新后的启动配置断言"
-                    }),
-                    timestamp_ms: Some(1_422_000),
-                }),
-                Some(HistoryRow {
-                    id: "history:1624:end".into(),
-                    kind: HistoryItemKind::Assistant,
-                    payload: json!("菜单这块做完了，代码和测试都过了验收。\n\n- 全部通过"),
-                    timestamp_ms: Some(1_530_000),
-                }),
-            ],
-        );
+                    id: id.into(),
+                    kind,
+                    payload,
+                    timestamp_ms: Some(ts),
+                })
+            };
 
-        // Expected: u1, Turn1 fold, Turn1 reply (with enabled action bar), Turn2 fold (including interim note), Turn2 reply (with enabled action bar).
-        assert_eq!(entries.len(), 5);
-        assert!(matches!(
-            &entries[2],
-            TimelineEntry::Row {
-                row,
-                action_bar: Some(ActionBarMeta { branch_unavailable: false }),
-            } if row.id == "history:1449:end"
-        ));
-        assert!(matches!(
-            &entries[3],
-            TimelineEntry::TurnFold(fold)
-                if fold.stats.tool_calls == 2 && fold.stats.interim_messages == 1
-        ));
-        assert!(matches!(
-            &entries[4],
-            TimelineEntry::Row {
-                row,
-                action_bar: Some(ActionBarMeta { branch_unavailable: false }),
-            } if row.id == "history:1624:end"
-        ));
-        assert!(
-            !entries.iter().any(|e| matches!(e, TimelineEntry::TurnTail(_))),
-            "must never emit floating TurnTail bars below mid-turn tools"
-        );
+            let first_reply_id = if provider == ProviderId::Claude {
+                "history:1449:end"
+            } else {
+                "reply-1"
+            };
+            let closing_reply_id = if provider == ProviderId::Claude {
+                "history:1624:end"
+            } else {
+                "reply-2"
+            };
+
+            let entries = project_timeline_page(
+                provider,
+                [
+                    Some(HistoryRow {
+                        id: "u1".into(),
+                        kind: HistoryItemKind::User,
+                        payload: json!("gpt-6.3-astra · 272K 为啥是 272 不是 872 吗"),
+                        timestamp_ms: Some(1_000_000),
+                    }),
+                    mk_tool("t1", 1_010_000, 1, false),
+                    mk_tool("t2", 1_025_000, 1, false),
+                    Some(HistoryRow {
+                        id: first_reply_id.into(),
+                        kind: HistoryItemKind::Assistant,
+                        payload: json!(
+                            "第一阶段答复：\n\n- 默认窗口 272K\n- 当前实际生效 872K"
+                        ),
+                        timestamp_ms: Some(1_043_000),
+                    }),
+                    // Second phase woken by background task / native sub-turn before next user prompt:
+                    mk_tool("t3", 1_300_000, 2, true),
+                    Some(HistoryRow {
+                        id: "history:1569".into(),
+                        kind: HistoryItemKind::Assistant,
+                        payload: json!("基线也复现了同一个缓存测试失败，继续核对菜单实现。"),
+                        timestamp_ms: Some(1_420_000),
+                    }),
+                    mk_tool("t4", 1_422_000, 2, false),
+                    Some(HistoryRow {
+                        id: closing_reply_id.into(),
+                        kind: HistoryItemKind::Assistant,
+                        payload: json!("菜单这块做完了，代码和测试都过了验收。\n\n- 全部通过"),
+                        timestamp_ms: Some(1_553_000),
+                    }),
+                ],
+            );
+
+            // Expected inside one user turn:
+            // [0] u1
+            // [1] Phase 1 TurnFold (43s, 2 tools)
+            // [2] Phase 1 substantive reply WITHOUT action bar (0 buttons, 0 extra height)
+            // [3] Phase 2 TurnFold (253s = 4m13s, 2 tools + 1 interim note + 1 failed)
+            // [4] Closing reply WITH the single turn-tail action bar
+            assert_eq!(entries.len(), 5, "provider={provider:?}");
+            assert!(matches!(
+                &entries[1],
+                TimelineEntry::TurnFold(fold)
+                    if fold.stats.tool_calls == 2
+                        && fold.stats.interim_messages == 0
+                        && fold.stats.duration_ms == Some(43_000)
+            ));
+            assert!(
+                matches!(
+                    &entries[2],
+                    TimelineEntry::Row {
+                        row,
+                        action_bar: None,
+                    } if row.id == first_reply_id
+                ),
+                "mid-turn substantive reply must carry NO action bar for {provider:?}"
+            );
+            assert!(matches!(
+                &entries[3],
+                TimelineEntry::TurnFold(fold)
+                    if fold.stats.tool_calls == 2
+                        && fold.stats.interim_messages == 1
+                        && fold.stats.failed_calls == 1
+                        && fold.stats.duration_ms == Some(253_000)
+            ));
+            assert!(matches!(
+                &entries[4],
+                TimelineEntry::Row {
+                    row,
+                    action_bar: Some(ActionBarMeta { branch_unavailable: false }),
+                } if row.id == closing_reply_id
+            ));
+            assert!(
+                !entries.iter().any(|e| matches!(e, TimelineEntry::TurnTail(_))),
+                "must never emit floating TurnTail bars below mid-turn tools"
+            );
+        }
     }
 }
