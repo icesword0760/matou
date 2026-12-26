@@ -197,6 +197,7 @@ pub struct ConversationView {
     pub(super) retry: Option<Arc<dyn Fn() -> bool>>,
     pub(super) retrying: bool,
     pub(super) response_retry: Option<String>,
+    drawer_session: Option<(u64, String)>,
     latest_worker_event: Option<(u64, u64)>,
     pub open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) strip: conversation_states::StripControls,
@@ -248,6 +249,7 @@ impl ConversationView {
             retry: None,
             retrying: false,
             response_retry: None,
+            drawer_session: None,
             latest_worker_event: None,
             open_settings: None,
             agent_directory: None,
@@ -373,6 +375,14 @@ impl ConversationView {
         }
     }
 
+    fn observe_drawer_session(&mut self, generation: u64, session: &str, cx: &mut Context<Self>) {
+        if let Some((previous, id)) = &self.drawer_session {
+            if generation < *previous || (generation == *previous && session == id) { return; }
+            self.dismiss_drawer(cx);
+        }
+        self.drawer_session = Some((generation, session.to_owned()));
+    }
+
     pub fn apply(&mut self, envelope: EventEnvelope, cx: &mut Context<Self>) {
         use matou_native_runtime::conversation::{ProviderId, TurnEndReason};
         if self.composer.card.as_ref().is_some_and(|id| *id != envelope.meta.card_id) {
@@ -392,6 +402,7 @@ impl ConversationView {
             .latest_worker_event
             .is_none_or(|latest| sequence > latest)
         {
+            self.observe_drawer_session(envelope.meta.generation, &envelope.meta.session_id, cx);
             self.observe_setting_turn(&envelope);
             self.observe_reply(&envelope);
             if envelope.meta.provider == ProviderId::Antigravity
@@ -907,7 +918,10 @@ impl ConversationView {
                     self.receive_legacy_history(page, tail, cx);
                 }
             }
-            ConversationUpdate::HistoryBinding(binding) => self.bind_history(binding, cx),
+            ConversationUpdate::HistoryBinding(binding) => {
+                self.observe_drawer_session(binding.generation, &binding.session_id, cx);
+                self.bind_history(binding, cx);
+            }
             ConversationUpdate::HistoryResult { request, result } => {
                 self.receive_history(request, result, cx)
             }
@@ -1621,7 +1635,9 @@ impl ConversationView {
         } else {
             Self::photo_row(column, style, key.clone(), images, text, cx)
         };
-        column.child(self.message_actions(
+        column.when(self.composer.continuation.rewind.as_ref()==Some(&position), |row|
+            row.rounded(px(10.)).bg(rgba(style.hover)).border_1().border_color(rgba(style.secondary))
+        ).child(self.message_actions(
             key,
             timestamp_ms,
             Some((position, true)),
@@ -2109,6 +2125,8 @@ impl Render for ConversationView {
                 !takeover && !self.is_choose_agent_stage_visible(),
                 |area| area.child(conversation_input::render(self, window, cx)),
             )
+            .when(cfg!(test) && !self.has_drawer_host(), |card|
+                card.children(self.render_right_drawer(String::new(), window, cx)))
             .children(self.image_viewer(cx))
             .children(self.feedback_dialog(window, cx))
             .into_any_element()

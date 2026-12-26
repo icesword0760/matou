@@ -201,11 +201,12 @@ impl ConversationView {
     }
 
     fn browse_relative(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let seq = events::sequence();
+        self.drawer_next(seq, path.to_string_lossy().into_owned());
         let panel = &mut self.composer.files;
         panel.path = path.clone();
         panel.page = None;
         panel.notice = None;
-        let seq = events::sequence();
         panel.sequence = seq;
         let root = panel.root.clone();
         let task = cx
@@ -214,8 +215,9 @@ impl ConversationView {
         cx.spawn(async move |this, cx| {
             let page = task.await;
             let _ = this.update(cx, |v, cx| {
-                if v.composer.files.sequence == seq {
+                if v.composer.files.sequence == seq && v.drawer_request(DrawerKind::Files,seq) {
                     v.composer.files.page = Some(page);
+                    v.composer.drawer.notify(cx);
                     cx.notify();
                 }
             });
@@ -265,6 +267,7 @@ impl ConversationView {
                         );
                     }
                     v.composer.files.sequence = events::sequence();
+                    v.drawer_next(v.composer.files.sequence, String::new());
                     v.composer.files.page = Some(Page::Directories(choices));
                     cx.notify();
                 })),
@@ -324,7 +327,7 @@ impl ConversationView {
             .gap(px(3.));
         let row = |n: usize| {
             div()
-                .id(("project-file", n))
+                .id(("project-file", n)).debug_selector(move || format!("project-file-{n}"))
                 .flex_none()
                 .cursor_pointer()
                 .w_full()
@@ -372,7 +375,7 @@ impl ConversationView {
                                     && let Some(path) = paths.pop()
                                 {
                                     let _ = this.update(cx, |v, cx| {
-                                        if v.composer.files.sequence == sequence {
+                                        if v.composer.files.sequence == sequence && v.drawer_request(DrawerKind::Files,sequence) {
                                             v.open_project_root(Some(path), cx);
                                         }
                                     });
@@ -417,7 +420,7 @@ impl ConversationView {
                 if *partial {
                     inner = inner.child(l.text("只读预览前 128 KiB", "Read-only · First 128 KiB"));
                 }
-                inner = inner.child(div().w_full().min_w_0().text_size(px(13.)).child(
+                inner = inner.child(div().debug_selector(|| "project-preview".into()).w_full().min_w_0().text_size(px(13.)).child(
                     crate::conversation_view::replay::selectable_text(
                         format!("preview:{}", p.sequence).into(),
                         text,
@@ -477,7 +480,7 @@ impl ConversationView {
                         l.text("添加图片", "Attach image")
                     })
                     .on_click(cx.listener(move |v, _, w, cx| {
-                        v.close_sheet();
+                        v.dismiss_drawer(cx);
                         w.focus(&v.input.focus);
                         if references {
                             v.prepare_files(Intent::References(vec![file.clone()]), cx);

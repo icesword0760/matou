@@ -38,6 +38,7 @@ mod terminal_scrollbar;
 pub mod terminal_surface;
 pub mod theme_tokens;
 pub mod window_registry;
+pub mod right_drawer;
 pub mod workspace;
 pub use workspace::database_recovery_page;
 

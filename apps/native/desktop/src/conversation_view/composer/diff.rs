@@ -113,18 +113,22 @@ impl ConversationView {
         let request_id = events::sequence();
         if self.composer.dispatch(
             self.strip_locale,
-            ComposerRequest::ViewDiff { key, request_id },
+            ComposerRequest::ViewDiff { key: key.clone(), request_id },
         ) {
-            self.composer.menu = Some(Menu::Diff(request_id));
+            self.open_drawer(DrawerKind::GitDiff, request_id, key.version, cx);
         }
         cx.notify();
     }
 
     fn review_read(&mut self,range:ChangeRange,target:Option<Note>,cx:&mut Context<Self>){
         let Some(scope)=self.composer.catalog.as_ref().map(|c|c.scope) else{return};
-        if self.composer.review.waiting.is_some(){return;}
+        if self.composer.review.waiting.is_some() || self.drawer_token().is_none_or(|t| t.kind != DrawerKind::GitDiff) {return;}
         let request_id=events::sequence();
-        if self.composer.dispatch(self.strip_locale,ComposerRequest::ReadChange{scope,request_id,range}) {
+        if self.composer.dispatch(self.strip_locale,ComposerRequest::ReadChange{scope,request_id,range:range.clone()}) {
+            let source = self.composer.review.range.as_ref().map_or_else(
+                || format!("{range:?}"), |report| report.version.clone());
+            self.drawer_next(request_id, source);
+            self.composer.review.expected = Some(range);
             self.composer.review.waiting=Some(request_id);
             self.composer.review.note=target;
             self.composer.review.error=None;
@@ -134,7 +138,7 @@ impl ConversationView {
 
     pub(super) fn review_result(&mut self,scope:u64,id:u64,result:Option<ChangeReport>,cx:&mut Context<Self>){
         if self.composer.catalog.as_ref().is_none_or(|c|c.scope!=scope)
-            || self.composer.review.waiting!=Some(id) || !matches!(self.composer.menu,Some(Menu::Diff(_))) {return;}
+            || self.composer.review.waiting!=Some(id) || !self.drawer_request(DrawerKind::GitDiff,id) {return;}
         let l=self.strip_locale;
         self.composer.review.waiting=None;
         let Some(mut report)=result else{
@@ -142,11 +146,15 @@ impl ConversationView {
             cx.notify();
             return;
         };
+        if self.composer.review.expected.take().as_ref() != Some(&report.range) {
+            self.composer.review.note = None;
+            return;
+        }
         if let Some(note)=self.composer.review.note.take(){
             if report.patch.as_ref()!=Some(&note.patch) || self.input.composing(cx) {
                 self.composer.review.error=Some(l.text("内容已变化，请刷新后重新选行。","Changes updated. Refresh before adding a comment."));
             } else {
-                self.composer.close();
+                self.dismiss_drawer(cx);
                 let old=if note.removed {l.text("原行","before")} else {l.text("行","line")};
                 let label=range_label(&report.range,l);
                 let reference=format!("{} · {} {} {} · {}\n> {}\n", note.path,old,note.number,label,report.version,note.text);
@@ -182,7 +190,6 @@ impl ConversationView {
                 | "left"
                 | "right"
                 | "enter"
-                | "escape"
                 | "up"
                 | "down"
                 | "pageup"
@@ -194,14 +201,14 @@ impl ConversationView {
         }
         w.prevent_default();
         cx.stop_propagation();
-        if key == "escape" {
-            self.composer.close();
-            w.focus(&self.input.focus);
-        } else if let Some(Preview::Patches { tabs, active }) = &mut self.composer.diff {
+        if let Some(Preview::Patches { tabs, active }) = &mut self.composer.diff {
             let tab = &tabs[*active];
             let page = (tab.list.viewport_bounds().size.height - px(18.)).max(px(18.));
             match key {
-                "left" | "right" | "tab" if !e.is_held && self.composer.review.range.is_none() => *active = 1 - *active,
+                "left" | "right" | "tab" if !e.is_held && self.composer.review.range.is_none() => {
+                    *active = 1 - *active;
+                    self.composer.review = Review::default();
+                },
                 "up" => tab.list.scroll_by(px(-18.)),
                 "down" => tab.list.scroll_by(px(18.)),
                 "pageup" => tab.list.scroll_by(-page),
@@ -222,18 +229,11 @@ impl ConversationView {
 
     pub(super) fn diff_panel(
         &self,
-        position: Placement,
-        frame: Div,
-        border: Div,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = self.strip_locale;
         let st = ConversationStyle::resolve(&self.skin);
         let colors = self.colors();
-        let height = match position {
-            Placement::Popup(h) => h,
-            _ => (f32::from(self.list.viewport_bounds().size.height) + 92.).max(96.),
-        };
         let mut bar = div()
             .flex()
             .flex_none()
@@ -297,8 +297,11 @@ impl ConversationView {
                         .child(label)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(Preview::Patches { active, .. }) = &mut v.composer.diff {
-                                *active = i;
-                                cx.notify();
+                                if *active != i {
+                                    *active = i;
+                                    v.composer.review = Review::default();
+                                    cx.notify();
+                                }
                             }
                         })),
                 );
@@ -345,7 +348,7 @@ impl ConversationView {
                         let range=range.clone();
                         let handle=handle.clone();
                         let label=format!("{:>3}  {}",note.number,text);
-                        return row.id(("comment-line",i)).cursor_pointer()
+                        return row.id(("comment-line",i)).debug_selector(move || format!("comment-line-{i}")).cursor_pointer()
                             .hover(|r|r.bg(rgba(st.hover)))
                             .child(label)
                             .on_click(move|_,_,cx|{
@@ -377,33 +380,7 @@ impl ConversationView {
                 .hover(|v|v.bg(rgba(st.hover))).child(locale.text("范围","Range"))
                 .on_click(cx.listener(|view,_,_,cx|view.review_read(ChangeRange::Workspace,None,cx))));
         }
-        bar = bar.child(
-            div()
-                .id("git-back")
-                .debug_selector(|| "git-back".into())
-                .cursor_pointer()
-                .px(px(6.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .text_color(rgba(st.secondary))
-                .text_size(px(12.))
-                .hover(|b| b.bg(rgba(st.hover)))
-                .child(locale.text("关闭", "Close"))
-                .on_click(cx.listener(|v, _, w, cx| {
-                    v.composer.close();
-                    w.focus(&v.input.focus);
-                    cx.notify();
-                })),
-        );
-        let height = if matches!(self.composer.diff, Some(Preview::Patches { .. })) || self.composer.review.choices.is_some() {
-            height
-        } else {
-            height.min(136.)
-        };
-        frame
-            .child(
-                border
-                    .h(px(height))
+        div().flex().flex_col().size_full().min_h_0()
                     .overflow_hidden()
                     .child(bar)
                     .child(body)
@@ -420,14 +397,14 @@ impl ConversationView {
                             .child(if self.composer.review.waiting.is_some() {locale.text("正在核对版本…","Checking revision…")}else{
                                 self.composer.review.error.unwrap_or(caption)
                             }),
-                    ),
-            )
+                    )
             .into_any_element()
     }
 }
 
 #[derive(Default)]
 pub(super) struct Review {
+    expected: Option<ChangeRange>,
     choices: Option<ChangeReport>,
     range: Option<ChangeReport>,
     waiting: Option<u64>,

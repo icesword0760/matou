@@ -742,7 +742,7 @@ impl ConversationView {
             };
         }
         Some(match self.composer.menu.as_ref()? {
-            Menu::CommandPanel(_) | Menu::Diff(_) | Menu::Usage(_) => {
+            Menu::CommandPanel(_) | Menu::Usage(_) => {
                 locale.text("Esc 返回", "Esc to go back")
             }
             Menu::Confirm(_) => locale.text("Esc 取消", "Esc to cancel"),
@@ -794,9 +794,6 @@ impl ConversationView {
         // The scroll handle measures the content box, excluding the border.
         if let Menu::CommandPanel(key) = menu {
             return Some(self.agent_panel(key, position, frame, border, cx));
-        }
-        if matches!(menu, Menu::Diff(_)) {
-            return Some(self.diff_panel(position, frame, border, cx));
         }
         if let Menu::Usage(usage) = menu {
             let row = |label: &'static str, value: String| div().flex().items_center()

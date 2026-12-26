@@ -17,6 +17,11 @@ use matou_native_runtime::protocol::{DraftAction, DraftSlot, DraftStatus};
 
 #[derive(Default)]
 pub(crate) struct State {
+    skill_key: Option<Key>,
+    archive_pending: std::collections::VecDeque<DrawerAsyncToken>,
+    archive_error: Option<String>,
+    archive_body: Option<(Vec<Line>, bool)>,
+    pub(crate) rewind: Option<String>,
     skill_read: Option<(u64, Option<Key>, bool)>,
     drafts: Vec<DraftSlot>,
     expanded: bool,
@@ -67,15 +72,7 @@ struct Aside {
 #[cfg(target_os = "macos")]
 mod voice;
 
-enum Sheet {
-    Files,
-    Details,
-    Skill(Key, String, String),
-    Rewind,
-    Previous,
-    Read(String, Vec<Line>, bool),
-    Aside,
-}
+enum Sheet { Aside }
 
 pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
     for (name, label, detail) in [
@@ -129,14 +126,15 @@ impl ConversationView {
         let Some(scope) = self.composer.catalog.as_ref().map(|c| c.scope) else {
             return;
         };
-        if self.composer.continuation.skill_read.is_some() {
+        if self.composer.continuation.skill_read.as_ref().is_some_and(|(id,key,_)|
+            key.is_none() || self.drawer_request(DrawerKind::SkillPreview,*id)) {
             return;
         }
         let skill = if let Some(k) = &key {
             let Some(item) = self.composer.lookup(k).filter(|item| {
                 item.kind == Kind::Skill && item.disabled.is_none() && item.source != "mcp"
             }) else {
-                self.composer.continuation.sheet = None;
+                self.dismiss_drawer(cx);
                 self.composer.feedback = Some(
                     l.text(
                         "技能已更新，请重新选择。",
@@ -161,6 +159,14 @@ impl ConversationView {
                 skill,
             },
         ) {
+            if let Some(k) = &key {
+                if expand {
+                    self.drawer_next(request_id, k.version.clone());
+                } else {
+                    self.open_drawer(DrawerKind::SkillPreview, request_id, k.version.clone(), cx);
+                    self.composer.continuation.skill_key = Some(k.clone());
+                }
+            }
             self.composer.continuation.skill_read = Some((request_id, key, expand));
             self.composer.feedback = Some(
                 l.text("正在核对本项目的技能…", "Checking project skills…")
@@ -187,15 +193,10 @@ impl ConversationView {
         {
             return;
         }
+        if self.composer.catalog.as_ref().is_none_or(|c| c.scope != scope) { return; }
         let (_, key, expand) = self.composer.continuation.skill_read.take().unwrap();
-        if self
-            .composer
-            .catalog
-            .as_ref()
-            .is_none_or(|c| c.scope != scope)
-        {
-            return;
-        }
+        if let Some(k) = &key && (!self.drawer_request(DrawerKind::SkillPreview, request_id)
+            || self.drawer_token().is_none_or(|t| t.source_version != k.version)) { return; }
         self.composer.feedback = None;
         match (key, body) {
             (None, Some(_)) => {
@@ -209,7 +210,8 @@ impl ConversationView {
                 let item = self.composer.lookup(&key).unwrap();
                 let title = format!("{} · {}", item.native, item.source_label(l));
                 if expand {
-                    if !matches!(&self.composer.continuation.sheet,Some(Sheet::Skill(old,_,seen)) if *old==key && *seen==text)
+                    if !matches!(&self.composer.drawer.0.borrow().panel, RightDrawer::SkillPreview{token,body,..}
+                        if token.source_version == key.version && body == &text && self.composer.continuation.skill_key.as_ref()==Some(&key))
                     {
                         return;
                     }
@@ -226,18 +228,20 @@ impl ConversationView {
                             e.append_conversation_text(&text, cx);
                         }
                     });
-                    self.composer.continuation.sheet = None;
-                    self.composer.continuation.focus = true;
+                    self.dismiss_drawer(cx);
                     self.composer.feedback = Some(
                         l.text("正文已放入草稿，尚未发送。", "Added as text. Nothing sent.")
                             .into(),
                     );
                 } else {
-                    self.composer.continuation.sheet = Some(Sheet::Skill(key, title, text));
+                    if let RightDrawer::SkillPreview { title: name, body, .. } = &mut self.composer.drawer.0.borrow_mut().panel {
+                        *name = title;
+                        *body = text;
+                    }
                 }
             }
             _ => {
-                self.composer.continuation.sheet = None;
+                self.dismiss_drawer(cx);
                 self.composer.feedback = Some(
                     l.text(
                         "未能核实当前技能，请重新加载。草稿已保留。",
@@ -582,6 +586,7 @@ impl ConversationView {
         }
         self.composer.close();
         self.composer.continuation.sheet = None;
+        self.composer.continuation.rewind = None;
         self.continuity(Action::Preview { purpose, row }, cx);
     }
 
@@ -629,7 +634,7 @@ impl ConversationView {
 
     pub(super) fn open_project_browser(&mut self,cx:&mut Context<Self>) {
         self.composer.close();
-        self.composer.continuation.sheet=Some(Sheet::Files);
+        self.open_drawer(DrawerKind::Files, events::sequence(), String::new(), cx);
         self.open_project_root(None,cx);
     }
 
@@ -637,10 +642,11 @@ impl ConversationView {
         self.composer.close();
         self.composer.inspector=super::inspector::Details{title,workspace,limits,accounts,related,..Default::default()};
         self.composer.activity_filter=Default::default();
-        self.composer.continuation.sheet=Some(Sheet::Details);
+        self.open_drawer(DrawerKind::Details, events::sequence(), String::new(), cx);
         cx.notify();
     }
     pub(super) fn close_sheet(&mut self) {
+        self.composer.invalidate_drawer();
         self.composer.continuation.sheet=None;
         self.composer.continuation.focus=true;
     }
@@ -674,7 +680,7 @@ impl ConversationView {
                 self.composer.continuation.focus = true;
             }
             "side" | "btw" => self.point(Purpose::Aside, None, cx),
-            "rewind" => self.composer.continuation.sheet = Some(Sheet::Rewind),
+            "rewind" => self.reveal_latest_prompt(cx),
             "rename" if self.agent_card_action.is_some() => {
                 self.composer.continuation.deferred = Some(AgentCardAction::Rename);
             }
@@ -698,9 +704,10 @@ impl ConversationView {
                 s.preview = Some(preview);
             }
             Update::Reconnected => {
+                self.composer.drawer.notify(cx);
                 self.input.abort_history_edit(cx);
                 s.opening = false;
-                s.focus = true;
+                self.composer.invalidate_drawer();
                 self.reset_history();
                 self.composer.catalog = None;
                 self.composer.commands = Default::default();
@@ -770,7 +777,15 @@ impl ConversationView {
                 title,
                 rows,
                 partial,
-            } => s.sheet = Some(Sheet::Read(title, rows, partial)),
+            } => {
+                // The legacy archive protocol replies in order and carries no request id.
+                let Some(token) = s.archive_pending.pop_front() else { return };
+                if !self.drawer_accepts(&token) { return; }
+                self.composer.continuation.archive_body = Some((rows, partial));
+                if let RightDrawer::PreviousSegments { reading, .. } = &mut self.composer.drawer.0.borrow_mut().panel {
+                    *reading = Some(title);
+                }
+            }
             Update::AsideRequest(frame) => {
                 if let Some(aside) = &s.aside {
                     aside.requests.update(cx, |view, cx| {
@@ -869,6 +884,11 @@ impl ConversationView {
                 s.aside = None;
                 s.sheet = None;
                 s.focus = true;
+            }
+            Update::Error(error) if !s.archive_pending.is_empty() => {
+                let token = s.archive_pending.pop_front().unwrap();
+                if !self.drawer_accepts(&token) { return; }
+                self.composer.continuation.archive_error = Some(error);
             }
             Update::Error(error) => {
                 self.input.abort_history_edit(cx);
@@ -1377,12 +1397,12 @@ impl ConversationView {
                 })
                 .when(!s.archives.is_empty(), |r| {
                     r.child(
-                        Button::new("previous-context")
+                        Button::new("previous-context").debug_selector(|| "previous-context".into())
                             .ghost()
                             .small()
                             .label(l.text("查看旧段", "Earlier messages"))
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.composer.continuation.sheet = Some(Sheet::Previous);
+                                v.open_drawer(DrawerKind::PreviousSegments, events::sequence(), String::new(), cx);
                                 cx.notify();
                             })),
                     )
@@ -1445,22 +1465,15 @@ impl ConversationView {
             .line_height(px(22.))
             .capture_key_down(cx.listener(|v, k: &KeyDownEvent, w, cx| {
                 if k.keystroke.key == "escape" {
+                    if let Some(aside) = &v.composer.continuation.aside
+                        && Self::cancel_marked(&aside.editor, w, cx) { return; }
                     v.composer.continuation.sheet = None;
                     w.focus(&v.input.focus);
                     cx.stop_propagation();
                     cx.notify();
                 }
             }));
-        let title = match sheet {
-            Sheet::Skill(_, title, _) => title.as_str(),
-            Sheet::Files => l.text("项目文件","Project files"),
-            Sheet::Details if self.composer.inspector.accounts => l.text("账号与使用范围","Account scope"),
-            Sheet::Details => l.text("会话详情","Session details"),
-            Sheet::Rewind => l.text("选择要编辑的问题", "Edit an earlier prompt"),
-            Sheet::Aside => l.text("临时旁聊", "Side chat"),
-            Sheet::Previous => l.text("旧段记录", "Earlier segments"),
-            Sheet::Read(title, ..) => title.as_str(),
-        };
+        let title = l.text("临时旁聊", "Side chat");
         main = main.child(
             div()
                 .flex()
@@ -1519,110 +1532,6 @@ impl ConversationView {
                 )
         };
         match sheet {
-            Sheet::Skill(key, _, text) => {
-                let selected = key.clone();
-                main = main
-                    .child(
-                        div()
-                            .text_color(rgba(st.secondary))
-                            .text_size(px(12.))
-                            .child(l.text(
-                                "仅展开可编辑的文字，不运行命令或附带权限。",
-                                "Editable text only. No command or permission is applied.",
-                            )),
-                    )
-                    .child(
-                        div().child(
-                            Button::new("expand-skill-body")
-                                .primary()
-                                .small()
-                                .label(l.text("将正文放入草稿", "Add text to draft"))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.request_skill_text(Some(selected.clone()), true, cx)
-                                })),
-                        ),
-                    );
-                body = body.child(crate::conversation_view::replay::selectable_text(
-                    "skill-body-preview".into(),
-                    text,
-                    w,
-                    cx,
-                ));
-            }
-            Sheet::Files => {
-                return Some(main.child(self.project_files(w,cx)).into_any_element());
-            }
-            Sheet::Details => {
-                return Some(main.child(self.details_body(cx)).into_any_element());
-            }
-            Sheet::Rewind => {
-                let mut prompts = self.replay.prompts();
-                prompts.extend(self.timeline.items().iter().filter_map(|item| {
-                    if let TimelineKind::UserText { text, .. } = &item.kind {
-                        Some((
-                            format!("live:{}:{}", item.id.generation, item.sequence),
-                            text.clone(),
-                        ))
-                    } else {
-                        None
-                    }
-                }));
-                if prompts.is_empty() {
-                    body = body.child(l.text("没有可编辑的问题。", "No prompts to edit."));
-                }
-                for (n, (id, text)) in prompts.into_iter().enumerate().rev() {
-                    body = body.child(
-                        div()
-                            .id(("edit-prompt", n))
-                            .flex_none()
-                            .p(px(10.))
-                            .rounded(px(10.))
-                            .bg(rgba(st.user_bubble))
-                            .hover(|r| r.bg(rgba(st.hover)))
-                            .cursor_pointer()
-                            .child(text.chars().take(160).collect::<String>())
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.point(Purpose::Edit, Some(id.clone()), cx)
-                            })),
-                    );
-                }
-            }
-            Sheet::Previous => {
-                for (n, entry) in s.archives.iter().enumerate().rev() {
-                    let id = entry.id.clone();
-                    body = body.child(
-                        div()
-                            .id(("segment", n))
-                            .flex_none()
-                            .cursor_pointer()
-                            .rounded(px(8.))
-                            .p(px(10.))
-                            .bg(rgba(st.selector_bg))
-                            .hover(|r| r.bg(rgba(st.hover)))
-                            .child(format!(
-                                "{} · {} · {} {}",
-                                n + 1,
-                                entry.title,
-                                entry.count,
-                                l.text("条消息", "messages")
-                            ))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.continuity(Action::OpenArchive { id: id.clone() }, cx)
-                            })),
-                    );
-                }
-            }
-            Sheet::Read(_, rows, partial) => {
-                if *partial {
-                    body = body.child(l.text(
-                        "仅展示当时可用的对话文字。",
-                        "Only available text is shown.",
-                    ));
-                }
-                for (n, row) in rows.iter().enumerate() {
-                    body = body.child(text_row(n, row, w, cx));
-                }
-            }
             Sheet::Aside => {
                 let aside = s.aside.as_ref()?;
                 body = body.track_scroll(&aside.scroll);
@@ -1675,7 +1584,7 @@ impl ConversationView {
                 let busy = aside.busy;
                 let ready = !busy && aside.error.is_none();
                 let keep = ready && aside.rows.last().is_some_and(|item| !item.user);
-                return Some(
+                Some(
                     main.child(body)
                         .when(request, |panel| {
                             panel.child(
@@ -1757,14 +1666,371 @@ impl ConversationView {
                                 }),
                         )
                         .into_any_element(),
-                );
+                )
             }
         }
-        Some(main.child(body).into_any_element())
     }
 }
 
 #[cfg(not(target_os="macos"))]
 impl ConversationView {
     pub(crate) fn voice_bar(&self,_:&mut Context<Self>)->Option<Div>{None}
+}
+
+impl ConversationView {
+    fn drawer_body(&self, panel: &RightDrawer, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let lease = self.drawer_token()?;
+        let l = self.strip_locale;
+        let s = &self.composer.continuation;
+        let st = ConversationStyle::resolve(&self.skin);
+        let mut main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .p(px(14.))
+            .gap(px(10.));
+        let mut body = div()
+            .id("drawer-segment-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(12.));
+        let text_row = |n: usize, item: &Line, w: &mut Window, cx: &mut Context<Self>| {
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .when(item.user, |row| row.justify_end())
+                .child(
+                    div()
+                        .max_w(relative(if item.user { 0.90 } else { 1. }))
+                        .min_w_0()
+                        .py(px(6.))
+                        .px(px(10.))
+                        .when(item.user, |r| r.bg(rgba(st.user_bubble)).rounded(px(12.)))
+                        .child(crate::conversation_view::replay::selectable_text(
+                            format!("segment-{n}").into(),
+                            &item.text,
+                            w,
+                            cx,
+                        )),
+                )
+        };
+        match panel {
+            RightDrawer::Closed => return None,
+            RightDrawer::GitDiff { .. } => return Some(self.diff_panel(cx)),
+            RightDrawer::Files { .. } => {
+                return Some(main.child(self.project_files(w, cx)).into_any_element());
+            }
+            RightDrawer::Details { .. } => return Some(main.child(self.details_body(cx)).into_any_element()),
+            RightDrawer::SkillPreview { body: text, .. } => {
+                if text.is_empty() {
+                    return Some(
+                        main.child(l.text("正在核对技能…", "Checking skill…"))
+                            .into_any_element(),
+                    );
+                }
+                let selected = s.skill_key.clone()?;
+                main = main
+                    .child(
+                        div()
+                            .text_color(rgba(st.secondary))
+                            .text_size(px(12.))
+                            .child(l.text(
+                                "仅展开可编辑的文字，不运行命令或附带权限。",
+                                "Editable text only. No command or permission is applied.",
+                            )),
+                    )
+                    .child(
+                        div().child(
+                            Button::new("expand-skill-body")
+                                .debug_selector(|| "expand-skill-body".into())
+                                .primary()
+                                .small()
+                                .label(l.text("放入主输入框", "Add text to draft"))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if v.drawer_accepts(&lease) {
+                                        v.request_skill_text(Some(selected.clone()), true, cx)
+                                    }
+                                })),
+                        ),
+                    );
+                body = body.child(crate::conversation_view::replay::selectable_text(
+                    "skill-body-preview".into(),
+                    text,
+                    w,
+                    cx,
+                ));
+            }
+            RightDrawer::PreviousSegments { reading: None, .. } => {
+                if let Some(error) = &s.archive_error {
+                    body = body.child(div().text_color(rgba(st.warning)).child(error.clone()));
+                }
+                for (n, entry) in s.archives.iter().enumerate().rev() {
+                    let id = entry.id.clone();
+                    body = body.child(
+                        div()
+                            .id(("segment", n))
+                            .debug_selector(|| "segment-entry".into())
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .p(px(10.))
+                            .bg(rgba(st.selector_bg))
+                            .hover(|r| r.bg(rgba(st.hover)))
+                            .child(format!(
+                                "{} · {} · {} {}",
+                                n + 1,
+                                entry.title,
+                                entry.count,
+                                l.text("条消息", "messages")
+                            ))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.drawer_next(events::sequence(), id.clone());
+                                if let Some(t) = v.drawer_token() {
+                                    v.composer.continuation.archive_error = None;
+                                    if v.composer.dispatch(
+                                        v.strip_locale,
+                                        ComposerRequest::Continuation {
+                                            scope: t.scope,
+                                            action: Action::OpenArchive { id: id.clone() },
+                                        },
+                                    ) {
+                                        v.composer.continuation.archive_pending.push_back(t);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+            }
+            RightDrawer::PreviousSegments { reading: Some(_), .. } => {
+                let (rows, partial) = s.archive_body.as_ref()?;
+                main = main.child(
+                    Button::new("segment-back")
+                        .debug_selector(|| "segment-back".into())
+                        .small()
+                        .ghost()
+                        .label(l.text("‹ 返回列表", "‹ Back to list"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let RightDrawer::PreviousSegments { reading, .. } =
+                                &mut v.composer.drawer.0.borrow_mut().panel
+                            {
+                                *reading = None;
+                            }
+                            v.composer.continuation.archive_body = None;
+                            cx.notify();
+                        })),
+                );
+                if *partial {
+                    body = body.child(l.text("仅展示当时可用的对话文字。", "Only available text is shown."));
+                }
+                for (n, row) in rows.iter().enumerate() {
+                    body = body.child(text_row(n, row, w, cx));
+                }
+            }
+        }
+        Some(main.child(body).into_any_element())
+    }
+}
+
+impl ConversationView {
+    #[cfg(test)]
+    pub(super) fn aside_editor_for_test(&self) -> &Entity<RenameInput> {
+        &self.composer.continuation.aside.as_ref().unwrap().editor
+    }
+
+    fn reveal_latest_prompt(&mut self, cx: &mut Context<Self>) {
+        use crate::conversation_view::RowAnchor;
+        let target = self
+            .timeline
+            .items()
+            .iter()
+            .rev()
+            .find_map(|item| {
+                if !matches!(item.kind, TimelineKind::UserText { .. }) {
+                    return None;
+                }
+                let index = self.anchor_index(&RowAnchor::Live(item.id.clone()))?;
+                Some((index, format!("live:{}:{}", item.id.generation, item.sequence)))
+            })
+            .or_else(|| {
+                self.replay
+                    .prompts()
+                    .into_iter()
+                    .rev()
+                    .find_map(|(id, _)| Some((self.anchor_index(&RowAnchor::History(id.clone()))?, id)))
+            });
+        let l = self.strip_locale;
+        self.composer.close();
+        self.composer.continuation.rewind = target.map(|(index, id)| {
+            self.list.scroll_to_reveal_item(index);
+            self.set_follow_tail(false);
+            id
+        });
+        self.composer.feedback = Some(
+            if self.composer.continuation.rewind.is_some() {
+                l.text(
+                    "点击消息末尾的铅笔，从这里编辑。",
+                    "Click the pencil on a message to edit from there.",
+                )
+            } else {
+                l.text("没有可编辑的问题。", "No prompts to edit.")
+            }
+            .into(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_marked(
+        editor: &Entity<RenameInput>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if editor.read(cx).focus.is_focused(w) && editor.read(cx).composing() {
+            editor.update(cx, |e, cx| {
+                e.replace_and_mark_text_in_range(None, "", None, w, cx)
+            });
+            w.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn cancel_focused_ime(&self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        [
+            Some(&self.input.draft),
+            self.composer.menu.as_ref().and_then(Menu::search),
+            self.composer.feedback_form.as_ref().map(|f| &f.editor),
+            self.composer.continuation.aside.as_ref().map(|a| &a.editor),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|e| Self::cancel_marked(e, w, cx))
+    }
+
+    pub(crate) fn render_right_drawer(
+        &self,
+        name: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let lease = self.drawer_token()?;
+        let host = &self.composer.drawer;
+        let width = host.width(w.viewport_size().width.into());
+        let (focus, pending) = {
+            let mut slot = host.0.borrow_mut();
+            (slot.focus.clone()?, std::mem::take(&mut slot.focus_pending))
+        };
+        let recording = self.voice_active() && self.input.focus.is_focused(w);
+        if pending {
+            if recording {
+                host.0.borrow_mut().recording_focus = true;
+            } else {
+                w.focus(&focus);
+            }
+        }
+        let slot = host.0.borrow();
+        let l = self.strip_locale;
+        let (icon, title) = match &slot.panel {
+            RightDrawer::Closed => return None,
+            RightDrawer::GitDiff { .. } => ("icons/git-branch.svg", l.text("Git 差异", "Git diff")),
+            RightDrawer::SkillPreview { title, .. } => ("icons/layers.svg", title.as_str()),
+            RightDrawer::Files { .. } => ("icons/folder.svg", l.text("项目文件", "Project files")),
+            RightDrawer::Details { .. } if self.composer.inspector.accounts => {
+                ("icons/graph-ring.svg", l.text("账号与使用范围", "Account scope"))
+            }
+            RightDrawer::Details { .. } => ("icons/graph-ring.svg", l.text("会话详情", "Session details")),
+            RightDrawer::PreviousSegments { reading, .. } => (
+                "icons/history.svg",
+                reading
+                    .as_deref()
+                    .unwrap_or(l.text("旧段记录", "Earlier segments")),
+            ),
+        };
+        let st = ConversationStyle::resolve(&self.skin);
+        let body = self.drawer_body(&slot.panel, w, cx)?;
+        Some(
+            crate::right_drawer::frame(width, &st)
+                .track_focus(&focus)
+                .on_mouse_down_out(cx.listener(|v, _, _, _| {
+                    v.composer.drawer.0.borrow_mut().recording_focus = false;
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _, w, cx| {
+                        if v.voice_active() && v.input.focus.is_focused(w) {
+                            w.prevent_default();
+                            v.composer.drawer.0.borrow_mut().recording_focus = true;
+                        } else {
+                            w.focus(&focus);
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
+                    if !v.drawer_accepts(&lease) {
+                        return;
+                    }
+                    if e.keystroke.key == "escape" {
+                        v.dismiss_drawer(cx);
+                        w.focus(&v.input.focus);
+                        cx.stop_propagation();
+                    } else if lease.kind == DrawerKind::GitDiff {
+                        v.diff_key(e, w, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(14.))
+                        .h(px(50.))
+                        .border_b_1()
+                        .border_color(rgba(st.border_l1))
+                        .child(
+                            svg()
+                                .path(icon)
+                                .size(px(16.))
+                                .flex_none()
+                                .text_color(rgba(st.secondary)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgba(st.secondary))
+                                .child(name),
+                        )
+                        .child(
+                            Button::new("drawer-close")
+                                .small()
+                                .ghost()
+                                .label(l.text("收起 ⇥", "Collapse ⇥"))
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.dismiss_drawer(cx);
+                                    w.focus(&v.input.focus);
+                                })),
+                        ),
+                )
+                .child(body)
+                .into_any_element(),
+        )
+    }
 }

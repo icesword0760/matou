@@ -1,6 +1,7 @@
 //! Desktop view models. Only the negotiated, card-owning bridge may supply them.
 //! No wire format or executable provider method lives here.
 use super::ConversationView;
+use crate::right_drawer::{DrawerHost, DrawerKind, DrawerAsyncToken, RightDrawer, Slot};
 use matou_native_runtime::protocol::{
     DraftIntent, ModePill, ModeTransition, SessionFacts, TransitionKind, displayed_mode_pill,
 };
@@ -191,7 +192,6 @@ enum Plan {
 enum Menu {
     CommandPanel(Key),
     Usage(matou_native_runtime::protocol::SessionUsage),
-    Diff(u64),
     Permissions,
     Models,
     ModelList(Option<Entity<crate::rename_input::RenameInput>>),
@@ -229,6 +229,9 @@ pub(crate) struct Composer {
     pub(crate) card: Option<String>,
     vim: crate::rename_input::composer_vim::Mode,
     reply: Option<copy::Reply>,
+    drawer: DrawerHost,
+    drawer_card: Option<String>,
+    drawer_generation: u64,
     review: diff::Review,
     diff: Option<diff::Preview>,
     archive: Option<archive::Pending>,
@@ -375,6 +378,7 @@ impl Composer {
     }
 
     fn lose_owner(&mut self) {
+        self.invalidate_drawer();
         self.transition.disconnect();
         self.facts = SessionFacts::default();
         #[cfg(target_os = "macos")]
@@ -441,8 +445,7 @@ impl Composer {
         if let Some(Menu::Confirm(op)) = self.menu.take() {
             self.cancel_goal_exit(op.op_id);
         }
-        self.review=Default::default();
-        self.diff = None;
+
         self.blur = None;
         self.search = None;
         self.folders.clear();
@@ -822,5 +825,160 @@ impl ConversationView {
 
     pub(crate) fn offline_delayed_choice(&mut self, key: Key, w: &mut Window, cx: &mut Context<Self>) {
         self.choose(key, false, w, cx);
+    }
+}
+
+impl Composer {
+    fn invalidate_drawer(&mut self) {
+        if self
+            .drawer
+            .0
+            .borrow()
+            .token
+            .as_ref()
+            .is_some_and(|t| t.drawer_generation == self.drawer_generation)
+        {
+            self.drawer.close();
+        }
+        self.continuation.rewind = None;
+        self.drawer_generation = 0;
+        self.review = Default::default();
+        self.diff = None;
+    }
+}
+
+impl ConversationView {
+    pub(crate) fn bind_drawer(&mut self, host: DrawerHost, card: &str) {
+        self.composer.drawer = host;
+        self.composer.drawer_card = Some(card.to_owned());
+    }
+
+    pub(crate) fn drawer_token(&self) -> Option<DrawerAsyncToken> {
+        let c = &self.composer;
+        let slot = c.drawer.0.borrow();
+        let t = slot.token.as_ref()?;
+        (t.drawer_generation == c.drawer_generation
+            && t.connection == c.connection
+            && t.scope == c.catalog.as_ref().map_or(0, |s| s.scope)
+            && slot.workspace == self.workspace_id
+            && c.card.as_ref().is_none_or(|id| id == &t.card_id)
+            && c.drawer_card.as_ref().is_none_or(|id| id == &t.card_id))
+        .then(|| t.clone())
+    }
+
+    fn drawer_accepts(&self, token: &DrawerAsyncToken) -> bool {
+        self.drawer_token().as_ref() == Some(token)
+    }
+
+    fn drawer_request(&self, kind: DrawerKind, request_id: u64) -> bool {
+        self.drawer_token()
+            .is_some_and(|t| t.kind == kind && t.request_id == request_id)
+    }
+
+    fn open_drawer(
+        &mut self,
+        kind: DrawerKind,
+        request_id: u64,
+        source_version: String,
+        cx: &mut Context<Self>,
+    ) {
+        let c = &mut self.composer;
+        c.invalidate_drawer();
+        c.drawer_generation = events::sequence();
+        let card_id = c
+            .drawer_card
+            .clone()
+            .or_else(|| c.card.clone())
+            .unwrap_or_else(|| format!("{:?}", cx.entity_id()));
+        let token = DrawerAsyncToken {
+            card_id: card_id.clone(),
+            scope: c.catalog.as_ref().map_or(0, |s| s.scope),
+            connection: c.connection,
+            drawer_generation: c.drawer_generation,
+            kind,
+            request_id,
+            source_version,
+        };
+        let panel = match kind {
+            DrawerKind::GitDiff => RightDrawer::GitDiff { card_id },
+            DrawerKind::Files => RightDrawer::Files { card_id },
+            DrawerKind::Details => RightDrawer::Details { card_id },
+            DrawerKind::PreviousSegments => RightDrawer::PreviousSegments {
+                card_id,
+                reading: None,
+            },
+            DrawerKind::SkillPreview => RightDrawer::SkillPreview {
+                card_id,
+                token: token.clone(),
+                title: self.strip_locale.text("技能预览", "Skill preview").into(),
+                body: String::new(),
+            },
+        };
+        *c.drawer.0.borrow_mut() = Slot {
+            panel,
+            token: Some(token),
+            focus: Some(cx.focus_handle()),
+            focus_pending: true,
+            recording_focus: false,
+            workspace: self.workspace_id.clone(),
+            owner: Some(cx.entity_id()),
+        };
+        c.drawer.notify(cx);
+        cx.notify();
+    }
+
+    fn drawer_next(&self, request_id: u64, source_version: String) {
+        if let Some(mut token) = self.drawer_token() {
+            token.request_id = request_id;
+            token.source_version = source_version;
+            self.composer.drawer.0.borrow_mut().token = Some(token);
+        }
+    }
+
+    pub(crate) fn dismiss_drawer(&mut self, cx: &mut Context<Self>) {
+        self.composer.invalidate_drawer();
+        self.composer.drawer.notify(cx);
+        cx.notify();
+    }
+}
+impl ConversationView {
+    pub(crate) fn feedback_focused(&self, w: &Window, cx: &App) -> bool {
+        self.composer
+            .feedback_form
+            .as_ref()
+            .is_some_and(|f| f.ring(cx).iter().any(|h| h.is_focused(w)))
+    }
+    pub(crate) fn has_drawer_host(&self) -> bool {
+        self.composer.drawer.1.is_some()
+    }
+    pub(crate) fn pending_drawer_request(&self) -> Option<String> {
+        self.pinned_request
+            .as_ref()
+            .filter(|id| self.request_is_pending(id))
+            .map(|id| format!("{id:?}"))
+    }
+}
+
+#[cfg(all(test, feature = "conversation-fake"))]
+impl ConversationView {
+    pub(crate) fn test_menu_open(&self) -> bool {
+        self.composer.menu.is_some()
+    }
+    pub(crate) fn open_test_drawer_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.enable_branch_actions_for_test(ProviderId::Codex);
+        continuation::add_card_actions(
+            &mut self.composer.catalog.as_mut().unwrap().entries,
+            self.strip_locale,
+        );
+        self.set_engine(
+            EngineState::Ready {
+                idle: true,
+                waiting: false,
+                root_running: false,
+                background_tasks: 0,
+            },
+            cx,
+        );
+        self.browse(w, cx);
     }
 }

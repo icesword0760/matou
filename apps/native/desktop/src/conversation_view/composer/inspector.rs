@@ -59,7 +59,7 @@ impl ConversationView {
                 .small()
                 .label(text)
                 .on_click(cx.listener(move |v, _, w, cx| {
-                    v.close_sheet();
+                    v.dismiss_drawer(cx);
                     if let Some(open) = v.agent_card_action.clone() {
                         open(op.clone(), w, cx);
                     }
@@ -165,7 +165,7 @@ impl ConversationView {
                             .ghost()
                             .label(l.text("重连", "Reconnect"))
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.close_sheet();
+                                v.dismiss_drawer(cx);
                                 v.direct_history_command("restart", cx);
                                 cx.notify();
                             })),
@@ -210,6 +210,7 @@ impl ConversationView {
                                 v.strip_locale,
                                 ComposerRequest::McpInventory { scope, request_id },
                             ) {
+                                v.drawer_next(request_id, String::new());
                                 v.composer.inspector.reading = Some(request_id);
                                 v.composer.inspector.inventory = None;
                             }
@@ -237,8 +238,9 @@ impl ConversationView {
                         .ghost()
                         .small()
                         .label(title)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.close_sheet();
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.dismiss_drawer(cx);
+                            w.focus(v.focus());
                             v.open_agent_panel(key.clone(), cx);
                         })),
                 );

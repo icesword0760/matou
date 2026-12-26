@@ -4994,3 +4994,269 @@ fn a09_voice_controls_keep_focus_and_discard_duplicate_final() {
     });
     assert_eq!(h.actions.lock().unwrap().len(),1);
 }
+
+#[::core::prelude::v1::test]
+fn right_drawer_switch_invalidates_old_requests_without_touching_draft() {
+    let mut h = Harness::new("keep this draft");
+    h.update(|v, _, cx| {
+        v.open_project_browser(cx);
+        let files = v.drawer_token().unwrap();
+        assert_eq!(files.kind, DrawerKind::Files);
+        v.session_details("session".into(), None, vec![], false, vec![], cx);
+        assert!(!v.drawer_accepts(&files));
+        assert_eq!(v.drawer_token().unwrap().kind, DrawerKind::Details);
+        assert_eq!(v.input.draft.read(cx).text, "keep this draft");
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, _| {
+        assert!(v.drawer_token().is_none());
+        assert!(v.input.focus.is_focused(w));
+    });
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_a16_escape_cancels_only_focused_preedit() {
+    use matou_native_runtime::conversation::continuation::Update;
+    let mut h = Harness::new("留下");
+    h.update(|v, _, cx| v.session_details("test".into(), None, vec![], false, vec![], cx));
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, w, cx| {
+        w.focus(v.focus());
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_and_mark_text_in_range(None, "zhong", None, w, cx)
+        });
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, _, cx| {
+        assert!(!v.input.composing(cx));
+        assert_eq!(v.input.draft.read(cx).text, "留下");
+        assert!(v.drawer_token().is_some());
+        v.dismiss_drawer(cx);
+        v.receive_continuation(
+            Update::Aside {
+                busy: false,
+                rows: vec![],
+                error: None,
+            },
+            cx,
+        );
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, w, cx| {
+        v.aside_editor_for_test().update(cx, |e, cx| {
+            e.replace_and_mark_text_in_range(None, "pin", None, w, cx)
+        });
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, cx| {
+        let editor = v.aside_editor_for_test().read(cx);
+        assert!(editor.focus.is_focused(w));
+        assert!(!editor.composing());
+        assert!(editor.text.is_empty());
+        assert_eq!(v.input.draft.read(cx).text, "留下");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_skill_cross_card_late_receipt_and_archive_back() {
+    use matou_native_runtime::conversation::continuation::{Archive, Update};
+    let mut h = Harness::new("original");
+    let host = DrawerHost::default();
+    h.update(|v, _, cx| {
+        v.bind_drawer(host.clone(), "first");
+        let key = v.composer.key(3);
+        v.request_skill_text(Some(key.clone()), false, cx);
+        let request = v.drawer_token().unwrap();
+        v.skill_read(7, request.request_id, Some("verified".into()), cx);
+        assert!(matches!(&host.0.borrow().panel,RightDrawer::SkillPreview{body,..} if body=="verified"));
+        v.request_skill_text(Some(key), true, cx);
+        let late = v.drawer_token().unwrap();
+        let other = cx.new(|cx| ConversationView::new(v.skin.clone(), cx));
+        other.update(cx, |b, cx| {
+            b.bind_drawer(host.clone(), "second");
+            b.session_details("second".into(), None, vec![], false, vec![], cx);
+        });
+        v.skill_read(7, late.request_id, Some("verified".into()), cx);
+        assert_eq!(v.input.draft.read(cx).text, "original");
+        assert_eq!(host.card().as_deref(), Some("second"));
+        assert!(!v.drawer_accepts(&late));
+        v.receive_continuation(
+            Update::Archives(vec![Archive {
+                id: "old".into(),
+                title: "Previous".into(),
+                count: 1,
+            }]),
+            cx,
+        );
+    });
+    h.click("previous-context");
+    h.click("segment-entry");
+    h.update(|v, _, cx| v.receive_continuation(Update::Error("read failed".into()), cx));
+    h.click("segment-entry");
+    h.update(|v, _, cx| {
+        v.receive_continuation(
+            Update::Read {
+                title: "Previous".into(),
+                rows: vec![],
+                partial: true,
+            },
+            cx,
+        );
+        assert!(matches!(
+            &host.0.borrow().panel,
+            RightDrawer::PreviousSegments { reading: Some(_), .. }
+        ));
+    });
+    h.click("segment-back");
+    assert!(matches!(
+        &host.0.borrow().panel,
+        RightDrawer::PreviousSegments { reading: None, .. }
+    ));
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_rewind_reveals_message_then_requests_preview() {
+    use matou_native_runtime::conversation::{
+        ConversationEvent, EventEnvelope, EventMeta, MessageRole,
+        continuation::{Action, Purpose},
+    };
+    let mut h = Harness::new("untouched");
+    h.update(|v, _, cx| {
+        v.enable_branch_actions_for_test(ProviderId::Codex);
+        v.apply(
+            EventEnvelope {
+                meta: EventMeta {
+                    card_id: "card".into(),
+                    session_id: "session".into(),
+                    generation: 1,
+                    sequence: 1,
+                    provider: ProviderId::Codex,
+                },
+                event: ConversationEvent::MessageDone {
+                    turn_id: "turn".into(),
+                    item_id: "prompt".into(),
+                    role: MessageRole::User,
+                    text: "Edit me".into(),
+                },
+            },
+            cx,
+        );
+        assert!(v.direct_history_command("rewind", cx));
+        assert_eq!(v.composer.continuation.rewind.as_deref(), Some("live:1:1"));
+        assert_eq!(v.input.draft.read(cx).text, "untouched");
+    });
+    h.click("message-edit");
+    assert!(
+        matches!(h.requests.lock().unwrap().last(),Some(ComposerRequest::Continuation{action:Action::Preview{purpose:Purpose::Edit,row:Some(id)},..}) if id=="live:1:1")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn right_drawer_a16_escape_preserves_main_recording() {
+    let mut h = Harness::new("draft");
+    h.update(|v, w, cx| {
+        v.composer.card = Some("voice".into());
+        v.open_card_action("dictate", w, cx);
+        v.test_dictation(1, "partial", w, cx);
+        v.session_details("Details".into(), None, vec![], false, vec![], cx);
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, cx| {
+        assert!(v.drawer_token().is_none());
+        assert!(v.voice_active());
+        assert!(v.input.focus.is_focused(w));
+        v.test_dictation(1, "still recording", w, cx);
+        assert!(v.voice_active());
+    });
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_git_quote_rechecks_patch_and_generation() {
+    use matou_native_runtime::protocol::{ChangeRange, ChangeReport, ComposerUpdate, GitChanges, GitPatch};
+    let mut h = Harness::new("before");
+    let patch = GitPatch {
+        text: "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        partial: false,
+    };
+    h.update(|v, _, cx| live_wire(v, cx, 7, 2));
+    for stale in [true, false] {
+        h.update(|v, _, cx| {
+            let Ok(Plan::Open(key)) = v.composer.plan(v.strip_locale, "/diff") else {
+                panic!()
+            };
+            v.open_diff(key, cx);
+            let request_id = v.drawer_token().unwrap().request_id;
+            v.receive_composer(
+                ComposerUpdate::Diff {
+                    scope: 7,
+                    request_id,
+                    changes: GitChanges::Patch {
+                        unstaged: patch.clone(),
+                        staged: GitPatch {
+                            text: String::new(),
+                            partial: false,
+                        },
+                    },
+                },
+                cx,
+            );
+        });
+        h.click("comment-line-3");
+        h.update(|v, _, cx| {
+            let token = v.drawer_token().unwrap();
+            if stale {
+                v.session_details("new".into(), None, vec![], false, vec![], cx);
+            }
+            v.receive_composer(
+                ComposerUpdate::Change {
+                    scope: 7,
+                    request_id: token.request_id,
+                    result: Some(ChangeReport {
+                        range: ChangeRange::Unstaged,
+                        patch: Some(patch.clone()),
+                        version: "v1".into(),
+                        base: None,
+                        commits: vec![],
+                        turns: vec![],
+                        stale: false,
+                    }),
+                },
+                cx,
+            );
+            let text = &v.input.draft.read(cx).text;
+            if stale {
+                assert_eq!(text, "before");
+            } else {
+                assert!(text.contains("> +new"), "{text}");
+            }
+        });
+    }
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_files_open_browse_and_reconnect() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("readme.txt"), "preview").unwrap();
+    let mut h = Harness::new("preserve");
+    h.update(|v, _, cx| {
+        v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+        assert!(v.direct_history_command("open", cx));
+    });
+    h.cx.run_until_parked();
+    h.click("project-file-0");
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("project-preview").is_some());
+    h.update(|v, _, cx| {
+        let token = v.drawer_token().unwrap();
+        assert_eq!(token.source_version, "readme.txt");
+        v.receive_continuation(
+            matou_native_runtime::conversation::continuation::Update::Reconnected,
+            cx,
+        );
+        assert!(!v.drawer_accepts(&token));
+        assert_eq!(v.input.draft.read(cx).text, "preserve");
+    });
+}

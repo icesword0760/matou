@@ -389,7 +389,7 @@ impl ConversationView {
         if let Some(form) = &self.composer.feedback_form {
             return form.ring(cx).iter().any(|handle| handle.is_focused(window));
         }
-        (!reverse || self.composer.menu.as_ref().is_some_and(|m| m.is_model() || matches!(m, Menu::Diff(_) | Menu::Usage(_))))
+        (!reverse || self.composer.menu.as_ref().is_some_and(|m| m.is_model() || matches!(m, Menu::Usage(_))))
             && self.menu_focus(cx).is_some_and(|focus| focus.is_focused(window))
     }
     pub(crate) fn sync_composer_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -1105,7 +1105,7 @@ impl ConversationView {
         };
         let expected_turn = c.control.expected_turn.clone();
         let (connection, scope, revision) = (c.connection, c.scope, c.revision);
-        if matches!(self.composer.menu, Some(Menu::Confirm(_) | Menu::Diff(_) | Menu::Usage(_))) {
+        if matches!(self.composer.menu, Some(Menu::Confirm(_) | Menu::Usage(_))) {
             return true;
         }
         self.composer.close();
@@ -1772,8 +1772,16 @@ impl ConversationView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if e.keystroke.key=="escape" && self.cancel_focused_ime(w,cx) { return true; }
         #[cfg(target_os="macos")]
-        if self.voice_active() && self.composer.menu.is_none() && e.keystroke.key=="escape" && !self.input.composing(cx) {
+        if e.keystroke.key == "escape" && self.composer.menu.is_none()
+            && self.drawer_token().is_some() && self.composer.drawer.0.borrow().recording_focus {
+            self.dismiss_drawer(cx);
+            cx.stop_propagation();
+            return true;
+        }
+        #[cfg(target_os="macos")]
+        if self.input.focus.is_focused(w) && self.voice_active() && self.composer.menu.is_none() && e.keystroke.key=="escape" && !self.input.composing(cx) {
             w.prevent_default();
             cx.stop_propagation();
             self.stop_voice(cx);
@@ -1803,9 +1811,6 @@ impl ConversationView {
         }
         if matches!(self.composer.menu, Some(Menu::CommandPanel(_))) {
             return self.agent_panel_key(e, w, cx);
-        }
-        if matches!(self.composer.menu, Some(Menu::Diff(_))) {
-            return self.diff_key(e, w, cx);
         }
         if matches!(self.composer.menu, Some(Menu::Usage(_))) {
             self.composer.close();
@@ -1986,6 +1991,7 @@ impl ConversationView {
                     .as_ref()
                     .is_some_and(|c| c.scope == scope)
                     && self.composer.inspector.reading == Some(request_id)
+                    && self.drawer_request(DrawerKind::Details, request_id)
                 {
                     self.composer.inspector.reading = None;
                     self.composer.inspector.inventory = Some(entries);
@@ -1999,7 +2005,7 @@ impl ConversationView {
             }
             ComposerUpdate::Change{scope,request_id,result}=>self.review_result(scope,request_id,result,cx),
             ComposerUpdate::Diff { scope, request_id, changes } => {
-                if self.composer.menu == Some(Menu::Diff(request_id))
+                if self.drawer_request(DrawerKind::GitDiff, request_id)
                     && self.composer.catalog.as_ref().is_some_and(|c| c.scope == scope)
                     && self.composer.diff.is_none() {
                     self.composer.diff = Some(diff::Preview::new(changes, locale));

@@ -4384,6 +4384,10 @@ pub struct Workspace {
     #[cfg(any(windows, test))]
     system_notification_targets: std::collections::VecDeque<NotificationEntry>,
     notification_open: bool,
+    notification_focus: FocusHandle,
+    right_drawer: crate::right_drawer::DrawerHost,
+    drawer_requests: HashMap<String, String>,
+    split_drawer_scroll: ScrollHandle,
     notification_scene_sessions: HashMap<String, (String, HashSet<String>)>,
     memory_hint: Option<(String, String)>,
     memory_hint_details: bool,
@@ -5662,6 +5666,10 @@ impl Workspace {
             #[cfg(any(windows, test))]
             system_notification_targets: std::collections::VecDeque::new(),
             notification_open: false,
+            notification_focus: cx.focus_handle(),
+            right_drawer: crate::right_drawer::DrawerHost(Default::default(), Some(cx.entity_id())),
+            drawer_requests: HashMap::new(),
+            split_drawer_scroll: ScrollHandle::new(),
             notification_scene_sessions: HashMap::new(),
             memory_hint: None,
             memory_hint_details: true,
@@ -5843,12 +5851,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+    fn toggle_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notification_open {
             self.close_notifications(cx);
         } else {
             self.notifications.prune(notification_now());
+            if window.viewport_size().width < px(960.) { self.right_drawer.close(); }
             self.notification_open = true;
+            window.focus(&self.notification_focus);
             cx.notify();
         }
     }
@@ -9420,6 +9430,9 @@ impl Workspace {
             && self.conversation.mode(card) == ConversationMode::Terminal
             && self.settings.is_none()
             && self.terminals.get(card).is_some_and(|t| t.read(cx).focus.is_focused(window));
+        if mode == ConversationMode::Terminal && self.right_drawer.card().as_deref() == Some(card) {
+            self.right_drawer.close();
+        }
         let requested = self.conversation.update_mode(card, mode);
         if mode == ConversationMode::Conversation {
             self.mount_conversation(card, cx);
@@ -9485,6 +9498,7 @@ impl Workspace {
         let parent = cx.weak_entity();
         let main = self.main_theme_window;
         surface.update(cx, |view, _| {
+            view.bind_drawer(self.right_drawer.clone(), id);
             let workspace = parent.clone();
             let card_id = id.to_owned();
             view.on_host_status_action(move |action, window, cx| {
@@ -10803,7 +10817,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let viewport = self.carousel_viewport_width(window);
+        let viewport = self.interactable_width(window);
         let maximum = (self.carousel_content_width() - viewport).max(0.);
         let left = focused
             .as_ref()
@@ -10823,6 +10837,10 @@ impl Workspace {
         self.card_geometry
             .last()
             .map_or(20., |(_, left, width)| left + width + 10.)
+    }
+
+    fn interactable_width(&self, window: &Window) -> f64 {
+        (self.carousel_viewport_width(window) - f64::from(self.right_drawer.width(window.viewport_size().width.into()))).max(0.)
     }
 
     fn carousel_viewport_width(&self, window: &Window) -> f64 {
@@ -11666,7 +11684,7 @@ impl Workspace {
         self.hover_baseline = None;
         self.hover_restore_at = None;
         let max_scroll =
-            (self.carousel_content_width() - self.carousel_viewport_width(window)).max(0.);
+            (self.carousel_content_width() - self.interactable_width(window)).max(0.);
         let wanted = -f64::from(f32::from(offset));
         let next = if self.card_sort_mode == CardSortMode::KeepInteractionPosition {
             browse_scroll(wanted, self.carousel_logical_scroll(), max_scroll)
@@ -11785,7 +11803,7 @@ impl Workspace {
             return;
         }
         let Some(target) =
-            self.nearest_hidden_card(direction, self.carousel_viewport_width(window))
+            self.nearest_hidden_card(direction, self.interactable_width(window))
         else {
             self.stop_edge_browse(false);
             cx.notify();
@@ -17780,6 +17798,11 @@ impl Workspace {
         } else {
             stroke
         };
+        if stroke.key == "escape" {
+            for (_, view) in self.conversation.mounted_views() {
+                if view.update(cx, |v,cx| v.cancel_focused_ime(window,cx)) { return; }
+            }
+        }
         if matches!(&self.dialog,Some(TabDialog::SessionLoader(s)) if s.imports.reviewing){
             match stroke.key.as_str(){
                 "escape"=>self.revise_import(window,cx),
@@ -17801,10 +17824,6 @@ impl Workspace {
                 }
                 _ => {}
             }
-            cx.stop_propagation();
-            return;
-        }
-        if stroke.key == "escape" && self.cancel_card_drag(cx) {
             cx.stop_propagation();
             return;
         }
@@ -17852,6 +17871,24 @@ impl Workspace {
             }
             return;
         }
+        if stroke.key == "escape" && self.dialog.is_none() && self.settings.is_none() {
+            // Keep editor-specific behavior (including nested folder navigation)
+            // even when the focused editor is outside the mounted carousel range.
+            if self.conversation.mounted_views().any(|(_,v)| v.read(cx).feedback_focused(window,cx)) {
+                return;
+            }
+            if let Some((_,view)) = self.conversation.mounted_views()
+                .find(|(_,v)| v.read(cx).menu_handles_tab(false,window,cx)) {
+                let event = KeyDownEvent { keystroke: stroke.clone(), is_held: false };
+                view.update(cx,|v,cx|v.composer_key(&event,window,cx));
+                cx.stop_propagation();
+                return;
+            }
+            if self.conversation.mounted_views().any(|(_,v)| {
+                let view = v.read(cx);
+                view.focus().is_focused(window) && view.voice_active()
+            }) { return; }
+        }
         if self.footer_popover_key(stroke, window, cx) {
             cx.stop_propagation();
             return;
@@ -17867,7 +17904,13 @@ impl Workspace {
             }
             return;
         }
-        if stroke.key == "escape" && self.notification_open {
+        // Let focused child controls consume their own keys before canvas shortcuts.
+        if self.dialog.is_none() && self.settings.is_none()
+            && self.right_drawer.0.borrow().focus.as_ref().is_some_and(|f| f.contains_focused(window,cx)) {
+            return;
+        }
+        if stroke.key == "escape" && self.notification_open && self.dialog.is_none()
+            && self.settings.is_none() && self.notification_focus.contains_focused(window,cx) {
             self.close_notifications(cx);
             cx.stop_propagation();
             return;
@@ -18069,6 +18112,10 @@ impl Workspace {
                     | TabDialog::PermissionMode(_)
             )
         );
+        if stroke.key == "escape" && self.dialog.is_none() && self.cancel_card_drag(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if stroke.key == "escape" {
             if confirmation {
                 self.close_dialog(window, cx);
@@ -23743,6 +23790,38 @@ impl Render for Workspace {
         self.refresh_project_instructions(window, cx);
         let active_level_focus = self.active_level_focus().map(str::to_owned);
         let viewport_width = self.carousel_viewport_width(window);
+        let drawer_view = self.right_drawer.card().and_then(|id| {
+            if self.wiring.board_open { return None; }
+            let owner = self.conversation_view(&id)?;
+            let workspace = self.hierarchy.as_ref().and_then(|h| h.workspace.as_ref()).map(|ws| &ws.id);
+            let slot = self.right_drawer.0.borrow();
+            (self.order.contains(&id) && !self.wiring.is_detached(&id)
+                && slot.workspace.as_ref() == workspace && slot.owner == Some(owner.entity_id())
+                && owner.read(cx).drawer_token().is_some()).then(|| {
+                    let name = self.graph_node(&id).and_then(|n| n["title"].as_str()).unwrap_or(&id);
+                    (owner.clone(), name.to_owned())
+                })
+        });
+        if drawer_view.is_none() {
+            self.right_drawer.close();
+        } else if window.viewport_size().width < px(960.) {
+            self.close_notifications(cx);
+        }
+        let usable_width = self.interactable_width(window);
+        let drawer_width = viewport_width - usable_width;
+        let opening_drawer = self.right_drawer.0.borrow().focus_pending;
+        if opening_drawer {
+            // Expanding the scroll range must not revive an old, clamped anchor.
+            let previous = self.carousel_logical_scroll();
+            if let Some(anchor) = &mut self.card_focus_anchor
+                && let Some((_,left,_)) = self.card_geometry.iter().find(|(id,_,_)| id == &anchor.session_id) {
+                anchor.viewport_offset = left - previous;
+            }
+            self.focus_follow_until = None;
+            self.hover_follow_until = None;
+            self.hover_restore_at = None;
+            self.hover_baseline = None;
+        }
         let split_tree = self.active_split_tree().cloned();
         let split_widths = split_tree.as_ref().map(|tree| {
             tree.layout(SplitRect {
@@ -23866,7 +23945,7 @@ impl Render for Workspace {
         }
         let was_cruising = self.edge_cruising;
         if keep_position || !was_cruising {
-            self.advance_edge_browse(now, viewport_width, cx);
+            self.advance_edge_browse(now, usable_width, cx);
         }
         let team_cards = if in_split || self.wiring.board_open {
             Vec::new()
@@ -24074,7 +24153,7 @@ impl Render for Workspace {
         }
         moving |= widths_moving;
         let total = self.carousel_content_width();
-        let max_scroll = (total - viewport_width).max(0.);
+        let max_scroll = (total - usable_width).max(0.);
         let resize_trailing_space = self
             .card_resize_drag
             .as_ref()
@@ -24082,7 +24161,7 @@ impl Render for Workspace {
             .map_or(0., |_| {
                 if previous_scroll > max_scroll {
                     // Preserve the card's left edge if shrinking reduces the scroll limit.
-                    viewport_width + previous_scroll - total
+                    usable_width + previous_scroll - total
                 } else {
                     0.
                 }
@@ -24090,7 +24169,7 @@ impl Render for Workspace {
         self.advance_card_reorder(max_scroll, window);
         if was_cruising && !keep_position {
             // Legacy cruise targets follow the newly laid out slots.
-            self.advance_edge_browse(now, viewport_width, cx);
+            self.advance_edge_browse(now, usable_width, cx);
         }
         moving |= self.edge_next_at.is_some();
         let mut scroll = self.carousel_logical_scroll();
@@ -24155,9 +24234,9 @@ impl Render for Workspace {
                 // The first frame uses the natural range and restores the selected
                 // card's visibility immediately, without a second scrolling pass.
                 if let Some((left, width)) = active_geometry
-                    && (left < scroll || left + width > scroll + viewport_width)
+                    && (left < scroll || left + width > scroll + usable_width)
                 {
-                    scroll = fully_visible_scroll(left, width, scroll, viewport_width, max_scroll);
+                    scroll = fully_visible_scroll(left, width, scroll, usable_width, max_scroll);
                 }
                 self.restore_geometry = false;
                 self.focus_follow_until = None;
@@ -24189,11 +24268,11 @@ impl Render for Workspace {
             let target = if focus_anchored
                 && !cruising
                 && left >= current
-                && left + width <= current + viewport_width
+                && left + width <= current + usable_width
             {
                 current
             } else {
-                fully_visible_scroll(left, width, current, viewport_width, max_scroll)
+                fully_visible_scroll(left, width, current, usable_width, max_scroll)
             };
             let next = if reduce_motion || (keep_position && (target - current).abs() <= 0.5) {
                 target
@@ -24242,7 +24321,7 @@ impl Render for Workspace {
         if split_tree.is_none()
             && let (Some(until), Some((left, width))) = (self.focus_follow_until, active_geometry)
         {
-            let target = centered_scroll(left, width, viewport_width, max_scroll);
+            let target = centered_scroll(left, width, usable_width, max_scroll);
             let current = if scroll_had_padding {
                 scroll
             } else {
@@ -24270,7 +24349,7 @@ impl Render for Workspace {
             } else {
                 scroll.clamp(0., max_scroll)
             };
-            let target = new_card_scroll_target(left, width, current, viewport_width, max_scroll);
+            let target = new_card_scroll_target(left, width, current, usable_width, max_scroll);
             let (started, previous) = reveal.animation.get_or_insert((now, 0.));
             let elapsed = now - *started;
             let next = if reduce_motion {
@@ -24286,6 +24365,38 @@ impl Render for Workspace {
                 moving = true;
             }
         }
+        // Reveal each newly pinned approval once. Never follow subsequent background
+        // updates or re-center the canvas merely because the overlay opened.
+        if drawer_width > 0. {
+            if opening_drawer && !in_split { scroll = previous_scroll; }
+            let panes = split_tree.as_ref().map(|tree| tree.layout(SplitRect {
+                width: viewport_width, height: 1., ..Default::default()
+            }));
+            let mut pending = HashMap::with_capacity(self.drawer_requests.len());
+            for id in &self.order {
+                if let Some(request) = self.conversation_view(id).and_then(|v| v.read(cx).pending_drawer_request()) {
+                    if !opening_drawer && self.drawer_requests.get(id) != Some(&request)
+                        && let Some(layout) = &panes
+                        && let Some(pane) = layout.panes.iter().find(|pane| pane.session_id == id) {
+                        let current = -f64::from(f32::from(self.split_drawer_scroll.offset().x));
+                        let target = fully_visible_scroll(pane.bounds.x, pane.bounds.width, current, usable_width, drawer_width);
+                        self.split_drawer_scroll.set_offset(point(px(-target as f32),px(0.)));
+                    } else if !in_split && !opening_drawer && self.drawer_requests.get(id) != Some(&request)
+                        && let (Some(&left), Some(&width)) = (positions.get(id), widths.get(id))
+                        && left < scroll + viewport_width && left + width > scroll {
+                        scroll = fully_visible_scroll(left, width, scroll, usable_width, max_scroll);
+                        self.focus_follow_until = None;
+                        self.card_focus_anchor = None;
+                        self.card_interaction_anchor = None;
+                    }
+                    pending.insert(id.clone(),request);
+                }
+            }
+            self.drawer_requests = pending;
+        } else {
+            self.drawer_requests.clear();
+            self.split_drawer_scroll.set_offset(Point::default());
+        }
         let carousel_left = if keep_position
             && (protected.is_some() || scroll_had_padding || resize_trailing_space > 0.)
         {
@@ -24294,7 +24405,7 @@ impl Render for Workspace {
             scroll.clamp(0., max_scroll)
         };
         self.carousel_scroll_space = if keep_position {
-            CarouselScrollSpace::for_scroll(carousel_left, total, viewport_width)
+            CarouselScrollSpace::for_scroll(carousel_left, total, usable_width)
         } else {
             CarouselScrollSpace::default()
         };
@@ -24491,7 +24602,7 @@ impl Render for Workspace {
             .gap(px(12.))
             .p(px(10.))
             .pl(px(10. + self.carousel_scroll_space.leading as f32))
-            .pr(px(10.
+            .pr(px(10. + drawer_width as f32
                 + resize_trailing_space.max(self.carousel_scroll_space.trailing)
                     as f32))
             .overflow_x_scroll()
@@ -25666,7 +25777,13 @@ impl Render for Workspace {
             })
             .when(!showing_board, |stage| {
                 if let Some(tree) = &split_tree {
-                    stage.child(self.render_split_canvas(tree, split_cards, cx))
+                    let split = self.render_split_canvas(tree, split_cards, cx);
+                    if drawer_width > 0. {
+                        stage.child(div().id("split-drawer-scroll").flex_1().min_w_0().flex()
+                            .overflow_x_scroll().track_scroll(&self.split_drawer_scroll)
+                            .child(div().flex_none().flex().w(px(viewport_width as f32)).child(split))
+                            .child(div().flex_none().w(px(drawer_width as f32))))
+                    } else { stage.child(split) }
                 } else {
                     stage
                         .child(
@@ -25878,7 +25995,9 @@ impl Render for Workspace {
                             })
                             .children(self.read_only_banner(cx))
                             .children(self.skin_failure_banner(cx))
-                            .child(carousel)
+                            .child(carousel.children(drawer_view.and_then(|(owner, name)| {
+                                owner.update(cx, |view, cx| view.render_right_drawer(name, window, cx))
+                            })))
                             .when(!showing_board, |stage| {
                                 stage
                                     .children(self.search_bar(cx))
@@ -26324,7 +26443,7 @@ impl Workspace {
             &self.control_focus["notifications"],
             |this, window, cx| {
                 this.dismiss_wiring_overlay(window, cx);
-                this.toggle_notifications(cx);
+                this.toggle_notifications(window, cx);
             },
             cx,
         )
@@ -26631,6 +26750,9 @@ impl Workspace {
 
         let panel = div()
             .id("notification-panel")
+            .debug_selector(|| "notification-panel".into())
+            .track_focus(&self.notification_focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this,_,w,_| w.focus(&this.notification_focus)))
             .absolute()
             .left(px(0.))
             .top(px(NOTIFICATION_UI_PANEL_TOP))
@@ -26658,7 +26780,7 @@ impl Workspace {
                     point(px(NOTIFICATION_UI_BELL_LEFT), px(NOTIFICATION_UI_BELL_TOP)),
                     size(px(NOTIFICATION_UI_BELL_SIZE), px(NOTIFICATION_UI_BELL_SIZE)),
                 );
-                if !bell.contains(&event.position) {
+                if !bell.contains(&event.position) && this.right_drawer.card().is_none() {
                     this.close_notifications(cx);
                 }
             }))
@@ -30936,6 +31058,178 @@ mod conversation_workspace_tests {
             .collect(),
             supports_updated_input: true,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn right_drawer_a15_last_approval_and_a17_notification_focus() {
+        let mut app = TestAppContext::single();
+        let root = tempfile::tempdir().unwrap();
+        let card = "last";
+        let (host, _) = open(&mut app, root.path(), card);
+        host.update(&mut app, |ws, w, cx| {
+            ws.graph["nodes"].as_array_mut().unwrap().insert(
+                0,
+                json!({
+                    "sessionId":"first","currentMode":"codex","title":"First",
+                    "workStatus":"idle","terminalActive":true,"lastUserInteractionSeq":0
+                }),
+            );
+            ws.refresh_terminals(w, cx);
+            ws.refresh_level(cx);
+            ws.order = vec!["first".into(), card.into()];
+            ws.custom_card_widths.insert("first".into(), 820.);
+            ws.custom_card_widths.insert(card.into(), 760.);
+            ws.focus_follow_until = None;
+            ws.restore_geometry = false;
+        })
+        .unwrap();
+        for id in ["first", card] {
+            confirm_mode(&mut app, host, id, ConversationMode::Conversation);
+        }
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(1500.), px(860.)));
+        let draw = |visual: &mut VisualTestContext| visual.update(|w, cx| w.draw(cx).clear());
+        draw(&mut visual);
+        let details = |app: &mut TestAppContext, id: &str| {
+            host.update(app, |ws, _, cx| {
+                ws.conversation_view(id).unwrap().update(cx, |v, cx| {
+                    v.session_details("Details".into(), None, vec![], false, vec![], cx)
+                });
+            })
+            .unwrap()
+        };
+        host.update(&mut app, |ws, w, cx| {
+            let end = (ws.carousel_content_width() - ws.carousel_viewport_width(w)).max(0.);
+            ws.move_carousel(px(-end as f32), point(px(1000.), px(400.)), w, cx);
+            ws.toggle_notifications(w, cx);
+        })
+        .unwrap();
+        draw(&mut visual);
+        let geometry = |app: &mut TestAppContext| {
+            host.update(app, |ws, _, _| {
+                (ws.card_geometry.clone(), ws.carousel_logical_scroll())
+            })
+            .unwrap()
+        };
+        let before = geometry(&mut app);
+        assert_eq!(before.0.last().unwrap().0, card);
+        assert!(before.1 > 0., "fixture must overflow {before:?}");
+        details(&mut app, card);
+        draw(&mut visual);
+        let drawer = visual.debug_bounds("right-drawer").unwrap();
+        assert_eq!(drawer.size.width, px(410.));
+        assert_eq!(drawer.right(), px(1500.));
+        assert_eq!(drawer.top(), px(0.));
+        assert_eq!(drawer.bottom(), px(860.));
+        assert_eq!(before, geometry(&mut app));
+        assert!(visual.debug_bounds("notification-panel").is_some());
+        host.update(&mut app, |ws, w, cx| {
+            ws.conversation_view("first")
+                .unwrap()
+                .update(cx, |v, cx| v.open_test_drawer_menu(w, cx));
+        })
+        .unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("composer-row-0").is_some());
+        visual.simulate_keystrokes("escape");
+        draw(&mut visual);
+        // GPUI reuses frame.debug_bounds without clearing old selector entries.
+        // Verify closure against live state, and geometry against the painted frame.
+        host.update(&mut app, |ws, w, cx| {
+            let first = ws.conversation_view("first").unwrap().read(cx);
+            assert!(!first.test_menu_open());
+            assert!(first.focus().is_focused(w));
+            assert!(ws.notification_open && ws.right_drawer.card().as_deref() == Some(card));
+        })
+        .unwrap();
+        assert!(visual.debug_bounds("notification-panel").is_some());
+        assert!(visual.debug_bounds("right-drawer").is_some());
+        deliver(&mut app, host, card, [(1, approval("drawer"))]);
+        draw(&mut visual);
+        let actions = visual.debug_bounds("conversation-request-actions").unwrap();
+        assert!(
+            actions.right() <= drawer.left() && actions.left() >= px(NOTIFICATION_UI_SIDEBAR_WIDTH),
+            "{actions:?} {drawer:?}"
+        );
+        host.update(&mut app, |ws, w, cx| {
+            w.focus(ws.conversation_view("first").unwrap().read(cx).focus());
+        })
+        .unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("right-drawer").is_some());
+        host.update(&mut app, |ws, w, cx| {
+            assert!(
+                ws.conversation_view("first")
+                    .unwrap()
+                    .read(cx)
+                    .focus()
+                    .is_focused(w)
+            );
+            w.focus(ws.right_drawer.0.borrow().focus.as_ref().unwrap());
+        })
+        .unwrap();
+        visual.simulate_keystrokes("escape");
+        draw(&mut visual);
+        host.update(&mut app, |ws, _, _| assert!(ws.right_drawer.card().is_none()))
+            .unwrap();
+        host.update(&mut app, |ws,w,cx| {
+            assert!(ws.notification_open);
+            assert!(ws.conversation_view(card).unwrap().read(cx).focus().is_focused(w));
+        }).unwrap();
+        host.update(&mut app, |ws, w, _| w.focus(&ws.notification_focus))
+            .unwrap();
+        visual.simulate_keystrokes("escape");
+        draw(&mut visual);
+        host.update(&mut app, |ws, _, _| assert!(!ws.notification_open))
+            .unwrap();
+        visual.simulate_resize(size(px(800.), px(860.)));
+        host.update(&mut app, |ws, w, cx| ws.toggle_notifications(w, cx))
+            .unwrap();
+        details(&mut app, card);
+        draw(&mut visual);
+        assert_eq!(visual.debug_bounds("right-drawer").unwrap().size.width, px(368.));
+        host.update(&mut app, |ws, _, _| assert!(!ws.notification_open))
+            .unwrap();
+        host.update(&mut app, |ws, w, cx| ws.toggle_notifications(w, cx))
+            .unwrap();
+        draw(&mut visual);
+        host.update(&mut app, |ws, _, _| assert!(ws.right_drawer.card().is_none()))
+            .unwrap();
+        assert!(visual.debug_bounds("notification-panel").is_some());
+        deliver(&mut app, host, card, [(2, ConversationEvent::RequestResolved {
+            request_id: "drawer".into(), outcome: RequestOutcome::Answered,
+        })]);
+        // A split uses the original pane widths too. Its scroll container is
+        // independent of carousel offsets and must expose the right approval.
+        visual.simulate_resize(size(px(1500.), px(860.)));
+        host.update(&mut app, |ws, _, cx| {
+            ws.close_notifications(cx);
+            ws.graph["sceneId"] = json!("scene");
+            let owner = ws.carousel_owner.clone().unwrap();
+            ws.geometry.insert(owner.clone(),GeometryUpdate{
+                owner_key:owner,scene_id:"scene".into(),layout_revision:0.,now:0,
+                geometry:json!({"splitLayout":[{"id":"two","direction":"horizontal","ratio":0.5},"first",card]})
+            });
+            ws.sync_split_layout();
+            assert!(ws.active_split_tree().is_some());
+        })
+        .unwrap();
+        draw(&mut visual);
+        details(&mut app, card);
+        draw(&mut visual);
+        host.update(&mut app, |ws,_,_| assert_eq!(ws.split_drawer_scroll.offset().x,px(0.))).unwrap();
+        deliver(&mut app,host,card,[(3,approval("split-drawer"))]);
+        draw(&mut visual);
+        assert!(visual.debug_bounds("conversation-pinned-split-drawer").is_some());
+        let actions = visual.debug_bounds("conversation-request-actions").unwrap();
+        assert!(
+            actions.right() <= visual.debug_bounds("right-drawer").unwrap().left(),
+            "{actions:?}"
+        );
+        confirm_mode(&mut app, host, card, ConversationMode::Terminal);
+        draw(&mut visual);
+        host.update(&mut app, |ws, _, _| assert!(ws.right_drawer.card().is_none()))
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]
