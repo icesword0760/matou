@@ -1,7 +1,7 @@
 use super::*;
 use crate::conversation_style::ConversationStyle;
 use gpui_component::{Sizable, button::{Button, ButtonVariants}};
-use matou_native_runtime::protocol::{CommandSource, Discovery, GoalChoice, GoalDecision, GoalInput, GoalPhase, GoalUsage, GoalView};
+use matou_native_runtime::protocol::{CommandSource, Discovery, GoalChoice, GoalDecision, GoalInput, GoalPhase, GoalUsage, GoalView, GoalRestartStage as RestartStage};
 
 pub(super) fn summary(view: &GoalView, l: InterfaceLocale) -> String {
     if let GoalUsage::Native { can_query } = view.usage {
@@ -251,12 +251,13 @@ impl ConversationView {
         let Some(view) = self.composer.goal(&op.binding.key) else { return p; };
         p.title = summary(view, l);
         p.detail = view.objective.clone();
-        let Some(input) = op.binding.goal_input(text) else {
+        let Some(input) = op.binding.goal_submit_input(text, op.goal.as_ref()) else {
             p.detail = l.text("输入 /goal 查看目标。修改请用 /goal edit 加上新目标。",
                 "Use /goal to view the goal or /goal edit followed by a new objective.").into();
             return p;
         };
-        if self.composer.rich || self.composer.selected.as_ref().is_some_and(|s| s.key != op.binding.key) {
+        if !matches!(input, GoalInput::View | GoalInput::Control(GoalChoice::Pause | GoalChoice::Read))
+            && (self.composer.rich || self.composer.selected.as_ref().is_some_and(|s| s.key != op.binding.key)) {
             p.detail = l.text("请先处理已选的材料或指令。", "Finish the selected attachment or command first.").into();
             return p;
         }
@@ -323,9 +324,13 @@ impl ConversationView {
                     l.text("开始目标？", "Start this goal?")
                 }.into();
                 p.detail = format!("{}\n{body}", l.text("会自动执行并消耗用量。可用 /goal 暂停。", "Runs automatically and uses quota. Pause with /goal."));
-                for (n, label) in [(1, l.text("只运行 1 轮", "Run 1 round")),
-                    (3, l.text("最多 3 轮", "Up to 3 rounds")), (10, l.text("最多 10 轮", "Up to 10 rounds"))] {
-                    p.buttons.push((label, Confirm(Start(n))));
+                if matches!(op.goal, Some(GoalDecision::NewObjective(_))) {
+                    p.buttons.push((l.text("替换并开始（默认 3 轮）", "Replace and start (3 rounds)"), Confirm(Start(3))));
+                } else {
+                    for (n, label) in [(1, l.text("只运行 1 轮", "Run 1 round")),
+                        (3, l.text("最多 3 轮", "Up to 3 rounds")), (10, l.text("最多 10 轮", "Up to 10 rounds"))] {
+                        p.buttons.push((label, Confirm(Start(n))));
+                    }
                 }
             }
             GoalInput::Edit(body) if view.allows(Edit) => {
@@ -344,6 +349,10 @@ impl ConversationView {
                     return p;
                 };
                 let (title, label) = match choice {
+                    Extend if matches!(op.goal, Some(GoalDecision::ExtendAndResume(_))) =>
+                        (l.text("增加 3 轮并继续执行？恢复后会持续消耗用量", "Add 3 rounds and resume? Resuming continues to use quota."), l.text("增加 3 轮并继续", "Add 3 rounds and resume")),
+                    ExtendTokens if matches!(op.goal, Some(GoalDecision::ExtendAndResume(_))) =>
+                        (l.text("增加 8,000 tokens 并继续？恢复后会持续消耗用量", "Add 8,000 tokens and resume? Resuming continues to use quota."), l.text("增加预算并继续", "Increase budget and resume")),
                     Pause if view.token_goal() => (l.text("暂停后续执行？当前轮仍会继续。", "Pause future turns? The current turn will continue."),
                         l.text("确认暂停", "Pause goal")),
                     Pause => (l.text("暂停目标并中断当前轮？", "Pause the goal and interrupt this round?"), l.text("确认暂停", "Pause goal")),
@@ -367,11 +376,14 @@ impl ConversationView {
 
     pub(super) fn choose_goal(&mut self, mut op: Submit, i: usize, cx: &mut Context<Self>) {
         let text = self.input.draft.read(cx).text.clone();
-        if i == 0 || !self.input_ready(true) || self.input.composing(cx)
-            || !self.input.authority.as_ref().is_some_and(|d| d.generation == op.generation
-                && d.version == op.version && d.text == text) { return; }
         let panel = self.goal_panel(&op, &text);
-        match panel.buttons.get(i).map(|b| b.1) {
+        let action = panel.buttons.get(i).map(|b| b.1);
+        let independent = matches!(action, Some(ButtonAction::Confirm(c) | ButtonAction::Ask(c)) if c.independent_control());
+        if i == 0 || (!independent && (!self.input_ready(false) || self.input.composing(cx) || self.composer.rich))
+            || !self.input.authority.as_ref().is_some_and(|d| independent && !op.consumes_draft()
+                || d.generation == op.generation && d.version == op.version && d.text == text) { return; }
+        match action {
+            Some(ButtonAction::Write(false)) if op.binding.token.is_none() => self.select_goal_draft(cx),
             Some(ButtonAction::Write(edit)) => {
                 let Some(view) = self.composer.goal(&op.binding.key) else { return };
                 let word = if edit { format!("/goal edit {}", view.objective) } else { "/goal ".into() };
@@ -387,13 +399,17 @@ impl ConversationView {
                 self.open_goal(op, cx);
             }
             Some(ButtonAction::Confirm(choice)) => {
-                if choice != GoalChoice::Pause && !self.permission_idle() {
+                if !choice.independent_control() && !self.permission_idle() {
                     self.composer.feedback = Some(self.strip_locale.text(
                         "请等当前操作结束后再更改目标", "Wait for the current task to finish.").into());
                     return;
                 }
-                op.goal = Some(GoalDecision::Confirm(choice));
-                self.bind(op);
+                if matches!(op.goal, Some(GoalDecision::NewObjective(_))) {
+                    op.goal = Some(GoalDecision::NewObjective(choice));
+                } else if !matches!(op.goal, Some(GoalDecision::ExtendAndResume(c)) if c == choice) {
+                    op.goal = Some(GoalDecision::Confirm(choice));
+                }
+                self.submit_goal_control(op, cx);
             }
             _ => {}
         }
@@ -402,3 +418,222 @@ impl ConversationView {
 
 #[derive(Clone, Copy)]
 enum Dock { Inspect, Edit, Save, Cancel, Change(GoalChoice) }
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn extension_requires_fresh_ticket_before_resume() {
+        let mut flow = RestartStage::Extending { previous_ticket: "old".into(), applied: false };
+        assert!(!flow.ready_to_resume("new", false));
+        flow.mark_applied();
+        assert!(!flow.ready_to_resume("old", false));
+        assert!(!flow.ready_to_resume("new", true));
+        assert!(flow.ready_to_resume("new", false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn leaving_plan_requires_success_and_confirmed_off() {
+        let mut flow = RestartStage::ExitingPlan { applied: false };
+        assert!(!flow.ready_to_resume("ticket", false));
+        flow.mark_applied();
+        assert!(!flow.ready_to_resume("ticket", true));
+        assert!(flow.ready_to_resume("ticket", false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn resume_failure_retains_partial_success_warning() {
+        assert!(restart_failure(true, InterfaceLocale::Chinese).contains("额度已增加"));
+        assert!(restart_failure(true, InterfaceLocale::Chinese).contains("尚未恢复"));
+        assert!(restart_failure(false, InterfaceLocale::Chinese).contains("尚未恢复"));
+    }
+}
+
+/// A continuation waits for both the operation receipt and authoritative readback.
+/// A changed menu alone must never trigger a paid retry.
+pub(super) struct PendingRestart {
+    original: Submit,
+    objective: String,
+    waiting: u64,
+    stage: RestartStage,
+    extended: bool,
+}
+
+fn restart_failure(extended: bool, l: InterfaceLocale) -> &'static str {
+    if extended {
+        l.text("额度已增加但尚未恢复，请点击恢复", "Quota increased but the goal has not resumed. Click Resume.")
+    } else {
+        l.text("目标尚未恢复，请核对计划模式与权限后重试", "Goal has not resumed. Check plan mode and permissions before retrying.")
+    }
+}
+
+impl Composer {
+    pub(super) fn cancel_goal_exit(&mut self, op_id: u64) {
+        if self.select_goal_after_exit == Some(op_id) {
+            self.select_goal_after_exit = None;
+        }
+        if self.exiting_plan_for_goal(op_id) {
+            self.pending_goal_restart = None;
+        }
+    }
+
+    pub(super) fn exiting_plan_for_goal(&self, op_id: u64) -> bool {
+        self.pending_goal_restart.as_ref().is_some_and(|flow|
+            flow.waiting == op_id && matches!(flow.stage, RestartStage::ExitingPlan { .. }))
+    }
+
+    pub(super) fn refresh_goal_fact(&mut self) {
+        let Some(catalog) = &self.catalog else { self.facts.goal = None; return; };
+        self.facts.goal = catalog.entries.iter().position(|e| matches!(e.id.as_str(), "dsh-goal" | "codex-goal" | "native-goal"))
+            .and_then(|index| self.goal(&self.key(index))).cloned();
+    }
+}
+
+impl ConversationView {
+    pub(super) fn submit_goal_objective(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(catalog) = &self.composer.catalog else { return false; };
+        let Some(index) = catalog.entries.iter().position(|e| matches!(e.id.as_str(), "dsh-goal" | "codex-goal" | "native-goal")) else { return false; };
+        let key = self.composer.key(index);
+        let Some(view) = self.composer.goal(&key) else { return false; };
+        let choice = match view.usage {
+            GoalUsage::Native { .. } => GoalChoice::StartNative,
+            GoalUsage::Tokens { .. } => GoalChoice::StartTokens(8_000),
+            GoalUsage::Rounds { .. } => GoalChoice::Start(3),
+        };
+        if !view.allows(choice) { return false; }
+        let replacing = view.phase == GoalPhase::Complete;
+        let Some(mut op) = self.setting_op(key) else { return false; };
+        let text = &self.input.draft.read(cx).text;
+        op.binding.args = 0..text.len();
+        op.binding.consume = 0..text.len();
+        op.goal = Some(GoalDecision::NewObjective(choice));
+        if op.binding.goal_submit_input(text, op.goal.as_ref()).is_none() {
+            self.composer.feedback = Some(self.strip_locale.text("目标不能为空、包含空字符或超过 16KB", "Enter a nonempty goal within 16KB and without null characters.").into());
+            return true;
+        }
+        if replacing { self.open_goal(op, cx); } else { self.submit_goal_control(op, cx); }
+        true
+    }
+
+    pub(super) fn plan_exit_goal_op(&self) -> Option<Submit> {
+        let catalog = self.composer.catalog.as_ref()?;
+        let prior = self.composer.facts.plan.prior_permission()
+            .and_then(|p| p.permission_mode_id(catalog.provider));
+        let index = catalog.entries.iter().position(|e| e.disabled.is_none()
+            && (e.id == "session-plan" && e.version == "plan-off"
+                || e.id == "permission-value" && e.source == "plan"
+                    && e.version == prior.unwrap_or("default")))?;
+        self.setting_op(self.composer.key(index))
+    }
+
+    pub(super) fn submit_goal_control(&mut self, op: Submit, cx: &mut Context<Self>) {
+        let extending = matches!(op.goal, Some(GoalDecision::ExtendAndResume(GoalChoice::Extend | GoalChoice::ExtendTokens)));
+        let Some(view) = self.composer.goal(&op.binding.key) else { return };
+        if !op.goal.as_ref().is_some_and(|choice| view.allows(choice.choice())) { return; }
+        let objective = view.objective.clone();
+        if !op.controls_goal_readonly() && (!self.permission_idle() || self.input.composing(cx) || self.composer.rich) { return; }
+        if op.restarts_goal() && self.composer.facts.plan.active() {
+            let Some(exit) = self.plan_exit_goal_op() else {
+                self.composer.feedback = Some(restart_failure(false, self.strip_locale).into());
+                return;
+            };
+            self.composer.pending_goal_restart = Some(PendingRestart {
+                original: op, objective, waiting: exit.op_id, stage: RestartStage::ExitingPlan { applied: false }, extended: false,
+            });
+            self.confirm_policy(exit);
+            return;
+        }
+        if extending {
+            self.composer.pending_goal_restart = Some(PendingRestart {
+                waiting: op.op_id,
+                stage: RestartStage::Extending { previous_ticket: op.binding.key.version.clone(), applied: false },
+                original: op.clone(), objective, extended: false,
+            });
+        }
+        let op_id = op.op_id;
+        self.bind(op);
+        if self.composer.pending.as_ref().is_none_or(|p| p.op_id != op_id) {
+            self.goal_restart_binding_failed(op_id);
+        }
+    }
+
+    pub(super) fn goal_restart_binding_failed(&mut self, op_id: u64) {
+        if let Some(flow) = self.composer.pending_goal_restart.as_ref().filter(|flow| flow.waiting == op_id) {
+            self.composer.feedback = Some(restart_failure(flow.extended, self.strip_locale).into());
+            self.composer.pending_goal_restart = None;
+        }
+    }
+
+    /// Called only after receive_composer has matched the submitted identity.
+    pub(super) fn goal_restart_result(&mut self, op_id: u64, outcome: &matou_native_runtime::protocol::OperationOutcome, cx: &mut Context<Self>) {
+        use matou_native_runtime::protocol::OperationOutcome;
+        let Some(flow) = self.composer.pending_goal_restart.as_mut().filter(|f| f.waiting == op_id) else { return; };
+        if *outcome != OperationOutcome::Applied {
+            let extended = flow.extended;
+            self.composer.pending_goal_restart = None;
+            self.composer.feedback = Some(restart_failure(extended, self.strip_locale).into());
+            return;
+        }
+        if matches!(flow.stage, RestartStage::Resuming) {
+            self.composer.pending_goal_restart = None;
+            return;
+        }
+        if matches!(flow.stage, RestartStage::Extending { .. }) { flow.extended = true; }
+        flow.stage.mark_applied();
+        self.advance_goal_restart(cx);
+    }
+
+    pub(super) fn advance_goal_restart(&mut self, cx: &mut Context<Self>) {
+        self.composer.refresh_goal_fact();
+        let Some(flow) = self.composer.pending_goal_restart.as_ref() else { return; };
+        let Some(catalog) = &self.composer.catalog else { return; };
+        let Some(index) = catalog.entries.iter().position(|e| matches!(e.id.as_str(), "dsh-goal" | "codex-goal" | "native-goal")) else { return; };
+        let key = self.composer.key(index);
+        let Some(view) = self.composer.goal(&key) else { return; };
+        if !flow.stage.ready_to_resume(&view.ticket, self.composer.facts.plan.active()) { return; }
+        let same_card = key.connection == flow.original.binding.key.connection && key.scope == flow.original.binding.key.scope;
+        let same_goal = view.objective == flow.objective && match flow.stage {
+            RestartStage::Extending { .. } => view.allows(GoalChoice::Resume),
+            RestartStage::ExitingPlan { .. } => flow.original.goal.as_ref().is_some_and(|g| view.allows(g.choice())),
+            RestartStage::Resuming => false,
+        };
+        let same_draft = !flow.original.consumes_draft() || self.input.authority.as_ref().is_some_and(|d|
+            d.generation == flow.original.generation && d.version == flow.original.version
+                && d.text == self.input.draft.read(cx).text && !self.input.composing(cx));
+        if !same_card || !same_draft || !same_goal {
+            self.composer.feedback = Some(restart_failure(flow.extended, self.strip_locale).into());
+            self.composer.pending_goal_restart = None;
+            return;
+        }
+        if self.composer.pending.is_some() || self.composer.submitted.is_some() { return; }
+        let Some(mut op) = self.setting_op(key) else { return; };
+        let mut flow = self.composer.pending_goal_restart.take().unwrap();
+        match flow.stage {
+            RestartStage::ExitingPlan { .. } => {
+                op.binding.token = flow.original.binding.token;
+                op.binding.args = flow.original.binding.args;
+                op.binding.consume = flow.original.binding.consume;
+                op.goal = flow.original.goal;
+                self.submit_goal_control(op, cx);
+            }
+            RestartStage::Extending { .. } => {
+                op.goal = Some(GoalDecision::Confirm(GoalChoice::Resume));
+                flow.waiting = op.op_id;
+                flow.stage = RestartStage::Resuming;
+                self.composer.pending_goal_restart = Some(flow);
+                if !self.input_ready(false) || self.input.composing(cx) || self.composer.rich || !self.permission_idle() {
+                    self.composer.pending_goal_restart = None;
+                    self.composer.feedback = Some(restart_failure(true, self.strip_locale).into());
+                    return;
+                }
+                let op_id = op.op_id;
+                self.bind(op);
+                if self.composer.pending.as_ref().is_none_or(|p| p.op_id != op_id) {
+                    self.goal_restart_binding_failed(op_id);
+                }
+            }
+            RestartStage::Resuming => {}
+        }
+    }
+}

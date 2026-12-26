@@ -2045,7 +2045,7 @@ impl ConversationCard {
                 "The target card is composing text",
             ));
         }
-        if self.pending.is_some() || self.composer.permission_locked() || self.composer.busy(&self.draft) {
+        if self.pending.is_some() || self.outbox.steering() || self.composer.permission_locked() || self.composer.busy(&self.draft) {
             return Err(ConversationFault::BUSY);
         }
         Ok(())
@@ -2059,6 +2059,7 @@ impl ConversationCard {
         self.draft.text = text;
         self.draft.view = Default::default();
         self.draft.version += 1;
+        self.composer.draft_changed(&self.draft);
     }
 
     fn receipt(&self, status: DeliveryStatus) -> CrossCardReceipt {
@@ -4718,6 +4719,7 @@ impl ShellOwner {
                     ]);
                 }
                 card.composing = composing;
+                card.composer.draft_changed(&card.draft);
                 if !composing {
                     card.quit_draft.changed(card.draft.text.is_empty() && view.choice.is_none());
                     card.draft.view = view;

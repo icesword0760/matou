@@ -1280,6 +1280,7 @@ fn verified_unset_effort_is_display_only_and_old_effort_expires() {
         h.update(|v, w, cx| {
             v.strip_locale = locale;
             let catalog = |revision, model: &str, effort: &str| ComposerUpdate::Catalog {
+                readback: None, plan: Default::default(),
                 permission: None,
                 codex_approval_change: false,
                 codex_plan_change: false,
@@ -1381,10 +1382,11 @@ fn late_material_receipt_settles_once_and_leaves_replaced_tray_alone() {
                     follow_up: false,
                 },
             };
+            let receipt = op.receipt(v.composer.card.as_deref().unwrap_or_default());
             v.composer_submitted(Some(op));
             v.composer.material_wait = true;
             v.composer.material_view = 42;
-            let result = |op_id, outcome| ComposerUpdate::Result { op_id, outcome };
+            let result = |op_id, outcome| ComposerUpdate::Result { receipt: receipt.clone(), op_id, outcome };
             v.receive_composer(result(901, OperationOutcome::Unknown), cx);
             if disconnected {
                 v.composer.disconnect();
@@ -1447,9 +1449,11 @@ fn editing_body_and_repainting_cannot_unlock_the_same_setting_source() {
                     follow_up: false,
                 },
             };
+            let receipt = op.receipt(v.composer.card.as_deref().unwrap_or_default());
             v.composer_submitted(Some(op));
             v.receive_composer(
                 ComposerUpdate::Result {
+                    receipt,
                     op_id: 501,
                     outcome: OperationOutcome::Unknown,
                 },
@@ -1521,6 +1525,7 @@ fn catalog_wire(
 ) {
     v.receive_composer(
         matou_native_runtime::protocol::ComposerUpdate::Catalog {
+            readback: None, plan: Default::default(),
             permission: None,
             codex_approval_change: false,
             codex_plan_change: false,
@@ -2084,6 +2089,7 @@ fn codex_menu(revision: u64, running: bool, model: &str, effort: &str) -> matou_
 fn setting_menu(provider: ProviderId, revision: u64, running: bool, model: &str, effort: &str) -> matou_native_runtime::protocol::ComposerUpdate {
     use matou_native_runtime::protocol::{ComposerUpdate, ModelOptions};
     ComposerUpdate::Catalog {
+        readback: None, plan: Default::default(),
         permission: None,
         codex_approval_change: false,
         codex_plan_change: false,
@@ -2382,7 +2388,7 @@ fn codex_next_setting_last_choice_waits_for_completion_and_verified_readback() {
             v.composer_bound(op.op_id, true, cx);
             assert_eq!(v.model_label(), Some("下轮生效 · high"));
             v.receive_composer(codex_menu(4, false, "a", "high"), cx);
-            v.receive_composer(ComposerUpdate::Result { op_id: op.op_id, outcome: OperationOutcome::Applied }, cx);
+            v.receive_composer(ComposerUpdate::Result { receipt: op.receipt(v.composer.card.as_deref().unwrap_or_default()), op_id: op.op_id, outcome: OperationOutcome::Applied }, cx);
             assert_eq!(v.model_label(), Some("a · high"));
             assert_eq!(v.input.draft.read(cx).text.as_str(), "keep this draft");
         });
@@ -2455,6 +2461,7 @@ fn codex_next_setting_waits_through_approval_and_reverts_on_rejection() {
     h.update(|v, _, cx| {
         v.composer_bound(op.op_id, true, cx);
         v.receive_composer(ComposerUpdate::Result {
+            receipt: op.receipt(v.composer.card.as_deref().unwrap_or_default()),
             op_id: op.op_id, outcome: OperationOutcome::Rejected,
         }, cx);
         assert_eq!(v.model_label(), Some("a · low"));
@@ -2555,6 +2562,7 @@ fn claude_next_setting_waits_for_matching_turn_and_verified_readback() {
             assert_eq!(v.model_label(), Some("下轮生效 · b"));
             v.receive_composer(setting_menu(provider, 5, false, "b", "low"), cx);
             v.receive_composer(ComposerUpdate::Result {
+                receipt: op.receipt(v.composer.card.as_deref().unwrap_or_default()),
                 op_id: op.op_id, outcome: OperationOutcome::Applied,
             }, cx);
             assert_eq!(v.model_label(), Some("b · low"));
@@ -3336,6 +3344,7 @@ fn acp_usage_is_a_query_and_dismissing_its_result_never_sends_the_draft() {
             v.composer_bound(op.op_id, true, cx);
             let usage = SessionUsage { context: Some((12, 64000)), tokens: 304 };
             v.receive_composer(ComposerUpdate::Result {
+                receipt: op.receipt(v.composer.card.as_deref().unwrap_or_default()),
                 op_id: op.op_id, outcome: OperationOutcome::Usage(usage),
             }, cx);
             assert!(matches!(v.composer.menu, Some(Menu::Usage(u)) if u == usage));
@@ -3397,7 +3406,7 @@ fn acp_plan_is_one_confirmed_task_and_never_a_permission_switch() {
 }
 
 #[::core::prelude::v1::test]
-fn plan_switch_and_explicit_dsh_task_require_separate_confirmation_from_plain_input() {
+fn pure_plan_switches_submit_directly_but_dsh_model_tasks_require_confirmation() {
     use matou_native_runtime::protocol::{ApprovalPolicy, CommandSource, ComposerUpdate, Discovery, DiscoveredCommand, PermissionFact, Reviewer, SandboxScope};
     for provider in [ProviderId::Dsh, ProviderId::Codex] {
         for (active, text, target) in [
@@ -3440,17 +3449,20 @@ fn plan_switch_and_explicit_dsh_task_require_separate_confirmation_from_plain_in
                 }
             };
             choose(&mut h);
-            assert!(h.requests.lock().unwrap().is_empty());
+            let task = text == "/plan 制订测试计划" && provider == ProviderId::Dsh;
+            assert_eq!(h.requests.lock().unwrap().len(), usize::from(target.is_some() && !task), "{text}");
             assert!(h.actions.lock().unwrap().is_empty(), "{text}");
             h.update(|v, _, cx| {
-                assert_eq!(matches!(v.composer.menu, Some(Menu::Confirm(_))), target.is_some(), "{text}");
+                assert_eq!(matches!(v.composer.menu, Some(Menu::Confirm(_))), task, "{text}");
                 assert_eq!(v.input.draft.read(cx).text, text);
             });
             if let Some(target) = target {
-                h.visual.simulate_keystrokes("enter");
-                assert!(h.requests.lock().unwrap().is_empty());
-                choose(&mut h);
-                h.visual.simulate_keystrokes("down enter");
+                if task {
+                    h.visual.simulate_keystrokes("enter");
+                    assert!(h.requests.lock().unwrap().is_empty());
+                    choose(&mut h);
+                    h.visual.simulate_keystrokes("down enter");
+                }
                 let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("{text}") };
                 assert_eq!(op.consumes_draft(), text != "draft");
                 assert_eq!(op.binding.key.version, target);
@@ -3471,8 +3483,8 @@ fn permission_change_requires_a_separate_confirmation_and_keeps_draft() {
     };
     for (provider, mode, target, needs_confirm) in [
         (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Default), "bypassPermissions", true),
-        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Plan), "default", false),
-        (ProviderId::Antigravity, PermissionFact::Antigravity(AgMode::Plan), "default", false),
+        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Plan), "default", true),
+        (ProviderId::Antigravity, PermissionFact::Antigravity(AgMode::Plan), "default", true),
         (ProviderId::Dsh, PermissionFact::Dsh { workspace_write: true, full_access: false, plan: true }, "danger-full-access", true),
         (ProviderId::Dsh, PermissionFact::Dsh { workspace_write: true, full_access: false, plan: true }, "read-only", false),
         (ProviderId::Codex, codex(ApprovalPolicy::OnRequest), "untrusted", false),
@@ -3538,12 +3550,14 @@ fn permission_change_requires_a_separate_confirmation_and_keeps_draft() {
         let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("missing bind") };
         assert_eq!(op.binding.key.id, "permission-value");
         assert_eq!(op.binding.key.version, target);
+        assert_eq!(op.policy_confirmed(), needs_confirm, "confirmation must cross the owner boundary");
         assert!(!op.consumes_draft());
         h.update(|v, _, cx| v.composer_bound(op.op_id, true, cx));
         assert!(matches!(h.actions.lock().unwrap().as_slice(),
             [ConversationAction::SubmitDraft { operation: Some(sent), .. }] if sent == &op));
         h.update(|v, _, cx| {
             v.receive_composer(ComposerUpdate::Result {
+                receipt: op.receipt(v.composer.card.as_deref().unwrap_or_default()),
                 op_id: op.op_id,
                 outcome: matou_native_runtime::protocol::OperationOutcome::Unknown,
             }, cx);
@@ -4192,4 +4206,267 @@ fn rejected_history_edit_keeps_any_new_typing_and_never_sends_it() {
             assert!(h.actions.lock().unwrap().is_empty());
         }
     }
+}
+
+fn goal_menu(revision: u64, active: bool, phase: matou_native_runtime::protocol::GoalPhase)
+    -> matou_native_runtime::protocol::ComposerUpdate
+{
+    use matou_native_runtime::protocol::{ApprovalPolicy, ComposerUpdate, GoalUsage,
+        GoalView, PermissionFact, Reviewer, SandboxScope};
+    let mut update = codex_menu(revision, false, "a", "low");
+    let ComposerUpdate::Catalog { permission, codex_plan_change, codex_approval_change, codex_goal, .. }
+        = &mut update else { unreachable!() };
+    *permission = Some(PermissionFact::Codex { plan: active, sandbox: SandboxScope::ReadOnly,
+        approval: ApprovalPolicy::OnRequest, reviewer: Reviewer::User });
+    *codex_plan_change = true;
+    *codex_approval_change = true;
+    let objective = if phase == matou_native_runtime::protocol::GoalPhase::Paused { "existing goal" } else { "" };
+    *codex_goal = Some(GoalView { ticket: format!("goal-{revision}"), phase,
+        objective: objective.into(), usage: GoalUsage::Tokens { used: 0, budget: None } });
+    update
+}
+
+#[::core::prelude::v1::test]
+fn a01_edit_during_plan_exit_preserves_new_goal_text() {
+    use matou_native_runtime::protocol::{ComposerUpdate, GoalPhase, OperationOutcome};
+    let mut h = Harness::new("");
+    h.update(|v, _, cx| {
+        v.receive_composer(goal_menu(2, true, GoalPhase::None), cx);
+        v.select_goal_draft(cx);
+    });
+    let Some(ComposerRequest::Submit(exit)) = h.requests.lock().unwrap().pop() else { panic!("missing exit") };
+    h.update(|v, _, cx| v.composer_bound(exit.op_id, true, cx));
+    assert!(matches!(h.actions.lock().unwrap().pop(), Some(ConversationAction::SubmitDraft { .. })));
+    h.visual.simulate_keystrokes("g o a l");
+    h.ack();
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "goal");
+        assert_ne!(v.input.authority.as_ref().unwrap().version, exit.version);
+        let receipt = exit.receipt(v.composer.card.as_deref().unwrap_or_default());
+        let mut snapshot = goal_menu(3, false, GoalPhase::None);
+        if let ComposerUpdate::Catalog { readback, .. } = &mut snapshot { *readback = Some(receipt.clone()); }
+        v.receive_composer(snapshot, cx);
+        v.receive_composer(ComposerUpdate::Result { receipt, op_id: exit.op_id, outcome: OperationOutcome::Applied }, cx);
+        assert!(matches!(v.composer.draft_intent(), DraftIntent::GoalDraft));
+        assert!(matches!(v.composer.mode_pill(), Some(ModePill::Intent(DraftIntent::GoalDraft))));
+        assert_eq!(v.input.draft.read(cx).text, "goal");
+    });
+    h.click("composer-remove");
+    h.update(|v, _, cx| {
+        assert!(v.composer.selected.is_none());
+        assert_eq!(v.input.draft.read(cx).text, "goal");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn a01_cancel_or_close_plan_exit_drops_only_the_pending_goal_action() {
+    use matou_native_runtime::protocol::{GoalPhase, GoalDecision, GoalChoice};
+    for restart in [false, true] {
+        for close in [false, true] {
+            let mut h = Harness::new("keep");
+            h.update(|v, _, cx| {
+                v.receive_composer(goal_menu(2, true, if restart { GoalPhase::Paused } else { GoalPhase::None }), cx);
+                // Unknown permission requires an explicit confirmation.
+                v.composer.facts.permission = None;
+                if restart {
+                    let (key, _) = v.composer.current_goal().unwrap();
+                    let mut op = v.setting_op(key).unwrap();
+                    op.goal = Some(GoalDecision::Confirm(GoalChoice::Resume));
+                    v.submit_goal_control(op, cx);
+                    assert!(v.composer.pending_goal_restart.is_some());
+                } else {
+                    v.select_goal_draft(cx);
+                    assert!(v.composer.select_goal_after_exit.is_some());
+                }
+                let Some(Menu::Confirm(exit)) = &v.composer.menu else { panic!("missing confirmation") };
+                let id = exit.op_id;
+                v.composer.cancel_goal_exit(id + 1);
+                assert_eq!(v.composer.exiting_plan_for_goal(id), restart);
+                assert_eq!(v.composer.select_goal_after_exit == Some(id), !restart);
+                if close { v.composer.close(); } else { v.confirm_tail(0, cx); }
+                assert!(v.composer.pending_goal_restart.is_none());
+                assert!(v.composer.select_goal_after_exit.is_none());
+                assert_eq!(v.input.draft.read(cx).text, "keep");
+            });
+            assert!(h.requests.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn a01_blocked_exit_does_not_leave_goal_selection_pending() {
+    let mut h = Harness::new("keep");
+    h.update(|v, _, cx| {
+        v.receive_composer(goal_menu(2, true, matou_native_runtime::protocol::GoalPhase::None), cx);
+        for rich in [true, false] {
+            v.composer.rich = rich;
+            v.composer.feedback = None;
+            if !rich {
+                v.engine = EngineState::Ready { idle: false, waiting: false, root_running: true, background_tasks: 0 };
+            }
+            v.select_goal_draft(cx);
+            assert!(v.composer.feedback.is_some());
+            assert!(v.composer.select_goal_after_exit.is_none());
+        }
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn a01_stale_readback_updates_facts_without_advancing_exit() {
+    use matou_native_runtime::protocol::{ComposerUpdate, GoalPhase, OperationOutcome};
+    let mut h = Harness::new("pause this project");
+    h.update(|v, _, cx| {
+        v.receive_composer(goal_menu(2, true, GoalPhase::None), cx);
+        v.select_goal_draft(cx);
+        assert!(matches!(v.composer.mode_pill(), Some(ModePill::ExitingPlanForGoal)));
+        assert!(!v.composer_can_send());
+        assert_eq!(v.input.draft.read(cx).text, "pause this project");
+    });
+    let Some(ComposerRequest::Submit(exit)) = h.requests.lock().unwrap().pop() else { panic!("missing exit") };
+    assert_eq!(exit.binding.key.version, "plan-off");
+    h.update(|v, _, cx| {
+        let receipt = exit.receipt(v.composer.card.as_deref().unwrap_or_default());
+        v.composer_bound(exit.op_id, true, cx);
+        let mut stale = receipt.clone();
+        stale.revision += 1;
+        v.receive_composer(ComposerUpdate::Result { receipt: stale.clone(), op_id: exit.op_id, outcome: OperationOutcome::Applied }, cx);
+        let mut snapshot = goal_menu(3, false, GoalPhase::None);
+        if let ComposerUpdate::Catalog { readback, .. } = &mut snapshot { *readback = Some(stale); }
+        v.receive_composer(snapshot, cx);
+        assert!(!v.composer.facts.plan.active());
+        assert_eq!(v.composer.catalog.as_ref().unwrap().revision, 3);
+        assert!(matches!(v.composer.transition, ModeTransition::Applying(_)));
+        assert!(!v.composer_can_send());
+    });
+}
+
+#[::core::prelude::v1::test]
+fn a01_goal_selection_waits_for_matching_plan_exit_readback() {
+    use matou_native_runtime::protocol::{ComposerUpdate, GoalPhase, OperationOutcome};
+    let mut h = Harness::new("pause this project");
+    h.update(|v, _, cx| {
+        v.receive_composer(goal_menu(2, true, GoalPhase::None), cx);
+        v.select_goal_draft(cx);
+        assert!(matches!(v.composer.mode_pill(), Some(ModePill::ExitingPlanForGoal)));
+        assert!(!v.composer_can_send());
+        assert_eq!(v.input.draft.read(cx).text, "pause this project");
+    });
+    let Some(ComposerRequest::Submit(exit)) = h.requests.lock().unwrap().pop() else { panic!("missing exit") };
+    assert_eq!(exit.binding.key.version, "plan-off");
+    h.update(|v, _, cx| {
+        let receipt = exit.receipt(v.composer.card.as_deref().unwrap_or_default());
+        v.composer_bound(exit.op_id, true, cx);
+        for revision in 3..=4 {
+            let mut snapshot = goal_menu(revision, false, GoalPhase::None);
+            if let ComposerUpdate::Catalog { readback, .. } = &mut snapshot { *readback = Some(receipt.clone()); }
+            v.receive_composer(snapshot, cx);
+            assert_eq!(v.composer.catalog.as_ref().unwrap().revision, revision);
+            assert!(matches!(v.composer.transition, ModeTransition::AwaitingReadback(_)));
+        }
+        assert!(!v.composer_can_send());
+        v.receive_composer(ComposerUpdate::Result { receipt, op_id:exit.op_id, outcome: OperationOutcome::Applied }, cx);
+        assert!(matches!(v.composer.draft_intent(), DraftIntent::GoalDraft));
+        assert_eq!(v.input.draft.read(cx).text, "pause this project");
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn a02_pause_readback_precedes_plan_and_failed_entry_never_resumes() {
+    use matou_native_runtime::protocol::{ApprovalPolicy, ComposerUpdate, GoalPhase, GoalUsage,
+        GoalView, OperationOutcome, PermissionFact, Reviewer, SandboxScope};
+    let mut h = Harness::new("preserve my task");
+    let menu = |revision, phase| {
+        let mut update = codex_menu(revision, false, "a", "low");
+        let ComposerUpdate::Catalog { permission, codex_plan_change, codex_approval_change, codex_goal, .. }
+            = &mut update else { unreachable!() };
+        *permission = Some(PermissionFact::Codex { plan: false, sandbox: SandboxScope::ReadOnly,
+            approval: ApprovalPolicy::OnRequest, reviewer: Reviewer::User });
+        *codex_plan_change = true;
+        *codex_approval_change = true;
+        *codex_goal = Some(GoalView { ticket: format!("goal-{revision}"), phase,
+            objective: "existing goal".into(), usage: GoalUsage::Tokens { used: 10, budget: Some(8000) } });
+        update
+    };
+    h.update(|v, _, cx| {
+        v.receive_composer(menu(2, GoalPhase::Active), cx);
+        let index = v.composer.catalog.as_ref().unwrap().entries.iter()
+            .position(|entry| entry.id == "session-plan").unwrap();
+        v.pause_then_enter_plan(v.composer.key(index), cx);
+    });
+    let Some(ComposerRequest::Submit(pause)) = h.requests.lock().unwrap().pop() else { panic!("missing pause") };
+    assert!(pause.pauses_goal());
+    h.update(|v, _, cx| {
+        v.composer_bound(pause.op_id, true, cx);
+        let receipt = pause.receipt(v.composer.card.as_deref().unwrap_or_default());
+        let mut paused = menu(3, GoalPhase::Paused);
+        if let ComposerUpdate::Catalog { readback, .. } = &mut paused { *readback = Some(receipt.clone()); }
+        v.receive_composer(paused, cx);
+        assert!(v.composer.pending.is_none());
+        v.receive_composer(ComposerUpdate::Result { receipt, op_id: pause.op_id, outcome: OperationOutcome::Applied }, cx);
+    });
+    let Some(ComposerRequest::Submit(enter)) = h.requests.lock().unwrap().pop() else { panic!("missing plan") };
+    assert_eq!(enter.binding.key.version, "plan-on");
+    h.update(|v, _, cx| {
+        v.composer_bound(enter.op_id, true, cx);
+        let receipt = enter.receipt(v.composer.card.as_deref().unwrap_or_default());
+        v.receive_composer(ComposerUpdate::Result { receipt, op_id:enter.op_id, outcome: OperationOutcome::Rejected }, cx);
+        assert!(!v.composer.facts.plan.active());
+        assert_eq!(v.composer.facts.goal.as_ref().unwrap().phase, GoalPhase::Paused);
+        assert_eq!(v.input.draft.read(cx).text, "preserve my task");
+        assert_eq!(v.composer.transition, ModeTransition::Idle);
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    assert_eq!(h.actions.lock().unwrap().len(), 2);
+}
+
+#[::core::prelude::v1::test]
+fn a07_extend_applies_once_and_rejected_resume_never_retries() {
+    use matou_native_runtime::protocol::{ApprovalPolicy, ComposerUpdate, GoalPhase, GoalUsage, GoalDecision,
+        GoalChoice, GoalView, OperationOutcome, PermissionFact, Reviewer, SandboxScope};
+    let mut h = Harness::new("keep my draft");
+    let menu = |revision, ticket: &str, budget| {
+        let mut update = codex_menu(revision, false, "a", "low");
+        let ComposerUpdate::Catalog { permission, codex_approval_change, codex_goal, .. }
+            = &mut update else { unreachable!() };
+        *permission = Some(PermissionFact::Codex { plan: false, sandbox: SandboxScope::ReadOnly,
+            approval: ApprovalPolicy::OnRequest, reviewer: Reviewer::User });
+        *codex_approval_change = true;
+        *codex_goal = Some(GoalView { ticket: ticket.into(), phase: GoalPhase::BudgetLimited,
+            objective: "existing goal".into(), usage: GoalUsage::Tokens { used: 8000, budget: Some(budget) } });
+        update
+    };
+    h.update(|v, _, cx| {
+        v.receive_composer(menu(2, "before", 8000), cx);
+        let (key, _) = v.composer.current_goal().unwrap();
+        let mut op = v.setting_op(key).unwrap();
+        op.goal = Some(GoalDecision::ExtendAndResume(GoalChoice::ExtendTokens));
+        v.submit_goal_control(op, cx);
+    });
+    let Some(ComposerRequest::Submit(extend)) = h.requests.lock().unwrap().pop() else { panic!("missing extend") };
+    h.update(|v, _, cx| {
+        v.composer_bound(extend.op_id, true, cx);
+        let receipt = extend.receipt(v.composer.card.as_deref().unwrap_or_default());
+        let mut unchanged = menu(3, "before", 8000);
+        if let ComposerUpdate::Catalog { readback, .. } = &mut unchanged { *readback = Some(receipt.clone()); }
+        v.receive_composer(unchanged, cx);
+        v.receive_composer(ComposerUpdate::Result { receipt, op_id: extend.op_id, outcome: OperationOutcome::Applied }, cx);
+        assert!(v.composer.pending.is_none(), "old ticket cannot resume");
+        v.receive_composer(menu(4, "after", 16000), cx);
+    });
+    let Some(ComposerRequest::Submit(resume)) = h.requests.lock().unwrap().pop() else { panic!("missing resume") };
+    assert_eq!(resume.goal, Some(GoalDecision::Confirm(GoalChoice::Resume)));
+    assert_eq!(resume.binding.key.version, "after");
+    h.update(|v, _, cx| {
+        v.composer_bound(resume.op_id, true, cx);
+        let receipt = resume.receipt(v.composer.card.as_deref().unwrap_or_default());
+        v.receive_composer(ComposerUpdate::Result { receipt, op_id: resume.op_id, outcome: OperationOutcome::Rejected }, cx);
+        assert!(v.composer.feedback.as_deref().is_some_and(|text| text.contains("尚未恢复") || text.contains("not resumed")));
+        assert!(v.composer.pending_goal_restart.is_none());
+        v.receive_composer(menu(5, "repaint", 16000), cx);
+        assert_eq!(v.input.draft.read(cx).text, "keep my draft");
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    assert_eq!(h.actions.lock().unwrap().len(), 2);
 }

@@ -862,8 +862,7 @@ fn composer_menu_to_private_runtime() -> Result<()> {
                             event: Event::Conversation {
                                 update: ConversationUpdate::Composer(ComposerUpdate::Bound {
                                     accepted: false,
-                                    op_id: 87
-                                }),
+                                    op_id: 87, .. }),
                                 ..
                             },
                             ..

@@ -1,4 +1,5 @@
 use super::*;
+use matou_native_runtime::protocol::ConversationAction;
 use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) fn sequence() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -9,7 +10,7 @@ impl Composer {
         self.selected.is_some() || self.restored.is_some() || self.rich
     }
     pub(crate) fn engine_changed(&mut self, state: EngineState) {
-        self.pending = None;
+        self.cancel_binding();
         if !matches!(state, EngineState::Ready { .. }) {
             if let Some(c) = &mut self.catalog {
                 c.control.permission = None;
@@ -233,6 +234,11 @@ impl ConversationView {
     }
     pub(crate) fn permission_reverified(&mut self) {
         self.composer.unconfirmed.retain(|op| !op.changes_policy());
+        if matches!(&self.composer.transition, ModeTransition::Unconfirmed(op)
+            if matches!(op.kind, TransitionKind::Permission | TransitionKind::EnterPlan
+                | TransitionKind::ExitPlan | TransitionKind::ExitPlanForGoal)) {
+            self.composer.transition = ModeTransition::Idle;
+        }
     }
     pub(crate) fn composer_can_send(&self) -> bool {
         self.composer.file_retry.is_none() && self.input_ready(false)
@@ -242,6 +248,10 @@ impl ConversationView {
             && self.input_available(false)
     }
     pub(crate) fn can_submit_operation(&self, op: Option<&Submit>) -> bool {
+        if op.is_some_and(Submit::controls_goal_readonly) {
+            return !self.locked() && self.composer.pending.is_none()
+                && self.composer.submitted.is_none() && self.composer.catalog.is_some();
+        }
         self.composer.file_retry.is_none() && self.input_ready(op.is_some_and(Submit::pauses_goal))
     }
     pub(super) fn input_ready(&self, allow_pause: bool) -> bool {
@@ -362,7 +372,14 @@ impl ConversationView {
         }
     }
     pub(super) fn cancel_choice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.composer.pending = None;
+        if self.composer.restored.is_none() && matches!(self.composer.mode_pill(), Some(ModePill::Plan)) {
+            if let Some(exit) = self.plan_exit_goal_op() {
+                self.confirm_policy(exit);
+            }
+            cx.notify();
+            return;
+        }
+        self.composer.cancel_binding();
         self.composer.close();
         if (self.composer.selected.as_ref().is_some_and(|ch| ch.token.is_some())
             || self.composer.restored.as_ref().is_some_and(|ch| ch.token.is_some()))
@@ -425,12 +442,12 @@ impl ConversationView {
                 Some(Err(())) => {
                     // A changed spelling cannot authorize a send or removal.
                     // Still offer completions so the user can select it again.
-                    self.composer.pending = None;
+                    self.composer.cancel_binding();
                     self.composer.close();
                 }
                 None => {
                     self.composer.selected = None;
-                    self.composer.pending = None;
+                    self.composer.cancel_binding();
                     self.composer.feedback = None;
                     self.composer.close();
                     return;
@@ -440,18 +457,21 @@ impl ConversationView {
         let Some(c) = &self.composer.catalog else {
             return;
         };
+        let (dollar, references) = (c.dollar, c.references);
         let e = self.input.draft.read(cx);
         let dirty = e.journal.as_ref().is_some_and(|j| !j.pending.is_empty());
         if dirty || e.composing() {
-            self.composer.pending = None;
+            if !self.composer.pending.as_ref().is_some_and(|op| op.is_session_switch() || op.controls_goal_readonly()) {
+                self.composer.cancel_binding();
+            }
             self.composer.feedback = None;
         }
         let token = e
             .composer_cursor()
             .and_then(|pos| trigger(&e.text, pos))
             .filter(|r| match e.text.as_bytes()[r.start] {
-                b'$' => c.dollar,
-                b'@' => c.references,
+                b'$' => dollar,
+                b'@' => references,
                 _ => true,
             });
         if !dirty {
@@ -503,11 +523,11 @@ impl ConversationView {
             .composer
             .pending
             .as_ref()
-            .is_some_and(|p| p.version != d.version || p.generation != d.generation)
+            .is_some_and(|p| !p.is_session_switch() && !p.controls_goal_readonly() && (p.version != d.version || p.generation != d.generation))
         {
-            self.composer.pending = None
+            self.composer.cancel_binding()
         }
-        if matches!(&self.composer.menu, Some(Menu::Confirm(op)) if op.generation!=d.generation || op.version!=d.version)
+        if matches!(&self.composer.menu, Some(Menu::Confirm(op)) if !op.is_session_switch() && !op.controls_goal_readonly() && (op.generation!=d.generation || op.version!=d.version))
         {
             self.composer.close();
         }
@@ -617,7 +637,7 @@ impl ConversationView {
         if self.locked() || self.composer.catalog.is_none() || self.input.composing(cx) {
             return false;
         }
-        self.composer.pending = None;
+        self.composer.cancel_binding();
         self.composer.close();
         let accepted = self
             .composer
@@ -722,7 +742,7 @@ impl ConversationView {
             return;
         }
         if (key.id.starts_with("permission") || key.id == "session-plan") && self.composer.pending.is_some() { return; }
-        self.composer.pending = None;
+        self.composer.cancel_binding();
         self.composer.feedback = None;
         let editor = self.input.draft.read(cx);
         let token = match &self.composer.menu {
@@ -963,7 +983,7 @@ impl ConversationView {
                 return;
             }
         }
-        self.composer.pending = None;
+        self.composer.cancel_binding();
         self.composer.close();
         w.focus(&self.input.focus);
         if key.id == "compact" {
@@ -1018,7 +1038,22 @@ impl ConversationView {
     }
 
     pub(crate) fn route_composer(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if self.composer.feedback_form.is_some() { return true; }
+        if self.composer.feedback_form.is_some() || matches!(self.composer.menu, Some(Menu::Confirm(_))) {
+            return true;
+        }
+        match self.composer.mode_pill() {
+            Some(ModePill::ExitingPlanForGoal) => {
+                self.composer.feedback = Some(self.strip_locale.text("正在退出计划模式…", "Leaving plan mode…").into());
+                return true;
+            }
+            Some(ModePill::Intent(DraftIntent::GoalDraft)) => {
+                if !self.submit_goal_objective(cx) {
+                    self.composer.feedback = Some(self.strip_locale.text("目标尚不可用，草稿已保留", "Goal unavailable. Draft kept.").into());
+                }
+                return true;
+            }
+            _ => {}
+        }
         let Some(c) = &self.composer.catalog else {
             return self.composer.has_selection();
         };
@@ -1220,7 +1255,61 @@ impl ConversationView {
         }
     }
 
-    fn confirm_policy(&mut self, op: Submit) {
+    pub(super) fn select_goal_draft(&mut self, cx: &mut Context<Self>) {
+        if self.composer.transition.in_flight() || self.composer.submitted.is_some() { return; }
+        if self.composer.facts.plan.active() {
+            if let Some(exit) = self.plan_exit_goal_op() {
+                self.composer.select_goal_after_exit = Some(exit.op_id);
+                self.confirm_policy(exit);
+            }
+            return;
+        }
+        let Some(catalog) = &self.composer.catalog else { return };
+        let Some(index) = catalog.entries.iter().position(|entry|
+            entry.disabled.is_none() && matches!(entry.id.as_str(), "dsh-goal" | "native-goal" | "codex-goal")
+        ) else { return };
+        let key = self.composer.key(index);
+        self.select_choice(Choice { native: "goal".into(), key, token: None, use_body: true }, cx);
+    }
+
+    // Only the combined action's explicit confirmation can interrupt a goal.
+    pub(super) fn pause_then_enter_plan(&mut self, plan: Key, cx: &mut Context<Self>) {
+        use matou_native_runtime::protocol::{GoalChoice, GoalDecision};
+        if !self.composer.facts.goal_active() || self.composer.lookup(&plan).is_none()
+            || !matches!(plan.id.as_str(), "permission-value" | "session-plan")
+            || !matches!(plan.version.as_str(), "plan" | "plan-on") { return; }
+        let Some((goal, view)) = self.composer.current_goal() else { return };
+        if !view.allows(GoalChoice::Pause) { return; }
+        let Some(mut pause) = self.setting_op(goal) else { return };
+        pause.goal = Some(GoalDecision::Confirm(GoalChoice::Pause));
+        self.composer.enter_plan_after_pause = Some((pause.op_id, plan));
+        self.submit_goal_control(pause, cx);
+    }
+
+    fn finish_mode_switch(&mut self, op_id: u64, applied: bool, cx: &mut Context<Self>) {
+        if self.composer.select_goal_after_exit == Some(op_id) {
+            self.composer.select_goal_after_exit = None;
+            if applied && self.composer.selected.is_none()
+                && self.composer.facts.can_start_goal(&self.composer.transition)
+            {
+                self.select_goal_draft(cx);
+            }
+        }
+        if let Some((_, plan)) = self.composer.enter_plan_after_pause.take_if(|(id, _)| *id == op_id) {
+            if !applied || !self.composer.facts.goal.as_ref().is_some_and(|g|
+                g.phase == matou_native_runtime::protocol::GoalPhase::Paused) { return; }
+            let Some(catalog) = self.composer.catalog.as_ref().filter(|c|
+                c.connection == plan.connection && c.scope == plan.scope) else { return };
+            if let Some(index) = catalog.entries.iter().position(|e| e.id == plan.id
+                && e.version == plan.version && e.disabled.is_none())
+                && let Some(op) = self.setting_op(self.composer.key(index)) {
+                self.confirm_policy(op);
+            }
+        }
+    }
+
+    pub(super) fn confirm_policy(&mut self, op: Submit) {
+        let op_id = op.op_id;
         if !self.permission_idle() {
             self.composer.feedback = Some(self.strip_locale.text(
                 "请等当前任务结束再切换模式", "Wait for this task to finish before switching modes."
@@ -1229,14 +1318,22 @@ impl ConversationView {
             self.composer.feedback = Some(self.strip_locale.text(
                 "请先移除附件再切换计划模式", "Remove the attachments before changing plan mode."
             ).into());
-        } else if op.binding.key.id == "permission-value"
-            && !is_unrestricted_permission_target(&op.binding.key.version)
+        } else if !op.binding.sends_plan_task() && self.composer.catalog.as_ref().and_then(|catalog| {
+            self.composer.facts.permission.and_then(|fact| fact.policy_change(
+                catalog.provider, &op.binding.key.id, &op.binding.key.source, &op.binding.key.version,
+                self.composer.facts.plan.prior_permission(),
+            ))
+        }).is_some_and(|change| !change.requires_confirmation())
         {
             self.composer.feedback = None;
             self.bind(op);
         } else {
             self.composer.activate(0);
             self.composer.menu = Some(Menu::Confirm(op));
+            return;
+        }
+        if self.composer.pending.as_ref().is_none_or(|p| p.op_id != op_id) {
+            self.composer.cancel_goal_exit(op_id);
         }
     }
 
@@ -1365,7 +1462,7 @@ impl ConversationView {
     }
 
     pub(super) fn bind(&mut self, op: Submit) {
-        if self
+        if !op.controls_goal_readonly() && self
             .composer
             .unconfirmed
             .iter()
@@ -1385,13 +1482,27 @@ impl ConversationView {
             .composer
             .dispatch(self.strip_locale, ComposerRequest::Submit(op.clone()))
         {
+            if let Some(mut mode) = op.mode_operation(self.composer.card.as_deref().unwrap_or_default()) {
+                if self.composer.exiting_plan_for_goal(op.op_id) || self.composer.select_goal_after_exit == Some(op.op_id) {
+                    mode.kind = TransitionKind::ExitPlanForGoal;
+                }
+                self.composer.transition = ModeTransition::Binding(mode);
+            }
             self.composer.pending = Some(op)
         }
     }
     pub(super) fn confirm_tail(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(Menu::Confirm(mut op)) = self.composer.menu.take() else {
+        let Some(Menu::Confirm(op)) = self.composer.menu.take() else {
             return;
         };
+        let op_id = op.op_id;
+        self.apply_confirmation(op, i, cx);
+        if self.composer.pending.as_ref().is_none_or(|p| p.op_id != op_id) {
+            self.composer.cancel_goal_exit(op_id);
+        }
+    }
+
+    fn apply_confirmation(&mut self, mut op: Submit, i: usize, cx: &mut Context<Self>) {
         if self.composer.lookup(&op.binding.key).is_none() {
             cx.notify();
             return;
@@ -1416,7 +1527,7 @@ impl ConversationView {
         if i < 2
             && self.composer_can_send()
             && self.input.authority.as_ref().is_some_and(|d| {
-                d.generation == op.generation
+                op.is_session_switch() || d.generation == op.generation
                     && d.version == op.version
                     && d.text == self.input.draft.read(cx).text
             })
@@ -1454,6 +1565,7 @@ impl ConversationView {
                 if i == 1 && self.permission_idle() && self.composer.lookup(&op.binding.key).is_some()
                     && (op.binding.key.id != "acp-plan" || !self.composer.rich)
                 {
+                    if op.changes_policy() && !op.binding.sends_plan_task() { op.confirm_policy(); }
                     self.bind(op);
                 }
                 cx.notify();
@@ -1493,14 +1605,23 @@ impl ConversationView {
                 .input
                 .authority
                 .as_ref()
-                .is_some_and(|d| d.generation == op.generation && d.version == op.version)
+                .is_some_and(|d| op.is_session_switch() || op.controls_goal_readonly() || d.generation == op.generation && d.version == op.version)
             && self
                 .composer
                 .catalog
                 .as_ref()
-                .is_some_and(|c| op.pauses_goal() || c.control.expected_turn == op.expected_turn)
+                .is_some_and(|c| op.controls_goal_readonly() || c.control.expected_turn == op.expected_turn)
         {
-            crate::conversation_input::submit(self, Some(op), cx);
+            if op.controls_goal_readonly() {
+                let sent = self.send_action.as_ref().is_some_and(|send| send(
+                    ConversationAction::SubmitDraft {
+                        operation: Some(op.clone()), generation: op.generation.clone(), version: op.version,
+                    },
+                ));
+                if sent { self.composer_submitted(Some(op)); }
+            } else {
+                crate::conversation_input::submit(self, Some(op), cx);
+            }
         } else {
             self.composer.feedback = Some(
                 self.strip_locale
@@ -1509,8 +1630,15 @@ impl ConversationView {
                         "Action not submitted. Draft kept.",
                     )
                     .into(),
-            )
+            );
         }
+        if self.composer.submitted.as_ref().is_none_or(|op| op.op_id != op_id) {
+            self.goal_restart_binding_failed(op_id);
+            self.composer.cancel_goal_exit(op_id);
+        }
+        // Dispatch may have failed synchronously. Only composer_submitted
+        // can cross the boundary, never the acknowledgement of a bind.
+        self.composer.transition.cancel_binding();
         cx.notify();
     }
     /// Sent once by the integration layer after a correlated business result.
@@ -1545,6 +1673,7 @@ impl ConversationView {
             self.composer.applying_setting = None;
         }
         if applied
+            && self.input.authority.as_ref().is_some_and(|d| d.generation == op.generation && d.version == op.version)
             && self
                 .composer
                 .selected
@@ -1562,6 +1691,7 @@ impl ConversationView {
         self.composer.close();
         if let Some(op) = bound {
             let compact = op.binding.key.id == "compact";
+            self.composer.transition.commit(&op.receipt(self.composer.card.as_deref().unwrap_or_default()));
             self.composer.submitted = Some(op);
             self.composer.feedback = (!compact).then(|| {
                 self.strip_locale.text("已提交，等待结果", "Submitted. Waiting for the result.").into()
@@ -1846,10 +1976,12 @@ impl ConversationView {
                     && self.composer.discovery.as_ref().is_none_or(|(seq,_)| *seq < sequence) {
                     self.composer.discovery = Some((sequence, snapshot));
                     self.composer.refresh_discovery(locale, &self.input.draft.read(cx).text, cx);
+                    self.advance_goal_restart(cx);
                     cx.notify();
                 }
             }
             ComposerUpdate::Catalog {
+                readback, plan,
                 provider,
                 scope,
                 revision,
@@ -1873,6 +2005,14 @@ impl ConversationView {
                 if self.provider.map(|p| p.id()) != Some(provider) || self.composer.request.is_none()
                     || self.composer.catalog.as_ref().is_some_and(|old| old.revision >= revision) {
                     return;
+                }
+                // The receipt correlates a transition, not the authority of the snapshot.
+                if let Some(receipt) = readback
+                    && receipt.scope == scope && receipt.connection == self.composer.connection
+                    && self.composer.submitted.as_ref().is_some_and(|op|
+                        op.receipt(self.composer.card.as_deref().unwrap_or_default()) == receipt)
+                {
+                    self.composer.transition.await_readback(&receipt);
                 }
                 let raw_permission = permission;
                 let permission_unrestricted = raw_permission.is_some_and(|fact| fact.is_unrestricted());
@@ -2302,7 +2442,14 @@ impl ConversationView {
                     },
                     cx,
                 );
+                if let Some(permission) = raw_permission {
+                    self.composer.facts.observe_permission(permission);
+                    if plan.active() && self.composer.facts.plan.active() {
+                        self.composer.facts.plan = plan;
+                    }
+                }
                 self.composer.project_discovery(locale);
+                self.advance_goal_restart(cx);
                 self.refresh_local_actions();
                 if self.composer.commands.needs_load()
                     && self
@@ -2394,8 +2541,17 @@ impl ConversationView {
                 );
                 cx.notify();
             }
-            ComposerUpdate::Bound { op_id, accepted } => self.composer_bound(op_id, accepted, cx),
-            ComposerUpdate::Result { op_id, outcome } => {
+            ComposerUpdate::Bound { receipt, op_id, accepted } => {
+                if self.composer.pending.as_ref().is_some_and(|op| op.op_id == op_id
+                    && op.receipt(self.composer.card.as_deref().unwrap_or_default()) == receipt) {
+                    self.composer_bound(op_id, accepted, cx);
+                }
+            }
+            ComposerUpdate::Result { receipt, op_id, outcome } => {
+                if receipt.op_id != op_id || receipt.connection != self.composer.connection
+                    || !self.composer.submitted.iter().chain(self.composer.unconfirmed.iter())
+                        .any(|op| op.receipt(self.composer.card.as_deref().unwrap_or_default()) == receipt)
+                { return; }
                 if outcome == OperationOutcome::Accepted
                     && let Some((id, view)) = self.composer.late_material
                     && id == op_id
@@ -2443,6 +2599,10 @@ impl ConversationView {
                 }) else {
                     return;
                 };
+                if original.mode_operation(&receipt.card_id).is_some()
+                    && !self.composer.transition.settle(&receipt, outcome) {
+                    return;
+                }
                 if let OperationOutcome::Usage(usage) = outcome {
                     if original.binding.key.id != "acp-usage" { return; }
                     let summary = format!("{} {} tokens", locale.text("会话累计", "Session total"), usage.tokens);
@@ -2640,6 +2800,8 @@ impl ConversationView {
                     message.into(),
                     cx,
                 );
+                self.finish_mode_switch(op_id, outcome == OperationOutcome::Applied, cx);
+                self.goal_restart_result(op_id, &outcome, cx);
             }
         }
     }
@@ -2723,7 +2885,7 @@ pub(crate) fn permission_labels(
 }
 
 pub(super) fn is_unrestricted_permission_target(version: &str) -> bool {
-    matches!(version, "bypassPermissions" | "danger-full-access" | ":full-access")
+    matou_native_runtime::protocol::PolicyChange::dangerous_target(version)
 }
 
 fn permission_target_label(target: &str, locale: InterfaceLocale) -> &'static str {

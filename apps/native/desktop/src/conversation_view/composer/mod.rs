@@ -1,6 +1,9 @@
 //! Desktop view models. Only the negotiated, card-owning bridge may supply them.
 //! No wire format or executable provider method lives here.
 use super::ConversationView;
+use matou_native_runtime::protocol::{
+    DraftIntent, ModePill, ModeTransition, SessionFacts, TransitionKind, displayed_mode_pill,
+};
 use gpui::{prelude::*, *};
 use matou_native_core::sessions::InterfaceLocale;
 use matou_native_runtime::conversation::{EngineState, ProviderId};
@@ -211,6 +214,8 @@ struct NextSetting {
 
 #[derive(Default)]
 pub(crate) struct Composer {
+    facts: SessionFacts,
+    transition: ModeTransition,
     pub(crate) continuation: continuation::State,
     inspector:inspector::Details,
     activity_filter:activity::Filter,
@@ -236,6 +241,9 @@ pub(crate) struct Composer {
     restored: Option<Box<matou_native_runtime::protocol::DraftChoice>>,
     feedback_form: Option<feedback::Form>,
     goal_editor: Option<(Key, Entity<crate::rename_input::RenameInput>)>,
+    pending_goal_restart: Option<goal::PendingRestart>,
+    select_goal_after_exit: Option<u64>,
+    enter_plan_after_pause: Option<(u64, Key)>,
     menu: Option<Menu>,
     rich:bool,
     material_wait: bool,
@@ -316,12 +324,42 @@ fn placement(height: f32, waiting: bool) -> Placement {
 
 impl Composer {
     pub(super) fn clear_reply(&mut self) { self.reply = None; }
+    // Keep the existing editor choice as the single source of draft intent.
+    // A restored, unverified token is not an executable selection.
+    fn draft_intent(&self) -> DraftIntent<&Choice> {
+        let Some(choice) = &self.selected else { return DraftIntent::Plain };
+        match choice.key.id.as_str() {
+            "acp-plan" => DraftIntent::PlanTask(choice),
+            "session-plan" if choice.key.source.starts_with("dsh-plan:") && choice.use_body =>
+                DraftIntent::PlanTask(choice),
+            _ if choice.key.is_goal() && choice.token.is_none() && choice.use_body => DraftIntent::GoalDraft,
+            _ if choice.key.id.ends_with("-skill") || choice.key.source == "mcp" => DraftIntent::Skill(choice),
+            _ => DraftIntent::OneShotCommand(choice),
+        }
+    }
+
+    fn mode_pill(&self) -> Option<ModePill<&Choice>> {
+        displayed_mode_pill(&self.facts, self.draft_intent(), &self.transition)
+    }
+
+    fn cancel_binding(&mut self) {
+        if let Some(op) = self.pending.take() {
+            self.cancel_goal_exit(op.op_id);
+        }
+        self.transition.cancel_binding();
+    }
+
     fn lose_owner(&mut self) {
+        self.transition.disconnect();
+        self.facts = SessionFacts::default();
         #[cfg(target_os = "macos")]
         self.continuation.cancel_voice();
         self.close_panel();
         self.archive = None;
         self.goal_editor = None;
+        self.pending_goal_restart = None;
+        self.select_goal_after_exit = None;
+        self.enter_plan_after_pause = None;
         self.feedback_form = None;
         self.claude_turn = None;
         self.next_setting = None;
@@ -373,7 +411,9 @@ impl Composer {
     }
     pub(crate) fn close(&mut self) {
         self.close_panel();
-        self.menu = None;
+        if let Some(Menu::Confirm(op)) = self.menu.take() {
+            self.cancel_goal_exit(op.op_id);
+        }
         self.review=Default::default();
         self.diff = None;
         self.blur = None;
@@ -435,9 +475,9 @@ impl Composer {
         if changed_scope || self.search.is_some() {
             self.close()
         }
-        self.pending = None;
+        self.cancel_binding();
         if let Some(Menu::Confirm(op)) = &mut self.menu
-            && op.pauses_goal() && op.binding.key.id == "codex-goal"
+            && op.controls_goal_readonly() && op.binding.key.id == "codex-goal"
             && op.binding.key.connection == snap.connection && op.binding.key.scope == snap.scope
             && snap.control.codex_goal.as_ref().is_some_and(|v| v.ticket == op.binding.key.version)
         {

@@ -28,7 +28,7 @@ mod review;
 pub use review::{ReviewAccess, ReviewTarget};
 pub use desktop_image::{DesktopImage, ImagePreview};
 mod goal;
-pub use goal::{GoalChoice, GoalDecision, GoalInput, GoalPhase, GoalUsage, GoalView};
+pub use goal::{GoalChoice, GoalDecision, GoalSubmit, GoalInput, GoalPhase, GoalUsage, GoalView, GoalRestartStage};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Key {
@@ -174,8 +174,25 @@ impl Key {
 }
 
 impl Submit {
+    pub fn controls_goal_readonly(&self) -> bool {
+        self.binding.key.is_goal() && self.goal.as_ref().is_some_and(|g| g.choice().independent_control())
+    }
+
+    pub fn restarts_goal(&self) -> bool {
+        self.binding.key.is_goal() && self.goal.as_ref().is_some_and(|g|
+            g.choice().restarts() || matches!(g, GoalDecision::ExtendAndResume(_)))
+    }
+
     pub fn pauses_goal(&self) -> bool {
         self.binding.key.is_goal() && self.goal == Some(GoalDecision::Confirm(GoalChoice::Pause))
+    }
+
+    /// For policy controls only, the otherwise unused follow-up bit records
+    /// the explicit confirmation click. It never authorizes a task or plan execution.
+    pub fn policy_confirmed(&self) -> bool { self.changes_policy() && self.binding.follow_up }
+
+    pub fn confirm_policy(&mut self) {
+        if self.changes_policy() { self.binding.follow_up = true; }
     }
 
     pub fn changes_policy(&self) -> bool {
@@ -313,6 +330,7 @@ pub enum DraftAction {
     List,
     Save,
     Queue,
+    SteerQueued { id: String, expected_turn: String },
     Take(String),
     Withdraw(String),
     Remove(String),
@@ -650,7 +668,53 @@ pub enum PermissionFact {
     },
 }
 
+/// Safety semantics, independent of provider command naming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyChange { PlanOnly, RestorePlanPermission, Permission, RequiresConfirmation }
+
+impl PolicyChange {
+    pub fn dangerous_target(target: &str) -> bool {
+        matches!(target, "bypassPermissions" | "danger-full-access" | ":full-access" | ":danger-full-access")
+    }
+    pub fn requires_confirmation(self) -> bool { self == Self::RequiresConfirmation }
+}
+
 impl PermissionFact {
+    pub fn policy_change(self, provider: crate::conversation::ProviderId, key_id: &str,
+        source: &str, target: &str, prior_permission: Option<Self>) -> Option<PolicyChange>
+    {
+        use crate::conversation::ProviderId;
+        if key_id == "session-plan" {
+            return matches!(provider, ProviderId::Codex | ProviderId::Dsh)
+                .then_some(self.planning()).flatten()
+                .filter(|active| target == if *active { "plan-off" } else { "plan-on" })
+                .map(|_| PolicyChange::PlanOnly);
+        }
+        if key_id != "permission-value" { return None; }
+        // Classify the escalation without granting a new executable provider transition.
+        if matches!((provider, self, source, target),
+            (ProviderId::Antigravity, Self::Antigravity(AgMode::Plan), "plan", "auto"))
+        {
+            return Some(PolicyChange::RequiresConfirmation);
+        }
+        let valid = self.allows_permission_transition(provider, source, target)
+            || provider == ProviderId::Codex && self.codex_profile().is_some_and(|from|
+                from.id() == source && CodexProfile::from_id(target).is_some_and(|to| from != to));
+        if !valid { return None; }
+        if PolicyChange::dangerous_target(target) { return Some(PolicyChange::RequiresConfirmation); }
+        if matches!(provider, ProviderId::Claude | ProviderId::Antigravity) {
+            if target == "plan" { return Some(PolicyChange::PlanOnly); }
+            if source == "plan" {
+                let restored = prior_permission.and_then(|prior| prior.permission_mode_id(provider))
+                    .is_some_and(|prior| prior != "plan" && (target == prior
+                        || target == "default" && (matches!(prior, "acceptEdits" | "bypassPermissions")
+                            || provider == ProviderId::Antigravity && prior == "auto")));
+                return Some(if restored { PolicyChange::RestorePlanPermission }
+                    else { PolicyChange::RequiresConfirmation });
+            }
+        }
+        Some(PolicyChange::Permission)
+    }
     /// Identifies a possible preset. The runtime must verify the complete
     /// policy and the list for this connection before exposing a transition.
     pub fn codex_profile(self) -> Option<CodexProfile> {
@@ -876,6 +940,10 @@ pub enum ComposerUpdate {
     Materials(MaterialView),
     References(Search, Vec<Reference>, ReferenceCoverage),
     Catalog {
+        #[serde(default)]
+        readback: Option<ModeReceipt>,
+        #[serde(default)]
+        plan: PlanState,
         provider: crate::conversation::ProviderId,
         scope: u64,
         revision: u64,
@@ -910,10 +978,12 @@ pub enum ComposerUpdate {
         outcome: OperationOutcome,
     },
     Bound {
+        receipt: ModeReceipt,
         op_id: u64,
         accepted: bool,
     },
     Result {
+        receipt: ModeReceipt,
         op_id: u64,
         outcome: OperationOutcome,
     },
@@ -1603,4 +1673,377 @@ pub enum RestoreStatus {
     },
     Blocked(RestoreReason),
     Restored,
+}
+
+#[cfg(test)]
+mod policy_change_safety_tests {
+    use super::*;
+    use crate::conversation::ProviderId;
+
+    #[test]
+    fn policy_change_distinguishes_plan_from_permission_and_unknown_restore() {
+        let dsh = PermissionFact::Dsh { workspace_write: false, full_access: false, plan: false };
+        assert_eq!(dsh.policy_change(ProviderId::Dsh, "session-plan", "dsh-plan", "plan-on", None), Some(PolicyChange::PlanOnly));
+        assert_eq!(dsh.policy_change(ProviderId::Dsh, "permission-value", "read-only", "workspace-write", None), Some(PolicyChange::Permission));
+        assert_eq!(dsh.policy_change(ProviderId::Dsh, "permission-value", "read-only", "danger-full-access", None), Some(PolicyChange::RequiresConfirmation));
+        assert_eq!(dsh.policy_change(ProviderId::Dsh, "permission-value", "workspace-write", "danger-full-access", None), None);
+        assert_eq!(PermissionFact::Antigravity(AgMode::Default).policy_change(ProviderId::Antigravity,
+            "permission-value", "default", "plan", None), Some(PolicyChange::PlanOnly));
+        let plan = PermissionFact::Claude(ClaudeMode::Plan);
+        assert_eq!(plan.policy_change(ProviderId::Claude, "permission-value", "plan", "default", None), Some(PolicyChange::RequiresConfirmation));
+        assert_eq!(plan.policy_change(ProviderId::Claude, "permission-value", "plan", "default", Some(PermissionFact::Claude(ClaudeMode::AcceptEdits))), Some(PolicyChange::RestorePlanPermission));
+        assert_eq!(plan.policy_change(ProviderId::Claude, "permission-value", "plan", "acceptEdits", Some(PermissionFact::Claude(ClaudeMode::Default))), Some(PolicyChange::RequiresConfirmation));
+        for target in ["bypassPermissions", "danger-full-access", ":full-access", ":danger-full-access"] {
+            assert!(PolicyChange::dangerous_target(target));
+        }
+        let ag = PermissionFact::Antigravity(AgMode::Plan);
+        assert_eq!(ag.policy_change(ProviderId::Antigravity, "permission-value", "plan", "auto",
+            Some(PermissionFact::Antigravity(AgMode::Default))), Some(PolicyChange::RequiresConfirmation));
+        assert_eq!(ag.policy_change(ProviderId::Antigravity, "permission-value", "plan", "default",
+            Some(PermissionFact::Antigravity(AgMode::Auto))), Some(PolicyChange::RestorePlanPermission));
+        assert_eq!(ag.policy_change(ProviderId::Antigravity, "permission-value", "plan", "default", None), Some(PolicyChange::RequiresConfirmation));
+        assert_eq!(ag.policy_change(ProviderId::Antigravity, "permission-value", "plan", "default", Some(PermissionFact::Antigravity(AgMode::Default))), Some(PolicyChange::RestorePlanPermission));
+        assert_eq!(PermissionFact::Claude(ClaudeMode::AcceptEdits).policy_change(ProviderId::Claude,
+            "permission-value", "acceptEdits", "plan", None), Some(PolicyChange::PlanOnly));
+        assert_eq!(plan.policy_change(ProviderId::Claude, "permission-value", "plan", "bypassPermissions",
+            Some(PermissionFact::Claude(ClaudeMode::BypassPermissions))), Some(PolicyChange::RequiresConfirmation));
+        let codex = PermissionFact::Codex { sandbox: SandboxScope::ReadOnly, approval: ApprovalPolicy::OnRequest,
+            reviewer: Reviewer::User, plan: false };
+        assert_eq!(codex.policy_change(ProviderId::Codex, "session-plan", "codex-plan", "plan-on", None), Some(PolicyChange::PlanOnly));
+        assert_eq!(codex.policy_change(ProviderId::Codex, "permission-value", "on-request", "untrusted", None), Some(PolicyChange::Permission));
+        for target in [":full-access", ":danger-full-access"] {
+            assert_eq!(codex.policy_change(ProviderId::Codex, "permission-value", ":read-only", target, None), Some(PolicyChange::RequiresConfirmation));
+        }
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    fn operation(kind: TransitionKind) -> ModeOperation {
+        ModeOperation {
+            receipt: ModeReceipt { card_id: "card".into(), connection: 2, scope: 3, op_id: 4, revision: 5 },
+            draft_generation: "g".into(), draft_version: 6, kind, binds_draft: true,
+        }
+    }
+    fn planning() -> SessionFacts {
+        let mut facts = SessionFacts::default();
+        facts.observe_permission(PermissionFact::Claude(ClaudeMode::Default));
+        facts.observe_permission(PermissionFact::Claude(ClaudeMode::Plan));
+        facts
+    }
+    #[test]
+    fn repeated_readback_accepts_only_the_same_receipt() {
+        let op = operation(TransitionKind::ExitPlanForGoal);
+        let mut state = ModeTransition::Applying(op.clone());
+        assert!(state.await_readback(&op.receipt));
+        assert!(state.await_readback(&op.receipt));
+        let mut stale = op.receipt.clone();
+        stale.revision += 1;
+        assert!(!state.await_readback(&stale));
+        assert_eq!(state, ModeTransition::AwaitingReadback(op));
+    }
+    #[test]
+    fn a01_exit_requires_authoritative_off_before_goal() {
+        let mut facts = planning();
+        let op = operation(TransitionKind::ExitPlanForGoal);
+        let mut state = ModeTransition::Binding(op.clone());
+        assert!(!facts.can_start_goal(&state));
+        assert!(state.commit(&op.receipt));
+        assert!(!facts.can_start_goal(&state));
+        state.await_readback(&op.receipt);
+        assert!(!facts.can_start_goal(&state));
+        facts.observe_permission(PermissionFact::Claude(ClaudeMode::Default));
+        assert!(!facts.can_start_goal(&state));
+        state.settle(&op.receipt, OperationOutcome::Applied);
+        assert!(facts.can_start_goal(&state));
+    }
+    #[test]
+    fn a02_pause_survives_rejected_plan_entry() {
+        let mut facts = SessionFacts::default();
+        facts.goal = Some(GoalView { ticket:"paused".into(), phase:GoalPhase::Paused,
+            objective:"keep".into(), usage:GoalUsage::Rounds { rounds:1, limit:3 } });
+        let op = operation(TransitionKind::EnterPlan);
+        let mut state = ModeTransition::Applying(op.clone());
+        assert!(state.settle(&op.receipt, OperationOutcome::Rejected));
+        assert_eq!(facts.goal.unwrap().phase, GoalPhase::Paused);
+        assert_eq!(state, ModeTransition::Idle);
+    }
+    #[test]
+    fn a03a_cancel_before_submission_only_bound_drafts() {
+        for (locked, generation, version) in [(true,"g",6),(false,"h",6),(false,"g",7)] {
+            let mut op = operation(TransitionKind::PlanTask);
+            let mut state = ModeTransition::Binding(op.clone());
+            assert!(state.invalidate_binding(locked, generation, version));
+            assert!(!state.commit(&op.receipt));
+            op.binds_draft = false;
+            let mut state = ModeTransition::Binding(op);
+            assert_eq!(state.invalidate_binding(locked, generation, version), locked);
+        }
+    }
+    #[test]
+    fn a03b_post_commit_approval_and_new_draft_do_not_cancel() {
+        let op = operation(TransitionKind::PlanTask);
+        let mut state = ModeTransition::Binding(op.clone());
+        assert!(state.commit(&op.receipt));
+        for readback in [false,true] {
+            if readback { state.await_readback(&op.receipt); }
+            assert!(!state.invalidate_binding(true,"new",7));
+            assert!(!state.operation().unwrap().same_draft("new",7));
+            assert_eq!(state.operation(),Some(&op));
+        }
+        assert!(state.settle(&op.receipt,OperationOutcome::Applied));
+    }
+    #[test]
+    fn a03c_rejection_keeps_latest_plan_and_prior() {
+        let facts = planning();
+        let op = operation(TransitionKind::ExitPlanForGoal);
+        let mut state = ModeTransition::Applying(op.clone());
+        assert!(state.settle(&op.receipt,OperationOutcome::Rejected));
+        assert_eq!(facts.plan.prior_permission(),Some(PermissionFact::Claude(ClaudeMode::Default)));
+        assert_eq!(displayed_mode_pill(&facts, DraftIntent::<()>::Plain,&state),Some(ModePill::Plan));
+    }
+    #[test]
+    fn a03d_disconnect_and_each_stale_identity_are_inert() {
+        let op = operation(TransitionKind::ExitPlanForGoal);
+        let mut state = ModeTransition::Applying(op.clone());
+        for i in 0..5 {
+            let mut stale = op.receipt.clone();
+            match i {0=>stale.card_id.clear(),1=>stale.connection+=1,2=>stale.scope+=1,3=>stale.op_id+=1,_=>stale.revision+=1}
+            assert!(!state.await_readback(&stale));
+            assert!(!state.settle(&stale,OperationOutcome::Applied));
+            assert_eq!(state,ModeTransition::Applying(op.clone()));
+        }
+        state.disconnect();
+        assert!(!state.settle(&op.receipt,OperationOutcome::Applied));
+        assert_eq!(state,ModeTransition::Unconfirmed(op));
+    }
+    #[test]
+    fn a04_compact_cancel_and_completion_rederive_from_facts() {
+        let mut facts = planning();
+        let idle = ModeTransition::Idle;
+        let mut intent = DraftIntent::OneShotCommand("compact");
+        assert_eq!(displayed_mode_pill(&facts,intent,&idle),Some(ModePill::Intent(intent)));
+        intent = DraftIntent::Plain;
+        assert_eq!(displayed_mode_pill(&facts,intent,&idle),Some(ModePill::Plan));
+        facts.observe_permission(PermissionFact::Claude(ClaudeMode::Default));
+        assert_eq!(displayed_mode_pill(&facts,intent,&idle),None);
+    }
+    #[test]
+    fn a05_plan_task_keeps_writable_permission() {
+        let mut facts = SessionFacts::default();
+        let write = PermissionFact::Antigravity(AgMode::AcceptEdits);
+        facts.observe_permission(write);
+        let intent = DraftIntent::PlanTask("acp-plan");
+        assert_eq!(displayed_mode_pill(&facts,intent,&ModeTransition::Idle),Some(ModePill::PlanThenExecute("acp-plan")));
+        assert_eq!(facts.permission,Some(write));
+        assert!(!facts.plan.active());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanState {
+    #[default]
+    Off,
+    Active { prior_permission: Option<PermissionFact> },
+}
+
+impl PlanState {
+    pub fn active(self) -> bool { matches!(self, Self::Active { .. }) }
+    pub fn prior_permission(self) -> Option<PermissionFact> {
+        match self {
+            Self::Active { prior_permission } => prior_permission,
+            Self::Off => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionFacts {
+    pub plan: PlanState,
+    pub goal: Option<GoalView>,
+    pub permission: Option<PermissionFact>,
+}
+
+impl SessionFacts {
+    /// Only a verified snapshot may move the baseline. A temporary permission
+    /// lock hides the controls but is not evidence that Plan ended.
+    pub fn observe_permission(&mut self, permission: PermissionFact) {
+        let active = match permission {
+            PermissionFact::Claude(mode) => mode == ClaudeMode::Plan,
+            PermissionFact::Antigravity(mode) => mode == AgMode::Plan,
+            _ => permission.planning() == Some(true),
+        };
+        self.plan = match (active, self.plan) {
+            (false, _) => PlanState::Off,
+            (true, PlanState::Off) => PlanState::Active { prior_permission: self.permission },
+            (true, prior) => prior,
+        };
+        self.permission = Some(permission);
+    }
+
+    pub fn goal_active(&self) -> bool {
+        self.goal.as_ref().is_some_and(|g| g.phase == GoalPhase::Active)
+    }
+
+    pub fn can_start_goal(&self, transition: &ModeTransition) -> bool {
+        !self.plan.active() && matches!(transition, ModeTransition::Idle)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftIntent<C> {
+    #[default]
+    Plain,
+    GoalDraft,
+    PlanTask(C),
+    OneShotCommand(C),
+    Skill(C),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModePill<C> {
+    Plan,
+    Intent(DraftIntent<C>),
+    PlanThenExecute(C),
+    ExitingPlanForGoal,
+}
+
+pub fn displayed_mode_pill<C>(facts: &SessionFacts, intent: DraftIntent<C>, transition: &ModeTransition) -> Option<ModePill<C>> {
+    if transition.in_flight() && transition.operation()?.kind == TransitionKind::ExitPlanForGoal {
+        return Some(ModePill::ExitingPlanForGoal);
+    }
+    match intent {
+        DraftIntent::Plain => facts.plan.active().then_some(ModePill::Plan),
+        DraftIntent::PlanTask(choice) => Some(ModePill::PlanThenExecute(choice)),
+        other => Some(ModePill::Intent(other)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeReceipt {
+    pub card_id: String,
+    pub connection: u64,
+    pub scope: u64,
+    pub op_id: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionKind {
+    EnterPlan, ExitPlan, ExitPlanForGoal, PlanTask, Permission, Goal, Compact,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeOperation {
+    pub receipt: ModeReceipt,
+    pub draft_generation: String,
+    pub draft_version: u64,
+    pub kind: TransitionKind,
+    pub binds_draft: bool,
+}
+
+impl Submit {
+    pub fn is_session_switch(&self) -> bool {
+        self.changes_policy() && !self.consumes_draft() && !self.binding.sends_plan_task()
+    }
+
+    pub fn receipt(&self, card: &str) -> ModeReceipt {
+        let key = &self.binding.key;
+        ModeReceipt { card_id: card.into(), connection: key.connection,
+            scope: key.scope, op_id: self.op_id, revision: key.revision }
+    }
+
+    pub fn mode_operation(&self, card: &str) -> Option<ModeOperation> {
+        let key = &self.binding.key;
+        let kind = match key.id.as_str() {
+            "acp-plan" => TransitionKind::PlanTask,
+            "session-plan" if self.binding.sends_plan_task() => TransitionKind::PlanTask,
+            "permission-value" | "session-plan" => match key.version.as_str() {
+                "plan-on" | "plan" => TransitionKind::EnterPlan,
+                "plan-off" => TransitionKind::ExitPlan,
+                _ if key.source == "plan" => TransitionKind::ExitPlan,
+                _ => TransitionKind::Permission,
+            },
+            "compact" => TransitionKind::Compact,
+            _ if key.is_goal() => TransitionKind::Goal,
+            _ => return None,
+        };
+        Some(ModeOperation { receipt: self.receipt(card), draft_generation: self.generation.clone(),
+            draft_version: self.version, kind, binds_draft: self.consumes_draft() })
+    }
+}
+
+impl ModeOperation {
+    pub fn same_draft(&self, generation: &str, version: u64) -> bool {
+        self.draft_generation == generation && self.draft_version == version
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ModeTransition {
+    #[default]
+    Idle,
+    Binding(ModeOperation),
+    Applying(ModeOperation),
+    AwaitingReadback(ModeOperation),
+    Unconfirmed(ModeOperation),
+}
+
+impl ModeTransition {
+    pub fn operation(&self) -> Option<&ModeOperation> {
+        match self {
+            Self::Idle => None,
+            Self::Binding(op) | Self::Applying(op) | Self::AwaitingReadback(op) | Self::Unconfirmed(op) => Some(op),
+        }
+    }
+
+    pub fn in_flight(&self) -> bool {
+        matches!(self, Self::Binding(_) | Self::Applying(_) | Self::AwaitingReadback(_))
+    }
+
+    pub fn cancel_binding(&mut self) {
+        if matches!(self, Self::Binding(_)) { *self = Self::Idle; }
+    }
+
+    pub fn invalidate_binding(&mut self, locked: bool, generation: &str, version: u64) -> bool {
+        if matches!(self, Self::Binding(op) if locked || op.binds_draft && !op.same_draft(generation, version)) {
+            *self = Self::Idle;
+            return true;
+        }
+        false
+    }
+
+    pub fn commit(&mut self, receipt: &ModeReceipt) -> bool {
+        let Self::Binding(op) = self else { return false };
+        if &op.receipt != receipt { return false; }
+        *self = Self::Applying(op.clone());
+        true
+    }
+
+    pub fn await_readback(&mut self, receipt: &ModeReceipt) -> bool {
+        if let Self::AwaitingReadback(op) = self { return &op.receipt == receipt; }
+        let Self::Applying(op) = self else { return false };
+        if &op.receipt != receipt { return false; }
+        *self = Self::AwaitingReadback(op.clone());
+        true
+    }
+
+    pub fn settle(&mut self, receipt: &ModeReceipt, outcome: OperationOutcome) -> bool {
+        let (Self::Applying(op) | Self::AwaitingReadback(op)) = self else { return false };
+        if &op.receipt != receipt { return false; }
+        *self = if outcome == OperationOutcome::Unknown
+            || outcome == OperationOutcome::Accepted && op.kind == TransitionKind::Compact {
+            Self::Unconfirmed(op.clone())
+        } else { Self::Idle };
+        true
+    }
+
+    pub fn disconnect(&mut self) {
+        match self {
+            Self::Binding(_) => *self = Self::Idle,
+            Self::Applying(op) | Self::AwaitingReadback(op) => *self = Self::Unconfirmed(op.clone()),
+            _ => {}
+        }
+    }
 }

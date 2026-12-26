@@ -1014,7 +1014,7 @@ fn native_goal(owner: &mut ShellOwner, root: &Path, claude: bool) -> Result<()> 
             for e in owner.poll_conversations() {
                 if let OwnerEvent::Conversation {
                     update:
-                        ConversationUpdate::Composer(ComposerUpdate::Result { op_id: id, outcome }),
+                        ConversationUpdate::Composer(ComposerUpdate::Result { op_id: id, outcome, .. }),
                     ..
                 } = e
                     && id == op_id

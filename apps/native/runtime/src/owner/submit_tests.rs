@@ -19,7 +19,7 @@ fn fixture_id(label: &str) -> String {
     format!("{label}-{}", Uuid::new_v4())
 }
 
-fn fixture(root: &Path, id: &str, provider: ProviderId) -> Result<ShellOwner> {
+pub(super) fn fixture(root: &Path, id: &str, provider: ProviderId) -> Result<ShellOwner> {
     let BootstrapResult::Writable {
         connection,
         ownership,
@@ -2234,8 +2234,7 @@ fn material_owner_wire_receipts() -> Result<()> {
                     match update {
                         ConversationUpdate::Composer(ComposerUpdate::Result {
                             op_id: 1,
-                            outcome,
-                        }) => {
+                            outcome, .. }) => {
                             assert_eq!(outcome, OperationOutcome::Accepted);
                             delivered += 1;
                         }
@@ -2447,7 +2446,7 @@ fn local_skill_owner_verified_announcement_binds_once() -> Result<()> {
     loop {
         card.poll_composer(&mut updates);
         if let Some(outcome) = updates.iter().find_map(|u| match u {
-            ConversationUpdate::Composer(ComposerUpdate::Result { op_id: 4, outcome }) => {
+            ConversationUpdate::Composer(ComposerUpdate::Result { op_id: 4, outcome, .. }) => {
                 Some(*outcome)
             }
             _ => None,
@@ -2631,6 +2630,15 @@ fn permission_cases(cases: &[&str]) -> Result<()> {
                     ConversationUpdate::Composer(ComposerUpdate::Bound { accepted: true, .. })
                 )
             };
+            if source == "default" {
+                let mut dangerous = op.clone();
+                dangerous.binding.key.version = "bypassPermissions".into();
+                assert!(!card.validates(&dangerous), "the owner rejects a direct high-risk bind");
+                dangerous.confirm_policy();
+                assert!(card.validates(&dangerous), "an explicit confirmation keeps all other gates");
+                dangerous.binding.key.revision -= 1;
+                assert!(!card.validates(&dangerous), "confirmation never refreshes a stale ticket");
+            }
             let mut bad = op.clone();
             bad.binding.key.version = "unknownMode".into();
             assert!(!bind(card, bad));

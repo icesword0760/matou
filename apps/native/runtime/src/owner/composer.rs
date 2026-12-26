@@ -1,7 +1,7 @@
 //! One private runtime child owns one desktop pipe. Each card issues a fresh,
 //! opaque scope after Ready. A bind never turns a legacy SubmitDraft into a command.
 use super::*;
-use crate::protocol::{CodexProfile, ComposerAction, ComposerUpdate, OperationOutcome, Submit};
+use crate::protocol::{ModeTransition, SessionFacts, TransitionKind, CodexProfile, ComposerAction, ComposerUpdate, OperationOutcome, Submit};
 use ConversationUpdate::Composer;
 use conversation::composer::catalog::{Catalog, Scope};
 
@@ -270,6 +270,8 @@ struct LateMaterial {
 
 #[derive(Default)]
 pub(super) struct Session {
+    pub(super) facts: SessionFacts,
+    transition: ModeTransition,
     inventory:Option<(u64,mpsc::Receiver<Option<Vec<crate::protocol::McpServer>>>)>,
     title_sync:Option<mpsc::Receiver<OperationOutcome>>,
     review:Option<(u64,mpsc::Receiver<Option<crate::protocol::ChangeReport>>)>,
@@ -331,6 +333,7 @@ impl Session {
     pub(super) fn observe(&mut self, envelope: &conversation::EventEnvelope) {
         use conversation::ConversationEvent::*;
         match &envelope.event {
+            ApprovalRequested { .. } | QuestionRequested { .. } => self.cancel_binding(),
             Ready => self.turn = None,
             TurnStarted { turn_id } => self.turn = Some(turn_id.clone()),
             TurnEnded { turn_id, .. } | TurnStoppedLocally { turn_id, .. }
@@ -352,7 +355,20 @@ impl Session {
                 }
             )
     }
+    fn cancel_binding(&mut self) {
+        self.bound = None;
+        self.transition.cancel_binding();
+    }
+
+    pub(super) fn draft_changed(&mut self, draft: &ConversationDraft) {
+        if self.transition.invalidate_binding(false, &draft.generation, draft.version) {
+            self.bound = None;
+        }
+    }
+
     pub(super) fn revoke(&mut self) {
+        self.transition.disconnect();
+        self.facts = SessionFacts::default();
         self.review=None;
         self.skill_text=None;
         self.cleared = None;
@@ -511,6 +527,12 @@ impl ConversationCard {
         let turn = self.active_target();
         let interrupt = turn.is_some() && self.can_interrupt();
         self.composer.permission = self.visible_permission(&live);
+        if let Some(permission) = self.composer.permission {
+            self.composer.facts.observe_permission(permission);
+        }
+        if let Some(goal) = self.live_goal(&live) {
+            self.composer.facts.goal = Some(goal);
+        }
         let codex_approval_change = self.spec.provider == ProviderId::Codex
             && self.composer.permission.is_some() && self.permission_source(&live).is_some();
         let codex_feedback=if live.feedback_ready && (self.submitted||self.resume_expected.is_some()){self.review_scope(&live).map(str::to_owned)}else{None};
@@ -531,8 +553,14 @@ impl ConversationCard {
         c.enabled = enabled;
         c.materials_enabled = materials;
         c.revision += 1;
-        c.bound = None;
+        c.cancel_binding();
+        let readback = match &c.transition {
+            ModeTransition::AwaitingReadback(op) => Some(op.receipt.clone()),
+            _ => None,
+        };
         updates.push(Composer(ComposerUpdate::Catalog {
+            readback,
+            plan: c.facts.plan,
             provider: self.spec.provider,
             scope: c.scope,
             revision: c.revision,
@@ -662,22 +690,36 @@ impl ConversationCard {
         (note.valid() && note.include_history == preview.include_history).then_some(preview)
     }
 
+    pub(super) fn live_goal(&self, live: &conversation::MenuSnapshot) -> Option<crate::protocol::GoalView> {
+        use crate::protocol::CommandSource;
+        if self.spec.provider == ProviderId::Codex {
+            return live.codex_goal.clone().filter(|g| g.token_goal());
+        }
+        let mut goals = self.live_commands()?.iter().filter_map(|item| match &item.source {
+            CommandSource::DshGoal(view) if self.spec.provider == ProviderId::Dsh => Some(view),
+            CommandSource::NativeGoal(view) if matches!(self.spec.provider, ProviderId::Claude | ProviderId::Antigravity) => Some(view),
+            _ => None,
+        });
+        let view = goals.next()?.clone();
+        goals.next().is_none().then_some(view)
+    }
+
     fn goal_target<'a>(&'a self, op: &'a Submit) -> Option<(&'a str, &'a str)> {
         use crate::protocol::{CommandSource, GoalChoice, GoalDecision, GoalInput};
         let key = &op.binding.key;
-        if !self.append_offsets.is_empty() || !self.history.uncertain.is_empty() { return None; }
+        if !op.controls_goal_readonly() && (!self.append_offsets.is_empty() || !self.history.uncertain.is_empty()) { return None; }
         let view = match (self.spec.provider, key.id.as_str()) {
             (ProviderId::Codex, "codex-goal") if key.source == "thread/goal" => {
                 let live = self.worker.models.lock().unwrap();
                 let view = self.composer.menu.codex_goal.as_ref()?;
-                if self.permission_source(&live).is_none() || live.codex_goal.as_ref() != Some(view)
+                if (!op.controls_goal_readonly() && self.permission_source(&live).is_none()) || live.codex_goal.as_ref() != Some(view)
                     || !view.token_goal() { return None; }
                 view
             }
             (ProviderId::Claude | ProviderId::Antigravity, "native-goal")
                 if key.source == format!("native-goal:{}", self.composer.discovery_seq)
-                    && self.composer.permission.is_some()
-                    && self.composer.uncertain.is_empty() =>
+                    && (op.controls_goal_readonly() || self.composer.permission.is_some()
+                        && self.composer.uncertain.is_empty()) =>
             {
                 let mut items = self.live_commands()?.iter().filter(|i| i.name == "goal");
                 let CommandSource::NativeGoal(view) = &items.next()?.source else { return None };
@@ -693,9 +735,11 @@ impl ConversationCard {
             _ => return None,
         };
         if view.ticket != key.version { return None; }
-        let input = op.binding.goal_input(&self.draft.text)?;
+        let input = op.binding.goal_submit_input(&self.draft.text, op.goal.as_ref())?;
         let objective = match op.goal.as_ref()? {
-            GoalDecision::Confirm(c) => input.confirm(view, *c)?,
+            GoalDecision::Confirm(c) | GoalDecision::NewObjective(c) => input.confirm(view, *c)?,
+            GoalDecision::ExtendAndResume(c) if matches!(c, GoalChoice::Extend | GoalChoice::ExtendTokens)
+                && input == GoalInput::View => input.confirm(view, *c)?,
             GoalDecision::InlineEdit(body) if input == GoalInput::View && !op.consumes_draft()
                 && view.allows(GoalChoice::Edit) && body.len() <= 16 * 1024 && !body.contains('\0')
                 && !body.trim().is_empty() && body.trim() != view.objective => body.trim(),
@@ -867,24 +911,39 @@ impl ConversationCard {
         }
     }
 
-    fn validates(&self, op: &Submit) -> bool {
+    pub(super) fn validates(&self, op: &Submit) -> bool {
+        if self.outbox.sending() && !op.controls_goal_readonly() {
+            return false;
+        }
         let b = &op.binding;
         let k = &b.key;
         let text = &self.draft.text;
         let material = self.materials.occupied();
-        if self.composer.permission_locked() || self.composer.uncertain.iter().any(|old| old.blocks_retry(op)) {
+        if !op.controls_goal_readonly() && (self.composer.permission_locked() || self.composer.uncertain.iter().any(|old| old.blocks_retry(op))) {
+            return false;
+        }
+        if op.changes_policy() && matches!(k.version.as_str(), "plan-on" | "plan")
+            && (self.composer.facts.goal_active() || self.live_goal(&self.composer.menu)
+                .is_some_and(|goal| goal.phase == crate::protocol::GoalPhase::Active))
+        {
             return false;
         }
         if op.feedback.is_some() && !matches!(k.id.as_str(), "dsh-feedback" | "codex-feedback") {
             return false;
         }
         if k.is_goal() {
-            let pause = op.pauses_goal();
-            return self.composer.subscribed && !self.composing && !material && !b.follow_up
-                && (self.composer_ready(false) || pause && self.composer_ready(true))
-                && (pause || self.validate_delivery().is_ok())
+            let independent = op.controls_goal_readonly();
+            return self.composer.subscribed
+                && self.ready_identity_matches(&self.spec.card_id, None) && !self.worker_failed
+                && self.identity.as_ref().is_some_and(|id| !id.is_empty())
+                && (independent || !self.composing && !material
+                    && self.composer_ready(false) && self.validate_delivery().is_ok())
+                && !b.follow_up
+                && (!op.restarts_goal() || !self.composer.facts.plan.active()
+                    && self.worker.models.lock().unwrap().permission == self.composer.menu.permission)
                 && k.scope == self.composer.scope && k.revision == self.composer.revision
-                && op.generation == self.draft.generation && op.version == self.draft.version
+                && (independent && !op.consumes_draft()
+                    || op.generation == self.draft.generation && op.version == self.draft.version)
                 && op.expected_turn.is_none() && self.goal_target(op).is_some();
         }
         if op.goal.is_some() { return false; }
@@ -973,12 +1032,12 @@ impl ConversationCard {
             return c.subscribed
                 && c.scope == k.scope
                 && c.revision == k.revision
-                && !b.follow_up
+                && (!b.follow_up || op.changes_policy())
                 && (if k.id == "session-plan" { self.plan_target(op) }
                     else { b.consume == (0..0) && b.token.is_none() && b.args == (0..0) })
                 && op.expected_turn.is_none()
-                && op.generation == self.draft.generation
-                && op.version == self.draft.version
+                && (op.is_session_switch() || op.generation == self.draft.generation
+                    && op.version == self.draft.version)
                 && self.validate_delivery().is_ok()
                 && !k.version.is_empty()
                 && self.ready_identity_matches(&self.spec.card_id, None)
@@ -997,6 +1056,9 @@ impl ConversationCard {
                         && c.uncertain.is_empty() && self.history.uncertain.is_empty()
                         && self.permission_source(&c.menu).is_some()
                         && c.permission == self.live_permission(&c.menu)
+                        && c.permission.and_then(|fact| fact.policy_change(self.spec.provider,
+                            &k.id, &k.source, &k.version, c.facts.plan.prior_permission()))
+                            .is_some_and(|change| !change.requires_confirmation() || op.policy_confirmed())
                         && (k.id == "session-plan"
                             || c.permission.is_some_and(|p| {
                                 p.allows_permission_transition(
@@ -1188,7 +1250,7 @@ impl ConversationCard {
                 Some((name,ticket.to_owned()))
             } else {
                 if self.spec.provider!=ProviderId::Claude {return denied();}
-                self.composer.bound=None;
+                self.composer.cancel_binding();
                 None
             };
             self.composer.skill_text=Some((request_id,self.worker.skill_text(self.worker_generation,item)));
@@ -1350,7 +1412,7 @@ impl ConversationCard {
                 let Some(pick) = pick else {
                     return reject();
                 };
-                self.composer.bound = None;
+                self.composer.cancel_binding();
                 let mut view =
                     self.materials
                         .select(s, pick, &mut self.draft, &self.spec.card_id, session);
@@ -1396,7 +1458,7 @@ impl ConversationCard {
                 }
                 edit => edit,
             };
-            self.composer.bound = None;
+            self.composer.cancel_binding();
             let previous_version = self.draft.version;
             let previous_text = self.draft.text.clone();
             let mut view = self.materials.edit(
@@ -1487,6 +1549,7 @@ impl ConversationCard {
             return self.subscribe();
         };
         let op_id = op.op_id;
+        let receipt = op.receipt(&self.spec.card_id);
         if op.binding.key.id == "materials"
             && self.materials.occupied()
             && !self.materials.check(
@@ -1498,17 +1561,22 @@ impl ConversationCard {
             return vec![
                 Composer(ComposerUpdate::Materials(view)),
                 Composer(ComposerUpdate::Bound {
-                    op_id,
+                    receipt, op_id,
                     accepted: false,
                 }),
             ];
         }
-        let accepted = op_id > self.composer.last_id && self.validates(&op);
+        let accepted = op_id > self.composer.last_id && self.composer.pending.is_none()
+            && self.validates(&op);
         if accepted {
             self.composer.last_id = op_id;
+            self.composer.cancel_binding();
+            if let Some(mode) = op.mode_operation(&self.spec.card_id) {
+                self.composer.transition = ModeTransition::Binding(mode);
+            }
             self.composer.bound = Some(op);
         }
-        vec![Composer(ComposerUpdate::Bound { op_id, accepted })]
+        vec![Composer(ComposerUpdate::Bound { receipt, op_id, accepted })]
     }
 
     pub(super) fn permission_notice(&self) -> Option<ConversationUpdate> {
@@ -1518,11 +1586,17 @@ impl ConversationCard {
             .then_some(ConversationUpdate::Restore(RestoreStatus::Blocked(RestoreReason::PermissionUnreadable)))
     }
 
-    fn permission_unconfirmed(&mut self, op_id: u64) -> Vec<ConversationUpdate> {
+    fn permission_unconfirmed(&mut self, op: &Submit) -> Vec<ConversationUpdate> {
+        let op_id = op.op_id;
+        let receipt = op.receipt(&self.spec.card_id);
+        self.composer.uncertain.push(op.clone());
+        if let Some(mode) = op.mode_operation(&self.spec.card_id) {
+            self.composer.transition = ModeTransition::Unconfirmed(mode);
+        }
         if let Some(current) = &mut self.gate.current {
             current.facts.permission = None;
         }
-        let mut updates = vec![Composer(ComposerUpdate::Result { op_id, outcome: OperationOutcome::Unknown })];
+        let mut updates = vec![Composer(ComposerUpdate::Result { receipt, op_id, outcome: OperationOutcome::Unknown })];
         updates.extend(self.permission_notice());
         updates
     }
@@ -1651,8 +1725,10 @@ impl ConversationCard {
         root: Option<&Path>,
     ) -> Vec<ConversationUpdate> {
         let op_id = op.op_id;
+        let receipt = op.receipt(&self.spec.card_id);
         let rejected = || {
             vec![Composer(ComposerUpdate::Result {
+                receipt: receipt.clone(),
                 op_id,
                 outcome: OperationOutcome::Rejected,
             })]
@@ -1671,26 +1747,27 @@ impl ConversationCard {
             && version == op.version
         {
             return vec![Composer(ComposerUpdate::Result {
-                op_id,
+                receipt: receipt.clone(), op_id,
                 outcome: *outcome,
             })];
         }
         if self.composer.uncertain.contains(&op) {
             return vec![Composer(ComposerUpdate::Result {
-                op_id,
+                receipt: receipt.clone(), op_id,
                 outcome: OperationOutcome::Unknown,
             })];
         }
-        if op.generation != generation
-            || op.version != version
+        if (!(op.is_session_switch() || op.controls_goal_readonly() && !op.consumes_draft())
+                && (op.generation != generation || op.version != version))
+            || self.composer.pending.is_some()
             || op_id != self.composer.last_id
             || self.composer.bound.as_ref() != Some(&op)
             || !self.validates(&op)
         {
             // Even a transient wait invalidates this specific user confirmation.
-            if (op.changes_policy() || matches!(op.binding.key.id.as_str(), "dsh-feedback" | "codex-feedback" | "claude-plugins")
+            if (op.mode_operation(&self.spec.card_id).is_some() || matches!(op.binding.key.id.as_str(), "dsh-feedback" | "codex-feedback" | "claude-plugins")
                 || op.binding.key.source == "mcp") && self.composer.bound.as_ref() == Some(&op) {
-                self.composer.bound = None;
+                self.composer.cancel_binding();
             }
             let mut updates = rejected();
             if self.composer.bound.as_ref() == Some(&op)
@@ -1706,11 +1783,12 @@ impl ConversationCard {
                         self.materials.redacted(self.composer.scope, &self.draft),
                     )),
                 );
-                self.composer.bound = None;
+                self.composer.cancel_binding();
             }
             return updates;
         }
-        self.composer.bound = None;
+        let binding = std::mem::take(&mut self.composer.transition);
+        self.composer.cancel_binding();
         let meta = conversation::EventMeta {
             card_id: self.spec.card_id.clone(),
             provider: self.spec.provider,
@@ -1758,7 +1836,7 @@ impl ConversationCard {
             }
             self.composer.permission_ticket = Some(Uuid::new_v4().to_string());
             if self.persist_permission(store, &op, None).is_err() {
-                return self.permission_unconfirmed(op_id);
+                return self.permission_unconfirmed(&op);
             }
             if op.binding.sends_plan_task() {
                 let task = self.draft.text[op.binding.args.clone()].trim_end().to_owned();
@@ -1801,7 +1879,7 @@ impl ConversationCard {
         };
         let Ok(reply) = self.worker.operation(action) else {
             if self.composer.permission_locked() {
-                return self.permission_unconfirmed(op_id);
+                return self.permission_unconfirmed(&op);
             }
             return rejected();
         };
@@ -1832,6 +1910,8 @@ impl ConversationCard {
                 self.composer.material_turn = Some(format!("{}-{op_id}", self.composer.scope));
             }
         }
+        self.composer.transition = binding;
+        self.composer.transition.commit(&receipt);
         self.composer.pending = Some((op, reply));
         vec![]
     }
@@ -1869,6 +1949,7 @@ impl ConversationCard {
             }
         }
         updates.push(Composer(ComposerUpdate::Result {
+            receipt: op.receipt(&self.spec.card_id),
             op_id: op.op_id,
             outcome: OperationOutcome::Accepted,
         }));
@@ -1962,6 +2043,9 @@ impl ConversationCard {
         c.discovery
             .get_or_insert_with(|| Catalog::new(scope))
             .replace_announcement(scope, next);
+        if let Some(goal) = self.live_goal(&self.composer.menu) {
+            self.composer.facts.goal = Some(goal);
+        }
     }
 
     #[cfg(test)]
@@ -2122,6 +2206,13 @@ impl ConversationCard {
             Err(mpsc::TryRecvError::Disconnected) => OperationOutcome::Unknown,
             Err(mpsc::TryRecvError::Empty) => return,
         };
+        let receipt = op.receipt(&self.spec.card_id);
+        if op.mode_operation(&self.spec.card_id).is_some()
+            && (receipt.scope != self.composer.scope || !self.composer.transition.await_readback(&receipt))
+        {
+            self.composer.pending = None;
+            return;
+        }
         // An unanswered read-only query never needs a delivery lock.
         // ACP keeps its own prompt busy until it finishes or disconnects.
         let outcome = if op.binding.key.id == "acp-usage" && outcome == OperationOutcome::Unknown {
@@ -2147,8 +2238,13 @@ impl ConversationCard {
                 }
             });
             // Rejection alone cannot attest that the old mode survived.
-            let verified = observed.filter(|current| {
-                outcome == OperationOutcome::Applied && *current == key.version
+            let verified = observed.filter(|current| match outcome {
+                OperationOutcome::Applied => *current == key.version,
+                // A definitive rejection can close the durable ticket only if
+                // this worker still attests the complete original policy.
+                OperationOutcome::Rejected => *current != key.version
+                    && live == self.composer.facts.permission,
+                _ => false,
             });
             let settled = if let Some(mode) = verified
                 && self.persist_permission(store, op, Some(mode)).is_ok()
@@ -2303,13 +2399,222 @@ impl ConversationCard {
             self.set_draft(remaining);
             updates.push(ConversationUpdate::Draft(self.draft.clone()));
         }
-        if permission && self.composer.subscribed {
+        if (permission || matches!(self.composer.transition.operation().map(|m| m.kind),
+            Some(TransitionKind::Compact | TransitionKind::Goal | TransitionKind::PlanTask)))
+            && self.composer.subscribed {
             let live = self.worker.models.lock().unwrap().clone();
             self.catalog(live, updates);
         }
-        updates.push(Composer(ComposerUpdate::Result { op_id, outcome }));
+        self.composer.transition.settle(&receipt, outcome);
+        updates.push(Composer(ComposerUpdate::Result { receipt, op_id, outcome }));
         if permission && outcome == OperationOutcome::Unknown {
             updates.extend(self.permission_notice());
         }
+    }
+}
+
+#[cfg(all(test, feature = "conversation-fake"))]
+mod mode_owner_tests {
+    use super::*;
+    use crate::protocol::{Binding, Key, PermissionFact, ClaudeMode};
+    use conversation::{ConversationEvent, EventEnvelope, EventMeta};
+
+    fn compact_op(card: &ConversationCard) -> Submit {
+        Submit {
+            op_id: 43, expected_turn: None, generation: card.draft.generation.clone(),
+            version: card.draft.version, feedback: None, goal: None, selected_skill_token: false,
+            binding: Binding {
+                key: Key { connection: 7, scope: card.composer.scope, revision: card.composer.revision,
+                    id: "compact".into(), source: "builtin".into(), version: "1".into() },
+                token: Some(0..8), args: 8..8, consume: 0..8, follow_up: false,
+            },
+        }
+    }
+
+    #[test]
+    fn consumed_stale_result_releases_pending_without_settling_another_operation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Uuid::new_v4().to_string();
+        let mut owner = super::super::submit_tests::fixture(root.path(), &id, ProviderId::Claude)?;
+        let card = owner.conversation_cards.get_mut(&id).unwrap();
+        card.subscribe();
+        card.set_draft("/compact".into());
+        let op = compact_op(card);
+        let mode = op.mode_operation(&id).unwrap();
+        card.composer.transition = ModeTransition::Applying(mode.clone());
+        for stale in ["scope", "receipt", "current"] {
+            let mut pending = op.clone();
+            match stale {
+                "scope" => pending.binding.key.scope += 1,
+                "receipt" => pending.op_id += 1,
+                _ => {}
+            }
+            let (tx, rx) = mpsc::channel();
+            card.composer.pending = Some((pending, rx));
+            tx.send(OperationOutcome::Rejected)?;
+            let mut updates = vec![];
+            card.poll_composer(&mut updates);
+            assert!(card.composer.pending.is_none(), "{stale}");
+            assert_eq!(updates.iter().any(|u| matches!(u, Composer(ComposerUpdate::Result { .. }))), stale == "current");
+            if stale != "current" {
+                assert_eq!(card.composer.transition, ModeTransition::Applying(mode.clone()));
+            }
+        }
+        assert_eq!(card.composer.transition, ModeTransition::Idle);
+        Ok(())
+    }
+
+    #[test]
+    fn a03_owner_approval_question_and_draft_changes_straddle_submission() -> Result<()> {
+        for outcome in [OperationOutcome::Applied, OperationOutcome::Rejected, OperationOutcome::Unknown] {
+            let root = tempfile::tempdir()?;
+            let id = Uuid::new_v4().to_string();
+            let mut owner = super::super::submit_tests::fixture(root.path(), &id, ProviderId::Claude)?;
+            let card = owner.conversation_cards.get_mut(&id).unwrap();
+            card.subscribe();
+            card.set_draft("/compact".into());
+            let op = compact_op(card);
+            let mode = op.mode_operation(&id).unwrap();
+            let events = [
+                ConversationEvent::ApprovalRequested { request_id:"p".into(), tool_id:None,
+                    tool:"tool".into(), input:json!({}), options:vec![], supports_updated_input:false },
+                ConversationEvent::QuestionRequested { request_id:"q".into(), tool_id:None,
+                    questions:vec![], cancel_supported:false },
+            ].map(|event| EventEnvelope { event, meta: EventMeta {
+                card_id:id.clone(), provider:ProviderId::Claude, session_id:card.identity.clone().unwrap(),
+                generation:card.worker_generation, sequence:1,
+            }});
+            for event in &events {
+                card.composer.bound = Some(op.clone());
+                card.composer.transition = ModeTransition::Binding(mode.clone());
+                card.composer.observe(event);
+                assert!(card.composer.bound.is_none());
+                assert_eq!(card.composer.transition, ModeTransition::Idle);
+                assert_eq!(card.draft.text, "/compact");
+            }
+            let (tx, rx) = mpsc::channel();
+            card.composer.transition = ModeTransition::Applying(mode.clone());
+            card.composer.pending = Some((op.clone(), rx));
+            for event in &events { card.composer.observe(event); }
+            card.set_draft("new draft".into());
+            assert_eq!(card.composer.transition, ModeTransition::Applying(mode.clone()));
+            let fact = PermissionFact::Claude(ClaudeMode::Default);
+            card.composer.facts.observe_permission(PermissionFact::Claude(ClaudeMode::Plan));
+            card.worker.models.lock().unwrap().permission = Some((card.worker_generation, fact));
+            tx.send(outcome)?;
+            let mut updates = vec![];
+            card.poll_composer(&mut updates);
+            assert_eq!(card.draft.text, "new draft");
+            assert_eq!(card.composer.facts.permission, Some(fact));
+            assert!(!card.composer.facts.plan.active());
+            assert!(updates.iter().any(|u| matches!(u, Composer(ComposerUpdate::Result {
+                receipt, op_id:43, outcome:got }) if *receipt == mode.receipt && *got == outcome)));
+            if outcome == OperationOutcome::Unknown {
+                assert_eq!(card.composer.transition, ModeTransition::Unconfirmed(mode));
+                assert!(card.composer.uncertain.contains(&op));
+            } else {
+                assert_eq!(card.composer.transition, ModeTransition::Idle);
+            }
+            assert!(card.composer.pending.is_none());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "conversation-fake")]
+mod goal_gate_tests {
+    use super::*;
+    use crate::protocol::{Binding, CommandSource, DiscoveredCommand, Discovery, GoalChoice, GoalDecision, GoalPhase, GoalUsage, GoalView, Key, PlanState};
+
+    fn goal(card: &mut ConversationCard, phase: GoalPhase, choice: GoalChoice) -> Submit {
+        let view = GoalView { ticket: "ticket".into(), phase, objective: "Keep draft".into(),
+            usage: GoalUsage::Rounds { rounds: if choice == GoalChoice::Extend { 3 } else { 1 }, limit: 3 } };
+        let announced = Arc::new(Discovery::Ready(vec![DiscoveredCommand {
+            name: "goal".into(), source: CommandSource::DshGoal(view.clone()), skill_ticket: None,
+        }]));
+        let scope = Scope { provider: ProviderId::Dsh, scope_id: card.composer.scope };
+        let mut catalog = Catalog::new(scope);
+        catalog.replace_announcement(scope, Some(announced.clone()));
+        *card.worker.discovery.lock().unwrap() = Some((card.worker_generation, announced));
+        card.composer.discovery = Some(catalog);
+        card.composer.subscribed = true;
+        card.composer.facts.goal = Some(view);
+        Submit { selected_skill_token: false, feedback: None, goal: Some(GoalDecision::Confirm(choice)),
+            op_id: 71, expected_turn: None, generation: card.draft.generation.clone(), version: card.draft.version,
+            binding: Binding { token: None, args: 0..0, consume: 0..0, follow_up: false,
+                key: Key { connection: 1, scope: card.composer.scope, revision: card.composer.revision,
+                    source: format!("dsh-goal:{}", card.composer.discovery_seq), id: "dsh-goal".into(), version: "ticket".into() } },
+        }
+    }
+
+    #[test]
+    fn a06_emergency_pause_keeps_attachments_and_ime_draft_but_requires_fresh_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = format!("goal-pause-{}", Uuid::new_v4());
+        let mut owner = super::super::submit_tests::fixture(root.path(), &id, ProviderId::Dsh)?;
+        let card = owner.conversation_cards.get_mut(&id).unwrap();
+        card.set_draft("unfinished 中文".into());
+        card.subscribe();
+        card.state = EngineState::Ready { idle: false, root_running: true, waiting: false, background_tasks: 0 };
+        let mut op = goal(card, GoalPhase::Active, GoalChoice::Pause);
+        card.materials = super::super::materials::Tray::restored(true);
+        card.composing = true;
+        assert!(card.materials.occupied());
+        assert!(card.validates(&op));
+        let before = card.draft.text.clone();
+        let updates = card.composer_request(ComposerAction::Bind(op.clone()));
+        assert!(updates.iter().any(|u| matches!(u, Composer(ComposerUpdate::Bound { accepted: true, .. }))));
+        assert_eq!(card.draft.text, before);
+        card.set_draft("a new draft must not prevent emergency pause".into());
+        assert!(card.validates(&op));
+        op.binding.key.version = "stale".into();
+        assert!(!card.validates(&op));
+        op.binding.key.version = "ticket".into();
+        card.worker_failed = true;
+        assert!(!card.validates(&op));
+        Ok(())
+    }
+
+    #[test]
+    fn every_goal_restart_and_management_choice_retains_full_safety_gates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = format!("goal-resume-{}", Uuid::new_v4());
+        let mut owner = super::super::submit_tests::fixture(root.path(), &id, ProviderId::Dsh)?;
+        let card = owner.conversation_cards.get_mut(&id).unwrap();
+        card.subscribe();
+        let op = goal(card, GoalPhase::Paused, GoalChoice::Resume);
+        assert!(card.validates(&op), "valid paused goal can resume");
+        card.composer.facts.plan = PlanState::Active { prior_permission: None };
+        assert!(!card.validates(&op), "A06: paused goal cannot resume while Plan is active");
+        let mut extension = goal(card, GoalPhase::Blocked, GoalChoice::Extend);
+        extension.goal = Some(GoalDecision::ExtendAndResume(GoalChoice::Extend));
+        assert!(!card.validates(&extension));
+        card.composer.facts.plan = PlanState::Off;
+        assert!(card.validates(&extension));
+        card.set_draft("/goal resume".into());
+        let mut typed = goal(card, GoalPhase::Paused, GoalChoice::Resume);
+        typed.binding.token = Some(0..5);
+        typed.binding.args = 6..12;
+        typed.binding.consume = 0..12;
+        assert!(card.validates(&typed));
+        card.composer.facts.plan = PlanState::Active { prior_permission: None };
+        assert!(!card.validates(&typed));
+        card.composer.facts.plan = PlanState::Off;
+        for choice in [GoalChoice::Resume, GoalChoice::Clear, GoalChoice::Edit, GoalChoice::Extend] {
+            let mut op = goal(card, GoalPhase::Paused, choice);
+            if choice == GoalChoice::Edit { op.goal = Some(GoalDecision::InlineEdit("Changed goal".into())); }
+            assert!(card.validates(&op), "{choice:?} is otherwise valid");
+            card.composing = true;
+            assert!(!card.validates(&op), "{choice:?} cannot bypass IME");
+            card.composing = false;
+            card.materials = super::super::materials::Tray::restored(true);
+            assert!(!card.validates(&op), "{choice:?} cannot bypass attachments");
+            card.materials = Default::default();
+        }
+        let op = goal(card, GoalPhase::Paused, GoalChoice::Resume);
+        card.composer.uncertain.push(op.clone());
+        assert!(!card.validates(&op), "unknown resume must not retry");
+        Ok(())
     }
 }

@@ -59,13 +59,53 @@ pub enum GoalChoice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GoalDecision {
     Confirm(GoalChoice),
+    /// Explicit goal-mode submission; the complete draft is objective text.
+    NewObjective(GoalChoice),
+    /// Explicit two-step quota increase followed by a separately checked resume.
+    ExtendAndResume(GoalChoice),
     InlineEdit(String),
+}
+
+pub type GoalSubmit = GoalDecision;
+
+/// A paid continuation requires a matched success receipt and fresh facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalRestartStage {
+    ExitingPlan { applied: bool },
+    Extending { previous_ticket: String, applied: bool },
+    Resuming,
+}
+
+impl GoalRestartStage {
+    pub fn mark_applied(&mut self) {
+        match self {
+            Self::ExitingPlan { applied } | Self::Extending { applied, .. } => *applied = true,
+            Self::Resuming => {}
+        }
+    }
+    pub fn ready_to_resume(&self, ticket: &str, plan_active: bool) -> bool {
+        !plan_active && match self {
+            Self::ExitingPlan { applied } => *applied,
+            Self::Extending { previous_ticket, applied } => *applied && previous_ticket != ticket,
+            Self::Resuming => false,
+        }
+    }
+}
+
+impl GoalChoice {
+    pub fn independent_control(self) -> bool {
+        matches!(self, Self::Pause | Self::Read)
+    }
+
+    pub fn restarts(self) -> bool {
+        matches!(self, Self::Start(_) | Self::StartTokens(_) | Self::StartNative | Self::Resume)
+    }
 }
 
 impl GoalDecision {
     pub fn choice(&self) -> GoalChoice {
         match self {
-            Self::Confirm(c) => *c,
+            Self::Confirm(c) | Self::NewObjective(c) | Self::ExtendAndResume(c) => *c,
             Self::InlineEdit(_) => GoalChoice::Edit,
         }
     }
@@ -154,6 +194,17 @@ impl GoalView {
 }
 
 impl Binding {
+    pub fn goal_submit_input<'a>(&self, text: &'a str, submit: Option<&GoalSubmit>) -> Option<GoalInput<'a>> {
+        if let Some(GoalSubmit::NewObjective(choice)) = submit {
+            return (self.key.is_goal() && !self.follow_up && self.token.is_none()
+                && matches!(choice, GoalChoice::Start(_) | GoalChoice::StartTokens(_) | GoalChoice::StartNative)
+                && self.consume == (0..text.len()) && self.args == (0..text.len())
+                && text.len() <= 16 * 1024 && !text.contains('\0') && !text.trim().is_empty())
+                .then_some(GoalInput::New(text.trim()));
+        }
+        self.goal_input(text)
+    }
+
     pub fn goal_input<'a>(&self, text: &'a str) -> Option<GoalInput<'a>> {
         use GoalChoice::*;
         if !self.key.is_goal() || self.follow_up {
@@ -217,5 +268,80 @@ impl<'a> GoalInput<'a> {
             (Self::View, Pause | Resume | Extend | ExtendTokens | Clear | Read) => Some(""),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+    use crate::protocol::Key;
+
+    fn binding(text: &str, token: bool) -> Binding {
+        Binding {
+            key: Key { scope: 1, revision: 1, connection: 1, id: "dsh-goal".into(), source: "dsh-goal:1".into(), version: "fresh".into() },
+            token: token.then_some(0..5),
+            args: if token { 6..text.len() } else { 0..text.len() },
+            consume: 0..text.len(), follow_up: false,
+        }
+    }
+
+    #[test]
+    fn explicit_new_objective_preserves_control_words() {
+        for text in ["clear", "pause", "edit the deployment", "/goal resume"] {
+            let b = binding(text, false);
+            assert_eq!(b.goal_submit_input(text, Some(&GoalSubmit::NewObjective(GoalChoice::Start(3)))), Some(GoalInput::New(text)));
+        }
+    }
+
+    #[test]
+    fn typed_goal_commands_keep_their_control_semantics() {
+        for (text, choice) in [("/goal clear", GoalChoice::Clear), ("/goal pause", GoalChoice::Pause), ("/goal resume", GoalChoice::Resume)] {
+            assert_eq!(binding(text, true).goal_submit_input(text, None), Some(GoalInput::Control(choice)));
+        }
+    }
+
+    #[test]
+    fn explicit_objective_rejects_invalid_or_forged_start() {
+        for text in ["", " \n ", "bad\0goal"] {
+            assert!(binding(text, false).goal_submit_input(text, Some(&GoalSubmit::NewObjective(GoalChoice::Start(3)))).is_none());
+        }
+        let text = "x".repeat(16 * 1024 + 1);
+        assert!(binding(&text, false).goal_submit_input(&text, Some(&GoalSubmit::NewObjective(GoalChoice::Start(3)))).is_none());
+        assert!(binding("resume", false).goal_submit_input("resume", Some(&GoalSubmit::NewObjective(GoalChoice::Resume))).is_none());
+    }
+
+    #[test]
+    fn only_pause_and_read_have_emergency_draft_exemption() {
+        assert!(GoalChoice::Pause.independent_control());
+        assert!(GoalChoice::Read.independent_control());
+        for choice in [GoalChoice::Clear, GoalChoice::Edit, GoalChoice::Extend, GoalChoice::ExtendTokens, GoalChoice::Resume, GoalChoice::Start(3), GoalChoice::StartTokens(8_000), GoalChoice::StartNative] {
+            assert!(!choice.independent_control());
+        }
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn a06_plan_exit_waits_for_success_and_confirmed_off() {
+        let mut stage = GoalRestartStage::ExitingPlan { applied: false };
+        assert!(!stage.ready_to_resume("ticket", false));
+        stage.mark_applied();
+        assert!(!stage.ready_to_resume("ticket", true));
+        assert!(stage.ready_to_resume("ticket", false));
+    }
+
+    #[test]
+    fn a07_extension_success_requires_new_ticket_then_one_resume() {
+        let mut stage = GoalRestartStage::Extending { previous_ticket: "old".into(), applied: false };
+        assert!(!stage.ready_to_resume("new", false));
+        stage.mark_applied();
+        assert!(!stage.ready_to_resume("old", false));
+        assert!(!stage.ready_to_resume("new", true));
+        assert!(stage.ready_to_resume("new", false));
+        stage = GoalRestartStage::Resuming;
+        assert!(!stage.ready_to_resume("newer", false), "a failed or unknown resume cannot trigger another paid attempt");
     }
 }
