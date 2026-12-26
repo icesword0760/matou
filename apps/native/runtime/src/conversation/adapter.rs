@@ -21,9 +21,23 @@ pub struct WorkspaceInput {
 /// Per-worker cancellation only for startup and catalog reads. Accepted sends,
 /// provider acknowledgements and stop confirmation still use their own deadlines.
 #[derive(Clone, Default)]
-pub struct ShutdownSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct ShutdownSignal(
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) std::sync::Arc<super::session_process::ReclaimRegistry>,
+);
 
 impl ShutdownSignal {
+    /// Register independent transport ownership for a remote-only adapter.
+    /// The probe must perform a fresh stop request/readback, returning false
+    /// only for an explicit remote stop_unconfirmed response after disconnect.
+    pub fn register_remote_reclaim(
+        &self,
+        disconnect: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+        probe_stopped: impl Fn() -> std::io::Result<bool> + Send + Sync + 'static,
+    ) -> std::io::Result<()> {
+        self.1.register_remote(disconnect, probe_stopped)
+    }
+
     pub(super) fn request(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }

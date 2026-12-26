@@ -18,19 +18,43 @@ pub enum Purpose {
     Reconnect,
 }
 
+/// The parent generation fences replacements. The worker generation is a
+/// unique launch nonce within the tab, independent of provider event counters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AsideIdentity {
+    pub parent_card_id: String,
+    pub parent_generation: u64,
+    pub aside_id: String,
+    pub worker_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AsidePhase {
+    DraftOnly,
+    Starting,
+    Idle,
+    Running,
+    WaitingRequest,
+    Closing,
+    ShutdownUnconfirmed,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
     AsideApprove {
+        identity: AsideIdentity,
         meta: super::EventMeta,
         request_id: String,
         decision: super::ApprovalDecision,
     },
     AsideAnswer {
+        identity: AsideIdentity,
         meta: super::EventMeta,
         request_id: String,
         answers: Vec<super::QuestionAnswer>,
     },
     AsideCancel {
+        identity: AsideIdentity,
         meta: super::EventMeta,
         request_id: String,
     },
@@ -46,12 +70,72 @@ pub enum Action {
     OpenArchive {
         id: String,
     },
-    Ask {
+    CreateAside {
+        identity: AsideIdentity,
+        request_id: u64,
+        send_request_id: u64,
         text: String,
     },
-    StopAside,
-    CloseAside,
-    KeepAside,
+    Ask {
+        send_request_id: u64,
+        identity: AsideIdentity,
+        text: String,
+    },
+    StopAside {
+        identity: AsideIdentity,
+    },
+    CloseAside {
+        identity: AsideIdentity,
+    },
+    KeepAside {
+        identity: AsideIdentity,
+    },
+    ForceReclaim {
+        identity: AsideIdentity,
+    },
+    AbandonRemote {
+        identity: AsideIdentity,
+    },
+}
+
+impl Action {
+    pub fn aside_identity(&self) -> Option<&AsideIdentity> {
+        match self {
+            Self::CreateAside { identity, .. }
+            | Self::Ask { identity, .. }
+            | Self::AsideApprove { identity, .. }
+            | Self::AsideAnswer { identity, .. }
+            | Self::AsideCancel { identity, .. }
+            | Self::StopAside { identity }
+            | Self::CloseAside { identity }
+            | Self::KeepAside { identity }
+            | Self::ForceReclaim { identity }
+            | Self::AbandonRemote { identity } => Some(identity),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn aside_send_id(&self) -> Option<u64> {
+        match self {
+            Self::CreateAside {
+                send_request_id, ..
+            }
+            | Self::Ask {
+                send_request_id, ..
+            } => Some(*send_request_id),
+            _ => None,
+        }
+    }
+
+    pub fn is_aside_cleanup(&self) -> bool {
+        matches!(
+            self,
+            Self::StopAside { .. }
+                | Self::CloseAside { .. }
+                | Self::ForceReclaim { .. }
+                | Self::AbandonRemote { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,7 +214,7 @@ pub struct Archive {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Update {
-    AsideRequest(super::EventEnvelope),
+    AsideRequest { identity: AsideIdentity, frame: super::EventEnvelope },
     Preview(Preview),
     Pending {
         purpose: Purpose,
@@ -154,12 +238,22 @@ pub enum Update {
         rows: Vec<Line>,
         partial: bool,
     },
-    Aside {
-        busy: bool,
+    AsideSnapshot {
+        identity: AsideIdentity,
+        phase: AsidePhase,
         rows: Vec<Line>,
+        permission: String,
         error: Option<String>,
+        can_abandon_remote: bool,
+        completed_replies: u64,
+        send_request_id: Option<u64>,
     },
-    Closed,
+    AsideClosed { identity: AsideIdentity },
+    AsideError {
+        identity: AsideIdentity,
+        send_request_id: Option<u64>,
+        message: String,
+    },
     Error(String),
 }
 
@@ -449,4 +543,62 @@ mod tests {
             assert!(cut(&w, Purpose::Clear, Some("1"), provider).is_err());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn aside_cleanup_wire_round_trip_never_promotes_a_send() {
+    let identity = AsideIdentity {
+        parent_card_id: "card".into(),
+        parent_generation: 9,
+        aside_id: "tab".into(),
+        worker_generation: 42,
+    };
+    for (action, cleanup) in [
+        (
+            Action::StopAside {
+                identity: identity.clone(),
+            },
+            true,
+        ),
+        (
+            Action::CloseAside {
+                identity: identity.clone(),
+            },
+            true,
+        ),
+        (
+            Action::ForceReclaim {
+                identity: identity.clone(),
+            },
+            true,
+        ),
+        (
+            Action::AbandonRemote {
+                identity: identity.clone(),
+            },
+            true,
+        ),
+        (
+            Action::Ask {
+                identity: identity.clone(),
+                send_request_id: 4,
+                text: "test".into(),
+            },
+            false,
+        ),
+        (
+            Action::KeepAside {
+                identity: identity.clone(),
+            },
+            false,
+        ),
+    ] {
+        let decoded: Action =
+            serde_json::from_slice(&serde_json::to_vec(&action).unwrap()).unwrap();
+        assert_eq!(decoded.aside_identity(), Some(&identity));
+        assert_eq!(decoded.is_aside_cleanup(), cleanup);
+        assert_eq!(decoded, action);
+    }
+    assert!(!Action::Cancel.is_aside_cleanup());
 }

@@ -38,6 +38,10 @@ pub(super) struct ClaudeProcess {
 }
 
 impl ClaudeProcess {
+    pub(super) fn register_reclaim(&self, signal: &crate::conversation::ShutdownSignal) -> io::Result<()> {
+        self.process.register_reclaim(signal)
+    }
+
     pub(super) fn spawn(
         launch: &ClaudeLaunch,
         cwd: &Path,

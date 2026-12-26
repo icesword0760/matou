@@ -21,7 +21,9 @@ impl Composer {
             self.applying_setting = None;
         }
         if matches!(state, EngineState::Recovering | EngineState::RecoveryFailed) {
-            self.lose_owner();
+            // Recovery locks the main editor, but an independent worker may
+            // still need cleanup. Disconnect or a new session revokes its pool.
+            self.reset_owner(false);
         }
         if !matches!(state, EngineState::Ready { waiting: false, .. }) {
             self.close()

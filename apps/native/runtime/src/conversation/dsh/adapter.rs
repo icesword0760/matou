@@ -234,6 +234,8 @@ impl DshAdapter {
             return Err(failure("identity_missing", "Missing saved DSH identity", false));
         }
         self.process = Some(DshProcess::spawn(&self.launch, &self.spec.cwd, expected.is_some())?);
+        self.process.as_ref().unwrap().register_reclaim(&self.shutdown_signal)
+            .map_err(|error| failure("stop_unconfirmed", error, true))?;
 
         let result = self.handshake(expected);
         match result {

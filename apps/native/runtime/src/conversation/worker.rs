@@ -329,6 +329,21 @@ impl WorkerHandle {
         self.thread
     }
 
+    /// Bypasses the cached graceful shutdown result and operates on independently
+    /// retained OS resources. Call from cleanup work, never the UI thread.
+    pub fn force_reclaim(&self) -> anyhow::Result<()> {
+        self.request_shutdown();
+        // WorkerJoin deliberately keeps its mutex while joining. Never acquire
+        // it here: graceful shutdown may be blocked on the resource we must kill.
+        self.shutdown.1.force_reclaim()
+    }
+
+    /// Only a disconnected remote connection with a fresh stop_unconfirmed
+    /// result may offer the explicit abandon-tracking confirmation.
+    pub fn can_abandon_remote(&self) -> bool {
+        self.shutdown.1.can_abandon_remote()
+    }
+
     pub fn shutdown(&self) -> Result<(), ControllerError> {
         self.request_shutdown();
         self.join_shutdown()
@@ -1489,6 +1504,62 @@ mod checked_send_tests {
         assert!(
             matches!(first, Err(ControllerError::Adapter(error)) if error.code == "fake_stop_unconfirmed")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_reclaim_bypasses_cached_shutdown_error_and_join_mutex() {
+        use super::super::session_process::SessionProcess;
+        use std::process::Command;
+        let (worker, _events) = quit_worker("force-after-failure", true);
+        let mut child = SessionProcess::spawn(Command::new("/bin/sh").args(["-c", "exec sleep 60"])).unwrap();
+        child.register_reclaim(&worker.shutdown).unwrap();
+        let first = worker.shutdown();
+        assert!(first.is_err());
+        // Simulates another caller blocked inside WorkerJoin::join. Reclaim
+        // must not consult that mutex or retry the provider shutdown.
+        let joining = worker.thread.0.lock().unwrap();
+        worker.force_reclaim().unwrap();
+        assert!(!worker.can_abandon_remote());
+        drop(joining);
+        worker.force_reclaim().unwrap();
+        assert_eq!(worker.shutdown(), first);
+        // Independent waitpid may already have reaped it.
+        let _ = child.terminate();
+    }
+
+    #[test]
+    fn force_reclaim_remote_abandon_gate_requires_disconnected_unconfirmed_result() {
+        let (worker, _events) = quit_worker("force-remote-stop", true);
+        let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        worker.shutdown.1.register_remote({
+            let disconnected = disconnected.clone();
+            move || {
+                disconnected.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }, {
+            let stopped = stopped.clone();
+            move || Ok(stopped.load(std::sync::atomic::Ordering::Acquire))
+        }).unwrap();
+        let cached = worker.shutdown();
+        assert!(!worker.can_abandon_remote());
+        assert!(worker.force_reclaim().is_err());
+        assert!(disconnected.load(std::sync::atomic::Ordering::Acquire));
+        assert!(worker.can_abandon_remote());
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+        worker.force_reclaim().unwrap();
+        assert!(!worker.can_abandon_remote());
+        assert_eq!(worker.shutdown(), cached);
+    }
+
+    #[test]
+    fn force_reclaim_never_claims_success_without_resource_or_exit_evidence() {
+        let (worker, _events) = quit_worker("force-no-resource", true);
+        assert!(worker.shutdown().is_err());
+        assert!(worker.force_reclaim().is_err());
+        assert!(!worker.can_abandon_remote());
     }
 
     #[test]

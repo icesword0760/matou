@@ -379,6 +379,7 @@ impl ConversationView {
         if let Some((previous, id)) = &self.drawer_session {
             if generation < *previous || (generation == *previous && session == id) { return; }
             self.dismiss_drawer(cx);
+            self.composer.continuation.clear_asides();
         }
         self.drawer_session = Some((generation, session.to_owned()));
     }
@@ -1903,7 +1904,7 @@ impl Render for ConversationView {
         } else {
             self.latest_worker_event.map(|(generation, _)| generation)
         };
-        if let Some(sheet) = self.continuation_sheet(window,cx) {return sheet;}
+        self.continuation_focus(window, cx);
         self.sync_composer_focus(window,cx);
         self.strip.sync(current, attempt, window);
         let launchpad_visible = self.is_empty_launchpad_visible();

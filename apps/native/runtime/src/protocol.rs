@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::host::{Command, Event};
+pub use crate::conversation::continuation::{AsideIdentity, AsidePhase};
 
 /// Read-only inputs to verify a moved worktree's Git registration.
 #[derive(Debug, Serialize, Deserialize)]

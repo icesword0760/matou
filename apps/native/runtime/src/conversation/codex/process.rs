@@ -116,6 +116,12 @@ pub struct AppServer {
 }
 
 impl AppServer {
+    pub(super) fn register_reclaim(&self, signal: &super::super::ShutdownSignal) -> io::Result<()> {
+        if let Some(process) = &self.process { process.register_reclaim(signal)?; }
+        if let Some(private) = &self.private { private.register_reclaim(signal)?; }
+        Ok(())
+    }
+
     pub(super) fn spawn(launch: &CodexLaunch, cwd: &Path) -> Result<Self, AdapterError> {
         let mut command = Command::new(&launch.executable);
         if !launch.inherit_env {

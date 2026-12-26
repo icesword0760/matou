@@ -61,11 +61,39 @@ impl ShellOwner {
     }
 
     pub(crate) fn shutdown_conversations(&mut self, orderly: bool) -> Result<()> {
-        for (_, aside) in self.asides.drain() { aside.shutdown()?; }
+        // Fan out to every independent worker before waiting for any join.
+        // One provider's failed stop must not cut short the other cards.
+        for aside in self.asides.values().flat_map(|tabs| tabs.values()) {
+            aside.card.worker.request_shutdown();
+        }
         for card in self.conversation_cards.values() {
             card.worker.request_shutdown();
         }
         let mut errors = Vec::new();
+        // Use one deadline across all cards. A stuck join must not hide
+        // successful exits or subsequent failures from the quit report.
+        let deadline = Instant::now() + continuations::ASIDE_SHUTDOWN_TIMEOUT;
+        for (id, tabs) in self.asides.drain() {
+            for (tab, aside) in tabs {
+                let worker = &aside.card.worker;
+                loop {
+                    match worker.shutdown_result() {
+                        Some(Ok(())) => break,
+                        Some(Err(error)) => {
+                            errors.push(format!("{id}/{tab}: {error}"));
+                            break;
+                        }
+                        None if Instant::now() >= deadline => {
+                            if let Err(error) = worker.force_reclaim() {
+                                errors.push(format!("{id}/{tab}: shutdown timed out, {error}"));
+                            }
+                            break;
+                        }
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            }
+        }
         for (id, card) in &mut self.conversation_cards {
             if let Err(error) = card.worker.join_shutdown() {
                 errors.push(format!("{id}: {error}"));

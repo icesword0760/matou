@@ -1350,7 +1350,7 @@ mod draft_edits;
 mod control;
 mod composer;
 mod continuations;
-pub(crate) use continuations::checkout::{BranchQueue,Prepared as PreparedBranch};
+pub(crate) use continuations::{BranchQueue, checkout::Prepared as PreparedBranch};
 mod outbox;
 mod changes;
 mod quit_draft;
@@ -3017,7 +3017,7 @@ pub struct ShellOwner {
     /// Live events survive a conversation-to-terminal handoff so the history
     /// surface can still show the messages that have not reached a provider
     /// transcript yet.
-    asides: HashMap<String, continuations::Aside>,
+    asides: HashMap<String, HashMap<String, continuations::Aside>>,
     conversation_timelines: HashMap<String, Timeline>,
     conversation_replay: ReplayReads,
     mode_switches: HashMap<String, ModeSwitch>,
@@ -4272,6 +4272,13 @@ impl ShellOwner {
         card_id: &str,
         action: ConversationAction,
     ) {
+        // A parent-mode or storage guard may reject a send before it reaches
+        // continue_action. Route even that failure to the originating editor.
+        let aside = match &action {
+            ConversationAction::Composer(crate::protocol::ComposerAction::Continuation { action, .. }) =>
+                action.aside_identity().map(|id| (id.clone(), action.aside_send_id())),
+            _ => None,
+        };
         let retry = matches!(action, ConversationAction::Retry);
         let result = self.apply_conversation_action(root, card_id, action);
         if retry && let Err(error) = &result {
@@ -4286,6 +4293,17 @@ impl ShellOwner {
                     .into_iter()
                     .map(|update| conversation_update(card_id, update)),
             ),
+            Err(error) if aside.is_some() => {
+                let (identity, send_request_id) = aside.unwrap();
+                let update = conversation::continuation::Update::AsideError {
+                    identity,
+                    send_request_id,
+                    message: format!("{error:#}"),
+                };
+                self.pending.push(conversation_update(card_id, ConversationUpdate::Composer(
+                    crate::protocol::ComposerUpdate::Continuation(update),
+                )));
+            }
             Err(error) => self.pending.push(conversation_update(
                 card_id,
                 ConversationUpdate::Error {
@@ -4302,6 +4320,13 @@ impl ShellOwner {
         card_id: &str,
         action: ConversationAction,
     ) -> Result<Vec<ConversationUpdate>> {
+        // Cleanup is bound to a specific existing worker. A frozen parent,
+        // a lost subscription or a pending IME composition must not strand it.
+        if let ConversationAction::Composer(crate::protocol::ComposerAction::Continuation {
+            scope, action: ref continuation,
+        }) = action && continuation.is_aside_cleanup() {
+            return Ok(self.continue_action(root, card_id, scope, continuation.clone()));
+        }
         // A caret move must not open a card, touch the database or block Send
         // on a round trip of the entire document. Drop stale view updates.
         if let ConversationAction::SetDraftView { generation, version, view } = action {
@@ -4392,6 +4417,15 @@ impl ShellOwner {
                         && self.antigravity_binding(card_id)?.as_ref().is_some_and(|b| self.acp_requires_verification(b))))
             {
                 return Ok(vec![ConversationUpdate::SwitchFailed(SwitchError::WaitingForIdentity)]);
+            }
+            let to_cli = match &action {
+                ConversationAction::SetMode { mode } => *mode == ConversationMode::Terminal,
+                ConversationAction::ConfirmSwitch { nonce } => self.switch_approvals.get(card_id)
+                    .is_some_and(|a| a.nonce == *nonce && a.request.mode == ConversationMode::Terminal),
+                _ => false,
+            };
+            if to_cli {
+                self.close_card_asides(card_id)?;
             }
             self.switch_action(root, card_id, action)?;
             return Ok(Vec::new());

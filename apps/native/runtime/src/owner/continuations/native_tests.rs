@@ -508,17 +508,14 @@ fn native_history_roundtrip() -> Result<()> {
         cut.rows.len() == 2,
         "only completed history belongs in the aside"
     );
-    owner.begin_aside(&root, ID, cut)?;
-    poll(&mut owner, ID, |o| !o.asides[ID].busy())?;
-    owner.aside_action(
-        ID,
-        Action::Ask {
-            text: "coralX87".into(),
-        },
-    )?;
+    let aside_id = "native-side";
+    let identity = AsideIdentity { parent_card_id: ID.into(),
+        parent_generation: owner.conversation_cards[ID].worker_generation,
+        aside_id: aside_id.into(), worker_generation: 1 };
+    owner.begin_aside(&root, ID, identity.clone(), cut, 1, "coralX87".into())?;
     if std::env::var_os("MATOU_TEST_SIDE_QUESTION").is_some() {
         poll(&mut owner, ID, |o| {
-            o.asides[ID].timeline.items().iter().any(|item| {
+            o.asides[ID][aside_id].timeline.items().iter().any(|item| {
                 matches!(
                     &item.kind,
                     conversation::TimelineKind::Question {
@@ -528,7 +525,7 @@ fn native_history_roundtrip() -> Result<()> {
                 )
             })
         })?;
-        let aside = &owner.asides[ID];
+        let aside = &owner.asides[ID][aside_id];
         let (request_id, request) = aside
             .timeline
             .items()
@@ -559,6 +556,7 @@ fn native_history_roundtrip() -> Result<()> {
         owner.aside_action(
             ID,
             Action::AsideAnswer {
+                identity: identity.clone(),
                 meta,
                 request_id,
                 answers,
@@ -567,7 +565,7 @@ fn native_history_roundtrip() -> Result<()> {
         eprintln!("confirmed side question accepted");
     }
     poll(&mut owner, ID, |o| {
-        let a = &o.asides[ID];
+        let a = &o.asides[ID][aside_id];
         !a.busy()
             && a.timeline
                 .continuation_window(0, a.card.worker_generation, &a.card.continuation.answers)
@@ -576,7 +574,7 @@ fn native_history_roundtrip() -> Result<()> {
                 .is_some_and(|row| row.text.trim() == "Ack 7")
     })?;
     if std::env::var_os("MATOU_TEST_SIDE_QUESTION").is_some() {
-        let a = &owner.asides[ID];
+        let a = &owner.asides[ID][aside_id];
         let rows = a.timeline
             .continuation_window(0, a.card.worker_generation, &a.card.continuation.answers)
             .visible();
@@ -584,10 +582,10 @@ fn native_history_roundtrip() -> Result<()> {
         ensure!(chosen.len() == 1 && !chosen[0].text.contains("Coral"), "missing or ambiguous user choice");
     }
     ensure!(
-        owner.asides[ID].card.identity != owner.conversation_cards[ID].identity,
+        owner.asides[ID][aside_id].card.identity != owner.conversation_cards[ID].identity,
         "same thread"
     );
-    owner.aside_action(ID, Action::CloseAside)?;
+    owner.aside_action(ID, Action::CloseAside { identity })?;
     poll(&mut owner, ID, |o| {
         !o.asides.contains_key(ID)
             && matches!(
@@ -642,7 +640,7 @@ fn native_history_roundtrip() -> Result<()> {
             .as_ref()
             .context("no checkout offered")?
             .clone();
-        let mut queue = checkout::BranchQueue::default();
+        let mut queue = super::BranchQueue::default();
         let request = crate::host::Command::CreateAgentSibling {
             text_history: None,
             scene_id: "scene".into(),
@@ -652,7 +650,7 @@ fn native_history_roundtrip() -> Result<()> {
             resume: None,
         };
         ensure!(
-            queue.dispatch(&owner, request, &root).is_none(),
+            queue.dispatch(&mut owner, request, &root).is_none(),
             "isolation did not defer"
         );
         let deadline = Instant::now() + Duration::from_secs(25);
@@ -664,7 +662,7 @@ fn native_history_roundtrip() -> Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
         let (_, job) = queue
-            .dispatch(&owner, ready.pop_front().unwrap(), &root)
+            .dispatch(&mut owner, ready.pop_front().unwrap(), &root)
             .context("requeued twice")?;
         (
             workspace.ticket,
@@ -1247,5 +1245,761 @@ fn text_import(owner: &mut ShellOwner, root: &Path, provider: &str) -> Result<()
     eprintln!(
         "confirmed imported text, wrong cwd blocked, repeated import focused original, unique identity and one delivery after restart"
     );
+    Ok(())
+}
+
+// These contracts use only in-process fake adapters and isolated temp stores.
+// They run in the ordinary suite; no provider CLI or network is required.
+fn aside_fixture() -> Result<(tempfile::TempDir, ShellOwner, String)> {
+    let root = tempfile::tempdir()?;
+    let id = format!("aside-parent-{}", Uuid::new_v4());
+    let mut owner =
+        super::super::interrupted_switch_recovery_tests::open_owner_with_card(root.path(), &id)?;
+    let stored = owner.session(&id)?.unwrap();
+    let card = ConversationCard::local_fixture(
+        stored,
+        root.path().join("parent/history"),
+        &ConversationModeRecord::default(),
+        Some(conversation::fake::FakeAdapter::scripted(vec![]).initial_id(Uuid::new_v4().to_string())),
+    )?;
+    owner.conversation_cards.insert(id.clone(), card);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let card = owner.conversation_cards.get_mut(&id).unwrap();
+        card.poll_events(false, 128);
+        if card.identity.is_some() && matches!(card.state, EngineState::Ready { idle: true, .. }) {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "fake parent not ready: {:?} {:?}", card.state, card.start_error);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    Ok((root, owner, id))
+}
+
+fn fake_aside(
+    owner: &mut ShellOwner,
+    root: &Path,
+    parent: &str,
+    tab: &str,
+    adapter: conversation::fake::FakeAdapter,
+    first_send: Option<(u64, &str)>,
+) -> Result<AsideIdentity> {
+    let parent_card = &owner.conversation_cards[parent];
+    let identity = AsideIdentity {
+        parent_card_id: parent.into(),
+        parent_generation: parent_card.worker_generation,
+        aside_id: tab.into(),
+        worker_generation: 1,
+    };
+    let cut = Cut {
+        purpose: Purpose::Aside,
+        source: "parent".into(),
+        source_card: parent.into(),
+        provider: parent_card.spec.provider,
+        original: parent_card.identity.clone().unwrap(),
+        cwd: parent_card.spec.cwd.clone(),
+        rows: vec![],
+        partial: false,
+        checkpoint: None,
+        edit: String::new(),
+        attachments: false,
+    };
+    let mut stored = owner.session(parent)?.unwrap();
+    stored.id = format!("fake-aside-{}", Uuid::new_v4());
+    let mut record = ConversationModeRecord::default();
+    record.continuations.start(cut.clone());
+    let mut card = ConversationCard::local_fixture(
+        stored,
+        root.join(format!("{tab}/history")),
+        &record,
+        Some(adapter),
+    )?;
+    if let Some((_, text)) = first_send {
+        card.set_draft(text.into());
+        card.continuation.first_send = true;
+    }
+    let aside = Aside {
+        card,
+        identity: identity.clone(),
+        cut,
+        timeline: Default::default(),
+        ready: false,
+        closing: false,
+        close_started: None,
+        shutdown_unconfirmed: false,
+        reclaimed: false,
+        abandoned: false,
+        orphan_retry_at: None,
+        error: None,
+        pending_send: first_send.map(|(request, _)| request),
+        acknowledged_send: None,
+        completed_replies: 0,
+        completed_items: Default::default(),
+        dirty: false,
+        last_projection: Instant::now(),
+    };
+    owner
+        .asides
+        .entry(parent.into())
+        .or_default()
+        .insert(tab.into(), aside);
+    Ok(identity)
+}
+
+fn wait_asides(
+    owner: &mut ShellOwner,
+    done: impl Fn(&ShellOwner) -> bool,
+) -> Result<Vec<OwnerEvent>> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut events = vec![];
+    loop {
+        events.extend(owner.poll_asides());
+        if done(owner) {
+            return Ok(events);
+        }
+        ensure!(Instant::now() < deadline, "aside contract timed out");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[test]
+fn aside_first_send_waits_for_independent_ready_and_acknowledges_exact_send() -> Result<()> {
+    let (root, mut owner, parent) = aside_fixture()?;
+    let adapter =
+        conversation::fake::FakeAdapter::scripted(vec![]).initial_id(Uuid::new_v4().to_string());
+    let calls = adapter.calls();
+    fake_aside(
+        &mut owner,
+        root.path(),
+        &parent,
+        "a",
+        adapter,
+        Some((19, "hello aside")),
+    )?;
+    let events = wait_asides(&mut owner, |o| {
+        o.asides[&parent]["a"].acknowledged_send == Some(19)
+    })?;
+    assert_eq!(calls.lock().unwrap().sent.len(), 1);
+    assert_eq!(calls.lock().unwrap().sent[0].text, "hello aside");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        OwnerEvent::Conversation {
+            update: ConversationUpdate::Composer(ComposerUpdate::Continuation(
+                Update::AsideSnapshot {
+                    send_request_id: Some(19),
+                    ..
+                }
+            )),
+            ..
+        }
+    )));
+    assert_ne!(
+        owner.asides[&parent]["a"].card.identity,
+        owner.conversation_cards[&parent].identity
+    );
+    owner.close_card_asides(&parent)?;
+    owner.shutdown_conversations(true)?;
+    Ok(())
+}
+
+#[test]
+fn a11_aside_requests_require_matching_tab_identity_and_provider_meta() -> Result<()> {
+    let (root, mut owner, parent) = aside_fixture()?;
+    let a = fake_aside(
+        &mut owner,
+        root.path(),
+        &parent,
+        "a",
+        conversation::fake::FakeAdapter::scripted(vec![]),
+        None,
+    )?;
+    let b = fake_aside(
+        &mut owner,
+        root.path(),
+        &parent,
+        "b",
+        conversation::fake::FakeAdapter::scripted(vec![]),
+        None,
+    )?;
+    wait_asides(&mut owner, |o| o.asides[&parent].values().all(|a| a.ready))?;
+    let mut metas = vec![];
+    for tab in ["a", "b"] {
+        let aside = owner.asides.get_mut(&parent).unwrap().get_mut(tab).unwrap();
+        let meta = conversation::EventMeta {
+            provider: aside.card.spec.provider,
+            card_id: aside.card.spec.card_id.clone(),
+            session_id: aside.card.identity.clone().unwrap(),
+            generation: aside.card.worker_generation,
+            sequence: 10,
+        };
+        aside.timeline.apply(conversation::EventEnvelope {
+            meta: meta.clone(),
+            event: conversation::ConversationEvent::QuestionRequested {
+                request_id: "same-request".into(),
+                tool_id: None,
+                questions: vec![],
+                cancel_supported: true,
+            },
+        });
+        metas.push(meta);
+    }
+    assert!(
+        owner.asides[&parent]["a"]
+            .validate_request(&metas[0], "same-request")
+            .is_ok()
+    );
+    assert!(
+        owner.asides[&parent]["b"]
+            .validate_request(&metas[1], "same-request")
+            .is_ok()
+    );
+    assert!(
+        owner
+            .aside_action(
+                &parent,
+                Action::AsideAnswer {
+                    identity: a,
+                    meta: metas[1].clone(),
+                    request_id: "same-request".into(),
+                    answers: vec![]
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        owner
+            .aside_action(
+                &parent,
+                Action::AsideCancel {
+                    identity: b,
+                    meta: metas[0].clone(),
+                    request_id: "same-request".into()
+                }
+            )
+            .is_err()
+    );
+    owner.close_card_asides(&parent)?;
+    owner.shutdown_conversations(true)?;
+    Ok(())
+}
+
+#[test]
+fn a12_late_close_cannot_close_replacement_or_other_tab() -> Result<()> {
+    let (root, mut owner, parent) = aside_fixture()?;
+    let old = fake_aside(
+        &mut owner,
+        root.path(),
+        &parent,
+        "a",
+        conversation::fake::FakeAdapter::scripted(vec![]),
+        None,
+    )?;
+    wait_asides(&mut owner, |o| o.asides[&parent]["a"].ready)?;
+    owner.aside_action(
+        &parent,
+        Action::CloseAside {
+            identity: old.clone(),
+        },
+    )?;
+    let closed = wait_asides(&mut owner, |o| !o.asides.contains_key(&parent))?;
+    let mut new = fake_aside(
+        &mut owner,
+        root.path(),
+        &parent,
+        "a",
+        conversation::fake::FakeAdapter::scripted(vec![]),
+        None,
+    )?;
+    new.worker_generation = 2;
+    owner
+        .asides
+        .get_mut(&parent)
+        .unwrap()
+        .get_mut("a")
+        .unwrap()
+        .identity = new.clone();
+    assert!(
+        owner
+            .aside_action(
+                &parent,
+                Action::CloseAside {
+                    identity: old.clone()
+                }
+            )
+            .is_err()
+    );
+    assert!(!owner.asides[&parent]["a"].closing);
+    assert!(closed.iter().any(|event| matches!(event, OwnerEvent::Conversation {
+        update: ConversationUpdate::Composer(ComposerUpdate::Continuation(Update::AsideClosed { identity })), .. } if identity == &old)));
+    owner.close_card_asides(&parent)?;
+    owner.shutdown_conversations(true)?;
+    Ok(())
+}
+
+#[test]
+fn a13_failed_shutdown_retains_slot_and_requires_real_reclamation() -> Result<()> {
+    let (root, mut owner, parent) = aside_fixture()?;
+    let identity = fake_aside(
+        &mut owner,
+        root.path(),
+        &parent,
+        "a",
+        conversation::fake::FakeAdapter::scripted(vec![]).switch_fault(false, Duration::ZERO, true),
+        None,
+    )?;
+    wait_asides(&mut owner, |o| o.asides[&parent]["a"].ready)?;
+    owner.aside_action(
+        &parent,
+        Action::CloseAside {
+            identity: identity.clone(),
+        },
+    )?;
+    wait_asides(&mut owner, |o| o.asides[&parent]["a"].shutdown_unconfirmed)?;
+    assert!(owner.close_card_asides(&parent).is_err());
+    assert_eq!(owner.asides.values().map(HashMap::len).sum::<usize>(), 1);
+    let first = owner.asides[&parent]["a"].card.worker.shutdown_result();
+    assert!(first.as_ref().unwrap().is_err());
+    owner.aside_action(
+        &parent,
+        Action::ForceReclaim {
+            identity: identity.clone(),
+        },
+    )?;
+    // Fake adapters have no registered process/transport to verify. Repeating
+    // shutdown is not a successful reclaim and must not release the slot.
+    assert!(owner.asides[&parent]["a"].shutdown_unconfirmed);
+    assert!(!owner.asides[&parent]["a"].reclaimed);
+    assert!(
+        owner
+            .aside_action(&parent, Action::AbandonRemote { identity })
+            .is_err()
+    );
+    assert_eq!(
+        owner.asides[&parent]["a"].card.worker.shutdown_result(),
+        first
+    );
+    // Remove this deliberately unreclaimable fake after asserting retention.
+    owner.asides.remove(&parent);
+    owner.shutdown_conversations(true)?;
+    Ok(())
+}
+
+#[test]
+fn aside_owner_enforces_per_card_and_global_worker_limits_before_launch() -> Result<()> {
+    let (root, mut owner, parent) = aside_fixture()?;
+    for i in 0..ASIDE_CARD_LIMIT {
+        fake_aside(
+            &mut owner,
+            root.path(),
+            &parent,
+            &format!("a{i}"),
+            conversation::fake::FakeAdapter::scripted(vec![]),
+            None,
+        )?;
+    }
+    let example = &owner.asides[&parent]["a0"];
+    let mut identity = example.identity.clone();
+    identity.aside_id = "excess".into();
+    let cut = example.cut.clone();
+    assert!(
+        owner
+            .begin_aside(
+                root.path(),
+                &parent,
+                identity.clone(),
+                cut.clone(),
+                1,
+                "hello".into()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("5")
+    );
+    // Spread the same eight real fake workers across parent pools to verify
+    // the process cap includes workers already in Closing.
+    let mut pool = owner.asides.remove(&parent).unwrap();
+    let kept = pool.remove("a0").unwrap();
+    owner
+        .asides
+        .insert(parent.clone(), [("a0".into(), kept)].into());
+    owner.asides.insert("other-parent".into(), pool);
+    for i in 5..ASIDE_WORKER_LIMIT {
+        fake_aside(
+            &mut owner,
+            root.path(),
+            &parent,
+            &format!("a{i}"),
+            conversation::fake::FakeAdapter::scripted(vec![]),
+            None,
+        )?;
+    }
+    for pool in owner.asides.values_mut() {
+        for aside in pool.values_mut() {
+            aside.request_close();
+        }
+    }
+    assert!(
+        owner
+            .begin_aside(root.path(), &parent, identity, cut, 1, "hello".into())
+            .unwrap_err()
+            .to_string()
+            .contains("8")
+    );
+    wait_asides(&mut owner, |o| o.asides.is_empty())?;
+    owner.shutdown_conversations(true)?;
+    Ok(())
+}
+
+#[test]
+fn a18_shutdown_signals_all_asides_despite_one_failed_worker() -> Result<()> {
+    let (root, mut owner, parent) = aside_fixture()?;
+    let (other_root, mut other_owner, other_parent) = aside_fixture()?;
+    for tab in ["bad-a", "good-a"] {
+        fake_aside(
+            &mut owner,
+            root.path(),
+            &parent,
+            tab,
+            conversation::fake::FakeAdapter::scripted(vec![]).switch_fault(
+                false,
+                Duration::from_millis(250),
+                tab == "bad-a",
+            ),
+            None,
+        )?;
+    }
+    for tab in ["bad-b", "good-b"] {
+        fake_aside(
+            &mut other_owner,
+            other_root.path(),
+            &other_parent,
+            tab,
+            conversation::fake::FakeAdapter::scripted(vec![]).switch_fault(
+                false,
+                Duration::from_millis(250),
+                tab == "bad-b",
+            ),
+            None,
+        )?;
+    }
+    // Move the second card's live runtime entities into the same application
+    // owner. Its own isolated database remains untouched and alive for cwd.
+    owner
+        .conversation_cards
+        .extend(other_owner.conversation_cards.drain());
+    owner.asides.extend(other_owner.asides.drain());
+    wait_asides(&mut owner, |o| {
+        o.asides
+            .values()
+            .flat_map(|pool| pool.values())
+            .all(|aside| aside.ready)
+    })?;
+    let start = Instant::now();
+    let error = owner.shutdown_conversations(true).unwrap_err().to_string();
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "shutdown requests must fan out before any joins"
+    );
+    assert!(error.contains("bad-a") && error.contains("bad-b"));
+    assert!(!error.contains("/good-a:") && !error.contains("/good-b:"));
+    assert!(owner.asides.is_empty());
+    let path = root.path().to_owned();
+    drop(owner);
+    let matou_native_core::startup::BootstrapResult::Writable {
+        connection,
+        ownership,
+        ..
+    } = matou_native_core::startup::open(&path, &Uuid::new_v4().to_string())?
+    else {
+        anyhow::bail!("store not writable")
+    };
+    let owner = ShellOwner::new(connection, ownership, || Uuid::new_v4().to_string())?;
+    assert!(
+        owner.asides.is_empty(),
+        "ephemeral side threads must never revive after restart"
+    );
+    Ok(())
+}
+
+struct ReclaimFixture {
+    inner: conversation::fake::FakeAdapter,
+    disconnected: Arc<std::sync::atomic::AtomicUsize>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+impl conversation::Adapter for ReclaimFixture {
+    fn set_shutdown_signal(&mut self, signal: conversation::ShutdownSignal) {
+        let disconnected = self.disconnected.clone();
+        let stopped = self.stopped.clone();
+        signal
+            .register_remote_reclaim(
+                move || {
+                    disconnected.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                move || Ok(stopped.load(std::sync::atomic::Ordering::SeqCst)),
+            )
+            .unwrap();
+    }
+    fn set_generation(&mut self, value: u64) {
+        self.inner.set_generation(value);
+    }
+    fn start(
+        &mut self,
+        spec: ConversationStartSpec,
+    ) -> std::result::Result<String, conversation::AdapterError> {
+        self.inner.start(spec)
+    }
+    fn resume(&mut self, value: String) -> std::result::Result<String, conversation::AdapterError> {
+        self.inner.resume(value)
+    }
+    fn send(
+        &mut self,
+        value: conversation::SendInput,
+    ) -> std::result::Result<SendReceipt, conversation::AdapterError> {
+        self.inner.send(value)
+    }
+    fn answer_approval(
+        &mut self,
+        meta: &conversation::EventMeta,
+        id: &str,
+        answer: conversation::ApprovalDecision,
+    ) -> std::result::Result<(), conversation::AdapterError> {
+        self.inner.answer_approval(meta, id, answer)
+    }
+    fn answer_question(
+        &mut self,
+        meta: &conversation::EventMeta,
+        id: &str,
+        answer: Vec<conversation::QuestionAnswer>,
+    ) -> std::result::Result<(), conversation::AdapterError> {
+        self.inner.answer_question(meta, id, answer)
+    }
+    fn interrupt(&mut self) -> std::result::Result<(), conversation::AdapterError> {
+        self.inner.interrupt()
+    }
+    fn list_commands(&self) -> Vec<conversation::CommandDescriptor> {
+        self.inner.list_commands()
+    }
+    fn set_model(&mut self, value: &str) -> std::result::Result<(), conversation::AdapterError> {
+        self.inner.set_model(value)
+    }
+    fn set_permission_mode(
+        &mut self,
+        value: &str,
+    ) -> std::result::Result<(), conversation::AdapterError> {
+        self.inner.set_permission_mode(value)
+    }
+    fn shutdown(&mut self) -> std::result::Result<(), conversation::AdapterError> {
+        self.inner.shutdown()
+    }
+    fn poll(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<Vec<conversation::EventEnvelope>, conversation::AdapterError> {
+        self.inner.poll(timeout)
+    }
+}
+
+#[test]
+fn a13_real_fresh_probe_and_explicit_remote_abandon_each_release_exactly_one_slot() -> Result<()> {
+    for remote_stopped in [true, false] {
+        let (root, mut owner, parent) = aside_fixture()?;
+        let identity = fake_aside(
+            &mut owner,
+            root.path(),
+            &parent,
+            "remote",
+            conversation::fake::FakeAdapter::scripted(vec![]),
+            None,
+        )?;
+        let disconnected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(remote_stopped));
+        let aside = owner
+            .asides
+            .get_mut(&parent)
+            .unwrap()
+            .get_mut("remote")
+            .unwrap();
+        aside.card.worker.shutdown()?;
+        let adapter = ReclaimFixture {
+            inner: conversation::fake::FakeAdapter::scripted(vec![])
+                .initial_id(Uuid::new_v4().to_string())
+                .switch_fault(false, Duration::ZERO, true),
+            disconnected: disconnected.clone(),
+            stopped,
+        };
+        let (worker, events) = conversation::ConversationWorker::spawn(
+            aside.card.spec.card_id.clone(),
+            aside.card.spec.provider,
+            Box::new(adapter),
+        );
+        worker.send_command(ConversationWorkerCommand::Start(aside.card.spec.clone()))?;
+        aside.card.worker = worker;
+        aside.card.events = events;
+        wait_asides(&mut owner, |o| o.asides[&parent]["remote"].ready)?;
+        owner.aside_action(
+            &parent,
+            Action::CloseAside {
+                identity: identity.clone(),
+            },
+        )?;
+        wait_asides(&mut owner, |o| {
+            o.asides[&parent]["remote"].shutdown_unconfirmed
+        })?;
+        assert!(
+            owner
+                .apply_conversation_action(
+                    root.path(),
+                    &parent,
+                    ConversationAction::SetMode {
+                        mode: ConversationMode::Terminal
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(owner.asides.values().map(HashMap::len).sum::<usize>(), 1);
+        assert!(
+            owner
+                .aside_action(
+                    &parent,
+                    Action::AbandonRemote {
+                        identity: identity.clone()
+                    }
+                )
+                .is_err()
+        );
+        owner.aside_action(
+            &parent,
+            Action::ForceReclaim {
+                identity: identity.clone(),
+            },
+        )?;
+        assert_eq!(disconnected.load(std::sync::atomic::Ordering::SeqCst), 1);
+        if !remote_stopped {
+            assert!(owner.asides[&parent]["remote"].shutdown_unconfirmed);
+            assert!(owner.close_card_asides(&parent).is_err());
+            owner.aside_action(&parent, Action::AbandonRemote { identity })?;
+        }
+        owner.close_card_asides(&parent)?;
+        assert!(
+            owner.asides.is_empty(),
+            "local worker slot must be released exactly once"
+        );
+        owner.apply_conversation_action(
+            root.path(),
+            &parent,
+            ConversationAction::SetMode {
+                mode: ConversationMode::Terminal,
+            },
+        )?;
+        assert!(
+            owner.pending.iter().any(|event| matches!(
+                event,
+                OwnerEvent::Conversation {
+                    update: ConversationUpdate::Mode(ConversationMode::Terminal),
+                    ..
+                }
+            )),
+            "real SetMode path must become available after reclaim"
+        );
+        owner.shutdown_conversations(true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn aside_streaming_projects_partial_before_completion_without_duplicates() -> Result<()> {
+    let (root, mut owner, parent) = aside_fixture()?;
+    let adapter = conversation::fake::FakeAdapter::scripted(vec![]);
+    let inject = adapter.event_sender();
+    fake_aside(&mut owner, root.path(), &parent, "stream", adapter, None)?;
+    wait_asides(&mut owner, |o| o.asides[&parent]["stream"].ready)?;
+    let aside = &owner.asides[&parent]["stream"];
+    let meta = conversation::EventMeta {
+        provider: aside.card.spec.provider,
+        card_id: aside.card.spec.card_id.clone(),
+        session_id: aside.card.identity.clone().unwrap(),
+        generation: aside.card.worker_generation,
+        sequence: 100,
+    };
+    inject.send(conversation::EventEnvelope {
+        meta: meta.clone(),
+        event: conversation::ConversationEvent::TurnStarted {
+            turn_id: "stream-turn".into(),
+        },
+    })?;
+    wait_asides(&mut owner, |o| {
+        matches!(
+            o.asides[&parent]["stream"].card.state,
+            EngineState::Ready {
+                root_running: true,
+                ..
+            }
+        )
+    })?;
+    // Keep the first stream update inside the throttle window. It must leave
+    // a dirty projection, rather than dropping the partial permanently.
+    owner
+        .asides
+        .get_mut(&parent)
+        .unwrap()
+        .get_mut("stream")
+        .unwrap()
+        .last_projection = Instant::now() + Duration::from_secs(1);
+    inject.send(conversation::EventEnvelope {
+        meta: conversation::EventMeta {
+            sequence: 101,
+            ..meta.clone()
+        },
+        event: conversation::ConversationEvent::MessageDelta {
+            turn_id: "stream-turn".into(),
+            item_id: "response".into(),
+            text: "partial".into(),
+        },
+    })?;
+    wait_asides(&mut owner, |o| {
+        o.asides[&parent]["stream"]
+            .timeline
+            .items()
+            .iter()
+            .any(|item| {
+                matches!(&item.kind,
+        conversation::TimelineKind::AssistantText { text, streaming: true } if text == "partial")
+            })
+    })?;
+    let aside = owner
+        .asides
+        .get_mut(&parent)
+        .unwrap()
+        .get_mut("stream")
+        .unwrap();
+    aside.last_projection = Instant::now() - ASIDE_STREAM_INTERVAL;
+    let events = owner.poll_asides();
+    assert!(events.iter().any(|event| matches!(event, OwnerEvent::Conversation {
+        update: ConversationUpdate::Composer(ComposerUpdate::Continuation(Update::AsideSnapshot { rows, completed_replies: 0, .. })), .. }
+        if rows.iter().filter(|row| row.text == "partial").count() == 1)));
+    assert!(!owner.asides[&parent]["stream"].dirty);
+    inject.send(conversation::EventEnvelope {
+        meta: conversation::EventMeta {
+            sequence: 102,
+            ..meta
+        },
+        event: conversation::ConversationEvent::MessageDone {
+            turn_id: "stream-turn".into(),
+            item_id: "response".into(),
+            role: conversation::MessageRole::Assistant,
+            text: "partial completed".into(),
+        },
+    })?;
+    wait_asides(&mut owner, |o| {
+        o.asides[&parent]["stream"].completed_replies == 1
+    })?;
+    let Update::AsideSnapshot { rows, .. } = owner.asides[&parent]["stream"].snapshot() else {
+        unreachable!()
+    };
+    assert_eq!(rows.iter().filter(|row| !row.user).count(), 1);
+    assert_eq!(rows.last().unwrap().text, "partial completed");
+    owner.close_card_asides(&parent)?;
+    owner.shutdown_conversations(true)?;
     Ok(())
 }

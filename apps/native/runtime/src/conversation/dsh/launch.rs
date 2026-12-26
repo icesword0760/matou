@@ -153,6 +153,10 @@ pub(super) struct DshProcess {
 }
 
 impl DshProcess {
+    pub(super) fn register_reclaim(&self, signal: &crate::conversation::ShutdownSignal) -> io::Result<()> {
+        self.process.register_reclaim(signal)
+    }
+
     pub(super) fn spawn(launch: &DshLaunch, cwd: &Path, resume: bool) -> Result<Self, AdapterError> {
         let mut command = Command::new(&launch.executable);
         if !launch.inherit_env {

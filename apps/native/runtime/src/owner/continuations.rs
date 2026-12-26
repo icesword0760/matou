@@ -8,7 +8,7 @@ mod native_tests;
 use crate::conversation::checkpoints::{Lease, Plan};
 use crate::{
     conversation::{
-        continuation::{Action, Archive, Cut, Line, Preview, Purpose, Update, Window},
+        continuation::{Action, Archive, AsideIdentity, AsidePhase, Cut, Line, Preview, Purpose, Update, Window},
         launch::{ConversationLaunchInput, ConversationLaunchPlan},
     },
     protocol::ComposerUpdate,
@@ -71,6 +71,7 @@ impl Book {
     }
 }
 
+#[derive(Clone)]
 struct Offer {
     isolated: Option<crate::conversation::continuation::Isolated>,
     ticket: String,
@@ -78,6 +79,38 @@ struct Offer {
     generation: u64,
     version: u64,
     watermark: Option<u64>,
+    files: Option<Plan>,
+}
+
+/// The checkout queue reads a single selected preview. Select it by the
+/// isolated ticket at dispatch, even if another tab has since opened a preview.
+/// The queue still owns all filesystem work and revalidation.
+#[derive(Default)]
+pub(crate) struct BranchQueue(checkout::BranchQueue);
+
+impl BranchQueue {
+    pub(crate) fn poll(&mut self, commands: &mut VecDeque<crate::host::Command>) {
+        self.0.poll(commands);
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        owner: &mut ShellOwner,
+        command: crate::host::Command,
+        root: &Path,
+    ) -> Option<(crate::host::Command, Result<Option<checkout::Prepared>>)> {
+        if let crate::host::Command::CreateAgentSibling {
+            source_session_id, branch: Some(ticket), resume: None, ..
+        } = &command
+            && let Some(card) = owner.conversation_cards.get_mut(source_session_id)
+            && let Some(offer) = card.continuation.offers.values().find(|offer| {
+                offer.isolated.as_ref().is_some_and(|target| target.ticket == *ticket)
+            })
+        {
+            card.continuation.offer = Some(offer.clone());
+        }
+        self.0.dispatch(owner, command, root)
+    }
 }
 
 struct Replace {
@@ -96,6 +129,8 @@ pub(super) struct State {
     pub(super) answers: conversation::continuation::Submissions,
     files: Option<Plan>,
     offer: Option<Offer>,
+    offers: HashMap<String, Offer>,
+    creation_requests: HashMap<AsideIdentity, (u64, bool)>,
     replacing: Option<Replace>,
     root: Option<PathBuf>,
     pub(super) first_send: bool,
@@ -377,13 +412,13 @@ impl ShellOwner {
             .map(|v| v.sequence)
     }
 
-    fn preview_continuation(
-        &mut self,
+    fn capture_cut(
+        &self,
         id: &str,
         scope: u64,
         purpose: Purpose,
-        row: Option<String>,
-    ) -> Result<Vec<ConversationUpdate>> {
+        row: Option<&str>,
+    ) -> Result<Cut> {
         let card = self.validate_continuation(id, scope, purpose == Purpose::Aside)?;
         ensure!(
             !matches!(purpose, Purpose::Edit | Purpose::Clear | Purpose::Reconnect)
@@ -400,7 +435,7 @@ impl ShellOwner {
         );
         let mut cut = window.cut(
             purpose,
-            row.as_deref(),
+            row,
             card.spec.provider,
             id,
             native,
@@ -420,6 +455,18 @@ impl ShellOwner {
                 cut.checkpoint = None;
             }
         }
+        Ok(cut)
+    }
+
+    fn preview_continuation(
+        &mut self,
+        id: &str,
+        scope: u64,
+        purpose: Purpose,
+        row: Option<String>,
+    ) -> Result<Vec<ConversationUpdate>> {
+        let cut = self.capture_cut(id, scope, purpose, row.as_deref())?;
+        let card = &self.conversation_cards[id];
         let mut restore = None;
         let mut unavailable = None;
         if purpose == Purpose::Edit {
@@ -451,7 +498,7 @@ impl ShellOwner {
             worktree: isolated.clone(),
             ticket: ticket.clone(),
             purpose,
-            source: stored.title,
+            source: cut.source.clone(),
             count: cut.rows.len(),
             last: cut.last(),
             edit: cut.edit.clone(),
@@ -468,8 +515,22 @@ impl ShellOwner {
             generation: card.worker_generation,
             version: card.draft.version,
             watermark: self.watermark(id),
+            files: restore.clone(),
         };
         let state = &mut self.conversation_cards.get_mut(id).unwrap().continuation;
+        state.offers.retain(|_, saved| {
+            saved.generation == offer.generation
+                && saved.cut.original == offer.cut.original
+                && (saved.cut.purpose == Purpose::Aside
+                    || saved.version == offer.version && saved.watermark == offer.watermark)
+        });
+        if state.offers.len() >= 32 {
+            // Keep the currently displayed confirmation, evict older abandoned
+            // previews. A new preview must never permanently block creation.
+            let keep = state.offer.as_ref().map(|saved| saved.ticket.clone());
+            state.offers.retain(|key, _| Some(key) == keep.as_ref());
+        }
+        state.offers.insert(offer.ticket.clone(), offer.clone());
         state.offer = Some(offer);
         state.files = restore;
         Ok(vec![update(Update::Preview(preview))])
@@ -482,10 +543,24 @@ impl ShellOwner {
             .context("会话已关闭。")?;
         let offer = card
             .continuation
-            .offer
-            .take()
-            .filter(|o| o.ticket == ticket)
+            .offers
+            .remove(ticket)
+            .or_else(|| {
+                card.continuation
+                    .offer
+                    .as_ref()
+                    .filter(|o| o.ticket == ticket)
+                    .cloned()
+            })
             .context("本次确认已过期，请重新选择。")?;
+        if card
+            .continuation
+            .offer
+            .as_ref()
+            .is_some_and(|o| o.ticket == ticket)
+        {
+            card.continuation.offer = None;
+        }
         let is_aside = offer.cut.purpose == Purpose::Aside;
         let scope = card.composer.scope;
         let card = self.validate_continuation(id, scope, is_aside)?;
@@ -497,6 +572,11 @@ impl ShellOwner {
                         && card.draft.version == offer.version)),
             "对话或草稿已更新，请重新选择。"
         );
+        self.conversation_cards
+            .get_mut(id)
+            .unwrap()
+            .continuation
+            .files = offer.files;
         Ok(offer.cut)
     }
 
@@ -544,6 +624,7 @@ impl ShellOwner {
     fn cancel_continuation(&mut self, root: &Path, id: &str) -> Result<Vec<ConversationUpdate>> {
         let card = self.conversation_cards.get_mut(id).context("会话已关闭")?;
         card.continuation.offer = None;
+        card.continuation.offers.clear();
         card.continuation.files = None;
         let Some(pending) = card.continuation.book.pending.as_ref() else {
             return Ok(vec![update(Update::Cancelled)]);
@@ -576,7 +657,12 @@ impl ShellOwner {
         scope: u64,
         action: Action,
     ) -> Vec<ConversationUpdate> {
+        let aside_identity = action.aside_identity().cloned();
+        let send_request_id = action.aside_send_id();
         let result = (|| -> Result<Vec<ConversationUpdate>> {
+            if action.is_aside_cleanup() {
+                return self.aside_action(id, action);
+            }
             self.validate_continuation(id, scope, true)?;
             self.conversation_cards
                 .get_mut(id)
@@ -590,12 +676,30 @@ impl ShellOwner {
                 Action::Confirm { ticket, files } => {
                     let cut = self.take_offer(id, &ticket)?;
                     if cut.purpose == Purpose::Aside {
-                        self.begin_aside(root, id, cut)
+                        anyhow::bail!("请在旁聊标签中发送第一条消息。")
                     } else if cut.purpose == Purpose::Reconnect {
                         self.reconnect(root, id, &cut)
                     } else {
                         self.stage(root, id, cut, files)
                     }
+                }
+                Action::CreateAside {
+                    identity,
+                    request_id,
+                    send_request_id,
+                    text,
+                } => {
+                    let generation = self.conversation_cards[id].worker_generation;
+                    ensure!(identity.parent_card_id == id && identity.parent_generation == generation
+                        && identity.worker_generation != 0 && !identity.aside_id.is_empty(), "旁聊身份已过期。");
+                    let state = &mut self.conversation_cards.get_mut(id).unwrap().continuation;
+                    state.creation_requests.retain(|key, _| key.parent_generation == identity.parent_generation);
+                    ensure!(request_id != 0 && state.creation_requests.get(&identity)
+                        .is_none_or(|(previous, started)| !started && request_id > *previous),
+                        "旁聊创建请求已处理，请重新发送。");
+                    state.creation_requests.insert(identity.clone(), (request_id, false));
+                    let cut = self.capture_cut(id, scope, Purpose::Aside, None)?;
+                    self.begin_aside(root, id, identity, cut, send_request_id, text)
                 }
                 Action::Cancel => self.cancel_continuation(root, id),
                 Action::OpenArchive { id: key } => {
@@ -616,7 +720,16 @@ impl ShellOwner {
                 other => self.aside_action(id, other),
             }
         })();
-        result.unwrap_or_else(|err| vec![message(err)])
+        result.unwrap_or_else(|err| {
+            vec![match aside_identity {
+                Some(identity) => update(Update::AsideError {
+                    identity,
+                    send_request_id,
+                    message: err.to_string(),
+                }),
+                None => message(err),
+            }]
+        })
     }
 }
 
@@ -1056,81 +1169,301 @@ impl ConversationCard {
     }
 }
 
+// A local DraftOnly tab has no runtime entry. An entry exists only after its
+// first send and keeps its process slot until exit is positively confirmed.
 pub(super) struct Aside {
-    card: ConversationCard,
+    pub(super) card: ConversationCard,
+    identity: AsideIdentity,
     cut: Cut,
     timeline: Timeline,
     ready: bool,
     closing: bool,
+    close_started: Option<Instant>,
+    shutdown_unconfirmed: bool,
+    reclaimed: bool,
+    abandoned: bool,
+    orphan_retry_at: Option<Instant>,
     error: Option<String>,
+    pending_send: Option<u64>,
+    acknowledged_send: Option<u64>,
+    completed_replies: u64,
+    completed_items: HashSet<(u64, String)>,
+    dirty: bool,
+    last_projection: Instant,
 }
 
-impl Aside {
-    pub(super) fn shutdown(&self) -> Result<()> {
-        self.card.worker.shutdown()?;
-        Ok(())
-    }
+const ASIDE_CARD_LIMIT: usize = 5;
+const ASIDE_WORKER_LIMIT: usize = 8;
+pub(super) const ASIDE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const ASIDE_STREAM_INTERVAL: Duration = Duration::from_millis(50);
 
+impl Aside {
     fn busy(&self) -> bool {
         !self.ready
+            || self.pending_send.is_some()
             || self.card.pending.is_some()
             || !matches!(self.card.state, EngineState::Ready { idle: true, .. })
     }
 
-    fn snapshot(&self) -> Update {
-        let window = self
-            .timeline
-            .continuation_window(0, self.card.worker_generation, &self.card.continuation.answers);
-        Update::Aside {
-            rows: window.visible(),
-            busy: self.busy() && self.error.is_none(),
-            error: self.error.clone(),
+    fn phase(&self) -> AsidePhase {
+        if self.shutdown_unconfirmed {
+            AsidePhase::ShutdownUnconfirmed
+        } else if self.closing {
+            AsidePhase::Closing
+        } else if !self.ready {
+            AsidePhase::Starting
+        } else if matches!(self.card.state, EngineState::Ready { waiting: true, .. }) {
+            AsidePhase::WaitingRequest
+        } else if self.busy() {
+            AsidePhase::Running
+        } else {
+            AsidePhase::Idle
         }
+    }
+
+    fn snapshot(&self) -> Update {
+        let rows = self
+            .timeline
+            .continuation_window(
+                0,
+                self.card.worker_generation,
+                &self.card.continuation.answers,
+            )
+            .visible();
+        let permission = self
+            .card
+            .gate
+            .current
+            .as_ref()
+            .filter(|baseline| {
+                baseline.facts.confirmed
+                    && self.card.identity.as_deref() == Some(baseline.facts.id.as_str())
+            })
+            .and_then(|baseline| baseline.facts.permission);
+        let permission = match permission {
+            Some(crate::protocol::PermissionFact::Codex {
+                sandbox: crate::protocol::SandboxScope::ReadOnly,
+                ..
+            }) => "已验证只读（操作仍可能需要审批）".to_owned(),
+            Some(crate::protocol::PermissionFact::Dsh {
+                full_access: false,
+                workspace_write: false,
+                ..
+            }) => "已验证只读（操作仍可能需要审批）".to_owned(),
+            Some(fact) => format!(
+                "实际权限：{}（对话独立，文件未保证只读）",
+                fact.permission_mode_id(self.card.spec.provider)
+                    .unwrap_or("服务商权限")
+            ),
+            None => "文件权限尚未验证，操作审批仍会单独展示".to_owned(),
+        };
+        Update::AsideSnapshot {
+            identity: self.identity.clone(),
+            phase: self.phase(),
+            rows,
+            permission,
+            error: self.error.clone(),
+            can_abandon_remote: self.shutdown_unconfirmed && self.card.worker.can_abandon_remote(),
+            send_request_id: self.acknowledged_send,
+            completed_replies: self.completed_replies,
+        }
+    }
+
+    pub(super) fn request_close(&mut self) {
+        if !self.closing {
+            self.closing = true;
+            self.close_started = Some(Instant::now());
+            self.card.worker.request_shutdown();
+        }
+    }
+
+    fn exited(&self) -> bool {
+        self.reclaimed
+            || self.abandoned
+            || matches!(self.card.worker.shutdown_result(), Some(Ok(())))
+    }
+
+    fn validate_request(&self, meta: &conversation::EventMeta, request_id: &str) -> Result<()> {
+        ensure!(
+            meta.card_id == self.card.spec.card_id
+                && meta.provider == self.card.spec.provider
+                && meta.generation == self.card.worker_generation
+                && self.card.identity.as_deref() == Some(meta.session_id.as_str()),
+            "旁聊审批身份已失效。"
+        );
+        ensure!(
+            self.timeline.items().iter().any(|item| {
+                let pending = match &item.kind {
+                    conversation::TimelineKind::Approval {
+                        request_id: id,
+                        state,
+                    }
+                    | conversation::TimelineKind::Question {
+                        request_id: id,
+                        state,
+                    } => id == request_id && *state == conversation::RequestState::Pending,
+                    _ => false,
+                };
+                pending
+                    && self
+                        .timeline
+                        .request(&item.id)
+                        .is_some_and(|request| request.meta == *meta)
+            }),
+            "旁聊审批已结束或不属于此标签。"
+        );
+        Ok(())
     }
 }
 
 impl ShellOwner {
-    fn begin_aside(&mut self, root: &Path, id: &str, cut: Cut) -> Result<Vec<ConversationUpdate>> {
-        ensure!(!self.asides.contains_key(id), "这张卡片已有旁聊。");
-        let (plan, _, _) = self.prepare_continuation(root, id, None)?;
+    fn begin_aside(
+        &mut self,
+        root: &Path,
+        id: &str,
+        identity: AsideIdentity,
+        cut: Cut,
+        send_request_id: u64,
+        text: String,
+    ) -> Result<Vec<ConversationUpdate>> {
+        ensure!(
+            identity.parent_card_id == id
+                && identity.parent_generation == self.conversation_cards[id].worker_generation
+                && identity.worker_generation != 0
+                && !identity.aside_id.is_empty(),
+            "旁聊身份已过期。"
+        );
+        ensure!(
+            send_request_id != 0 && !text.trim().is_empty() && text.len() <= 32 * 1024,
+            "旁聊内容为空或过长。"
+        );
+        self.conversation_cards[id].check_text(&text, false, &[], &[])?;
+        ensure!(self.conversation_cards[id].continuation.creation_requests.get(&identity)
+            .is_none_or(|(_, started)| !started), "旁聊身份已使用，请创建新的标签。");
+        let pool = self.asides.get(id);
+        ensure!(
+            pool.is_none_or(|pool| !pool.contains_key(&identity.aside_id)),
+            "旁聊已经启动，请勿重复发送。"
+        );
+        ensure!(
+            pool.map_or(0, HashMap::len) < ASIDE_CARD_LIMIT,
+            "每张卡片最多 5 个旁聊标签，请先关闭不用的标签。"
+        );
+        ensure!(
+            self.asides.values().map(HashMap::len).sum::<usize>() < ASIDE_WORKER_LIMIT,
+            "最多同时运行 8 个旁聊，请先关闭不用的旁聊并确认退出。"
+        );
+        let (mut plan, _, _) = self.prepare_continuation(root, id, None)?;
+        // Request a real provider-enforced read-only policy where supported.
+        // Other providers retain their actual policy and the badge says so.
+        match &mut plan {
+            ConversationLaunchPlan::Codex {
+                reservation: Some(facts),
+                ..
+            } => {
+                let profile = crate::protocol::CodexProfile::ReadOnly;
+                facts.permission = Some(crate::protocol::PermissionFact::Codex {
+                    sandbox: crate::protocol::SandboxScope::ReadOnly,
+                    approval: crate::protocol::ApprovalPolicy::OnRequest,
+                    reviewer: crate::protocol::Reviewer::User,
+                    plan: false,
+                });
+                facts.network = profile.network();
+                facts.read_scope = profile.read_scope();
+            }
+            ConversationLaunchPlan::Dsh { launch, .. } => {
+                matou_native_core::pty::set_var(
+                    &mut launch.env,
+                    "DSH_PERMISSION_MODE".into(),
+                    "read-only".into(),
+                );
+            }
+            _ => {}
+        }
         let mut stored = self.session(id)?.context("会话已移除。")?;
         stored.id = format!("aside-{}", Uuid::new_v4());
         let mut record = ConversationModeRecord::default();
         record.continuations.start(cut.clone());
-        let card = ConversationCard::real(stored, &record, plan, None, Some(root))?;
+        let mut card = ConversationCard::real(stored, &record, plan, None, Some(root))?;
+        card.set_draft(text);
+        card.continuation.first_send = true;
         let aside = Aside {
             card,
+            identity: identity.clone(),
             cut,
             timeline: Default::default(),
             ready: false,
             closing: false,
+            close_started: None,
+            shutdown_unconfirmed: false,
+            reclaimed: false,
+            abandoned: false,
+            orphan_retry_at: None,
             error: None,
+            pending_send: Some(send_request_id),
+            acknowledged_send: None,
+            completed_replies: 0,
+            completed_items: Default::default(),
+            dirty: false,
+            last_projection: Instant::now(),
         };
         let state = aside.snapshot();
-        self.asides.insert(id.to_owned(), aside);
+        self.conversation_cards.get_mut(id).unwrap().continuation.creation_requests
+            .entry(identity.clone()).or_insert((0, false)).1 = true;
+        self.asides
+            .entry(id.to_owned())
+            .or_default()
+            .insert(identity.aside_id, aside);
         Ok(vec![update(state)])
     }
 
     fn aside_action(&mut self, id: &str, action: Action) -> Result<Vec<ConversationUpdate>> {
-        let aside = self.asides.get_mut(id).context("旁聊已结束。")?;
-        ensure!(!aside.closing, "正在关闭旁聊。");
+        let identity = action.aside_identity().context("旁聊身份缺失。")?.clone();
+        ensure!(identity.parent_card_id == id, "旁聊不属于本卡。");
+        let aside = self
+            .asides
+            .get_mut(id)
+            .and_then(|pool| pool.get_mut(&identity.aside_id))
+            .context("旁聊已结束。")?;
+        ensure!(aside.identity == identity, "旁聊身份已过期。");
+        // Cleanup checks only this immutable worker identity. It must remain
+        // possible while the parent is composing, switching or disconnected.
+        if !action.is_aside_cleanup() {
+            ensure!(
+                self.conversation_cards
+                    .get(id)
+                    .is_some_and(|parent| parent.worker_generation == identity.parent_generation),
+                "主会话已更换。"
+            );
+            ensure!(!aside.closing, "正在关闭旁聊。");
+        }
         match action {
-            Action::Ask { text } => {
+            Action::Ask {
+                text,
+                send_request_id,
+                ..
+            } => {
                 ensure!(
-                    !aside.busy()
-                        && aside.error.is_none()
+                    send_request_id != 0
+                        && !aside.busy()
+                        && !aside.card.worker_failed
                         && !text.trim().is_empty()
                         && text.len() <= 32 * 1024,
                     "旁聊未就绪或内容过长，请重试。"
                 );
                 aside.card.check_text(&text, false, &[], &[])?;
                 aside.card.submit(text, None, SendIntent::NewTurn, false)?;
+                aside.error = None;
+                aside.pending_send = Some(send_request_id);
+                aside.acknowledged_send = None;
             }
             Action::AsideApprove {
                 meta,
                 request_id,
                 decision,
+                ..
             } => {
+                aside.validate_request(&meta, &request_id)?;
                 aside
                     .card
                     .worker
@@ -1144,7 +1477,9 @@ impl ShellOwner {
                 meta,
                 request_id,
                 answers,
+                ..
             } => {
+                aside.validate_request(&meta, &request_id)?;
                 aside
                     .card
                     .worker
@@ -1154,31 +1489,78 @@ impl ShellOwner {
                         answers,
                     })?;
             }
-            Action::AsideCancel { meta, request_id } => {
+            Action::AsideCancel {
+                meta, request_id, ..
+            } => {
+                aside.validate_request(&meta, &request_id)?;
                 aside
                     .card
                     .worker
                     .send_command(ConversationWorkerCommand::CancelQuestion { meta, request_id })?;
             }
-            Action::StopAside => {
-                ensure!(aside.busy(), "没有正在进行的旁聊任务。");
+            Action::StopAside { .. } => {
+                ensure!(!aside.closing && aside.busy(), "没有正在进行的旁聊任务。");
+                // Prevent an unfired first send from starting after Stop.
+                if aside.card.continuation.first_send {
+                    aside.card.continuation.first_send = false;
+                    let send_request_id = aside.pending_send.take();
+                    return Ok(vec![
+                        update(Update::AsideError {
+                            identity: aside.identity.clone(),
+                            send_request_id,
+                            message: "旁聊启动已停止，消息未发送。".into(),
+                        }),
+                        update(aside.snapshot()),
+                    ]);
+                }
                 aside
                     .card
                     .worker
                     .send_command(ConversationWorkerCommand::Stop)?;
             }
-            Action::CloseAside => {
-                aside.closing = true;
-                aside.card.worker.request_shutdown();
+            Action::CloseAside { .. } => aside.request_close(),
+            Action::ForceReclaim { .. } => {
+                ensure!(
+                    aside.closing && aside.shutdown_unconfirmed,
+                    "请先等待旁聊退出结果。"
+                );
+                match aside.card.worker.force_reclaim() {
+                    Ok(()) => {
+                        aside.reclaimed = true;
+                        aside.error = None;
+                        aside.shutdown_unconfirmed = false;
+                    }
+                    Err(error) => {
+                        eprintln!("[aside] force reclaim failed: {error}");
+                        aside.error = Some(
+                            "强制清理尚未确认；可再次重试。远端连接断开后可明确确认放弃远端跟踪。"
+                                .into(),
+                        );
+                    }
+                }
             }
-            Action::KeepAside => {
+            Action::AbandonRemote { .. } => {
+                ensure!(
+                    aside.shutdown_unconfirmed && aside.card.worker.can_abandon_remote(),
+                    "尚未确认本地连接已断开，不能放弃远端跟踪。"
+                );
+                eprintln!(
+                    "[aside] user explicitly abandoned remote tracking; local transport released, remote exit unconfirmed"
+                );
+                aside.abandoned = true;
+            }
+            Action::KeepAside { .. } => {
                 ensure!(!aside.busy() && aside.error.is_none(), "请先等旁聊完成。");
                 let mut cut = aside.cut.clone();
                 cut.purpose = Purpose::Branch;
                 cut.checkpoint = None;
                 let rows = aside
                     .timeline
-                    .continuation_window(0, aside.card.worker_generation, &aside.card.continuation.answers)
+                    .continuation_window(
+                        0,
+                        aside.card.worker_generation,
+                        &aside.card.continuation.answers,
+                    )
                     .visible();
                 ensure!(
                     rows.last().is_some_and(|line| !line.user),
@@ -1211,14 +1593,20 @@ impl ShellOwner {
                     .conversation_cards
                     .get_mut(id)
                     .context("原会话已关闭。")?;
-                card.continuation.offer = Some(Offer {
+                let offer = Offer {
                     isolated,
-                    ticket,
+                    ticket: ticket.clone(),
                     cut,
                     generation: card.worker_generation,
                     version: card.draft.version,
                     watermark,
-                });
+                    files: None,
+                };
+                if card.continuation.offers.len() >= 32 {
+                    card.continuation.offers.clear();
+                }
+                card.continuation.offers.insert(ticket, offer.clone());
+                card.continuation.offer = Some(offer);
                 return Ok(vec![update(Update::Preview(preview))]);
             }
             _ => anyhow::bail!("未知的旁聊操作。"),
@@ -1226,76 +1614,155 @@ impl ShellOwner {
         Ok(vec![update(aside.snapshot())])
     }
 
+    pub(super) fn close_card_asides(&mut self, id: &str) -> Result<()> {
+        let Some(pool) = self.asides.get_mut(id) else {
+            return Ok(());
+        };
+        for aside in pool.values_mut() {
+            aside.request_close();
+        }
+        let deadline = Instant::now() + ASIDE_SHUTDOWN_TIMEOUT;
+        // Every request was issued before waiting. One slow worker cannot
+        // prevent any other worker from receiving its shutdown request.
+        loop {
+            if pool.values().all(|aside| {
+                aside.exited()
+                    || aside.shutdown_unconfirmed
+                    || aside
+                        .card
+                        .worker
+                        .shutdown_result()
+                        .is_some_and(|result| result.is_err())
+            }) || Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pool.retain(|_, aside| {
+            if aside.exited() {
+                self.pending.push(conversation_update(
+                    id,
+                    update(Update::AsideClosed {
+                        identity: aside.identity.clone(),
+                    }),
+                ));
+                false
+            } else {
+                aside.shutdown_unconfirmed = true;
+                aside.error = Some("旁聊退出未确认，请重试强制清理后再切回终端。".into());
+                self.pending
+                    .push(conversation_update(id, update(aside.snapshot())));
+                true
+            }
+        });
+        let empty = pool.is_empty();
+        if empty {
+            self.asides.remove(id);
+        }
+        ensure!(empty, "旁聊退出未确认，请重试强制清理；尚未切回终端。");
+        Ok(())
+    }
+
     pub(super) fn poll_asides(&mut self) -> Vec<OwnerEvent> {
         use conversation::ConversationEvent as Event;
         let mut events = Vec::new();
-        self.asides.retain(|id, aside| {
-            if !self.conversation_cards.contains_key(id) && !aside.closing {
-                aside.closing = true;
-                aside.card.worker.request_shutdown();
-            }
-            if aside.closing {
-                if let Some(result) = aside.card.worker.shutdown_result() {
-                    if result.is_err() {
-                        events.push(conversation_update(
-                            id,
-                            message("旁聊未确认退出，请检查任务。"),
-                        ));
+        self.asides.retain(|id, pool| {
+            pool.retain(|_, aside| {
+                let orphaned = self.conversation_cards.get(id).is_none_or(|parent| parent.worker_generation != aside.identity.parent_generation);
+                if orphaned { aside.request_close(); }
+                if aside.closing {
+                    if aside.exited() {
+                        events.push(conversation_update(id, update(Update::AsideClosed { identity: aside.identity.clone() })));
+                        return false;
                     }
-                    events.push(conversation_update(id, update(Update::Closed)));
-                    return false;
-                }
-                return true;
-            }
-            let mut updates = aside.card.poll_events(false, 128);
-            if updates.is_empty() {
-                return true;
-            }
-            aside.card.advance_continuation(&mut updates);
-            let mut redraw = false;
-            for item in updates {
-                match item {
-                    ConversationUpdate::Envelope(envelope) => {
-                        match &envelope.event {
-                            Event::Ready => {
-                                if envelope.meta.session_id == aside.cut.original {
-                                    aside.card.worker.request_shutdown();
-                                    aside.error = Some("未能建立独立会话。".into());
-                                } else {
-                                    aside.ready = true;
-                                }
-                                redraw = true;
-                            }
-                            Event::ApprovalRequested { .. }
-                            | Event::QuestionRequested { .. }
-                            | Event::RequestResolved { .. } => {
-                                // The side worker rechecks its own card, native id,
-                                // generation and request id before accepting an answer.
-                                events.push(conversation_update(
-                                    id,
-                                    update(Update::AsideRequest(envelope.clone())),
-                                ));
-                                redraw = true;
-                            }
-                            Event::MessageDone { .. }
-                            | Event::TurnEnded { .. }
-                            | Event::Error { .. } => redraw = true,
-                            _ => {}
+                    if !aside.shutdown_unconfirmed && (aside.card.worker.shutdown_result().is_some_and(|result| result.is_err())
+                        || aside.close_started.is_some_and(|start| start.elapsed() >= ASIDE_SHUTDOWN_TIMEOUT)) {
+                        aside.shutdown_unconfirmed = true;
+                        aside.error = Some("旁聊退出未确认，请重试强制清理。".into());
+                        eprintln!("[aside] shutdown unconfirmed");
+                        events.push(conversation_update(id, update(aside.snapshot())));
+                    }
+                    // An archived card has no remaining retry button. Keep
+                    // probing independent handles until we can prove exit.
+                    if orphaned && aside.shutdown_unconfirmed
+                        && aside.orphan_retry_at.is_none_or(|at| Instant::now() >= at)
+                    {
+                        aside.orphan_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                        match aside.card.worker.force_reclaim() {
+                            Ok(()) => { aside.reclaimed = true; }
+                            Err(error) => eprintln!("[aside] orphan force reclaim failed: {error}"),
                         }
-                        aside.timeline.apply(envelope);
                     }
-                    ConversationUpdate::State(_) | ConversationUpdate::Receipt(_) => redraw = true,
-                    ConversationUpdate::Error { message, .. } => {
-                        aside.error = Some(message);
-                        redraw = true;
-                    }
-                    _ => {}
+                    return true;
                 }
-            }
-            if redraw {
-                events.push(conversation_update(id, update(aside.snapshot())));
-            }
-            true
+                let mut updates = aside.card.poll_events(false, 128);
+                // Advance only after Ready identity has been checked below.
+                let bad_identity = updates.iter().any(|u| matches!(u,
+                    ConversationUpdate::Envelope(frame) if matches!(frame.event, Event::Ready) && frame.meta.session_id == aside.cut.original));
+                if bad_identity {
+                    aside.error = Some("未能建立独立会话。".into());
+                    aside.card.continuation.first_send = false;
+                    aside.request_close();
+                } else {
+                    if updates.iter().any(|u| matches!(u, ConversationUpdate::Envelope(frame)
+                        if matches!(frame.event, Event::Ready)
+                            && frame.meta.card_id == aside.card.spec.card_id
+                            && frame.meta.provider == aside.card.spec.provider
+                            && frame.meta.generation == aside.card.worker_generation
+                            && aside.card.identity.as_deref() == Some(frame.meta.session_id.as_str()))) {
+                        // Ephemeral side sessions have no DB binding or run.
+                        // Their independent Ready is sufficient in-memory proof.
+                        aside.card.binding_recorded = true;
+                    }
+                    aside.card.advance_continuation(&mut updates);
+                }
+                let mut immediate = false;
+                for item in updates {
+                    match item {
+                        ConversationUpdate::Envelope(frame) => {
+                            match &frame.event {
+                                Event::Ready => { aside.ready = !bad_identity; immediate = true; }
+                                Event::ApprovalRequested { .. } | Event::QuestionRequested { .. } | Event::RequestResolved { .. } => {
+                                    events.push(conversation_update(id, update(Update::AsideRequest { identity: aside.identity.clone(), frame: frame.clone() })));
+                                    immediate = true;
+                                }
+                                Event::MessageDone { role: conversation::MessageRole::Assistant, item_id, .. } => {
+                                    if aside.completed_items.insert((frame.meta.generation, item_id.clone())) { aside.completed_replies += 1; }
+                                    immediate = true;
+                                }
+                                Event::TurnEnded { .. } | Event::Error { .. } => immediate = true,
+                                Event::MessageDelta { .. } => aside.dirty = true,
+                                _ => {}
+                            }
+                            aside.timeline.apply(frame);
+                        }
+                        ConversationUpdate::Receipt(receipt) => {
+                            if receipt.accepted { aside.acknowledged_send = aside.pending_send.take(); }
+                            else if let Some(send_request_id) = aside.pending_send.take() {
+                                events.push(conversation_update(id, update(Update::AsideError { identity: aside.identity.clone(),
+                                    send_request_id: Some(send_request_id), message: "发送结果未确认，请核对旁聊记录；不会自动重发。".into() })));
+                            }
+                            immediate = true;
+                        }
+                        ConversationUpdate::State(_) => immediate = true,
+                        ConversationUpdate::Error { message, .. } => {
+                            let send_request_id = aside.pending_send.take();
+                            aside.error = Some(message.clone());
+                            events.push(conversation_update(id, update(Update::AsideError { identity: aside.identity.clone(), send_request_id, message })));
+                            immediate = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if immediate || aside.dirty && aside.last_projection.elapsed() >= ASIDE_STREAM_INTERVAL {
+                    events.push(conversation_update(id, update(aside.snapshot())));
+                    aside.dirty = false;
+                    aside.last_projection = Instant::now();
+                }
+                true
+            });
+            !pool.is_empty()
         });
         events
     }

@@ -377,13 +377,16 @@ impl Composer {
         self.transition.cancel_binding();
     }
 
-    fn lose_owner(&mut self) {
+    fn lose_owner(&mut self) { self.reset_owner(true); }
+
+    fn reset_owner(&mut self, clear_asides: bool) {
         self.invalidate_drawer();
         self.transition.disconnect();
         self.facts = SessionFacts::default();
         #[cfg(target_os = "macos")]
         self.continuation.cancel_voice();
         self.continuation.clear_queue();
+        if clear_asides { self.continuation.clear_asides(); }
         self.close_panel();
         self.archive = None;
         self.goal_editor = None;
@@ -472,7 +475,9 @@ impl Composer {
             .is_some_and(|old| old.scope != snap.scope || old.provider != snap.provider);
         if changed_scope {
             self.tray = None;
-            self.lose_owner();
+            let provider_changed = self.catalog.as_ref().is_some_and(|old| old.provider != snap.provider);
+            self.reset_owner(provider_changed);
+            self.continuation.rebind_asides(snap.scope);
         } else if snap.provider == ProviderId::Claude
             && let Some(next) = &mut self.next_setting
             && let Some(old) = &self.catalog
@@ -900,6 +905,7 @@ impl ConversationView {
             source_version,
         };
         let panel = match kind {
+            DrawerKind::Aside => RightDrawer::Aside { card_id },
             DrawerKind::GitDiff => RightDrawer::GitDiff { card_id },
             DrawerKind::Files => RightDrawer::Files { card_id },
             DrawerKind::Details => RightDrawer::Details { card_id },

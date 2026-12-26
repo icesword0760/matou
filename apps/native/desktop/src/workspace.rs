@@ -4422,6 +4422,7 @@ pub struct Workspace {
     control_focus: HashMap<&'static str, FocusHandle>,
     tab_controls: HashMap<String, [FocusHandle; 2]>,
     card_controls: HashMap<String, FocusHandle>,
+    aside_controls: HashMap<String, FocusHandle>,
     card_history_controls: HashMap<String, FocusHandle>,
     remove_card_controls: HashMap<String, FocusHandle>,
     fork_controls: HashMap<String, [FocusHandle; 4]>,
@@ -5710,6 +5711,7 @@ impl Workspace {
                 .collect(),
             tab_controls: HashMap::new(),
             card_controls: HashMap::new(),
+            aside_controls: HashMap::new(),
             card_history_controls: HashMap::new(),
             remove_card_controls: HashMap::new(),
             fork_controls: HashMap::new(),
@@ -8691,6 +8693,7 @@ impl Workspace {
                     self.storage_fault_feedback.remove(&id);
                     self.history_gap_notices.remove(&id);
                     self.card_controls.remove(&id);
+                    self.aside_controls.remove(&id);
                     self.card_history_controls.remove(&id);
                     self.remove_card_controls.remove(&id);
                     self.fork_controls.remove(&id);
@@ -10134,6 +10137,7 @@ impl Workspace {
                     window.blur();
                 }
                 self.card_controls.remove(id);
+                self.aside_controls.remove(id);
                 self.card_history_controls.remove(id);
                 self.recovery.remove(id);
                 self.deferred_previews.remove(id);
@@ -10145,6 +10149,7 @@ impl Workspace {
                 continue;
             }
             if card_history_provider(node).is_some() {
+                self.aside_controls.entry(id.to_owned()).or_insert_with(|| cx.focus_handle().tab_stop(true));
                 self.card_history_controls
                     .entry(id.to_owned())
                     .or_insert_with(|| cx.focus_handle().tab_stop(true));
@@ -19781,6 +19786,105 @@ impl Workspace {
         }
     }
 
+    fn aside_header_button(
+        &self,
+        id: &str,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        use crate::right_drawer::AsideStatus::*;
+        let (count, status) = self.conversation_view(id)?.read(cx).aside_badge(cx)?;
+        let focus = self.aside_controls.get(id)?;
+        let palette = self.theme_palette().cards;
+        let label = match status {
+            Unconfirmed => self
+                .locale
+                .text("旁聊退出未确认", "Side chat shutdown unconfirmed"),
+            Waiting => self
+                .locale
+                .text("旁聊待审批或回答", "Side chat needs input"),
+            Unread => self.locale.text("旁聊有新回复", "New side chat reply"),
+            Running => self.locale.text("旁聊处理中", "Side chat in progress"),
+            Selected => self.locale.text("正在查看旁聊", "Viewing side chats"),
+            Read => self.locale.text("打开旁聊", "Open side chats"),
+        };
+        let color = match status {
+            Unconfirmed | Waiting => rgb(0xe18724),
+            Unread => rgb(0xef4444),
+            Running => rgb(0xf6ae35),
+            Selected => rgba(palette.action_text_hover),
+            Read => rgba(palette.action_text),
+        };
+        let dot = div().flex_none().size(px(6.)).rounded_full().bg(color);
+        let dot = if status == Running && !reduced_motion() {
+            dot.with_animation(
+                "aside-progress",
+                Animation::new(Duration::from_millis(1350))
+                    .repeat()
+                    .with_easing(bounce(ease_in_out)),
+                |dot, t| dot.opacity(0.35 + 0.65 * t),
+            )
+            .into_any_element()
+        } else {
+            dot.into_any_element()
+        };
+        let target = id.to_owned();
+        let title = if width < 460. {
+            format!("{count}")
+        } else if status == Unconfirmed {
+            self.locale
+                .text("旁聊退出未确认", "Stop unconfirmed")
+                .to_owned()
+        } else {
+            format!("{} {count}", self.locale.text("旁聊", "Side"))
+        };
+        let icon_color = if matches!(status, Unconfirmed | Selected) {
+            color
+        } else {
+            rgba(palette.action_text)
+        };
+        Some(
+            self.button(
+                div()
+                    .id(SharedString::from(format!("aside-header-{id}")))
+                    .debug_selector(|| "aside-header-badge".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(23.))
+                    .px(px(if width < 460. { 6. } else { 8. }))
+                    .rounded_full()
+                    .text_size(px(11.))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .bg(rgba(palette.action_hover))
+                    .text_color(icon_color)
+                    .when(status == Selected, |v| v.border_1().border_color(color))
+                    .hover(move |v| v.text_color(rgba(palette.action_text_hover)))
+                    .child(
+                        svg()
+                            .path("icons/message-circle.svg")
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(icon_color),
+                    )
+                    .child(title)
+                    .child(dot)
+                    .tooltip(move |_, cx| cx.new(|_| CardTooltip(label.into())).into()),
+                focus,
+                move |ws, _, cx| {
+                    if let Some(view) = ws.conversation_view(&target)
+                        && view.read(cx).aside_badge(cx).is_some()
+                    {
+                        view.update(cx, |v, cx| v.open_asides(cx));
+                    }
+                },
+                cx,
+            ),
+        )
+    }
+
     fn card_history_button(&self, id: &str, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let focus = self.card_history_controls.get(id)?;
         let target = id.to_owned();
@@ -19790,6 +19894,7 @@ impl Workspace {
             self.button(
                 div()
                     .id(SharedString::from(format!("session-history-open-{id}")))
+                    .debug_selector(|| "aside-adjacent-history".into())
                     .size(px(24.))
                     .flex_none()
                     .flex()
@@ -25335,6 +25440,9 @@ impl Render for Workspace {
                         )
                     }).flatten());
                 if let Some(node) = node {
+                    if !choose_stage {
+                        actions = actions.children(self.aside_header_button(id, width, cx));
+                    }
                     actions = actions.children(
                         card_header_actions(node, self.scene_membership_count() > 1)
                         .filter(|action| {
@@ -31061,6 +31169,63 @@ mod conversation_workspace_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn right_drawer_aside_header_is_lazy_compact_and_reopens_the_same_tab() {
+        let mut app = TestAppContext::single();
+        let root = tempfile::tempdir().unwrap();
+        let card = "aside-header";
+        let (host, _) = open(&mut app, root.path(), card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(1400.), px(840.)));
+        let draw = |visual: &mut VisualTestContext| visual.update(|w, cx| w.draw(cx).clear());
+        draw(&mut visual);
+        assert!(visual.debug_bounds("aside-header-badge").is_none());
+        host.update(&mut app, |ws, _, cx| {
+            ws.custom_card_widths.insert(card.into(), 700.);
+            ws.conversation_view(card)
+                .unwrap()
+                .update(cx, |v, cx| v.open_asides(cx));
+        })
+        .unwrap();
+        draw(&mut visual);
+        let wide = visual
+            .debug_bounds("aside-header-badge")
+            .expect("visible badge");
+        let history = visual.debug_bounds("aside-adjacent-history").unwrap();
+        assert!(wide.right() <= history.left());
+        let tab = host
+            .update(&mut app, |ws, _, cx| {
+                let token = ws
+                    .conversation_view(card)
+                    .unwrap()
+                    .read(cx)
+                    .drawer_token()
+                    .unwrap();
+                ws.right_drawer.close();
+                ws.custom_card_widths.insert(card.into(), 430.);
+                cx.notify();
+                token.source_version
+            })
+            .unwrap();
+        // The carousel enforces a viewport-relative minimum manual width.
+        visual.simulate_resize(size(px(780.), px(840.)));
+        draw(&mut visual);
+        let compact = visual.debug_bounds("aside-header-badge").unwrap();
+        assert!(compact.size.width < wide.size.width, "{compact:?} {wide:?}");
+        visual.simulate_click(compact.center(), Modifiers::default());
+        draw(&mut visual);
+        host.update(&mut app, |ws, _, cx| {
+            let view = ws.conversation_view(card).unwrap().read(cx);
+            assert_eq!(view.drawer_token().unwrap().source_version, tab);
+            assert_eq!(
+                view.aside_badge(cx),
+                Some((1, crate::right_drawer::AsideStatus::Selected))
+            );
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn right_drawer_a15_last_approval_and_a17_notification_focus() {
         let mut app = TestAppContext::single();
         let root = tempfile::tempdir().unwrap();
@@ -31119,8 +31284,8 @@ mod conversation_workspace_tests {
         let drawer = visual.debug_bounds("right-drawer").unwrap();
         assert_eq!(drawer.size.width, px(410.));
         assert_eq!(drawer.right(), px(1500.));
-        assert_eq!(drawer.top(), px(0.));
-        assert_eq!(drawer.bottom(), px(860.));
+        assert!(drawer.top() > px(0.) && drawer.top() <= px(64.), "drawer must stay below topbar: {drawer:?}");
+        assert!(drawer.bottom() < px(860.) && drawer.bottom() >= px(790.), "drawer must stay above footer: {drawer:?}");
         assert_eq!(before, geometry(&mut app));
         assert!(visual.debug_bounds("notification-panel").is_some());
         host.update(&mut app, |ws, w, cx| {

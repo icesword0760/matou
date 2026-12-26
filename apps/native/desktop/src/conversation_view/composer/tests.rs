@@ -5016,7 +5016,6 @@ fn right_drawer_switch_invalidates_old_requests_without_touching_draft() {
 
 #[::core::prelude::v1::test]
 fn right_drawer_a16_escape_cancels_only_focused_preedit() {
-    use matou_native_runtime::conversation::continuation::Update;
     let mut h = Harness::new("留下");
     h.update(|v, _, cx| v.session_details("test".into(), None, vec![], false, vec![], cx));
     h.visual.update(|w, cx| w.draw(cx).clear());
@@ -5032,17 +5031,11 @@ fn right_drawer_a16_escape_cancels_only_focused_preedit() {
         assert_eq!(v.input.draft.read(cx).text, "留下");
         assert!(v.drawer_token().is_some());
         v.dismiss_drawer(cx);
-        v.receive_continuation(
-            Update::Aside {
-                busy: false,
-                rows: vec![],
-                error: None,
-            },
-            cx,
-        );
+        v.open_asides(cx);
     });
     h.visual.update(|w, cx| w.draw(cx).clear());
     h.update(|v, w, cx| {
+        w.focus(&v.aside_editor_for_test().read(cx).focus);
         v.aside_editor_for_test().update(cx, |e, cx| {
             e.replace_and_mark_text_in_range(None, "pin", None, w, cx)
         });
@@ -5258,5 +5251,399 @@ fn right_drawer_files_open_browse_and_reconnect() {
         );
         assert!(!v.drawer_accepts(&token));
         assert_eq!(v.input.draft.read(cx).text, "preserve");
+    });
+}
+
+fn aside_snapshot(
+    identity: matou_native_runtime::conversation::continuation::AsideIdentity,
+    send_request_id: Option<u64>,
+    completed_replies: u64,
+) -> matou_native_runtime::conversation::continuation::Update {
+    use matou_native_runtime::conversation::continuation::{AsidePhase, Line, Update};
+    Update::AsideSnapshot {
+        identity,
+        phase: AsidePhase::Idle,
+        send_request_id,
+        completed_replies,
+        permission: "Permission unverified · approval required".into(),
+        error: None,
+        can_abandon_remote: false,
+        rows: vec![Line {
+            user: false,
+            text: "reply".into(),
+            time: None,
+        }],
+    }
+}
+
+#[::core::prelude::v1::test]
+fn aside_lazy_tabs_cap_and_a12_stale_close_preserves_new_tab() {
+    use matou_native_runtime::conversation::continuation::Update;
+    let mut h = Harness::new("main draft");
+    h.update(|v, _, cx| {
+        v.composer.card = Some("card".into());
+        v.open_asides(cx);
+        let old = v.aside_test_ids()[0].clone();
+        v.receive_continuation(
+            Update::AsideClosed {
+                identity: old.clone(),
+            },
+            cx,
+        );
+        v.open_asides(cx);
+        let fresh = v.aside_test_ids()[0].clone();
+        assert_ne!(old, fresh);
+        let token = v.drawer_token().unwrap();
+        v.receive_continuation(Update::AsideClosed { identity: old }, cx);
+        assert_eq!(v.aside_test_ids(), vec![fresh]);
+        assert_eq!(v.drawer_token().unwrap(), token);
+        for _ in 0..8 {
+            v.aside_test_add(cx);
+        }
+        assert_eq!(v.aside_test_ids().len(), 5);
+        assert_eq!(v.input.draft.read(cx).text, "main draft");
+    });
+    assert!(
+        h.requests.lock().unwrap().is_empty(),
+        "DraftOnly must never launch a worker"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn aside_send_receipt_clears_only_exact_request_and_unmodified_editor() {
+    use matou_native_runtime::conversation::continuation::Action;
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        v.aside_editor_for_test()
+            .update(cx, |e, cx| e.set_model_text("first".into(), cx));
+        v.aside_test_send(cx);
+    });
+    let (identity, send_id) = match h.requests.lock().unwrap().last().unwrap() {
+        ComposerRequest::Continuation {
+            action:
+                Action::CreateAside {
+                    identity,
+                    send_request_id,
+                    ..
+                },
+            ..
+        } => (identity.clone(), *send_request_id),
+        _ => panic!("first message must lazily create its worker"),
+    };
+    h.update(|v, _, cx| {
+        v.receive_continuation(aside_snapshot(identity.clone(), Some(send_id + 100), 0), cx);
+        assert_eq!(v.aside_editor_for_test().read(cx).text, "first");
+        v.aside_editor_for_test()
+            .update(cx, |e, cx| e.set_model_text("new typing".into(), cx));
+        v.receive_continuation(aside_snapshot(identity.clone(), Some(send_id), 1), cx);
+        assert_eq!(v.aside_editor_for_test().read(cx).text, "new typing");
+        v.aside_test_send(cx);
+    });
+    let second = match h.requests.lock().unwrap().last().unwrap() {
+        ComposerRequest::Continuation {
+            action: Action::Ask {
+                send_request_id, ..
+            },
+            ..
+        } => *send_request_id,
+        _ => panic!("later messages must reuse the thread"),
+    };
+    h.update(|v, _, cx| {
+        v.receive_continuation(aside_snapshot(identity, Some(second), 2), cx);
+        assert!(v.aside_editor_for_test().read(cx).text.is_empty());
+        assert_eq!(v.input.draft.read(cx).text, "main");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_a11_request_identity_keeps_approval_entities_separate() {
+    use matou_native_runtime::conversation::continuation::Update;
+    use matou_native_runtime::conversation::{ConversationEvent, EventEnvelope, EventMeta};
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.composer.card = Some("card".into());
+        v.open_asides(cx);
+        v.aside_test_add(cx);
+        let ids = v.aside_test_ids();
+        let views = v.aside_test_requests();
+        assert_ne!(views[0], views[1]);
+        for (n, identity) in ids.iter().enumerate() {
+            v.receive_continuation(
+                Update::AsideRequest {
+                    identity: identity.clone(),
+                    frame: EventEnvelope {
+                        meta: EventMeta {
+                            card_id: "card".into(),
+                            session_id: format!("side-{n}"),
+                            generation: 1,
+                            sequence: 1,
+                            provider: ProviderId::Codex,
+                        },
+                        event: ConversationEvent::ApprovalRequested {
+                            request_id: format!("request-{n}"),
+                            tool_id: None,
+                            tool: "Write".into(),
+                            input: serde_json::json!({"path":format!("file-{n}")}),
+                            options: vec![],
+                            supports_updated_input: false,
+                        },
+                    },
+                },
+                cx,
+            );
+        }
+        assert!(
+            views
+                .iter()
+                .all(|view| view.read(cx).pinned_request.is_some())
+        );
+        for (n, view) in views.iter().enumerate() {
+            let sent = view.read(cx).send_command.as_ref().unwrap()(
+                matou_native_runtime::conversation::WorkerCommand::AnswerApproval {
+                    meta: EventMeta {
+                        card_id: "card".into(),
+                        session_id: format!("side-{n}"),
+                        generation: 1,
+                        sequence: 1,
+                        provider: ProviderId::Codex,
+                    },
+                    request_id: format!("request-{n}"),
+                    decision: matou_native_runtime::conversation::ApprovalDecision::Cancel,
+                },
+            );
+            assert!(sent);
+        }
+        let first = views[0].read(cx).pinned_request.clone();
+        let mut stale = ids[0].clone();
+        stale.worker_generation += 1;
+        v.receive_continuation(Update::AsideClosed { identity: stale }, cx);
+        assert_eq!(v.aside_test_ids(), ids);
+        assert!(first.is_some());
+        assert_eq!(v.input.draft.read(cx).text, "main");
+    });
+    let requests = h.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (n, request) in requests.iter().enumerate() {
+        let ComposerRequest::Continuation {
+            action:
+                matou_native_runtime::conversation::continuation::Action::AsideApprove {
+                    identity,
+                    request_id,
+                    ..
+                },
+            ..
+        } = request
+        else {
+            panic!("expected isolated approval");
+        };
+        assert_eq!(request_id, &format!("request-{n}"));
+        assert_eq!(identity.parent_card_id, "card");
+        if n == 1 {
+            let ComposerRequest::Continuation {
+                action:
+                    matou_native_runtime::conversation::continuation::Action::AsideApprove {
+                        identity: first,
+                        ..
+                    },
+                ..
+            } = &requests[0]
+            else {
+                unreachable!()
+            };
+            assert_ne!(identity, first);
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn aside_a14_background_reply_records_unread_without_reopening_other_workspace() {
+    use crate::right_drawer::AsideStatus;
+    let mut h = Harness::new("main");
+    let host = DrawerHost::default();
+    h.update(|v, _, cx| {
+        v.workspace_id = Some("workspace-a".into());
+        v.bind_drawer(host.clone(), "card-a");
+        v.open_asides(cx);
+        let identity = v.aside_test_ids()[0].clone();
+        host.close();
+        let other = cx.new(|cx| ConversationView::new(v.skin.clone(), cx));
+        other.update(cx, |other, cx| {
+            other.workspace_id = Some("workspace-b".into());
+            other.bind_drawer(host.clone(), "card-b");
+            other.session_details("Other workspace".into(), None, vec![], false, vec![], cx);
+        });
+        let foreground = host.0.borrow().token.clone();
+        v.receive_continuation(aside_snapshot(identity, None, 1), cx);
+        assert_eq!(v.aside_badge(cx), Some((1, AsideStatus::Unread)));
+        assert_eq!(host.0.borrow().token, foreground);
+        assert_eq!(host.card().as_deref(), Some("card-b"));
+        assert_eq!(v.input.draft.read(cx).text, "main");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_a13_recovery_uses_force_channel_and_explicit_abandon_confirmation() {
+    use matou_native_runtime::conversation::continuation::{Action, AsidePhase, Update};
+    let mut h = Harness::new("main");
+    let mut identity = None;
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        let id = v.aside_test_ids()[0].clone();
+        identity = Some(id.clone());
+        v.receive_continuation(
+            Update::AsideSnapshot {
+                identity: id,
+                phase: AsidePhase::ShutdownUnconfirmed,
+                rows: vec![],
+                permission: "Remote state unconfirmed".into(),
+                error: Some("stop_unconfirmed".into()),
+                can_abandon_remote: true,
+                send_request_id: None,
+                completed_replies: 0,
+            },
+            cx,
+        );
+    });
+    h.click("aside-reclaim");
+    assert!(
+        matches!(h.requests.lock().unwrap().last(), Some(ComposerRequest::Continuation {
+        action: Action::ForceReclaim { identity: id }, .. }) if Some(id)==identity.as_ref())
+    );
+    let count = h.requests.lock().unwrap().len();
+    h.click("aside-abandon");
+    assert_eq!(
+        h.requests.lock().unwrap().len(),
+        count,
+        "first click must only reveal confirmation"
+    );
+    h.click("aside-abandon");
+    assert!(
+        matches!(h.requests.lock().unwrap().last(), Some(ComposerRequest::Continuation {
+        action: Action::AbandonRemote { identity: id }, .. }) if Some(id)==identity.as_ref())
+    );
+    h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "main"));
+}
+
+#[::core::prelude::v1::test]
+fn aside_bring_back_appends_visible_answer_without_sending() {
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        v.receive_continuation(aside_snapshot(v.aside_test_ids()[0].clone(), None, 1), cx);
+    });
+    h.click("bring-back-0");
+    h.update(|v, _, cx| {
+        assert!(v.input.draft.read(cx).text.contains("reply"));
+        assert!(v.input.draft.read(cx).text.starts_with("main"));
+        assert!(v.drawer_token().is_none());
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    assert!(h.actions.lock().unwrap().iter().all(|a| !matches!(
+        a,
+        ConversationAction::Worker(matou_native_runtime::conversation::WorkerCommand::Send(_))
+    )));
+}
+
+#[::core::prelude::v1::test]
+fn aside_bring_back_stale_tab_and_closed_drawer_tokens_are_rejected() {
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        let old = v.drawer_token().unwrap();
+        v.aside_test_add(cx);
+        assert!(!v.aside_bring_back(&old, "wrong tab", cx));
+        let current = v.drawer_token().unwrap();
+        v.dismiss_drawer(cx);
+        assert!(!v.aside_bring_back(&current, "closed drawer", cx));
+        assert_eq!(v.input.draft.read(cx).text, "main");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_cleanup_bypasses_parent_lock_catalog_and_failed_ipc_can_retry() {
+    use matou_native_runtime::conversation::continuation::{Action, AsidePhase, Update};
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        let identity = v.aside_test_ids()[0].clone();
+        v.receive_continuation(
+            Update::AsideSnapshot {
+                identity: identity.clone(),
+                phase: AsidePhase::ShutdownUnconfirmed,
+                rows: vec![],
+                permission: "unknown".into(),
+                error: None,
+                can_abandon_remote: false,
+                send_request_id: None,
+                completed_replies: 0,
+            },
+            cx,
+        );
+        v.composer.catalog = None;
+        v.set_engine(EngineState::Recovering, cx);
+        v.open_asides(cx);
+    });
+    h.click("aside-reclaim");
+    assert!(matches!(
+        h.requests.lock().unwrap().last(),
+        Some(ComposerRequest::Continuation {
+            scope: 0,
+            action: Action::ForceReclaim { .. }
+        })
+    ));
+    h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "main"));
+}
+
+#[::core::prelude::v1::test]
+fn aside_scope_refresh_retains_thread_and_updates_approval_dispatch_scope() {
+    use matou_native_runtime::conversation::{ApprovalDecision, EventMeta, WorkerCommand};
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        let ids = v.aside_test_ids();
+        let mut next = snapshot(ProviderId::Codex, 2);
+        next.scope = 99;
+        v.install_composer(next, cx);
+        assert_eq!(v.aside_test_ids(), ids);
+        assert!(v.aside_test_requests()[0]
+            .read(cx)
+            .send_command
+            .as_ref()
+            .unwrap()(WorkerCommand::AnswerApproval {
+            meta: EventMeta {
+                card_id: "card".into(),
+                session_id: "side".into(),
+                generation: 1,
+                sequence: 1,
+                provider: ProviderId::Codex
+            },
+            request_id: "approval".into(),
+            decision: ApprovalDecision::Cancel,
+        }));
+    });
+    assert!(matches!(
+        h.requests.lock().unwrap().last(),
+        Some(ComposerRequest::Continuation { scope: 99, .. })
+    ));
+}
+
+#[::core::prelude::v1::test]
+fn aside_failed_close_ipc_preserves_retry_without_entering_closing() {
+    use crate::right_drawer::AsideStatus;
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        let identity = v.aside_test_ids()[0].clone();
+        v.receive_continuation(aside_snapshot(identity.clone(), None, 0), cx);
+        v.composer.request = Some(Arc::new(|_| false));
+        v.aside_test_close(identity.clone(), cx);
+        assert!(v.drawer_token().is_some());
+        assert_eq!(v.aside_badge(cx), Some((1, AsideStatus::Selected)));
+        v.composer.request = Some(Arc::new(|_| true));
+        v.aside_test_close(identity, cx);
+        assert!(v.drawer_token().is_none());
+        assert_eq!(v.aside_badge(cx), Some((1, AsideStatus::Running)));
+        assert_eq!(v.input.draft.read(cx).text, "main");
     });
 }

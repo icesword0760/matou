@@ -224,6 +224,8 @@ impl CodexAdapter {
         self.next_rpc = 0;
         self.sequence = 0;
         self.process = Some(self.open_client(expected)?);
+        self.process.as_ref().unwrap().register_reclaim(&self.shutdown_signal)
+            .map_err(|error| failure("stop_unconfirmed", error, true))?;
         match self.handshake(expected) {
             Ok((thread_id, history)) => {
                 self.session_id = Some(thread_id.clone());

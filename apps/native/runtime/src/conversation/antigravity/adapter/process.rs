@@ -134,6 +134,10 @@ pub(super) fn spawn(
 }
 
 impl Process {
+    pub(super) fn register_reclaim(&self, signal: &crate::conversation::ShutdownSignal) -> io::Result<()> {
+        self.owner.register_reclaim(signal)
+    }
+
     pub(super) async fn run(
         mut self,
         protocol: impl Future<Output = ProtocolResult>,

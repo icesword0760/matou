@@ -255,6 +255,8 @@ impl ClaudeAdapter {
             ]);
         }
         self.process = Some(ClaudeProcess::spawn(&launch, &self.spec.cwd, flag, &id)?);
+        self.process.as_ref().unwrap().register_reclaim(&self.shutdown_signal)
+            .map_err(|error| adapter_error("stop_unconfirmed", error.to_string(), true))?;
         let request_id = request_id();
         let outcome = self
             .write(&ClaudeOutbound::Initialize {

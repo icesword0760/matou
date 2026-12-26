@@ -320,6 +320,7 @@ impl AntigravityAdapter {
         // A stop can immediately follow a prompt, before the bridge dequeues it.
         let (commands, incoming_commands) = async_channel::bounded(2);
         let (stop, shutdown) = oneshot::channel();
+        let reclaim = self.shutdown_signal.clone();
         let thread = thread::Builder::new()
             .name("matou-antigravity-acp".into())
             .spawn(move || {
@@ -336,6 +337,7 @@ impl AntigravityAdapter {
                             incoming_commands,
                             events.clone(),
                             shutdown,
+                            reclaim,
                         ))
                     });
                 if let Err(error) = result {
@@ -880,6 +882,7 @@ async fn run_connection(
     commands: async_channel::Receiver<BridgeCommand>,
     events: Sender<WireEvent>,
     shutdown: oneshot::Receiver<()>,
+    reclaim: crate::conversation::ShutdownSignal,
 ) -> Result<(), AdapterError> {
     // SDK dispatch can already have seen a revocation behind the adapter's
     // bounded poll batch. Check again on this same single-threaded writer.
@@ -900,6 +903,7 @@ async fn run_connection(
     let notifications = events.clone();
     let requests = events.clone();
     let (launch, process) = process::spawn(launch.config()).map_err(worker_gone)?;
+    process.register_reclaim(&reclaim).map_err(worker_gone)?;
     let (foreground, finished) = oneshot::channel();
     let protocol = Client
         .v1()

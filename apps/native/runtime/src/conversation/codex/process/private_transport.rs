@@ -514,6 +514,11 @@ pub(super) struct Workers {
 }
 
 impl Workers {
+    pub(super) fn register_reclaim(&self, signal: &crate::conversation::ShutdownSignal) -> io::Result<()> {
+        if let Some(process) = &self.listener.process { process.register_reclaim(signal)?; }
+        Ok(())
+    }
+
     pub(super) fn stop(mut self, process: SessionProcess) -> Result<(), AdapterError> {
         stop_process(process, std::mem::take(&mut self.threads))?;
         self.confirmed = true;

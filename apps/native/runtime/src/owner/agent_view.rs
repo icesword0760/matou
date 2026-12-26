@@ -353,7 +353,6 @@ impl ShellOwner {
                         || c.outbox.active()
                 })
                 || record.continuations.blocks_switch()
-                || self.asides.contains_key(id)
                 || record.switching
                 || record.switch_failure.is_some()
                 || (effective_mode == ConversationMode::Terminal && !self.has_shell_worker(id));
@@ -427,10 +426,26 @@ impl ShellOwner {
         // Switch every idle card that passes its preflight probe. If an
         // individual card cannot switch right now, skip it undisturbed rather
         // than blocking all other idle cards.
+        // A stalled card must not delay the shutdown signal to other cards.
+        if target == ConversationMode::Terminal {
+            for (id, _) in &participants {
+                if let Some(tabs) = self.asides.get_mut(id) {
+                    for aside in tabs.values_mut() {
+                        aside.request_close();
+                    }
+                }
+            }
+        }
         let mut active_participants = Vec::with_capacity(participants.len());
         for (id, name) in participants {
-            let attempt =
-                self.switch_action(root, &id, ConversationAction::SetMode { mode: target });
+            let cleanup = if target == ConversationMode::Terminal {
+                self.close_card_asides(&id)
+            } else {
+                Ok(())
+            };
+            let attempt = cleanup.and_then(|_| {
+                self.switch_action(root, &id, ConversationAction::SetMode { mode: target })
+            });
             if attempt.is_err() || !self.mode_switches.contains_key(&id) {
                 self.switch_approvals.remove(&id);
                 self.mode_switches.remove(&id);
@@ -726,6 +741,7 @@ impl ShellOwner {
         if !card.ready_for_terminal(pending.since)? {
             return Ok(false);
         }
+        self.close_card_asides(id)?;
         self.switch_action(
             root,
             id,

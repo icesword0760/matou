@@ -3,12 +3,224 @@
 use std::{
     io,
     process::{Child, Command},
+    sync::{Arc, Mutex},
 };
+
+#[cfg(any(unix, test))]
+use std::time::{Duration, Instant};
+
+/// Independent OS resources; this never locks the adapter or worker join.
+#[derive(Default)]
+pub(super) struct ReclaimRegistry {
+    resources: Mutex<Vec<ReclaimHandle>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone)]
+pub(super) struct ReclaimHandle {
+    operation: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
+    // 0 = connected/unverified, 1 = disconnected and stopped, 2 = stop_unconfirmed.
+    remote: Option<Arc<std::sync::atomic::AtomicU8>>,
+}
+
+impl ReclaimRegistry {
+    pub(super) fn register(&self, handle: ReclaimHandle) -> io::Result<()> {
+        let mut resources = self.resources.lock().unwrap();
+        // A child racing force close must be reclaimed before it can escape.
+        resources.push(handle);
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            // Keep the handle even on failure so the next forced retry still
+            // owns the child created concurrently with shutdown.
+            (resources.last().unwrap().operation)()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn force_reclaim(&self) -> anyhow::Result<()> {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let resources = self.resources.lock().unwrap();
+        anyhow::ensure!(
+            !resources.is_empty(),
+            "No independent resource handle registered; shutdown remains unconfirmed"
+        );
+        let mut failures = Vec::new();
+        for handle in resources.iter() {
+            if let Err(error) = (handle.operation)() {
+                failures.push(error.to_string());
+            }
+        }
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+
+    pub(super) fn can_abandon_remote(&self) -> bool {
+        let resources = self.resources.lock().unwrap();
+        let status = |handle: &ReclaimHandle| {
+            handle
+                .remote
+                .as_ref()
+                .map(|state| state.load(std::sync::atomic::Ordering::Acquire))
+        };
+        !resources.is_empty()
+            && resources
+                .iter()
+                .all(|handle| matches!(status(handle), Some(1 | 2)))
+            && resources.iter().any(|handle| status(handle) == Some(2))
+    }
+
+    /// Install only for a connection without an owned local provider process.
+    /// Disconnect and the fresh stop probe are independent of adapter polling.
+    pub(super) fn register_remote(
+        self: &Arc<Self>,
+        disconnect: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+        probe_stopped: impl Fn() -> io::Result<bool> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        self.register(ReclaimHandle { remote: Some(state.clone()), operation: Arc::new(move || {
+            state.store(0, std::sync::atomic::Ordering::Release);
+            disconnect()?;
+            match probe_stopped() {
+                Ok(true) => {
+                    state.store(1, std::sync::atomic::Ordering::Release);
+                    Ok(())
+                },
+                Ok(false) => {
+                    state.store(2, std::sync::atomic::Ordering::Release);
+                    Err(io::Error::other("stop_unconfirmed: local connection disconnected; remote stop not confirmed"))
+                }
+                Err(error) => Err(error),
+            }
+        }) })
+    }
+}
+
+#[cfg(unix)]
+struct UnixReclaim(Mutex<Option<UnixGroup>>);
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct UnixGroup {
+    id: i32,
+    birth: Option<(u64, u64)>,
+}
+
+#[cfg(target_os = "macos")]
+fn process_birth(pid: i32) -> io::Result<Option<(u64, u64)>> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    let read = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size as i32)
+    };
+    if read == size as i32 {
+        let info = unsafe { info.assume_init() };
+        return Ok(Some((info.pbi_start_tvsec, info.pbi_start_tvusec)));
+    }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) {
+        Ok(None)
+    } else { Err(error) }
+}
+
+#[cfg(target_os = "linux")]
+fn process_birth(pid: i32) -> io::Result<Option<(u64, u64)>> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let start = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .and_then(|start| start.parse().ok())
+        .ok_or_else(|| io::Error::other("process birth identity unavailable"))?;
+    Ok(Some((start, 0)))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn process_birth(_pid: i32) -> io::Result<Option<(u64, u64)>> {
+    Err(io::Error::other("independent process identity unsupported"))
+}
+
+#[cfg(unix)]
+impl UnixReclaim {
+    fn exists(group: i32) -> io::Result<bool> {
+        if unsafe { libc::killpg(group, 0) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
+    fn confirm_gone(&self) -> io::Result<()> {
+        let mut group = self.0.lock().unwrap();
+        if let Some(owner) = *group
+            && !Self::exists(owner.id)?
+        {
+            *group = None;
+        }
+        Ok(())
+    }
+
+    fn force(&self) -> io::Result<()> {
+        let mut slot = self.0.lock().unwrap();
+        let Some(owner) = *slot else {
+            return Ok(());
+        };
+        let group = owner.id;
+        // A normally reaped group may later have its numerical ID recycled.
+        // Never signal a replacement group leader with a different birth time.
+        if let Some(current) = process_birth(group)? {
+            match owner.birth {
+                Some(original) if original != current => { *slot = None; return Ok(()); }
+                None => return Err(io::Error::other("cannot verify conversation process ownership")),
+                _ => (),
+            }
+        }
+        if unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // Reap only our own group leader if its worker is stuck. Child::wait
+            // may subsequently report ECHILD; its cached graceful result remains
+            // separate from this verified OS reclamation result.
+            unsafe {
+                libc::waitpid(group, std::ptr::null_mut(), libc::WNOHANG);
+            }
+            // On macOS a dying child can briefly report EPERM to killpg(0)
+            // until reaped. Only ESRCH proves that all group members exited.
+            match Self::exists(group) {
+                Ok(false) => break,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+                    && Instant::now() < deadline => {}
+                Err(error) => return Err(error),
+                Ok(true) if Instant::now() >= deadline => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "conversation process group still exists",
+                    ));
+                }
+                Ok(true) => {}
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *slot = None;
+        Ok(())
+    }
+}
 
 pub(super) struct SessionProcess {
     pub(super) child: Child,
+    #[cfg(unix)]
+    reclaim: Arc<UnixReclaim>,
     #[cfg(windows)]
-    job: windows::Job,
+    job: Arc<windows::Job>,
 }
 
 impl SessionProcess {
@@ -19,10 +231,41 @@ impl SessionProcess {
         }
         #[cfg(not(windows))]
         {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let child = command.spawn()?;
             Ok(Self {
-                child: command.spawn()?,
+                #[cfg(unix)]
+                reclaim: Arc::new(UnixReclaim(Mutex::new(Some(UnixGroup {
+                    id: child.id() as i32,
+                    birth: process_birth(child.id() as i32).ok().flatten(),
+                })))),
+                child,
             })
         }
+    }
+
+    pub(super) fn register_reclaim(&self, signal: &super::ShutdownSignal) -> io::Result<()> {
+        #[cfg(unix)]
+        let handle = {
+            let group = self.reclaim.clone();
+            ReclaimHandle {
+                remote: None,
+                operation: Arc::new(move || group.force()),
+            }
+        };
+        #[cfg(windows)]
+        let handle = {
+            let job = self.job.clone();
+            ReclaimHandle {
+                remote: None,
+                operation: Arc::new(move || job.terminate()),
+            }
+        };
+        signal.1.register(handle)
     }
 
     pub(super) fn terminate(&mut self) -> io::Result<()> {
@@ -37,13 +280,15 @@ impl SessionProcess {
             }
             self.child.wait()?;
         }
+        #[cfg(unix)]
+        let _ = self.reclaim.confirm_gone();
         Ok(())
     }
 }
 
-// On Windows the owned job handle provides the drop fallback, including
-// pipe setup failure and an already exited wrapper.
-#[cfg(not(windows))]
+// The registry retains an independent job handle on Windows. The original
+// process owner must still stop its job on drop rather than postponing the
+// existing pipe-setup-failure fallback until the registry is dropped.
 impl Drop for SessionProcess {
     fn drop(&mut self) {
         let _ = self.terminate();
@@ -249,7 +494,10 @@ mod windows {
                     "resume conversation process: NTSTATUS {status:#x}"
                 )));
             }
-            Ok(SessionProcess { child, job })
+            Ok(SessionProcess {
+                child,
+                job: Arc::new(job),
+            })
         }
 
         fn active(&self) -> io::Result<bool> {
@@ -471,5 +719,186 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn remote_abandon_requires_actual_disconnect_and_fresh_unconfirmed_probe() {
+        use std::io::Read;
+        use std::net::Shutdown;
+        #[cfg(unix)]
+        let (transport, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        #[cfg(windows)]
+        let (transport, mut peer) = {
+            use std::net::{TcpListener, TcpStream};
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let transport = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            (transport, peer)
+        };
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let registry = Arc::new(ReclaimRegistry::default());
+        let disconnect_fails = Arc::new(AtomicBool::new(false));
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let probes = Arc::new(AtomicUsize::new(0));
+        registry
+            .register_remote(
+                {
+                    let fails = disconnect_fails.clone();
+                    move || {
+                        if fails.load(Ordering::Acquire) {
+                            return Err(io::Error::other("disconnect failed"));
+                        }
+                        match transport.shutdown(Shutdown::Both) {
+                            Ok(()) => Ok(()),
+                            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+                            Err(error) => Err(error),
+                        }
+                    }
+                },
+                {
+                    let confirmed = confirmed.clone();
+                    let probes = probes.clone();
+                    move || {
+                        probes.fetch_add(1, Ordering::Relaxed);
+                        Ok(confirmed.load(Ordering::Acquire))
+                    }
+                },
+            )
+            .unwrap();
+        assert!(!registry.can_abandon_remote());
+        assert!(registry.force_reclaim().is_err());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert!(registry.can_abandon_remote());
+        disconnect_fails.store(true, Ordering::Release);
+        assert!(registry.force_reclaim().is_err());
+        assert!(!registry.can_abandon_remote());
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        disconnect_fails.store(false, Ordering::Release);
+        confirmed.store(true, Ordering::Release);
+        registry.force_reclaim().unwrap();
+        assert!(!registry.can_abandon_remote());
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn reclaim_attempts_every_resource_and_retains_failure_for_retry() {
+        let registry = ReclaimRegistry::default();
+        let failed = Arc::new(AtomicBool::new(true));
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        for (calls, failure) in [
+            (first_calls.clone(), Some(failed.clone())),
+            (second_calls.clone(), None),
+        ] {
+            registry
+                .register(ReclaimHandle {
+                    remote: None,
+                    operation: Arc::new(move || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        if failure.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                            Err(io::Error::other("still alive"))
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                })
+                .unwrap();
+        }
+        assert!(registry.force_reclaim().is_err());
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+        assert!(!registry.can_abandon_remote());
+        failed.store(false, Ordering::Release);
+        registry.force_reclaim().unwrap();
+        assert_eq!(first_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn failed_late_registration_retains_independent_control_for_retry() {
+        let registry = ReclaimRegistry::default();
+        assert!(registry.force_reclaim().is_err());
+        let fail = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handle = ReclaimHandle { remote: None, operation: Arc::new({
+            let fail = fail.clone();
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if fail.load(Ordering::Acquire) { Err(io::Error::other("not yet stopped")) }
+                else { Ok(()) }
+            }
+        }) };
+        assert!(registry.register(handle).is_err());
+        fail.store(false, Ordering::Release);
+        registry.force_reclaim().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recycled_group_leader_is_never_signaled() {
+        let mut replacement = SessionProcess::spawn(
+            Command::new("/bin/sh").args(["-c", "exec sleep 60"]),
+        ).unwrap();
+        let id = replacement.child.id() as i32;
+        let (seconds, fractional) = process_birth(id).unwrap().unwrap();
+        let stale = UnixReclaim(Mutex::new(Some(UnixGroup {
+            id,
+            birth: Some((seconds.wrapping_add(1), fractional)),
+        })));
+        stale.force().unwrap();
+        assert!(stale.0.lock().unwrap().is_none());
+        assert!(replacement.child.try_wait().unwrap().is_none());
+        replacement.terminate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn independent_handle_kills_only_owned_group_and_confirms_exit() {
+        let signal = super::super::ShutdownSignal::default();
+        let mut owned = SessionProcess::spawn(
+            Command::new("/bin/sh").args(["-c", "sleep 60 & echo $!; wait"])
+                .stdout(std::process::Stdio::piped()),
+        ).unwrap();
+        let mut descendant = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(owned.child.stdout.take().unwrap()),
+            &mut descendant,
+        ).unwrap();
+        let descendant: i32 = descendant.trim().parse().unwrap();
+        assert!(descendant > 0);
+        let mut other =
+            SessionProcess::spawn(Command::new("/bin/sh").args(["-c", "exec sleep 60"])).unwrap();
+        let group = owned.child.id() as i32;
+        assert_eq!(unsafe { libc::getpgid(group) }, group);
+        owned.register_reclaim(&signal).unwrap();
+        signal.1.force_reclaim().unwrap();
+        assert!(!UnixReclaim::exists(group).unwrap());
+        assert!(other.child.try_wait().unwrap().is_none());
+        signal.1.force_reclaim().unwrap();
+        assert!(!signal.1.can_abandon_remote());
+        let _ = owned.terminate();
+        other.terminate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_registered_after_force_close_cannot_escape() {
+        let signal = super::super::ShutdownSignal::default();
+        assert!(signal.1.force_reclaim().is_err());
+        let mut late =
+            SessionProcess::spawn(Command::new("/bin/sh").args(["-c", "exec sleep 60"])).unwrap();
+        late.register_reclaim(&signal).unwrap();
+        assert!(!UnixReclaim::exists(late.child.id() as i32).unwrap());
+        signal.1.force_reclaim().unwrap();
+        let _ = late.terminate();
     }
 }

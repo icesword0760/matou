@@ -5,7 +5,18 @@ use gpui::{prelude::*, *};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsideStatus {
+    Unconfirmed,
+    Waiting,
+    Unread,
+    Running,
+    Selected,
+    Read,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawerKind {
+    Aside,
     GitDiff,
     SkillPreview,
     Files,
@@ -28,6 +39,7 @@ pub(crate) struct DrawerAsyncToken {
 pub(crate) enum RightDrawer {
     #[default]
     Closed,
+    Aside { card_id: String },
     GitDiff {
         card_id: String,
     },
@@ -53,7 +65,8 @@ impl RightDrawer {
     pub fn card(&self) -> Option<&str> {
         match self {
             Self::Closed => None,
-            Self::GitDiff { card_id }
+            Self::Aside { card_id }
+            | Self::GitDiff { card_id }
             | Self::SkillPreview { card_id, .. }
             | Self::Files { card_id }
             | Self::Details { card_id }
