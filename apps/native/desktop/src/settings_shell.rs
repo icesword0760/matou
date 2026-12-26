@@ -6344,45 +6344,32 @@ impl SettingsShell {
 }
 
 /// Bottom-bar entry. The parent supplies the focus handle and mouse/keyboard
-/// wiring; this function owns only the frozen 30px visual and its content.
-pub fn settings_button(pressed: bool, locale: InterfaceLocale) -> Stateful<Div> {
-    let base = div()
+/// wiring. Both footer controls use the active sidebar skin.
+pub fn settings_button(pressed: bool, locale: InterfaceLocale, skin: &ResolvedSkin) -> Stateful<Div> {
+    let footer = skin.sidebar_ext;
+    let hover = skin.palette.sidebar.control_hover;
+    let color = if pressed {
+        footer.footer_active_text
+    } else {
+        footer.footer_text
+    };
+    div()
         .id("settings-shell-toggle")
-        .relative()
+        .debug_selector(|| "settings-shell-toggle".into())
         .flex()
         .flex_none()
         .items_center()
         .gap(px(7.))
-        .h(px(30.))
+        .h(px(26.))
         .px(px(10.))
-        .rounded(px(7.))
+        .rounded(px(6.))
         .text_size(px(12.))
-        .font_weight(FontWeight(600.))
-        .cursor_pointer();
-    let icon_color = if pressed { 0x80b9ff } else { 0x989da7 };
-    let button = if pressed {
-        base.text_color(rgb(0x80b9ff)).bg(rgba(0x4d91e826)).child(
-            canvas(
-                |_, _, _| (),
-                |bounds, _, window, _| {
-                    window.paint_quad(
-                        outline(bounds, rgba(0x67a5f029), BorderStyle::default())
-                            .corner_radii(px(7.))
-                            .border_widths(px(1.)),
-                    );
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        )
-    } else {
-        base.text_color(rgb(0x989da7))
-            .bg(rgba(0x00000000))
-            .hover(|style| style.text_color(rgb(0xe8ebf0)).bg(rgba(0xffffff11)))
-    };
-    button
-        .child(icon("settings-2", 16., icon_color))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .text_color(rgba(color))
+        .when(pressed, |button| button.bg(rgba(footer.footer_active_bg)))
+        .hover(move |button| button.bg(rgba(hover)))
+        .child(icon("settings-2", 14., color >> 8))
         .child(locale.text("设置", "Settings"))
 }
 

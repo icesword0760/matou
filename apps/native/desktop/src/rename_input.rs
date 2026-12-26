@@ -273,7 +273,7 @@ pub struct RenameInput {
     dialog_dark: Option<bool>,
     popover_skin: Option<crate::skin_engine::PopoverInputStyles>,
     session_loader_search_style: bool,
-    pub(crate) centered_search: bool,
+    pub centered_search: bool,
     memory_field: Option<MemoryField>,
     selection: Range<usize>,
     reversed: bool,

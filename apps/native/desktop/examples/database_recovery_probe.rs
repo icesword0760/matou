@@ -863,6 +863,7 @@ mod probe {
         let projection = ReadOnlyProjection {
             workspaces: hierarchy.workspace.clone().into_iter().collect(),
             tasks: hierarchy.task.clone().into_iter().collect(),
+            task_activity: Vec::new(),
             active: ReadOnlyNavigation {
                 hierarchy: hierarchy.clone(),
                 scenes: scenes.clone(),

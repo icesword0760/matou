@@ -690,30 +690,46 @@ mod probe {
                 .update(cx, |_, window, _| window.viewport_size().width)
                 .unwrap();
             assert_eq!(actual, px(width));
-            let read = painted(window, cx);
+            painted(window, cx);
             let read_row = row(cx);
+            click(cx, MouseButton::Left, point(px(2.), px(2.)));
+            mouse(
+                window,
+                cx,
+                f32::from(read_row.center().x),
+                f32::from(read_row.center().y),
+                None,
+            );
+            let read = painted(window, cx);
             assert!(!read.contains_key(&badge));
             click(cx, MouseButton::Left, read[&more].center());
             assert!(painted(window, cx).contains_key(menu));
             click(cx, MouseButton::Left, point(px(2.), px(2.)));
+            mouse(
+                window,
+                cx,
+                f32::from(read_row.center().x),
+                f32::from(read_row.center().y),
+                None,
+            );
 
             notify(cx);
             let unread = painted(window, cx);
-            assert!(!unread.contains_key(&more));
+            assert!(unread.contains_key(&more));
             let unread_badge = unread[&badge];
             assert_eq!(row(cx), read_row);
-            assert_eq!(read_row.size.height, px(34.));
-            assert_eq!(unread_badge.size.height, px(16.));
-            assert_eq!(unread_badge.right(), read[&more].right());
+            assert_eq!(read_row.size.height, px(30.));
+            assert_eq!(unread_badge.size.height, px(8.));
+            assert_eq!(unread_badge.size.width, px(8.));
+            assert!(unread_badge.right() < unread[&title].left());
             assert_eq!(unread_badge.center().y, read[&more].center().y);
             assert_eq!(unread[&title].left(), read[&title].left());
-            assert!(unread[&title].right() < unread_badge.left());
             assert!(read[&title].right() < read[&more].left());
 
             click(cx, MouseButton::Right, read_row.center());
             let opened = painted(window, cx);
             assert!(opened.contains_key(&badge));
-            assert!(!opened.contains_key(&more));
+            assert!(opened.contains_key(&more));
             clear(cx);
             let cleared = painted(window, cx);
             assert!(!cleared.contains_key(&badge));
@@ -722,7 +738,7 @@ mod probe {
             click(cx, MouseButton::Left, point(px(2.), px(2.)));
             assert!(!painted(window, cx).contains_key(menu));
             println!(
-                "task actions {width}pt: 0→1→0, stable row and right edge, long title stays clear of controls, right-click menu survives clear"
+                "task actions {width}pt: 0→1→0, stable row and left status slot, long title stays clear of controls, right-click menu survives clear"
             );
         }
 
@@ -904,7 +920,7 @@ mod probe {
                 bounds[&format!("unread-workspace-{workspace}")].size.width,
                 px(8.)
             );
-            assert_eq!(bounds[&format!("unread-task-{task}")].size.height, px(16.));
+            assert_eq!(bounds[&format!("unread-task-{task}")].size.height, px(8.));
             assert_eq!(bounds[&format!("unread-tab-{scene}")].size.width, px(8.));
             assert!(bounds.contains_key(&format!("unread-card-{sibling}")));
             println!("2: GPUI paint bounds present at {width}pt");

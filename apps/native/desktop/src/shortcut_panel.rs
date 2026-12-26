@@ -161,6 +161,7 @@ const FONT_SIZE: &[ShortcutEntry] = &[
 
 const OTHER: &[ShortcutEntry] = &[
     ShortcutEntry::new("换肤", "Switch theme", &["⌘", "I"], &["Ctrl", "I"]),
+    ShortcutEntry::new("侧边栏搜索", "Search sidebar", &["⌘", "K"], &["Ctrl", "K"]),
     ShortcutEntry::new("搜索", "Search", &["⌘", "F"], &["Ctrl", "F"]),
 ];
 
@@ -267,6 +268,7 @@ mod tests {
 滚轮缩放|⌘ 滚轮
 其他
 换肤|⌘ I
+侧边栏搜索|⌘ K
 搜索|⌘ F";
 
     const WIN_ENTRIES: &str = "分屏管理
@@ -291,6 +293,7 @@ mod tests {
 滚轮缩放|Ctrl 滚轮
 其他
 换肤|Ctrl I
+侧边栏搜索|Ctrl K
 搜索|Ctrl F";
 
     #[test]

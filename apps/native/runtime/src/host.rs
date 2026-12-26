@@ -1523,6 +1523,8 @@ pub struct ReadOnlyNavigation {
 pub struct ReadOnlyProjection {
     pub workspaces: Vec<Workspace>,
     pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub task_activity: Vec<tasks::TaskActivity>,
     pub active: ReadOnlyNavigation,
 }
 
@@ -1761,6 +1763,7 @@ pub enum Event {
     Workspaces(Vec<Workspace>),
     WorkspacePaths(Vec<WorkspacePathState>),
     Tasks(Vec<Task>),
+    TaskActivity(Vec<tasks::TaskActivity>),
     WorkspaceActionResult {
         action: String,
         workspace_id: Option<String>,
@@ -4791,6 +4794,7 @@ fn run_read_only(
             let projection = ReadOnlyProjection {
                 workspaces: workspace.workspaces.clone(),
                 tasks: workspace.tasks.clone(),
+                task_activity: workspace.task_activity.clone(),
                 active,
             };
             (Ok(workspace), Ok(projection))
@@ -5020,6 +5024,7 @@ struct ReadOnlyWorkspace<'a> {
     navigation: WindowNavigation,
     workspaces: Vec<Workspace>,
     tasks: Vec<Task>,
+    task_activity: Vec<tasks::TaskActivity>,
 }
 
 impl<'a> ReadOnlyWorkspace<'a> {
@@ -5040,6 +5045,7 @@ impl<'a> ReadOnlyWorkspace<'a> {
             navigation: hierarchy.navigation,
             workspaces,
             tasks,
+            task_activity: tasks::list_task_activity(connection)?,
         };
         let initial = workspace.project(workspace.navigation.clone(), None)?;
         workspace.navigation = initial.hierarchy.navigation.clone();
@@ -5462,7 +5468,7 @@ fn run_writable_domain(
         .map(|task| owner.scenes(&task.id))
         .transpose()?
         .unwrap_or_default();
-    send_sidebar(owner, window_id, send)?;
+    let mut last_sent_task_activity = send_sidebar(owner, window_id, send)?;
     let ready_event = Event::Ready {
         hierarchy,
         scenes,
@@ -7174,7 +7180,7 @@ fn run_writable_domain(
                             .transpose()?
                             .unwrap_or_default();
                         if !defer_publication {
-                            send_sidebar(owner, window_id, send)?;
+                            last_sent_task_activity = send_sidebar(owner, window_id, send)?;
                         }
                         if let Some((action, workspace_id)) = workspace_action {
                             if action == "relink"
@@ -10733,7 +10739,7 @@ fn run_writable_domain(
                 send.send_blocking(Event::ScenesDisposed(disposed))?;
             }
             if matches!(event, Event::Navigation { .. }) {
-                send_sidebar(owner, window_id, send)?;
+                last_sent_task_activity = send_sidebar(owner, window_id, send)?;
             }
             send.send_blocking(event)?;
         }
@@ -10892,7 +10898,7 @@ fn run_writable_domain(
                     .map(|id| owner.scenes(id))
                     .transpose()?
                     .unwrap_or_default();
-                send_sidebar(owner, window_id, send)?;
+                last_sent_task_activity = send_sidebar(owner, window_id, send)?;
                 send.send_blocking(Event::Navigation {
                     hierarchy,
                     scenes,
@@ -11022,10 +11028,14 @@ fn run_writable_domain(
                     json!(std::mem::take(&mut catalog_load_errors));
             }
             send.send_blocking(Event::Graph(graph))?;
+            // The sidebar snapshot below already publishes the same activity this cycle.
+            if !tasks_dirty {
+                send_task_activity_if_changed(owner, &mut last_sent_task_activity, send)?;
+            }
             graph_dirty = false;
         }
         if tasks_dirty && navigation_publications.is_empty() {
-            send_sidebar(owner, window_id, send)?;
+            last_sent_task_activity = send_sidebar(owner, window_id, send)?;
             tasks_dirty = false;
         }
         pickers.retain(|id, picker| {
@@ -15101,12 +15111,27 @@ fn send_sidebar(
     owner: &ShellOwner,
     window_id: &str,
     send: &async_channel::Sender<Event>,
-) -> Result<()> {
+) -> Result<Vec<tasks::TaskActivity>> {
     let mut workspaces = owner.workspaces()?;
     sort_workspaces(&mut workspaces);
     let tasks = sidebar_tasks(owner, window_id, &workspaces)?;
     send.send_blocking(Event::Workspaces(workspaces))?;
     send.send_blocking(Event::Tasks(tasks))?;
+    let activity = owner.task_activity()?;
+    send.send_blocking(Event::TaskActivity(activity.clone()))?;
+    Ok(activity)
+}
+
+fn send_task_activity_if_changed(
+    owner: &ShellOwner,
+    last_sent: &mut Vec<tasks::TaskActivity>,
+    send: &async_channel::Sender<Event>,
+) -> Result<()> {
+    let activity = owner.task_activity()?;
+    if activity != *last_sent {
+        send.send_blocking(Event::TaskActivity(activity.clone()))?;
+        *last_sent = activity;
+    }
     Ok(())
 }
 
@@ -16594,6 +16619,88 @@ mod git_command_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_activity_pushes_changes_and_sidebar_snapshot_without_duplicates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let BootstrapResult::Writable {
+            mut connection,
+            ownership,
+            ..
+        } = startup::open(root.path(), "activity")?
+        else {
+            bail!("test database is not writable");
+        };
+        let ids = hierarchy_ids();
+        hierarchy::bootstrap_window(
+            &mut connection,
+            &CommandMetadata {
+                command_id: id(),
+                command_type: "window.bootstrap".into(),
+                request_hash: "activity".into(),
+                causation_id: None,
+                correlation_id: None,
+            },
+            &BootstrapWindowInput {
+                window_id: MAIN_WINDOW_ID.into(),
+                default_root_directory: root.path().to_string_lossy().into_owned(),
+                default_name: "Workspace".into(),
+                now: 1,
+            },
+            &ids,
+            "Default",
+            1,
+        )?;
+        let writer = Connection::open(connection.path().context("database path")?)?;
+        let owner = ShellOwner::new(connection, ownership, id)?;
+        let (send, receive) = async_channel::unbounded();
+        let mut last_sent = send_sidebar(&owner, MAIN_WINDOW_ID, &send)?;
+        assert!(matches!(receive.try_recv()?, Event::Workspaces(_)));
+        assert!(matches!(receive.try_recv()?, Event::Tasks(_)));
+        let Event::TaskActivity(initial) = receive.try_recv()? else {
+            bail!("missing sidebar activity");
+        };
+        assert_eq!(initial, owner.task_activity()?);
+        send_task_activity_if_changed(&owner, &mut last_sent, &send)?;
+        assert!(receive.try_recv().is_err());
+        writer.execute(
+            "UPDATE sessions SET work_status='needs-input', last_activity_at=42 WHERE id=?",
+            [&ids.session_id],
+        )?;
+        send_task_activity_if_changed(&owner, &mut last_sent, &send)?;
+        let Event::TaskActivity(changed) = receive.try_recv()? else {
+            bail!("missing changed activity");
+        };
+        assert_eq!(changed[0].needs_input_count, 1);
+        assert_eq!(changed[0].last_activity_at, 42);
+        send_task_activity_if_changed(&owner, &mut last_sent, &send)?;
+        assert!(receive.try_recv().is_err());
+        writer.execute(
+            "UPDATE sessions SET last_activity_at=43 WHERE id=?",
+            [&ids.session_id],
+        )?;
+        send_task_activity_if_changed(&owner, &mut last_sent, &send)?;
+        let Event::TaskActivity(changed) = receive.try_recv()? else {
+            bail!("missing recency activity");
+        };
+        assert_eq!(changed[0].last_activity_at, 43);
+        let (snapshot, active) = ReadOnlyWorkspace::new(&writer)?;
+        assert_eq!(snapshot.task_activity, changed);
+        let projection = ReadOnlyProjection {
+            workspaces: snapshot.workspaces,
+            tasks: snapshot.tasks,
+            task_activity: changed,
+            active,
+        };
+        let mut legacy = serde_json::to_value(projection)?;
+        legacy.as_object_mut().unwrap().remove("task_activity");
+        assert!(
+            serde_json::from_value::<ReadOnlyProjection>(legacy)?
+                .task_activity
+                .is_empty()
+        );
+        Ok(())
+    }
 
     #[test]
     fn adding_a_model_preserves_unedited_bound_search_catalog() -> Result<()> {

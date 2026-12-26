@@ -6968,6 +6968,10 @@ impl ShellOwner {
         hierarchy::list_scenes(&self.connection, task_id)
     }
 
+    pub fn task_activity(&self) -> Result<Vec<tasks::TaskActivity>> {
+        tasks::list_task_activity(&self.connection)
+    }
+
     pub fn tasks(&self, window_id: &str, workspace_id: &str) -> Result<Vec<Task>> {
         tasks::list_tasks(&self.connection, window_id, workspace_id)
     }

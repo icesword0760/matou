@@ -27,6 +27,7 @@ use gpui::{prelude::*, *};
 use matou_native_core::geometry::GeometryUpdate;
 use matou_native_core::hierarchy::canvas::{ForkPlacement, ForkWorktreeMode};
 use matou_native_core::hierarchy::cards::RemoveScope;
+use matou_native_core::hierarchy::tasks::TaskActivity;
 use matou_native_core::hierarchy::{HierarchyResult, Scene, Task, Workspace as HierarchyWorkspace};
 use matou_native_core::link_routing::{LinkRejection, LinkSource, route_link};
 use matou_native_core::pty::LaunchProfile;
@@ -2774,6 +2775,7 @@ impl RemovalImpact {
 
 const CONTROLS: &[&str] = &[
     "new-workspace",
+    "sidebar-search",
     "notifications",
     "task-menu",
     "sidebar-board",
@@ -4320,6 +4322,25 @@ impl SkinFailureNotice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarFilter {
+    All,
+    Running,
+    Pending,
+}
+
+impl SidebarFilter {
+    const OPTIONS: [Self; 3] = [Self::All, Self::Running, Self::Pending];
+}
+
+fn style_sidebar_input(input: &mut RenameInput, skin: &ResolvedSkin, locale: InterfaceLocale) {
+    input.placeholder = locale.text("搜索事项或工作空间…", "Search tasks…").into();
+    input.set_dialog_skin(skin);
+    let colors = SearchBarColors::for_skin(skin);
+    input.text_color = Some(rgba(colors.text));
+    input.placeholder_color = Some(rgba(colors.muted));
+}
+
 pub struct Workspace {
     #[cfg(target_os = "windows")]
     quit_confirmation: QuitConfirmation<QuitConfirmationFocus>,
@@ -4371,6 +4392,11 @@ pub struct Workspace {
     workspace_menu: Option<(String, Point<Pixels>, Vec<FocusHandle>)>,
     creating_workspace: bool,
     tasks: Vec<Task>,
+    task_activity: HashMap<String, TaskActivity>,
+    sidebar_search_open: bool,
+    sidebar_search_input: Entity<RenameInput>,
+    sidebar_return_focus: Option<FocusHandle>,
+    sidebar_filter: SidebarFilter,
     task_controls: HashMap<String, [FocusHandle; 2]>,
     task_bounds: HashMap<String, Bounds<Pixels>>,
     task_hover: Option<String>,
@@ -5593,10 +5619,35 @@ impl Workspace {
                 }
             }
         });
+        let locale = data_root.as_ref().map_or(InterfaceLocale::default(), |_| {
+            current_interface_locale(locale_preference)
+        });
+        let sidebar_search_input = cx.new(|cx| {
+            let mut input = RenameInput::new(String::new(), cx);
+            input.search_style = true;
+            input.centered_search = true;
+            input.set_max_units(None);
+            style_sidebar_input(&mut input, skins.active(), locale);
+            input
+        });
+        let sidebar_search = cx.subscribe_in(
+            &sidebar_search_input, window,
+            |this, _, event, window, cx| match event {
+                RenameInputEvent::Changed => {
+                    this.sidebar_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+                RenameInputEvent::Cancel => this.close_sidebar_search(window, cx),
+                RenameInputEvent::Confirm => {}
+            },
+        );
         Self {
-            locale: data_root.as_ref().map_or(InterfaceLocale::default(), |_| {
-                current_interface_locale(locale_preference)
-            }),
+            locale,
+            sidebar_search_input,
+            sidebar_search_open: false,
+            sidebar_filter: SidebarFilter::All,
+            sidebar_return_focus: None,
+            task_activity: HashMap::new(),
             locale_preference,
             conversation_prefs: crate::conversation_preferences::Store::load(data_root.as_deref()),
             primary_agent_kind: data_root
@@ -5818,7 +5869,7 @@ impl Workspace {
             copy_request_id: 0,
             resize_revisions: HashMap::new(),
             fault: None,
-            subscriptions: vec![keyboard, appearance],
+            subscriptions: vec![keyboard, appearance, sidebar_search],
         }
     }
 
@@ -6392,6 +6443,10 @@ impl Workspace {
     fn apply_theme_palette(&self, cx: &mut Context<Self>) {
         let dark = self.skin().popover_is_dark();
         cx.set_global(WorkspaceThemeGlobal(self.skin().clone()));
+        self.sidebar_search_input.update(cx, |input, cx| {
+            style_sidebar_input(input, self.skin(), self.locale);
+            cx.notify();
+        });
         self.conversation.set_skin(self.skin(), cx);
         if let Some(logo) = &self.startup_logo {
             logo.update(cx, |logo, cx| logo.set_skin(self.skin(), cx));
@@ -6507,6 +6562,10 @@ impl Workspace {
                         Ok(locale) => {
                             this.locale_preference = preference;
                             this.locale = locale;
+                            this.sidebar_search_input.update(cx, |input, cx| {
+                                style_sidebar_input(input, this.skin(), locale);
+                                cx.notify();
+                            });
                             if let Some(child) = this.dag_window {
                                 let _ = child.update(cx, |view, window, cx| {
                                     view.set_locale(locale, window, cx)
@@ -7768,6 +7827,7 @@ impl Workspace {
                     ]
                 });
         }
+        self.task_activity.retain(|id, _| self.task_controls.contains_key(id));
         self.tasks = tasks;
     }
 
@@ -7962,6 +8022,7 @@ impl Workspace {
                             .remember(&projection.active.hierarchy);
                         self.apply_workspaces(projection.workspaces, cx);
                         self.apply_tasks(projection.tasks, cx);
+                        self.apply_task_activity(projection.task_activity);
                         read_only_navigation(projection.active)
                     }
                     Err(error) => {
@@ -8230,6 +8291,7 @@ impl Workspace {
                 }
                 _ => {}
             },
+            Event::TaskActivity(activity) => self.apply_task_activity(activity),
             Event::Tasks(tasks) => {
                 if self.notifications.mark_read(|entry| {
                     entry.task_id.as_ref().is_some_and(|id| {
@@ -8332,7 +8394,7 @@ impl Workspace {
                     .and_then(|h| h.workspace.as_ref())
                     .map(|w| &w.id)
                     != next_workspace;
-                if workspace_changed && let Some(workspace_id) = next_workspace {
+                if workspace_changed && !self.sidebar_filter_active(cx) && let Some(workspace_id) = next_workspace {
                     self.workspace_collapsed.remove(workspace_id);
                 }
                 let next_scene = hierarchy.scene.as_ref().map(|scene| &scene.id);
@@ -12626,6 +12688,7 @@ impl Workspace {
     fn workspace_group(
         &self,
         workspace: &HierarchyWorkspace,
+        visible_tasks: &[&Task],
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -12637,14 +12700,16 @@ impl Workspace {
             .and_then(|h| h.workspace.as_ref())
             .is_some_and(|w| w.id == workspace.id);
         let invalid = self.workspace_invalid(&workspace.id);
-        let collapsed = self.workspace_collapsed.contains(&workspace.id);
+        let filtering = self.sidebar_filter_active(cx);
+        let collapsed = !filtering && self.workspace_collapsed.contains(&workspace.id);
         let menu_open = self
             .workspace_menu
             .as_ref()
             .is_some_and(|menu| menu.0 == workspace.id);
         let hovered = self.workspace_hover.as_ref() == Some(&workspace.id);
-        let actions_visible = active || hovered || menu_open;
         let controls = &self.workspace_controls[&workspace.id];
+        let actions_visible = hovered || menu_open
+            || (self.keyboard_focus && controls[1..].iter().any(|focus| focus.is_focused(window)));
         let id = workspace.id.clone();
         let hover_id = id.clone();
         let toggle_id = id.clone();
@@ -12664,79 +12729,33 @@ impl Workspace {
             .map(|motion| motion.opacity.value(now) as f32)
             .unwrap_or(1.);
         let group_bounds = self.workspace_group_bounds.get(&id).copied();
-        let task_count = self
-            .tasks
-            .iter()
-            .filter(|task| task.workspace_id == id)
-            .count();
-        let group_height = px(34.
+        let task_count = visible_tasks.len();
+        let group_height = px(30.
             + if collapsed {
                 0.
             } else {
-                2. + task_count as f32 * 34. + task_count.saturating_sub(1) as f32
+                2. + task_count as f32 * 30. + task_count.saturating_sub(1) as f32
             });
         let group_measure_id = id.clone();
         let content_measure_id = id.clone();
         let content_measure_view = cx.entity().downgrade();
         let press_id = id.clone();
         let measure_view = cx.entity().downgrade();
-        let task_active = self
-            .hierarchy
-            .as_ref()
-            .and_then(|h| h.task.as_ref())
-            .map(|t| &t.id);
-        let snapshot = WorkspaceDragSnapshot {
-            name: workspace.name.clone(),
-            active,
-            collapsed,
-            is_default: workspace.is_default,
-            is_pinned: workspace.is_pinned,
-            invalid,
-            actions_visible,
-            header_hovered: group_bounds.is_some_and(|bounds| {
-                bounds.contains(&window.mouse_position())
-                    && window.mouse_position().y < bounds.top() + px(34.)
-            }),
-            tasks: self
-                .tasks
-                .iter()
-                .filter(|task| task.workspace_id == workspace.id)
-                .map(|task| WorkspaceDragTask {
-                    title: task.title.clone(),
-                    active: task_active == Some(&task.id),
-                    is_pinned: task.is_pinned,
-                    menu_visible: task_active == Some(&task.id)
-                        || self.task_hover.as_ref() == Some(&task.id)
-                        || self.task_menu.as_ref().is_some_and(|m| m.0 == task.id),
-                    hovered: self.task_hover.as_ref() == Some(&task.id),
-                })
-                .collect(),
-        };
-
         let toggle = self.button_inner(
             div()
                 .id(SharedString::from(format!("workspace-toggle:{id}")))
-                .h(px(34. * scale))
+                .h(px(30. * scale))
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .items_center()
-                .pl(px(7. * scale))
-                .pr(px(5. * scale))
+                .pl(px(8. * scale))
+                .pr(px(8. * scale))
                 .gap(px(7. * scale))
                 .cursor_pointer()
                 .child(icon(
-                    if collapsed {
-                        "chevron-right"
-                    } else {
-                        "chevron-down"
-                    },
-                    14. * scale,
-                    rgba(sidebar_palette.chevron),
-                ))
-                .child(icon(
-                    "folder",
-                    16. * scale,
+                    if collapsed { "chevron-right" } else { "folder" },
+                    if collapsed { 13. * scale } else { 14. * scale },
                     rgba(if active {
                         sidebar_palette.accent_icon
                     } else {
@@ -12766,8 +12785,7 @@ impl Workspace {
                         .gap(px(6. * scale))
                         .when(self.notifications.unread_for_workspace(&id) > 0, |status| {
                             status.child(
-                                tabs_ui::tab_status_dot()
-                                    .bg(rgba(self.skin().sidebar_ext.unread_dot))
+                                workspace_drag::workspace_unread_dot(sidebar_palette.background, scale)
                                     .relative()
                                     .children(workspace_wiring::wiring_probe_bounds(format!(
                                         "unread-workspace-{id}"
@@ -12798,13 +12816,15 @@ impl Workspace {
                     this.notifications_changed(cx);
                 }
                 if active {
-                    if !this.workspace_collapsed.remove(&toggle_id) {
+                    if !filtering && !this.workspace_collapsed.remove(&toggle_id) {
                         this.workspace_collapsed.insert(toggle_id.clone());
                         this.reveal_task = None;
                     }
                     cx.notify();
                 } else {
-                    this.workspace_collapsed.remove(&toggle_id);
+                    if !filtering {
+                        this.workspace_collapsed.remove(&toggle_id);
+                    }
                     this.send(
                         Command::SelectWorkspace {
                             workspace_id: toggle_id.clone(),
@@ -12826,12 +12846,12 @@ impl Workspace {
             .items_center()
             .justify_center()
             .rounded(px(6. * scale))
-            .opacity(if invalid {
-                0.28
-            } else if actions_visible {
-                1.
-            } else {
+            .opacity(if !actions_visible {
                 0.
+            } else if invalid {
+                0.28
+            } else {
+                1.
             })
             .when(!invalid, |btn| {
                 btn.cursor_pointer()
@@ -12898,10 +12918,10 @@ impl Workspace {
         );
 
         let header = div()
-            .min_h(px(34. * scale))
+            .h(px(30. * scale))
             .flex()
             .items_center()
-            .rounded(px(8. * scale))
+            .rounded(px(7. * scale))
             .when(!active, |header| {
                 header.hover(|s| s.bg(rgba(sidebar_palette.action_hover)))
             })
@@ -12957,16 +12977,13 @@ impl Workspace {
             .when(!collapsed, |content| {
                 content.child(
                     div()
-                        .ml(px(17. * scale))
                         .pt(px(2. * scale))
                         .flex()
                         .flex_col()
                         .gap(px(scale))
                         .children(
-                            self.tasks
-                                .iter()
-                                .filter(|task| task.workspace_id == workspace.id)
-                                .map(|task| self.task_row(task, scale, cx).into_any_element()),
+                            visible_tasks.iter().copied()
+                                .map(|task| self.task_row(task, scale, window, cx).into_any_element()),
                         ),
                 )
             });
@@ -13055,6 +13072,47 @@ impl Workspace {
             );
 
         if workspace.is_pinned && self.read_only.is_none() {
+            let task_active = self
+                .hierarchy
+                .as_ref()
+                .and_then(|h| h.task.as_ref())
+                .map(|t| &t.id);
+            let snapshot = WorkspaceDragSnapshot {
+                name: workspace.name.clone(),
+                active,
+                collapsed,
+                is_default: workspace.is_default,
+                unread: self.notifications.unread_for_workspace(&id) > 0,
+                is_pinned: workspace.is_pinned,
+                invalid,
+                actions_visible,
+                header_hovered: group_bounds.is_some_and(|bounds| {
+                    bounds.contains(&window.mouse_position())
+                        && window.mouse_position().y < bounds.top() + px(30.)
+                }),
+                tasks: visible_tasks
+                    .iter()
+                    .copied()
+                    .map(|task| WorkspaceDragTask {
+                        title: task.title.clone(),
+                        active: task_active == Some(&task.id),
+                        is_pinned: task.is_pinned,
+                        menu_visible: self.task_hover.as_ref() == Some(&task.id)
+                            || self.task_menu.as_ref().is_some_and(|m| m.0 == task.id),
+                        hovered: self.task_hover.as_ref() == Some(&task.id),
+                        status: sidebar_task_status(
+                            self.task_activity.get(&task.id),
+                            self.notifications.unread_for_task(&task.id),
+                        ),
+                        relative_time: sidebar_task_relative_time(
+                            task,
+                            self.task_activity.get(&task.id),
+                            notification_now() as i64,
+                            self.locale,
+                        ),
+                    })
+                    .collect(),
+            };
             let drag_target = workspace.id.clone();
             let move_target = drag_target.clone();
             let view = cx.entity().downgrade();
@@ -13119,35 +13177,220 @@ impl Workspace {
         }
     }
 
-    fn sidebar_settings_button(&self) -> Stateful<Div> {
-        let pressed = self.settings.is_some();
-        if !self.skin().is_custom {
-            return settings_button(pressed, self.locale);
+    fn apply_task_activity(&mut self, activity: Vec<TaskActivity>) {
+        self.task_activity = activity
+            .into_iter()
+            .map(|item| (item.task_id.clone(), item))
+            .collect();
+    }
+
+    fn sidebar_filter_active(&self, cx: &App) -> bool {
+        self.sidebar_filter != SidebarFilter::All
+            || !self.sidebar_search_input.read(cx).text.trim().is_empty()
+    }
+
+    fn sidebar_status_matches(&self, task: &Task, filter: SidebarFilter) -> bool {
+        let activity = self.task_activity.get(&task.id);
+        match filter {
+            SidebarFilter::All => true,
+            SidebarFilter::Running => activity.is_some_and(|a| a.running_count > 0),
+            SidebarFilter::Pending => {
+                activity.is_some_and(|a| a.needs_input_count > 0)
+                    || self.notifications.unread_for_task(&task.id) > 0
+            }
         }
-        let footer = self.skin().sidebar_ext;
-        let hover = self.skin().palette.sidebar.control_hover;
-        let color = rgba(if pressed {
-            footer.footer_active_text
-        } else {
-            footer.footer_text
-        });
-        div()
-            .id("settings-shell-toggle")
+    }
+
+    fn sidebar_counts(&self) -> [usize; 3] {
+        let mut counts = [0; 3];
+        for task in self.tasks.iter().filter(|task| task.archived_at.is_none()) {
+            for (count, filter) in counts.iter_mut().zip(SidebarFilter::OPTIONS) {
+                *count += usize::from(self.sidebar_status_matches(task, filter));
+            }
+        }
+        counts
+    }
+
+    fn sidebar_task_matches(&self, workspace: &HierarchyWorkspace, task: &Task, cx: &App) -> bool {
+        if task.workspace_id != workspace.id
+            || task.archived_at.is_some()
+            || !self.sidebar_status_matches(task, self.sidebar_filter)
+        {
+            return false;
+        }
+        let query = self.sidebar_search_input.read(cx).text.trim();
+        if query.is_empty() {
+            return true;
+        }
+        let query = query.to_lowercase();
+        task.title.to_lowercase().contains(&query) || workspace.name.to_lowercase().contains(&query)
+    }
+
+    fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notification_open {
+            self.close_notifications(cx);
+        }
+        let input = &self.sidebar_search_input.read(cx).focus;
+        if !input.is_focused(window) {
+            self.sidebar_return_focus = window.focused(cx);
+        }
+        self.sidebar_search_open = true;
+        window.focus(input);
+        cx.notify();
+    }
+
+    fn reset_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_filter = SidebarFilter::All;
+        self.sidebar_search_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.sidebar_scroll.set_offset(point(px(0.), px(0.)));
+        window.focus(&self.sidebar_search_input.read(cx).focus);
+        cx.notify();
+    }
+
+    fn close_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_sidebar_search(window, cx);
+        self.sidebar_search_open = false;
+        window.focus(
+            self.sidebar_return_focus
+                .take()
+                .as_ref()
+                .unwrap_or(&self.control_focus["sidebar-search"]),
+        );
+        cx.notify();
+    }
+
+    fn sidebar_search_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let sp = self.skin().palette.sidebar;
+        let colors = SearchBarColors::for_skin(self.skin());
+        let input = self.sidebar_search_input.read(cx);
+        let focused = input.focus.is_focused(window);
+        let has_text = !input.text.is_empty();
+        let field = div()
             .flex()
-            .flex_none()
             .items_center()
-            .gap(px(7.))
+            .gap(px(6.))
             .h(px(30.))
-            .px(px(10.))
+            .px(px(8.))
             .rounded(px(7.))
+            .bg(rgba(colors.background))
+            .border_1()
+            .border_color(rgba(if focused {
+                sp.accent_icon
+            } else {
+                colors.border
+            }))
+            .child(icon("search", 13., rgba(colors.muted)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.sidebar_search_input.clone()),
+            )
+            .when(has_text, |field| {
+                field.child(
+                    div()
+                        .id("sidebar-search-clear")
+                        .debug_selector(|| "sidebar-search-clear".into())
+                        .cursor_pointer()
+                        .rounded(px(4.))
+                        .p(px(2.))
+                        .hover(|s| s.bg(rgba(colors.hover_background)))
+                        .child(icon("x", 12., rgba(colors.text)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.sidebar_search_input.update(cx, |i, cx| i.clear(cx));
+                            window.focus(&this.sidebar_search_input.read(cx).focus);
+                            cx.notify();
+                        })),
+                )
+            });
+        let filters = SidebarFilter::OPTIONS
+            .into_iter()
+            .zip(self.sidebar_counts())
+            .map(|(filter, count)| {
+                let active = self.sidebar_filter == filter;
+                let (id, label) = match filter {
+                    SidebarFilter::All => ("sidebar-all", self.locale.text("全部", "All")),
+                    SidebarFilter::Running => {
+                        ("sidebar-running", self.locale.text("进行中", "Running"))
+                    }
+                    SidebarFilter::Pending => {
+                        ("sidebar-pending", self.locale.text("待处理", "Pending"))
+                    }
+                };
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .rounded(px(11.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(if active {
+                        sp.task_active_text
+                    } else {
+                        sp.task_text
+                    }))
+                    .when(active, |s| s.bg(rgba(sp.task_active)))
+                    .when(!active, |s| s.hover(|s| s.bg(rgba(sp.action_hover))))
+                    .child(label)
+                    .child(div().opacity(0.75).child(count.to_string()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.sidebar_filter = filter;
+                        this.sidebar_scroll.set_offset(point(px(0.), px(0.)));
+                        window.focus(&this.sidebar_search_input.read(cx).focus);
+                        cx.notify();
+                    }))
+            });
+        div()
+            .flex_none()
+            .px(px(10.))
+            .pb(px(6.))
+            .border_b_1()
+            .border_color(rgba(sp.divider))
+            .child(field)
+            .child(
+                div()
+                    .mt(px(6.))
+                    .flex()
+                    .gap(px(3.))
+                    .items_center()
+                    .children(filters),
+            )
+    }
+
+    fn sidebar_empty(&self, cx: &mut Context<Self>) -> Div {
+        let sp = self.skin().palette.sidebar;
+        div()
+            .debug_selector(|| "sidebar-empty".into())
+            .mt(px(20.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
             .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .text_color(color)
-            .when(pressed, |button| button.bg(rgba(footer.footer_active_bg)))
-            .hover(move |button| button.bg(rgba(hover)))
-            .child(icon("settings-2", 16., color))
-            .child(self.locale.text("设置", "Settings"))
+            .text_color(rgba(sp.task_text))
+            .child(self.locale.text("没有匹配的事项", "No matching tasks"))
+            .child(
+                div()
+                    .id("sidebar-reset")
+                    .debug_selector(|| "sidebar-reset".into())
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(rgba(sp.task_active))
+                    .text_color(rgba(sp.task_active_text))
+                    .hover(|s| s.bg(rgba(sp.control_hover)))
+                    .child(self.locale.text("重置筛选", "Reset filters"))
+                    .on_click(cx.listener(|this, _, w, cx| this.reset_sidebar_search(w, cx))),
+            )
     }
 
     fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -13155,49 +13398,92 @@ impl Workspace {
         let sidebar_palette = palette.sidebar;
         let background = rgba(sidebar_palette.background);
         let board_open = self.wiring.board_open;
-        let board_color = rgba(if board_open && !self.skin().is_custom {
-            sidebar_palette.accent_icon
-        } else if board_open {
+        let board_color = rgba(if board_open {
             self.skin().sidebar_ext.footer_active_text
         } else {
             self.skin().sidebar_ext.footer_text
         });
         #[cfg(debug_assertions)]
         crate::settings_shell::probe_workspace_surfaces(|probe| probe.sidebar = Some(background));
-        // At 720 the English title must stay whole. Reclaim only the button's
-        // own padding/gap and a little of the traffic-light reserve on the
-        // left; the bell keeps its existing rect and click target.
+        let filtering = self.sidebar_filter_active(cx);
+        let mut by_workspace: HashMap<&str, Vec<&Task>> = HashMap::new();
+        for task in &self.tasks {
+            by_workspace
+                .entry(&task.workspace_id)
+                .or_default()
+                .push(task);
+        }
+        let groups: Vec<_> = self
+            .workspaces
+            .iter()
+            .filter_map(|workspace| {
+                let mut tasks = by_workspace
+                    .remove(workspace.id.as_str())
+                    .unwrap_or_default();
+                tasks.retain(|task| self.sidebar_task_matches(workspace, task, cx));
+                (!filtering || !tasks.is_empty()).then_some((workspace, tasks))
+            })
+            .collect();
+        let search = self.button(
+            div()
+                .id("sidebar-search-toggle")
+                .debug_selector(|| "sidebar-search-toggle".into())
+                .size(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(self.sidebar_search_open || filtering, |s| {
+                    s.bg(rgba(sidebar_palette.task_active))
+                })
+                .hover(|s| s.bg(rgba(sidebar_palette.action_hover)))
+                .child(icon(
+                    "search",
+                    15.,
+                    rgba(if filtering {
+                        sidebar_palette.accent_icon
+                    } else {
+                        sidebar_palette.icon
+                    }),
+                )),
+            &self.control_focus["sidebar-search"],
+            |this, window, cx| {
+                if this.sidebar_search_open {
+                    // A mouse collapse keeps active filters visible via the highlighted icon.
+                    this.sidebar_search_open = false;
+                    this.sidebar_return_focus = None;
+                    cx.notify();
+                } else {
+                    this.focus_sidebar_search(window, cx);
+                }
+            },
+            cx,
+        );
         let new_workspace = div()
             .id("new-workspace-btn")
-            .min_w_0()
+            .debug_selector(|| "new-workspace-btn".into())
             .flex()
             .items_center()
-            .gap(px(4.))
-            .pl(px(4.))
-            .pr(px(1.))
-            .py(px(7.))
-            .rounded(px(7.))
-            .text_color(rgba(sidebar_palette.new_workspace))
-            .text_size(px(14.))
-            .font_weight(FontWeight::SEMIBOLD)
+            .gap(px(3.))
+            .px(px(5.))
+            .h(px(22.))
+            .rounded(px(6.))
+            .text_color(rgba(sidebar_palette.task_text))
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
             .when(!self.creating_workspace, |btn| {
                 btn.cursor_pointer()
                     .hover(|s| s.bg(rgba(sidebar_palette.action_hover)))
             })
             .when(self.creating_workspace, |btn| btn.opacity(0.6))
-            .child(icon("square-pen", 17., rgba(sidebar_palette.new_workspace)))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(ui_text(if self.creating_workspace {
-                        self.locale.text("正在添加…", "Adding…")
-                    } else {
-                        self.locale.text("新增工作空间", "New workspace")
-                    })),
-            );
+            .child(icon("plus", 12., rgba(sidebar_palette.icon)))
+            .child(if self.creating_workspace {
+                self.locale.text("正在添加…", "Adding…")
+            } else {
+                self.locale.text("添加", "Add")
+            });
         let new_workspace = if self.creating_workspace {
             self.focus_control(new_workspace, &self.control_focus["new-workspace"])
         } else {
@@ -13213,11 +13499,10 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_center()
-            .justify_between()
+            .justify_end()
             .pl(px(if cfg!(target_os = "macos") { 74. } else { 12. }))
             .pr(px(NOTIFICATION_UI_SIDEBAR_RIGHT_PADDING))
-            .gap(px(4.))
-            .child(new_workspace);
+            .gap(px(4.));
         #[cfg(target_os = "windows")]
         let header = header.child(
             div()
@@ -13258,7 +13543,24 @@ impl Workspace {
                     self.sidebar_glass_pointer.clone(),
                 ))
             })
-            .child(header.child(self.notification_bell(cx)))
+            .child(header.child(search).child(self.notification_bell(cx)))
+            .when(self.sidebar_search_open, |sidebar| {
+                sidebar.child(self.sidebar_search_bar(window, cx))
+            })
+            .child(
+                div()
+                    .h(px(26.))
+                    .flex_none()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(sidebar_palette.heading))
+                    .child(self.locale.text("工作空间", "Workspaces"))
+                    .child(new_workspace),
+            )
             .child(
                 div()
                     .flex_1()
@@ -13274,16 +13576,19 @@ impl Workspace {
                             .overflow_y_scroll()
                             .track_scroll(&self.sidebar_scroll)
                             .px(px(6.))
-                            .pt(px(8.))
                             .pb(px(20.))
                             .child(
                                 // GPUI measures child border boxes for scroll extent. Keep the
                                 // group's CSS margins inside a flex wrapper so they count too.
-                                div().flex().flex_col().children(
-                                    self.workspaces.iter().map(|workspace| {
-                                        self.workspace_group(workspace, window, cx)
-                                    }),
-                                ),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .when(filtering && groups.is_empty(), |list| {
+                                        list.child(self.sidebar_empty(cx))
+                                    })
+                                    .children(groups.into_iter().map(|(workspace, tasks)| {
+                                        self.workspace_group(workspace, &tasks, window, cx)
+                                    })),
                             ),
                     )
                     .when(self.sidebar_overflow, |row| {
@@ -13302,27 +13607,32 @@ impl Workspace {
             )
             .child(
                 div()
-                    .h(px(38.))
+                    .debug_selector(|| "sidebar-footer".into())
+                    .h(px(PERMISSION_FOOTER_HEIGHT))
+                    .border_t_1()
+                    .border_color(rgba(sidebar_palette.divider))
                     .flex_none()
                     .px(px(8.))
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgba(self.skin().sidebar_ext.footer_text))
                     .child(
                         self.mutation_button(
                             div()
                                 .id("sidebar-board")
+                                .debug_selector(|| "sidebar-board".into())
                                 .relative()
                                 .children(workspace_wiring::wiring_probe_bounds(
                                     "sidebar-board".into(),
                                 ))
                                 .cursor_pointer()
-                                .h(px(30.))
+                                .h(px(26.))
                                 .px(px(10.))
-                                .rounded(px(7.))
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(rgba(sidebar_palette.control_hover)))
                                 .flex()
                                 .items_center()
                                 .gap(px(7.))
@@ -13330,7 +13640,7 @@ impl Workspace {
                                 .when(board_open, |button| {
                                     button.bg(rgba(self.skin().sidebar_ext.footer_active_bg))
                                 })
-                                .child(icon("columns-3", 16., board_color))
+                                .child(icon("columns-3", 14., board_color))
                                 .child(self.locale.text("看板", "Board")),
                             &self.control_focus["sidebar-board"],
                             Self::toggle_board,
@@ -13338,7 +13648,7 @@ impl Workspace {
                         ),
                     )
                     .child(self.button(
-                        self.sidebar_settings_button(),
+                        settings_button(self.settings.is_some(), self.locale, self.skin()),
                         &self.control_focus["settings"],
                         Self::toggle_settings,
                         cx,
@@ -13346,7 +13656,13 @@ impl Workspace {
             )
     }
 
-    fn task_row(&self, task: &Task, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn task_row(
+        &self,
+        task: &Task,
+        scale: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let palette = self.skin().palette;
         let sidebar_palette = palette.sidebar;
         let active = self
@@ -13363,8 +13679,8 @@ impl Workspace {
         let reveal_id = id.clone();
         let view = cx.entity().downgrade();
         let reveal_view = view.clone();
-        let menu_visible = active
-            || self.task_hover.as_ref() == Some(&id)
+        let menu_visible = self.task_hover.as_ref() == Some(&id)
+            || (self.keyboard_focus && focus[1].is_focused(window))
             || self.task_menu.as_ref().is_some_and(|m| m.0 == id);
         let color = if active {
             sidebar_palette.task_active_text
@@ -13372,19 +13688,26 @@ impl Workspace {
             sidebar_palette.task_text
         };
         let unread = self.notifications.unread_for_task(&task.id);
+        let status = sidebar_task_status(self.task_activity.get(&task.id), unread);
+        let relative_time = sidebar_task_relative_time(
+            task,
+            self.task_activity.get(&task.id),
+            notification_now() as i64,
+            self.locale,
+        );
         let row = self
             .focus_control(
                 div().id(SharedString::from(format!("task:{id}"))),
                 &focus[0],
             )
             .relative()
-            .h(px(34. * scale))
+            .h(px(30. * scale))
             .flex_none()
-            .rounded(px(8. * scale))
+            .rounded(px(7. * scale))
             .flex()
             .items_center()
-            .px(px(7. * scale))
-            .py(px(6. * scale))
+            .pl(px(22. * scale))
+            .pr(px(8. * scale))
             .gap(px(7. * scale))
             .text_size(px(13. * scale))
             .line_height(px(19.5 * scale))
@@ -13431,7 +13754,28 @@ impl Workspace {
                 };
                 cx.notify();
             }))
-            .child(icon("task", 12. * scale, rgba(color)))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(px(8. * scale))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(workspace_drag::task_status_dot(
+                        status,
+                        sidebar_palette.background,
+                        scale,
+                        status == workspace_drag::TaskStatus::Running && !reduced_motion(),
+                        SharedString::from(format!("task-status:{}", task.id)),
+                    ))
+                    .when(unread > 0, |slot| {
+                        slot.children(workspace_wiring::wiring_probe_bounds(format!(
+                            "unread-task-{}",
+                            task.id
+                        )))
+                    }),
+            )
             .child(
                 div()
                     .relative()
@@ -13441,7 +13785,11 @@ impl Workspace {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
                     .child(ui_text(task.title.clone()))
                     .children(workspace_wiring::wiring_probe_bounds(format!(
                         "task-title:{}",
@@ -13480,62 +13828,53 @@ impl Workspace {
                     ),
             )
             .when(task.is_pinned, |row| {
-                row.child(icon("pin", 13. * scale, rgba(sidebar_palette.icon_muted)))
+                row.child(icon("pin", 11. * scale, rgba(sidebar_palette.icon_muted)))
             })
-            .when(unread > 0, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .min_w(px(16.))
-                        .h(px(16.))
-                        .px(px(5.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(0xf54c46))
-                        .text_color(rgb(0xffffff))
-                        .text_size(px(10.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight::BOLD)
-                        .relative()
-                        .children(workspace_wiring::wiring_probe_bounds(format!(
-                            "unread-task-{}",
-                            task.id
-                        )))
-                        .child(if unread > 99 {
-                            "99+".into()
-                        } else {
-                            unread.to_string()
-                        }),
-                )
-            })
-            .when(unread == 0, |row| {
-                row.child(
-                    self.button(
-                        div()
-                            .id(SharedString::from(format!("task-more:{}", task.id)))
-                            .relative()
-                            .size(px(22. * scale))
-                            .flex_none()
-                            .rounded(px(4. * scale))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .opacity(if menu_visible { 1. } else { 0. })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(sidebar_palette.control_hover)))
-                            .children(workspace_wiring::wiring_probe_bounds(format!(
-                                "task-more:{}",
-                                task.id
-                            )))
-                            .child(icon("ellipsis", 14. * scale, rgba(sidebar_palette.icon))),
-                        &focus[1],
-                        move |this, _, cx| this.open_task_menu(&menu_id, true, cx),
-                        cx,
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(px(34. * scale))
+                    .h(px(22. * scale))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .when(!menu_visible, |slot| {
+                        slot.child(
+                            div()
+                                .text_size(px(11. * scale))
+                                .opacity(0.6)
+                                .whitespace_nowrap()
+                                .child(ui_text(relative_time)),
+                        )
+                    })
+                    .child(
+                        self.button(
+                            div()
+                                .id(SharedString::from(format!("task-more:{}", task.id)))
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .size(px(22. * scale))
+                                .flex_none()
+                                .rounded(px(4. * scale))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(if menu_visible { 1. } else { 0. })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(sidebar_palette.control_hover)))
+                                .children(workspace_wiring::wiring_probe_bounds(format!(
+                                    "task-more:{}",
+                                    task.id
+                                )))
+                                .child(icon("ellipsis", 14. * scale, rgba(sidebar_palette.icon))),
+                            &focus[1],
+                            move |this, _, cx| this.open_task_menu(&menu_id, true, cx),
+                            cx,
+                        ),
                     ),
-                )
-            })
+            )
             .child(
                 canvas(
                     |_, _, _| (),
@@ -17908,6 +18247,26 @@ impl Workspace {
                 cx.stop_propagation();
             }
             return;
+        }
+        if self.dialog.is_none() && !self.wiring_overlay_open(window)
+            && !self.settings.as_ref().is_some_and(|(settings, _)| settings.read(cx).modal_open())
+        {
+            let focused = self.sidebar_search_open && self.sidebar_search_input.read(cx).focus.is_focused(window);
+            if stroke.key == "k" && !mods.alt && !mods.shift
+                && terminal_surface::terminal_mod(mods, cfg!(target_os = "macos"))
+            {
+                if focused {
+                    self.close_sidebar_search(window, cx);
+                } else {
+                    self.focus_sidebar_search(window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            // Leave editing and IME cancellation to RenameInput.
+            if focused && stroke.key != "tab" {
+                return;
+            }
         }
         // Let focused child controls consume their own keys before canvas shortcuts.
         if self.dialog.is_none() && self.settings.is_none()
@@ -27066,8 +27425,8 @@ impl Workspace {
             .group(group)
             .relative()
             .px(px(12.))
-            .py(px(8.))
-            .rounded(px(palette.item_radius))
+            .py(px(9.))
+            .rounded(px(palette.item_radius.min(8.)))
             .when(palette.item_border & 0xff != 0, |card| {
                 card.border_1().border_color(rgba(palette.item_border))
             })
@@ -27133,6 +27492,119 @@ fn loader_catalog_revision(graph: &Value) -> Vec<(String, String, String, String
             })
         })
         .collect()
+}
+
+fn sidebar_task_status(
+    activity: Option<&TaskActivity>,
+    unread: usize,
+) -> workspace_drag::TaskStatus {
+    if activity.is_some_and(|activity| activity.needs_input_count > 0) {
+        workspace_drag::TaskStatus::NeedsInput
+    } else if unread > 0 {
+        workspace_drag::TaskStatus::Unread
+    } else if activity.is_some_and(|activity| activity.running_count > 0) {
+        workspace_drag::TaskStatus::Running
+    } else {
+        workspace_drag::TaskStatus::Idle
+    }
+}
+
+fn sidebar_task_relative_time(
+    task: &Task,
+    activity: Option<&TaskActivity>,
+    now: i64,
+    locale: InterfaceLocale,
+) -> String {
+    let timestamp = activity
+        .map_or(0, |activity| activity.last_activity_at)
+        .max(task.updated_at)
+        .max(task.last_opened_at);
+    sidebar_relative_time(timestamp, now, locale)
+}
+
+fn sidebar_relative_time(timestamp: i64, now: i64, locale: InterfaceLocale) -> String {
+    if timestamp == 0 {
+        return String::new();
+    }
+    let minutes = now.saturating_sub(timestamp).max(0) / 60_000;
+    if minutes < 1 {
+        locale.text("刚刚", "Now").to_owned()
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else if minutes < 1_440 {
+        format!("{}h", minutes / 60)
+    } else if minutes < 2_880 {
+        locale.text("昨天", "1d").to_owned()
+    } else {
+        match locale {
+            InterfaceLocale::Chinese => format!("{}天前", minutes / 1_440),
+            InterfaceLocale::English => format!("{}d", minutes / 1_440),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sidebar_row_tests {
+    use super::*;
+    use workspace_drag::TaskStatus;
+
+    #[::core::prelude::v1::test]
+    fn status_priority_preserves_attention_before_running() {
+        for running_count in [0, 1] {
+            for needs_input_count in [0, 1] {
+                for unread in [0, 1] {
+                    let activity = TaskActivity {
+                        running_count,
+                        needs_input_count,
+                        ..Default::default()
+                    };
+                    let expected = if needs_input_count > 0 {
+                        TaskStatus::NeedsInput
+                    } else if unread > 0 {
+                        TaskStatus::Unread
+                    } else if running_count > 0 {
+                        TaskStatus::Running
+                    } else {
+                        TaskStatus::Idle
+                    };
+                    assert_eq!(sidebar_task_status(Some(&activity), unread), expected);
+                }
+            }
+        }
+        assert_eq!(sidebar_task_status(None, 0), TaskStatus::Idle);
+        assert_eq!(sidebar_task_status(None, 1), TaskStatus::Unread);
+    }
+
+    #[::core::prelude::v1::test]
+    fn relative_time_changes_at_specified_boundaries() {
+        let now = 10 * 86_400_000;
+        for (age, chinese, english) in [
+            (0, "刚刚", "Now"),
+            (59_999, "刚刚", "Now"),
+            (60_000, "1m", "1m"),
+            (3_599_999, "59m", "59m"),
+            (3_600_000, "1h", "1h"),
+            (86_399_999, "23h", "23h"),
+            (86_400_000, "昨天", "1d"),
+            (172_799_999, "昨天", "1d"),
+            (172_800_000, "2天前", "2d"),
+            (259_200_000, "3天前", "3d"),
+        ] {
+            assert_eq!(
+                sidebar_relative_time(now - age, now, InterfaceLocale::Chinese),
+                chinese
+            );
+            assert_eq!(
+                sidebar_relative_time(now - age, now, InterfaceLocale::English),
+                english
+            );
+        }
+        assert_eq!(sidebar_relative_time(0, now, InterfaceLocale::English), "");
+        assert_eq!(
+            sidebar_relative_time(now + 60_000, now, InterfaceLocale::English),
+            "Now"
+        );
+    }
 }
 
 fn loader_relative_time(updated_at: i64, locale: InterfaceLocale) -> String {
@@ -31811,5 +32283,236 @@ mod conversation_workspace_tests {
                 assert!(view.conversation_view(&card).is_some());
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use serde_json::json;
+
+    fn open(app: &mut TestAppContext) -> WindowHandle<Workspace> {
+        let (_, incoming) = async_channel::unbounded();
+        app.add_window(|window, cx| {
+            let mut view = Workspace::with_launch_options(RuntimeCommands::for_test(), incoming, window, cx, None);
+            view.hierarchy = Some(serde_json::from_value(json!({
+                "scene":{"id":"s","taskId":"a","name":"Scene","mode":"free","titlePinned":false,"sortKey":"","layoutRevision":0,"createdAt":0,"updatedAt":0},
+                "navigation":{"windowId":"test","taskByWorkspace":{},"sceneByTask":{},"sessionByScene":{}}
+            })).unwrap());
+            view.apply_workspaces(vec![serde_json::from_value(json!({
+                "id":"w","name":"Studio","rootDirectory":"/","taskOrder":[],"isDefault":true,"isPinned":false,"pinSortKey":"","lastOpenedAt":0,"createdAt":0,"updatedAt":0,"version":1
+            })).unwrap()], cx);
+            view.hierarchy.as_mut().unwrap().workspace = view.workspaces.first().cloned();
+            view.apply_tasks(["Alpha","Beta","Gamma"].into_iter().map(|title| serde_json::from_value(json!({
+                "id":title,"workspaceId":"w","title":title,"status":"active","executionContextId":"c","sortKey":"","isPinned":false,"pinSortKey":"","lastOpenedAt":0,"createdAt":0,"updatedAt":0,"version":1
+            })).unwrap()).collect(), cx);
+            view
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn sidebar_counts_and_intersection_include_unread_and_preserve_collapse() {
+        let mut app = TestAppContext::single();
+        let host = open(&mut app);
+        host.update(&mut app, |view, window, cx| {
+            view.workspace_collapsed.insert("w".into());
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::TaskActivity(vec![TaskActivity {
+                        task_id: "Alpha".into(),
+                        running_count: 2,
+                        needs_input_count: 1,
+                        last_activity_at: 0,
+                    }]),
+                },
+                window,
+                cx,
+            );
+            view.notifications.push(
+                &json!({"eventId":"e","taskId":"Beta","title":"hello"}),
+                None,
+                notification_now(),
+            );
+            assert_eq!(view.sidebar_counts(), [3, 1, 2]);
+            let ids = |view: &Workspace, cx: &App| {
+                view.tasks
+                    .iter()
+                    .filter(|t| view.sidebar_task_matches(&view.workspaces[0], t, cx))
+                    .map(|t| t.id.clone())
+                    .collect::<Vec<_>>()
+            };
+            for (query, filter, expected) in [
+                ("sTUDIO", SidebarFilter::All, vec!["Alpha", "Beta", "Gamma"]),
+                ("ALp", SidebarFilter::Running, vec!["Alpha"]),
+                ("", SidebarFilter::Pending, vec!["Alpha", "Beta"]),
+                ("Beta", SidebarFilter::Running, vec![]),
+            ] {
+                view.sidebar_search_input
+                    .update(cx, |i, cx| i.set_model_text(query.into(), cx));
+                view.sidebar_filter = filter;
+                assert_eq!(ids(view, cx), expected);
+            }
+            view.sidebar_search_open = true;
+            cx.notify();
+        })
+        .unwrap();
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(visual.debug_bounds("sidebar-empty").is_some());
+        host.update(&mut app, |v, _, cx| {
+            assert!(v.workspace_collapsed.contains("w"));
+            v.apply_tasks(vec![], cx);
+            assert!(v.task_activity.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn sidebar_unread_slot_survives_approval_and_temporary_expansion() {
+        let mut app = TestAppContext::single();
+        let host = open(&mut app);
+        host.update(&mut app, |view, _, cx| {
+            view.workspace_collapsed.insert("w".into());
+            view.apply_task_activity(vec![TaskActivity {
+                task_id: "Alpha".into(),
+                needs_input_count: 1,
+                ..Default::default()
+            }]);
+            view.notifications.push(
+                &json!({"eventId":"approval","taskId":"Alpha","title":"Approval"}),
+                None,
+                notification_now(),
+            );
+            view.sidebar_filter = SidebarFilter::Pending;
+            cx.notify();
+        })
+        .unwrap();
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        let paint = |visual: &mut VisualTestContext| {
+            workspace_wiring::capture_wiring_bounds(|| {
+                visual.update(|w, cx| {
+                    w.refresh();
+                    w.draw(cx).clear();
+                });
+            })
+        };
+        let bounds = paint(&mut visual);
+        let slot = bounds["unread-task-Alpha"];
+        assert_eq!(slot.size, size(px(8.), px(8.)));
+        assert!(slot.right() < bounds["task-title:Alpha"].left());
+        assert!(!bounds.contains_key("task-title:Beta"));
+        host.update(&mut app, |view, _, cx| {
+            assert!(view.workspace_collapsed.contains("w"));
+            view.sidebar_filter = SidebarFilter::All;
+            cx.notify();
+        })
+        .unwrap();
+        assert!(!paint(&mut visual).contains_key("task-title:Alpha"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn sidebar_mouse_filter_clear_reset_and_footer_actions() {
+        let mut app = TestAppContext::single();
+        let host = open(&mut app);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        let click = |visual: &mut VisualTestContext, id: &'static str| {
+            visual.update(|w, cx| w.draw(cx).clear());
+            let bounds = visual.debug_bounds(id).unwrap();
+            visual.simulate_click(bounds.center(), Modifiers::default());
+        };
+        click(&mut visual, "sidebar-search-toggle");
+        visual.update(|w, cx| w.draw(cx).clear());
+        visual.simulate_input("Alpha");
+        click(&mut visual, "sidebar-running");
+        click(&mut visual, "sidebar-search-toggle");
+        host.update(&mut app, |v, _, cx| {
+            assert!(!v.sidebar_search_open);
+            assert_eq!(v.sidebar_filter, SidebarFilter::Running);
+            assert_eq!(v.sidebar_search_input.read(cx).text, "Alpha");
+        })
+        .unwrap();
+        click(&mut visual, "sidebar-search-toggle");
+        click(&mut visual, "sidebar-search-clear");
+        host.update(&mut app, |v, _, cx| {
+            assert_eq!(v.sidebar_filter, SidebarFilter::Running);
+            assert!(v.sidebar_search_input.read(cx).text.is_empty());
+        })
+        .unwrap();
+        click(&mut visual, "sidebar-reset");
+        host.update(&mut app, |v, w, cx| {
+            assert!(!v.sidebar_filter_active(cx));
+            assert!(v.sidebar_search_input.read(cx).focus.is_focused(w));
+        })
+        .unwrap();
+        click(&mut visual, "sidebar-board");
+        host.update(&mut app, |v, _, _| assert!(v.wiring.board_open))
+            .unwrap();
+        click(&mut visual, "settings-shell-toggle");
+        host.update(&mut app, |v, _, _| {
+            assert!(v.settings.is_some());
+            assert!(!v.wiring.board_open);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn sidebar_shortcut_escape_footer_and_focus() {
+        let mut app = TestAppContext::single();
+        let host = open(&mut app);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.update(|w, cx| w.draw(cx).clear());
+        let footer = visual.debug_bounds("sidebar-footer").unwrap();
+        assert_eq!(footer.size.height, px(PERMISSION_FOOTER_HEIGHT));
+        assert_eq!(
+            footer.bottom(),
+            visual.debug_bounds("workspace-sidebar").unwrap().bottom()
+        );
+        for key in ["new-workspace", "sidebar-board", "settings"] {
+            host.update(&mut app, |v, w, _| w.focus(&v.control_focus[key]))
+                .unwrap();
+            visual.update(|w, cx| w.draw(cx).clear());
+            host.update(&mut app, |v, w, _| {
+                assert!(v.control_focus[key].is_focused(w))
+            })
+            .unwrap();
+        }
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        for close in ["escape", shortcut] {
+            visual.simulate_keystrokes(shortcut);
+            visual.update(|w, cx| w.draw(cx).clear());
+            host.update(&mut app, |v, w, cx| {
+                assert!(
+                    v.sidebar_search_open && v.sidebar_search_input.read(cx).focus.is_focused(w)
+                );
+                v.sidebar_filter = SidebarFilter::Pending;
+                v.sidebar_search_input
+                    .update(cx, |i, cx| i.set_model_text("beta".into(), cx));
+            })
+            .unwrap();
+            visual.simulate_keystrokes(close);
+            host.update(&mut app, |v, w, cx| {
+                assert!(!v.sidebar_search_open && !v.sidebar_filter_active(cx));
+                assert!(v.control_focus["settings"].is_focused(w));
+            })
+            .unwrap();
+        }
+        host.update(&mut app, |v, w, cx| {
+            v.open_task_rename("Alpha".into(), w, cx)
+        })
+        .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        visual.simulate_keystrokes(shortcut);
+        host.update(&mut app, |v, _, _| {
+            assert!(matches!(v.dialog, Some(TabDialog::RenameTask { .. })));
+            assert!(!v.sidebar_search_open);
+        })
+        .unwrap();
     }
 }

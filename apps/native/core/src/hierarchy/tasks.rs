@@ -5,6 +5,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use super::model::TaskActivity;
+
 use super::{
     HierarchyIds, HierarchyResult, Task, Workspace,
     navigation::{
@@ -460,6 +462,28 @@ pub fn select_task(
     Ok(result)
 }
 
+/// Summarize active sessions across all providers, in stable task order.
+pub fn list_task_activity(connection: &Connection) -> Result<Vec<TaskActivity>> {
+    let mut query = connection.prepare(
+        "SELECT sessions.task_id,
+            SUM(CASE WHEN sessions.work_status IN ('starting', 'running') THEN 1 ELSE 0 END),
+            SUM(CASE WHEN sessions.work_status = 'needs-input' THEN 1 ELSE 0 END),
+            COALESCE(MAX(sessions.last_activity_at), 0)
+         FROM sessions JOIN tasks ON tasks.id = sessions.task_id
+         WHERE sessions.archived_at IS NULL AND tasks.archived_at IS NULL
+         GROUP BY sessions.task_id ORDER BY sessions.task_id",
+    )?;
+    Ok(query
+        .query_map([], |row| {
+            Ok(TaskActivity {
+                task_id: row.get(0)?,
+                running_count: row.get(1)?,
+                needs_input_count: row.get(2)?,
+                last_activity_at: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
 pub fn list_tasks(
     connection: &Connection,
     window_id: &str,
@@ -1031,5 +1055,51 @@ fn workspace_event(
         schema_version: None,
         required_terminal_sequence: None,
         occurred_at: now,
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn task_activity_aggregates_live_sessions_in_stable_order() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE tasks(id TEXT, archived_at INTEGER);
+             CREATE TABLE sessions(task_id TEXT, work_status TEXT, last_activity_at INTEGER, archived_at INTEGER);
+             INSERT INTO tasks VALUES ('z',NULL),('a',NULL),('archived',1),('empty',NULL);
+             INSERT INTO sessions VALUES
+               ('z','idle',12,NULL), ('a','running',21,NULL),
+               ('a','starting',23,NULL), ('a','needs-input',25,NULL),
+               ('a','idle',30,NULL), ('a','running',999,1),
+               ('archived','needs-input',999,NULL), ('missing','running',999,NULL);"
+        )?;
+        let activity = list_task_activity(&connection)?;
+        assert_eq!(
+            activity,
+            vec![
+                TaskActivity {
+                    task_id: "a".into(),
+                    running_count: 2,
+                    needs_input_count: 1,
+                    last_activity_at: 30
+                },
+                TaskActivity {
+                    task_id: "z".into(),
+                    running_count: 0,
+                    needs_input_count: 0,
+                    last_activity_at: 12
+                },
+            ]
+        );
+        connection.execute(
+            "UPDATE sessions SET last_activity_at=NULL WHERE task_id='z'",
+            [],
+        )?;
+        assert_eq!(list_task_activity(&connection)?[1].last_activity_at, 0);
+        connection.execute("DELETE FROM sessions", [])?;
+        assert!(list_task_activity(&connection)?.is_empty());
+        Ok(())
     }
 }

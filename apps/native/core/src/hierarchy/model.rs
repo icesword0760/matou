@@ -44,6 +44,15 @@ impl Workspace {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskActivity {
+    pub task_id: String,
+    pub running_count: u32,
+    pub needs_input_count: u32,
+    pub last_activity_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
