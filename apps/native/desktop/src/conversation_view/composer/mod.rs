@@ -244,6 +244,7 @@ pub(crate) struct Composer {
     pending_goal_restart: Option<goal::PendingRestart>,
     select_goal_after_exit: Option<u64>,
     enter_plan_after_pause: Option<(u64, Key)>,
+    confirm_plan_after_pause: Option<(u64, Key)>,
     menu: Option<Menu>,
     rich:bool,
     material_wait: bool,
@@ -342,6 +343,30 @@ impl Composer {
         displayed_mode_pill(&self.facts, self.draft_intent(), &self.transition)
     }
 
+    // A hand-written /plan task has no menu Choice. Only the existing
+    // command parser may distinguish it from the session-level switch.
+    fn typed_plan_task(&self, text: &str, locale: InterfaceLocale) -> Option<Binding> {
+        if !text.trim_start().starts_with("/plan ") || self.restored.is_some() {
+            return None;
+        }
+        let Plan::Bind(binding) = self.plan(locale, text).ok()? else {
+            return None;
+        };
+        (binding.sends_plan_task() || binding.key.id == "acp-plan").then_some(binding)
+    }
+
+    fn visible_pill(&self, text: &str, locale: InterfaceLocale) -> Option<ModePill<()>> {
+        let intent = match self.draft_intent() {
+            _ if self.typed_plan_task(text, locale).is_some() => DraftIntent::PlanTask(()),
+            DraftIntent::Plain => DraftIntent::Plain,
+            DraftIntent::GoalDraft => DraftIntent::GoalDraft,
+            DraftIntent::PlanTask(_) => DraftIntent::PlanTask(()),
+            DraftIntent::OneShotCommand(_) => DraftIntent::OneShotCommand(()),
+            DraftIntent::Skill(_) => DraftIntent::Skill(()),
+        };
+        displayed_mode_pill(&self.facts, intent, &self.transition)
+    }
+
     fn cancel_binding(&mut self) {
         if let Some(op) = self.pending.take() {
             self.cancel_goal_exit(op.op_id);
@@ -354,6 +379,7 @@ impl Composer {
         self.facts = SessionFacts::default();
         #[cfg(target_os = "macos")]
         self.continuation.cancel_voice();
+        self.continuation.clear_queue();
         self.close_panel();
         self.archive = None;
         self.goal_editor = None;
@@ -411,6 +437,7 @@ impl Composer {
     }
     pub(crate) fn close(&mut self) {
         self.close_panel();
+        self.confirm_plan_after_pause = None;
         if let Some(Menu::Confirm(op)) = self.menu.take() {
             self.cancel_goal_exit(op.op_id);
         }

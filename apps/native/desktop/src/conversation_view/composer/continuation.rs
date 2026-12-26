@@ -19,6 +19,11 @@ use matou_native_runtime::protocol::{DraftAction, DraftSlot, DraftStatus};
 pub(crate) struct State {
     skill_read: Option<(u64, Option<Key>, bool)>,
     drafts: Vec<DraftSlot>,
+    expanded: bool,
+    #[cfg(target_os = "macos")]
+    voice: Option<voice::VoiceSession>,
+    #[cfg(target_os = "macos")]
+    recognized: Option<String>,
     removing: Option<String>,
     restore_files: bool,
     isolate: bool,
@@ -37,9 +42,16 @@ pub(crate) struct State {
 #[cfg(target_os = "macos")]
 impl State {
     pub(super) fn cancel_voice(&mut self) {
-        if matches!(self.sheet, Some(Sheet::Voice(_))) {
-            self.sheet = None;
-        }
+        self.voice = None;
+        self.recognized = None;
+    }
+}
+
+impl State {
+    pub(super) fn clear_queue(&mut self) {
+        self.drafts.clear();
+        self.removing=None;
+        self.expanded=false;
     }
 }
 
@@ -56,12 +68,9 @@ struct Aside {
 mod voice;
 
 enum Sheet {
-    #[cfg(target_os = "macos")]
-    Voice(voice::Panel),
     Files,
     Details,
     Skill(Key, String, String),
-    Drafts,
     Rewind,
     Previous,
     Read(String, Vec<Line>, bool),
@@ -76,10 +85,12 @@ pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
             l.text("不打断当前任务", "Keep main task running"),
         ),
         (
-            "drafts",
-            l.text("草稿与队列", "Drafts and queue"),
+            "save-draft",
+            l.text("暂存当前草稿", "Save current draft"),
             l.text("仅此卡片", "This card"),
         ),
+        ("files", l.text("浏览项目文件","Browse project files"), ""),
+        ("details", l.text("会话详情","Session details"), ""),
         (
             "clear",
             l.text("清空上下文", "Clear context"),
@@ -88,7 +99,7 @@ pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
         #[cfg(target_os = "macos")]
         (
             "dictate",
-            l.text("语音草稿", "Dictate"),
+            l.text("语音录制", "Dictate"),
             l.text("仅在本机识别", "On this Mac"),
         ),
     ] {
@@ -239,7 +250,252 @@ impl ConversationView {
         cx.notify();
     }
 
+    pub(crate) fn voice_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.composer.continuation.voice.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn steer_turn(&self) -> Option<String> {
+        if self
+            .composer
+            .continuation
+            .drafts
+            .iter()
+            .any(|row| matches!(row.status, DraftStatus::Sending | DraftStatus::Unconfirmed))
+        {
+            return None;
+        }
+        let control = &self.composer.catalog.as_ref()?.control;
+        if self.locked()
+            || control.blocked.is_some()
+            || self.composer.transition.in_flight()
+            || !matches!(
+                self.engine,
+                EngineState::Ready {
+                    root_running: true,
+                    waiting: false,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        control.expected_turn.clone()
+    }
+
+    pub(crate) fn queue_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        use DraftStatus::*;
+        let s = &self.composer.continuation;
+        let l = self.strip_locale;
+        let st = ConversationStyle::resolve(&self.skin);
+        let first = s
+            .drafts
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, row)| match row.status {
+                Unconfirmed => 0,
+                Sending => 1,
+                Queued => 2,
+                Saved => 3,
+            })?
+            .0;
+        let turn = self.steer_turn();
+        let narrow = self.composer_width() < 400.;
+        let queued_count = s.drafts.iter().filter(|item| item.status == Queued).count();
+        let saved_count = s.drafts.iter().filter(|item| item.status == Saved).count();
+        let mut list = div()
+            .id("queue-list")
+            .debug_selector(|| "queue-bar".into())
+            .max_h(px(176.))
+            .overflow_y_scroll()
+            .rounded(px(10.))
+            .bg(rgba(st.selector_bg))
+            .text_size(px(12.))
+            .text_color(rgba(st.secondary));
+        for (n, item) in s.drafts.iter().enumerate() {
+            if !s.expanded && n != first {
+                continue;
+            }
+            let status = item.status;
+
+            let label = match status {
+                Sending => l.text("发送中…", "Sending…").to_owned(),
+                Unconfirmed => l.text("未确认 · 请核对", "Unconfirmed · Verify").to_owned(),
+                Queued => format!("{} · {queued_count}", l.text("排队", "Queued")),
+                Saved => format!(
+                    "{} · {saved_count}{}",
+                    l.text("暂存", "Saved"),
+                    if item.reattach {
+                        l.text(" · 需重新选附件", " · Reattach files")
+                    } else {
+                        ""
+                    }
+                ),
+            };
+            let mut row = div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap(px(4.))
+                .px(px(6.))
+                .min_h(px(32.))
+                .when(status == Unconfirmed && s.expanded, |r| r.flex_wrap())
+                .when(status == Unconfirmed, |r| {
+                    r.bg(rgba(st.warning_surface)).text_color(rgba(st.warning))
+                })
+                .child(
+                    div()
+                        .id(("draft-toggle", n))
+                        .debug_selector(move || format!("draft-toggle-{n}"))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .when(status == Unconfirmed && s.expanded && narrow, |r| {
+                            r.flex_none().w_full()
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{} {label}", if s.expanded { "▾" } else { "▸" })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(item.text.lines().next().unwrap_or_default().to_owned()),
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            let s = &mut v.composer.continuation;
+                            s.expanded = !s.expanded;
+                            s.removing = None;
+                            cx.notify();
+                        })),
+                );
+            if status == Queued
+                && let Some(turn) = turn.clone()
+            {
+                let id = item.id.clone();
+                row = row.child(
+                    Button::new(("draft-steer", n))
+                        .debug_selector(move || format!("draft-steer-{n}"))
+                        .ghost()
+                        .small()
+                        .label(l.text("立即插话", "Steer now"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.steer_turn().as_ref() == Some(&turn) {
+                                v.manage_drafts(
+                                    DraftAction::SteerQueued {
+                                        id: id.clone(),
+                                        expected_turn: turn.clone(),
+                                    },
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+            }
+            if status == Unconfirmed && s.expanded {
+                list = list.child(
+                    div()
+                        .debug_selector(move || format!("draft-check-{n}"))
+                        .p(px(8.))
+                        .bg(rgba(st.warning_surface))
+                        .text_color(rgba(st.warning))
+                        .child(l.text(
+                            "请核对对话记录。未确认的消息不会自动重发。",
+                            "Check the conversation. This message will not be resent automatically.",
+                        ))
+                        .child(div().text_color(rgba(st.text)).child(item.text.clone()))
+                        .when(item.text.chars().count() >= 156, |r| {
+                            r.child(l.text(
+                                "这里只显示前 156 个字符。取回后可核对全文。",
+                                "Preview limited to 156 characters. Restore to check the full text.",
+                            ))
+                        }),
+                );
+            }
+            if status != Sending && (status != Unconfirmed || s.expanded) {
+                let id = item.id.clone();
+                let take = id.clone();
+                let confirming = s.removing.as_ref() == Some(&id);
+                row = row
+                    .child(
+                        Button::new(("draft-take", n))
+                            .debug_selector(move || format!("draft-take-{n}"))
+                            .ghost()
+                            .small()
+                            .label(match status {
+                                Queued => l.text("编辑", "Edit"),
+                                Unconfirmed => l.text("已核对，取回", "Verified · Edit"),
+                                _ => l.text("取回", "Restore"),
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.manage_drafts(DraftAction::Take(take.clone()), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("draft-remove", n))
+                            .debug_selector(move || format!("draft-remove-{n}"))
+                            .ghost()
+                            .small()
+                            .label(if status == Queued {
+                                l.text("撤回", "Withdraw")
+                            } else if confirming {
+                                l.text("确认删除", "Confirm")
+                            } else if status == Unconfirmed {
+                                l.text("已送达，移除", "Delivered · Remove")
+                            } else {
+                                l.text("删除", "Delete")
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if status == Queued {
+                                    v.manage_drafts(DraftAction::Withdraw(id.clone()), cx);
+                                } else if confirming && v.composer.continuation.removing.as_ref() == Some(&id)
+                                {
+                                    v.composer.continuation.removing = None;
+                                    v.manage_drafts(DraftAction::Remove(id.clone()), cx);
+                                } else {
+                                    v.composer.continuation.removing = Some(id.clone());
+                                    cx.notify();
+                                }
+                            })),
+                    );
+            }
+            list = list.child(row);
+        }
+        Some(div().w_full().max_w(px(st.composer_width)).pb(px(4.)).child(list))
+    }
+
     fn manage_drafts(&mut self, action: DraftAction, cx: &mut Context<Self>) {
+        if self.voice_active() || self.locked() {
+            return;
+        }
+        let rows = &self.composer.continuation.drafts;
+        let allowed = match &action {
+            DraftAction::Take(id) | DraftAction::Remove(id) => rows.iter().any(|r| {
+                &r.id == id
+                    && r.status != DraftStatus::Sending
+                    && (r.status != DraftStatus::Unconfirmed || self.composer.continuation.expanded)
+            }),
+            DraftAction::Withdraw(id) | DraftAction::SteerQueued { id, .. } => rows
+                .iter()
+                .any(|r| &r.id == id && r.status == DraftStatus::Queued),
+            _ => true,
+        };
+        if !allowed {
+            return;
+        }
         let Some(c) = &self.composer.catalog else {
             return;
         };
@@ -275,9 +531,12 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let c = &mut self.composer;
+        if rows.is_empty() || changed { c.continuation.expanded = false; }
         c.continuation.drafts = rows;
         c.continuation.removing = None;
         if changed {
+            #[cfg(target_os = "macos")]
+            c.continuation.cancel_voice();
             c.continuation.sheet = None;
             c.continuation.focus = true;
             c.tray = None;
@@ -334,9 +593,20 @@ impl ConversationView {
             self.open_voice(w, cx);
             return;
         }
-        if name == "drafts" {
-            self.composer.continuation.sheet = Some(Sheet::Drafts);
-            self.manage_drafts(DraftAction::List, cx);
+        if name=="plan-mode" {
+            let op = if self.composer.facts.plan.active() {
+                self.plan_exit_goal_op()
+            } else {
+                self.composer.catalog.as_ref().and_then(|c|c.entries.iter()
+                    .position(|e|e.id=="permission-value" && e.version=="plan" && e.disabled.is_none()))
+                    .and_then(|i|self.setting_op(self.composer.key(i)))
+            };
+            if let Some(op)=op { self.choose_plan_or_policy(op,cx); }
+            cx.notify();
+            return;
+        }
+        if name == "save-draft" {
+            self.manage_drafts(DraftAction::Save, cx);
             return;
         }
         if name=="files" {
@@ -1041,7 +1311,7 @@ impl ConversationView {
                 ),
             );
         }
-        let can_queue = self.composer.catalog.is_some()
+        let can_queue = !self.voice_active() && self.composer.catalog.is_some()
             && !self.input.draft.read(cx).text.trim().is_empty()
             && !self.composer.has_selection()
             && !self.composer.material_wait
@@ -1054,13 +1324,7 @@ impl ConversationView {
                     ..
                 }
             );
-        let queued = s
-            .drafts
-            .iter()
-            .filter(|r| matches!(r.status, DraftStatus::Queued | DraftStatus::Sending))
-            .count();
         if !can_queue
-            && s.drafts.is_empty()
             && s.aside.is_none()
             && s.archives.is_empty()
             && s.origin.is_none()
@@ -1078,22 +1342,6 @@ impl ConversationView {
                         .truncate()
                         .child(s.origin.clone().unwrap_or_default()),
                 )
-                .when(!s.drafts.is_empty(), |r| {
-                    r.child(
-                        Button::new("draft-list")
-                            .ghost()
-                            .small()
-                            .label(if queued > 0 {
-                                format!("{} · {queued}", l.text("排队", "Queue"))
-                            } else {
-                                format!("{} · {}", l.text("暂存", "Drafts"), s.drafts.len())
-                            })
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.composer.continuation.sheet = Some(Sheet::Drafts);
-                                cx.notify();
-                            })),
-                    )
-                })
                 .when(can_queue, |r| {
                     r.child(
                         Button::new("queue-next")
@@ -1204,13 +1452,10 @@ impl ConversationView {
                 }
             }));
         let title = match sheet {
-            #[cfg(target_os = "macos")]
-            Sheet::Voice(_) => l.text("语音草稿", "Dictation"),
             Sheet::Skill(_, title, _) => title.as_str(),
             Sheet::Files => l.text("项目文件","Project files"),
             Sheet::Details if self.composer.inspector.accounts => l.text("账号与使用范围","Account scope"),
             Sheet::Details => l.text("会话详情","Session details"),
-            Sheet::Drafts => l.text("草稿与队列", "Drafts and queue"),
             Sheet::Rewind => l.text("选择要编辑的问题", "Edit an earlier prompt"),
             Sheet::Aside => l.text("临时旁聊", "Side chat"),
             Sheet::Previous => l.text("旧段记录", "Earlier segments"),
@@ -1304,154 +1549,11 @@ impl ConversationView {
                     cx,
                 ));
             }
-            #[cfg(target_os = "macos")]
-            Sheet::Voice(panel) => {
-                return Some(
-                    main.track_focus(&panel.focus)
-                        .child(self.voice_body(panel, cx))
-                        .into_any_element(),
-                );
-            }
             Sheet::Files => {
                 return Some(main.child(self.project_files(w,cx)).into_any_element());
             }
             Sheet::Details => {
                 return Some(main.child(self.details_body(cx)).into_any_element());
-            }
-            Sheet::Drafts => {
-                let has_draft = !self.input.draft.read(cx).text.trim().is_empty()
-                    || self.composer.tray.is_some();
-                let queue = has_draft
-                    && matches!(
-                        self.engine,
-                        EngineState::Ready {
-                            root_running: true,
-                            waiting: false,
-                            ..
-                        }
-                    );
-                main = main.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .flex_wrap()
-                        .when(has_draft, |r| {
-                            r.child(
-                                Button::new("draft-save")
-                                    .primary()
-                                    .small()
-                                    .label(l.text("暂存当前草稿", "Save draft"))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.manage_drafts(DraftAction::Save, cx)
-                                    })),
-                            )
-                        })
-                        .when(queue, |r| {
-                            r.child(
-                                Button::new("draft-queue")
-                                    .ghost()
-                                    .small()
-                                    .label(l.text("排到下一轮", "Queue next"))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.manage_drafts(DraftAction::Queue, cx)
-                                    })),
-                            )
-                        }),
-                );
-                main=main.child(div().text_color(rgba(st.secondary)).text_size(px(12.))
-                    .child(l.text("按顺序发送普通文字。中断后剩余消息转为暂存，附件需重新选择。","Queued text is sent in order. Interruptions move it to drafts. Reattach any files.")));
-                if let Some(note) = &self.composer.feedback {
-                    main = main.child(div().text_color(rgba(st.secondary)).child(note.clone()));
-                }
-                if s.drafts.is_empty() {
-                    body =
-                        body.child(l.text("这张卡还没有暂存稿。", "No saved drafts on this card."));
-                }
-                for (n, item) in s.drafts.iter().enumerate() {
-                    let id = item.id.clone();
-                    let take = id.clone();
-                    let confirming = s.removing.as_ref() == Some(&id);
-                    let queued = item.status == DraftStatus::Queued;
-                    let label = match item.status {
-                        DraftStatus::Queued => l.text("等待上一轮结束", "Queued"),
-                        DraftStatus::Sending => l.text("发送中", "Sending"),
-                        DraftStatus::Unconfirmed => l.text("未确认接收，请核对", "Verify delivery"),
-                        DraftStatus::Saved if item.reattach => {
-                            l.text("暂存 · 需重新选择附件", "Draft · Reattach files")
-                        }
-                        DraftStatus::Saved => l.text("暂存", "Saved"),
-                    };
-                    body = body.child(
-                        div()
-                            .flex_none()
-                            .rounded(px(10.))
-                            .p(px(10.))
-                            .bg(rgba(st.selector_bg))
-                            .child(
-                                div()
-                                    .text_color(rgba(st.secondary))
-                                    .text_size(px(12.))
-                                    .child(format!("{}  {label}", n + 1)),
-                            )
-                            .child(div().child(item.text.clone()))
-                            .when(item.status != DraftStatus::Sending, |r| {
-                                r.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .child(
-                                            Button::new(("draft-remove", n))
-                                                .ghost()
-                                                .small()
-                                                .label(if queued {
-                                                    l.text("撤回", "Withdraw")
-                                                } else if confirming {
-                                                    l.text("确认删除", "Confirm removal")
-                                                } else {
-                                                    l.text("删除", "Remove")
-                                                })
-                                                .on_click(cx.listener(move |v, _, _, cx| {
-                                                    if queued {
-                                                        v.manage_drafts(
-                                                            DraftAction::Withdraw(id.clone()),
-                                                            cx,
-                                                        );
-                                                    } else if confirming {
-                                                        v.manage_drafts(
-                                                            DraftAction::Remove(id.clone()),
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        v.composer.continuation.removing =
-                                                            Some(id.clone());
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(("draft-take", n))
-                                                .ghost()
-                                                .small()
-                                                .label(if has_draft {
-                                                    l.text("暂存当前并取回", "Swap with draft")
-                                                } else if queued {
-                                                    l.text("取回编辑", "Edit")
-                                                } else {
-                                                    l.text("取回", "Restore")
-                                                })
-                                                .on_click(cx.listener(move |v, _, _, cx| {
-                                                    v.manage_drafts(
-                                                        DraftAction::Take(take.clone()),
-                                                        cx,
-                                                    )
-                                                })),
-                                        ),
-                                )
-                            }),
-                    );
-                }
             }
             Sheet::Rewind => {
                 let mut prompts = self.replay.prompts();
@@ -1660,4 +1762,9 @@ impl ConversationView {
         }
         Some(main.child(body).into_any_element())
     }
+}
+
+#[cfg(not(target_os="macos"))]
+impl ConversationView {
+    pub(crate) fn voice_bar(&self,_:&mut Context<Self>)->Option<Div>{None}
 }

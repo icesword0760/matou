@@ -697,6 +697,8 @@ fn large_catalog_browse_search_and_back_keep_the_draft() {
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
     visual.simulate_resize(size(px(360.), px(480.)));
     visual.update(|w, cx| w.draw(cx).clear());
+    visual.simulate_keystrokes("up");
+    visual.update(|w,cx|w.draw(cx).clear());
     let all = visual.debug_bounds("composer-all-skills").unwrap();
     visual.simulate_click(all.center(), Modifiers::none());
     visual.update(|w, cx| w.draw(cx).clear());
@@ -706,6 +708,7 @@ fn large_catalog_browse_search_and_back_keep_the_draft() {
         assert!(v.input.focus.is_focused(w));
     })
     .unwrap();
+    visual.simulate_keystrokes("up");
     visual.update(|w, cx| w.draw(cx).clear());
     visual.simulate_click(all.center(), Modifiers::none());
     visual.update(|w, cx| w.draw(cx).clear());
@@ -1581,7 +1584,7 @@ fn local_git_preview_preserves_text_and_rejects_late_and_cross_card_results() {
         assert!(v.composer.plan(v.strip_locale, "/diff ../other").is_err());
     });
     h.click("composer-plus");
-    h.click("composer-row-2");
+    h.click("composer-row-1");
     let Some(ComposerRequest::ViewDiff { request_id, .. }) = h.requests.lock().unwrap().pop()
         else { panic!("missing read-only request") };
     let reply = |scope, request_id| ComposerUpdate::Diff {
@@ -1619,7 +1622,7 @@ fn local_git_preview_preserves_text_and_rejects_late_and_cross_card_results() {
 }
 
 #[::core::prelude::v1::test]
-fn local_export_uses_visible_text_at_confirmation_and_preserves_the_draft() {
+fn local_export_uses_visible_text_at_click_and_preserves_the_draft() {
     use matou_native_runtime::conversation::{
         ConversationEvent as E, EventEnvelope, EventMeta, MessageRole, TurnEndReason,
     };
@@ -1653,13 +1656,7 @@ fn local_export_uses_visible_text_at_confirmation_and_preserves_the_draft() {
         assert!(v.composer.plan(v.strip_locale, "/export /review").is_err());
     });
     h.click("composer-plus");
-    // Without model or permission commands Export precedes the local tools.
     h.click("composer-row-0");
-    h.visual.simulate_keystrokes("enter");
-    assert!(!h.cx.did_prompt_for_new_path());
-    h.click("composer-plus");
-    h.click("composer-row-0");
-    h.visual.simulate_keystrokes("down enter");
     assert!(h.cx.did_prompt_for_new_path());
     h.update(|v, _, cx| {
         v.apply(event(7, message(MessageRole::User, "late", "not approved")), cx);
@@ -1674,7 +1671,6 @@ fn local_export_uses_visible_text_at_confirmation_and_preserves_the_draft() {
     assert!(!["internal", "private", "not approved"].iter().any(|word| saved.contains(word)));
     h.click("composer-plus");
     h.click("composer-row-0");
-    h.visual.simulate_keystrokes("down enter");
     assert!(h.cx.did_prompt_for_new_path());
     h.update(|v, _, cx| live_wire(v, cx, 8, 4));
     let other = temp.path().join("wrong-card.md");
@@ -1763,8 +1759,9 @@ fn check_restored_copy(provider: ProviderId) {
     h.click("composer-plus");
     h.update(|v, w, cx| {
         let before = copy_key(v);
-        assert!(v.composer.rows("unsent draft", cx).iter().any(|i| v.composer.row_key(*i) == before));
-        v.choose(before.clone(), false, w, cx);
+        assert!(!v.composer.rows("unsent draft", cx).iter().any(|i| v.composer.row_key(*i) == before));
+        assert!(v.composer.lookup(&before).is_some());
+        v.copy_reply(w,cx);
         assert_eq!(v.input.draft.read(cx).text, "unsent draft");
         let other = if provider == ProviderId::Dsh { ProviderId::Codex } else { ProviderId::Dsh };
         assert!(v.replay.final_reply(other).is_none());
@@ -1867,7 +1864,7 @@ fn live_catalog_copy_uses_only_the_visible_completed_reply() {
     h.visual.simulate_keystrokes("escape");
     assert!(writes.lock().unwrap().is_empty());
     h.click("composer-plus");
-    h.click("composer-row-1");
+    h.update(|v,w,cx|v.copy_reply(w,cx));
     assert_eq!(*writes.lock().unwrap(), ["complete\n正文"]);
     h.update(|v, w, cx| {
         assert_eq!(v.input.draft.read(cx).text, "draft and attachments");
@@ -1882,7 +1879,7 @@ fn live_catalog_copy_uses_only_the_visible_completed_reply() {
         v.composer.clipboard = Some(Box::new(|_| false));
         v.browse(w, cx);
         let old = v.composer.key(0);
-        v.choose(old.clone(), false, w, cx);
+        v.copy_reply(w,cx);
         assert_eq!(v.composer.feedback.as_deref(), Some("Copy failed"));
         v.composer.clipboard = Some(Box::new(|_| panic!("stale copy")));
         v.browse(w, cx);
@@ -2899,12 +2896,12 @@ fn local_skill_slash_click_and_plus_do_not_submit_on_selection() {
                 v.composer.menu = Some(Menu::Token(0..draft.len()));
             }
             let rows = v.composer.rows(draft, cx);
-            assert_eq!(rows.len(), if draft == "body" { 5 } else { 3 });
+            assert_eq!(rows.len(), if draft == "body" { 4 } else { 3 });
             assert_eq!(v.composer.entry(*rows.last().unwrap()).source, "user");
             cx.notify();
         });
         h.click(if draft == "body" {
-            "composer-row-4"
+            "composer-row-3"
         } else {
             "composer-row-2"
         });
@@ -2987,7 +2984,14 @@ fn goal_completion_between_pause_and_enter_never_sends_an_unrelated_draft() {
             }, cx);
         };
         h.update(|v, _, cx| set(v, cx, 2, false));
-        h.click("goal-pause");
+        // The status panel still offers a confirmed pause. A stale Enter
+        // there must never submit the underlying draft.
+        h.update(|v,_,cx|{
+            let (key,_)=v.composer.current_goal().unwrap();
+            let mut op=v.setting_op(key).unwrap();
+            op.goal=Some(GoalDecision::Confirm(GoalChoice::Pause));
+            v.open_goal(op,cx);
+        });
         h.update(|v, _, cx| set(v, cx, 3, completed));
         h.visual.simulate_keystrokes("down enter");
         assert!(h.actions.lock().unwrap().is_empty(), "the draft was sent");
@@ -3036,7 +3040,14 @@ fn codex_goal_chooses_tokens_only_and_keeps_pause_bound_to_one_goal() {
             v.set_engine(EngineState::Ready { idle: false, root_running: true, waiting: false, background_tasks: 0 }, cx);
             v.receive_composer(menu(2, GoalPhase::Active, "same", 85), cx);
         });
-        h.click("goal-pause");
+        // The status panel still offers a confirmed pause. A stale Enter
+        // there must never submit the underlying draft.
+        h.update(|v,_,cx|{
+            let (key,_)=v.composer.current_goal().unwrap();
+            let mut op=v.setting_op(key).unwrap();
+            op.goal=Some(GoalDecision::Confirm(GoalChoice::Pause));
+            v.open_goal(op,cx);
+        });
         h.update(|v, _, cx| v.receive_composer(menu(3, GoalPhase::Active,
             if changed { "replacement" } else { "same" }, 108), cx));
         h.visual.simulate_keystrokes("down enter");
@@ -3450,6 +3461,10 @@ fn pure_plan_switches_submit_directly_but_dsh_model_tasks_require_confirmation()
             };
             choose(&mut h);
             let task = text == "/plan 制订测试计划" && provider == ProviderId::Dsh;
+            if task {
+                h.visual.update(|w,cx|w.draw(cx).clear());
+                assert!(h.visual.debug_bounds("composer-cost").is_some());
+            }
             assert_eq!(h.requests.lock().unwrap().len(), usize::from(target.is_some() && !task), "{text}");
             assert!(h.actions.lock().unwrap().is_empty(), "{text}");
             h.update(|v, _, cx| {
@@ -4032,7 +4047,7 @@ fn codex_feedback_requires_a_live_command_and_logs_are_opt_in() {
 
 #[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
-fn dictation_inserts_only_reviewed_text_on_the_original_card() {
+fn dictation_inserts_only_final_text_on_the_original_card() {
     for (state, changed, inserted) in [
         (4, false, false),
         (1, false, false),
@@ -4040,7 +4055,7 @@ fn dictation_inserts_only_reviewed_text_on_the_original_card() {
         (3, false, true),
     ] {
         let mut h = Harness::new("原草稿");
-        h.update(|v, w, cx| v.open_card_action("dictate", w, cx));
+        h.update(|v, w, cx| { v.composer.card=Some("voice-card".into()); v.open_card_action("dictate", w, cx); });
         h.visual.update(|w, cx| w.draw(cx).clear());
         h.update(|v, w, cx| {
             if changed {
@@ -4050,7 +4065,7 @@ fn dictation_inserts_only_reviewed_text_on_the_original_card() {
             assert_eq!(
                 v.input.draft.read(cx).text,
                 if inserted {
-                    "原草稿\n听写结果"
+                    "原草稿听写结果"
                 } else {
                     "原草稿"
                 }
@@ -4059,7 +4074,7 @@ fn dictation_inserts_only_reviewed_text_on_the_original_card() {
         let actions = h.actions.lock().unwrap();
         if inserted {
             assert!(
-                matches!(actions.as_slice(),[ConversationAction::EditDraft{text,composing:false,..}] if text=="原草稿\n听写结果")
+                matches!(actions.as_slice(),[ConversationAction::EditDraft{text,composing:false,..}] if text=="原草稿听写结果")
             );
         } else {
             assert!(actions.is_empty());
@@ -4073,7 +4088,7 @@ fn dictation_inserts_only_reviewed_text_on_the_original_card() {
         );
     }
     let mut h = Harness::new("");
-    h.update(|v, w, cx| v.open_card_action("dictate", w, cx));
+    h.update(|v, w, cx| { v.composer.card=Some("voice-card".into()); v.open_card_action("dictate", w, cx); });
     h.visual.update(|w, cx| w.draw(cx).clear());
     h.visual.simulate_keystrokes("escape");
     h.update(|v, w, cx| {
@@ -4393,8 +4408,12 @@ fn a02_pause_readback_precedes_plan_and_failed_entry_never_resumes() {
         v.receive_composer(menu(2, GoalPhase::Active), cx);
         let index = v.composer.catalog.as_ref().unwrap().entries.iter()
             .position(|entry| entry.id == "session-plan").unwrap();
-        v.pause_then_enter_plan(v.composer.key(index), cx);
+        let op=v.setting_op(v.composer.key(index)).unwrap();
+        v.choose_plan_or_policy(op,cx);
+        assert!(matches!(v.composer.menu,Some(Menu::Confirm(_))));
     });
+    assert!(h.requests.lock().unwrap().is_empty());
+    h.visual.simulate_keystrokes("down enter");
     let Some(ComposerRequest::Submit(pause)) = h.requests.lock().unwrap().pop() else { panic!("missing pause") };
     assert!(pause.pauses_goal());
     h.update(|v, _, cx| {
@@ -4439,12 +4458,10 @@ fn a07_extend_applies_once_and_rejected_resume_never_retries() {
     };
     h.update(|v, _, cx| {
         v.receive_composer(menu(2, "before", 8000), cx);
-        let (key, _) = v.composer.current_goal().unwrap();
-        let mut op = v.setting_op(key).unwrap();
-        op.goal = Some(GoalDecision::ExtendAndResume(GoalChoice::ExtendTokens));
-        v.submit_goal_control(op, cx);
     });
+    h.click("goal-extend");
     let Some(ComposerRequest::Submit(extend)) = h.requests.lock().unwrap().pop() else { panic!("missing extend") };
+    assert_eq!(extend.goal, Some(GoalDecision::ExtendAndResume(GoalChoice::ExtendTokens)));
     h.update(|v, _, cx| {
         v.composer_bound(extend.op_id, true, cx);
         let receipt = extend.receipt(v.composer.card.as_deref().unwrap_or_default());
@@ -4469,4 +4486,511 @@ fn a07_extend_applies_once_and_rejected_resume_never_retries() {
     });
     assert!(h.requests.lock().unwrap().is_empty());
     assert_eq!(h.actions.lock().unwrap().len(), 2);
+}
+
+#[::core::prelude::v1::test]
+fn phase2_plus_goal_inline_cost_and_single_pill() {
+    use matou_native_runtime::protocol::GoalPhase;
+    let mut h = Harness::new("clear my workspace");
+    h.update(|v, w, cx| {
+        v.receive_composer(goal_menu(2, false, GoalPhase::None), cx);
+        v.browse(w, cx);
+        let rows = v.composer.rows("clear my workspace", cx);
+        assert!(!rows.iter().any(|&i| matches!(
+            v.composer.entry(i).kind,
+            Kind::Model | Kind::Permission | Kind::CopyReply
+        )));
+        let goal = rows
+            .into_iter()
+            .find(|&i| v.composer.entry(i).id == "codex-goal")
+            .unwrap();
+        v.choose(v.composer.row_key(goal), false, w, cx);
+        assert!(v.composer.menu.is_none());
+        assert!(matches!(
+            v.composer.mode_pill(),
+            Some(ModePill::Intent(DraftIntent::GoalDraft))
+        ));
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("composer-cost").is_some());
+    h.click("composer-remove");
+    h.update(|v, _, cx| {
+        assert!(v.composer.mode_pill().is_none());
+        assert_eq!(v.input.draft.read(cx).text, "clear my workspace");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn phase2_queue_bar_locks_sending_and_steers_only_queued() {
+    use matou_native_runtime::protocol::{DraftAction, DraftSlot, DraftStatus::*};
+    let mut h = Harness::new("");
+    for status in [Sending, Unconfirmed, Saved, Queued] {
+        h.update(|v, _, cx| {
+            v.set_engine(
+                EngineState::Ready {
+                    idle: false,
+                    waiting: false,
+                    root_running: true,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            v.composer.catalog.as_mut().unwrap().control.expected_turn = Some("turn".into());
+            v.receive_drafts(
+                vec![DraftSlot {
+                    id: "q".into(),
+                    text: "hello".into(),
+                    reattach: status == Saved,
+                    status,
+                }],
+                None,
+                false,
+                cx,
+            );
+        });
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        assert!(h.visual.debug_bounds("queue-bar").is_some());
+        assert_eq!(h.visual.debug_bounds("draft-steer-0").is_some(), status == Queued);
+        assert_eq!(
+            h.visual.debug_bounds("draft-take-0").is_some(),
+            matches!(status, Queued | Saved)
+        );
+        if status == Unconfirmed {
+            h.click("draft-toggle-0");
+            h.visual.update(|w, cx| w.draw(cx).clear());
+            assert!(h.visual.debug_bounds("draft-check-0").is_some());
+            h.click("draft-toggle-0");
+        }
+        assert!(h.requests.lock().unwrap().is_empty());
+    }
+    h.click("draft-steer-0");
+    assert!(
+        matches!(h.requests.lock().unwrap().as_slice(),[ComposerRequest::Drafts{action:DraftAction::SteerQueued{id,expected_turn},..}] if id=="q" && expected_turn=="turn")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn a08_dictation_rebases_prefix_and_hands_off_edited_preview() {
+    for takeover in [false, true] {
+        let mut h = Harness::new("前后");
+        h.update(|v, w, cx| {
+            v.input.draft.update(cx, |e, _| e.restore_composer_caret(3));
+            v.composer.card = Some("voice-card".into());
+            v.open_card_action("dictate", w, cx);
+            v.test_dictation(1, "你好", w, cx);
+            v.test_dictation(1, "你好呀", w, cx);
+        });
+        assert!(h.actions.lock().unwrap().is_empty());
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.update(|v, w, cx| {
+            v.input.draft.update(cx, |e, cx| {
+                if takeover {
+                    e.place_voice_caret(6);
+                } else {
+                    e.restore_composer_caret(0);
+                }
+                e.replace_text_in_range(None, "改", w, cx);
+            });
+        });
+        h.ack();
+        h.update(|v, w, cx| {
+            v.test_dictation(3, "你好呀！", w, cx);
+            assert_eq!(
+                v.input.draft.read(cx).text,
+                if takeover {
+                    "前你改好呀后"
+                } else {
+                    "改前你好呀！后"
+                }
+            );
+            assert!(!v.voice_active());
+        });
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        assert_eq!(h.visual.debug_bounds("voice-copy").is_some(), takeover);
+        assert_eq!(h.actions.lock().unwrap().len(), usize::from(!takeover));
+        if takeover {
+            h.click("voice-ignore");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn a08_final_waits_for_ime_then_rechecks_identity() {
+    for stale in [false, true] {
+        let mut h = Harness::new("原");
+        h.update(|v, w, cx| {
+            v.composer.card = Some("voice-card".into());
+            v.open_card_action("dictate", w, cx);
+            v.test_dictation(1, "词", w, cx);
+            v.input.draft.update(cx, |e, cx| {
+                e.replace_and_mark_text_in_range(None, "pin", None, w, cx)
+            });
+            v.test_dictation(3, "词语", w, cx);
+            assert!(v.voice_active() && !v.composer_can_send());
+            assert_eq!(v.input.draft.read(cx).text, "原pin");
+            if stale {
+                v.composer.connection += 1;
+            }
+            v.input
+                .draft
+                .update(cx, |e, cx| e.replace_text_in_range(None, "拼", w, cx));
+        });
+        h.ack();
+        h.update(|v, _, cx| {
+            assert_eq!(
+                v.input.draft.read(cx).text,
+                if stale { "原拼" } else { "原拼词语" }
+            );
+            assert!(!v.voice_active());
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn a09_finishing_drops_retired_callbacks() {
+    for case in 0..6 {
+        let mut h = Harness::new("keep");
+        h.update(|v, w, cx| {
+            v.composer.card = Some("voice-card".into());
+            v.open_card_action("dictate", w, cx);
+            v.test_dictation(1, "late", w, cx);
+            let id = v.voice_id().unwrap();
+            v.stop_voice(cx);
+            assert!(!v.composer_can_send());
+            match case {
+                0 => v.composer.card = Some("another".into()),
+                1 => v.composer.disconnect(),
+                2 => v.switch_voice(w, cx),
+                3 => v.input.authority.as_mut().unwrap().generation = "new".into(),
+                4 => v.composer.catalog.as_mut().unwrap().scope += 1,
+                _ => {
+                    v.switch_voice(w, cx);
+                    v.switch_voice(w, cx);
+                }
+            }
+            v.voice_snapshot(id, 3, "late".into(), cx);
+            assert_eq!(v.input.draft.read(cx).text, "keep");
+            assert_ne!(v.voice_id(), Some(id));
+            assert_eq!(v.voice_active(), matches!(case, 2 | 5));
+        });
+        assert!(h.actions.lock().unwrap().is_empty());
+    }
+}
+
+#[::core::prelude::v1::test]
+fn phase2_goal_pause_click_while_composing_with_attachments() {
+    use matou_native_runtime::protocol::{ComposerUpdate, GoalPhase};
+    let mut h = Harness::new("keep");
+    h.update(|v, w, cx| {
+        let mut menu = goal_menu(2, false, GoalPhase::Active);
+        if let ComposerUpdate::Catalog {
+            codex_goal: Some(goal),
+            ..
+        } = &mut menu
+        {
+            goal.objective = "objective".into();
+        }
+        v.receive_composer(menu, cx);
+        v.composer.rich = true;
+        v.composer.material_wait = true;
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_and_mark_text_in_range(None, "pin", None, w, cx)
+        });
+    });
+    h.click("goal-pause");
+    let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+        panic!("missing brake")
+    };
+    assert!(op.pauses_goal() && !op.consumes_draft());
+    h.update(|v, _, cx| {
+        assert!(v.composer.menu.is_none());
+        v.composer_bound(op.op_id, true, cx);
+        assert!(v.input.composing(cx));
+        assert_eq!(v.input.draft.read(cx).text, "keeppin");
+    });
+    assert!(
+        matches!(h.actions.lock().unwrap().last(),Some(ConversationAction::SubmitDraft{operation:Some(bound),..}) if bound==&op)
+    );
+}
+
+#[::core::prelude::v1::test]
+fn phase2_zip_click_opens_picker_cancel_never_stages_archive() {
+    let mut h = Harness::for_provider("keep", ProviderId::Dsh);
+    h.update(|v, w, cx| {
+        let mut s = snapshot(ProviderId::Dsh, 2);
+        s.entries = vec![entry("dsh-archive", "dsh-archive:1", Kind::Archive)];
+        v.install_composer(s, cx);
+        v.browse(w, cx);
+    });
+    h.click("composer-row-0");
+    assert!(h.cx.did_prompt_for_new_path());
+    h.cx.simulate_new_path_selection(|_| None);
+    h.cx.run_until_parked();
+    h.update(|v, _, cx| {
+        assert!(v.composer.menu.is_none() && v.composer.archive.is_none());
+        assert_eq!(v.input.draft.read(cx).text, "keep");
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn a08_preview_keyboard_selection_owns_the_correct_range() {
+    for (keys, expected) in [
+        ("secondary-a x", "x"),
+        ("right x", "前你好x后"),
+        ("shift-right x", "前你x后"),
+        ("backspace", "前好后"),
+    ] {
+        let mut h = Harness::new("前后");
+        h.update(|v, w, cx| {
+            v.input.draft.update(cx, |e, _| e.restore_composer_caret(3));
+            v.composer.card = Some("voice-card".into());
+            v.open_card_action("dictate", w, cx);
+            v.test_dictation(1, "你好", w, cx);
+            v.input.draft.update(cx, |e, _| e.place_voice_caret(6));
+        });
+        h.visual.simulate_keystrokes(keys);
+        h.ack();
+        h.update(|v, w, cx| {
+            v.test_dictation(3, "你好！", w, cx);
+            assert_eq!(v.input.draft.read(cx).text, expected, "{keys}");
+        });
+    }
+}
+
+#[::core::prelude::v1::test]
+fn phase2_narrow_resume_discloses_usage_before_click() {
+    let mut h = Harness::new("keep");
+    h.visual.simulate_resize(size(px(300.), px(500.)));
+    h.update(|v, _, cx| {
+        v.receive_composer(
+            goal_menu(2, false, matou_native_runtime::protocol::GoalPhase::Paused),
+            cx,
+        )
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    let usage = h.visual.debug_bounds("goal-usage").unwrap();
+    let button = h.visual.debug_bounds("goal-resume").unwrap();
+    assert!(
+        usage.left() >= px(0.) && usage.right() <= button.left() && button.right() <= px(300.),
+        "usage={usage:?} button={button:?}"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn phase2_queue_saved_requires_second_click_and_empty_has_no_height() {
+    use matou_native_runtime::protocol::{DraftAction, DraftSlot, DraftStatus};
+    let mut h = Harness::new("");
+    assert!(h.visual.debug_bounds("queue-bar").is_none());
+    let empty = h.visual.debug_bounds("conversation-input").unwrap();
+    h.update(|v, _, cx| {
+        v.receive_drafts(
+            vec![DraftSlot {
+                id: "saved".into(),
+                text: "retained".into(),
+                reattach: true,
+                status: DraftStatus::Saved,
+            }],
+            None,
+            false,
+            cx,
+        )
+    });
+    h.click("draft-remove-0");
+    assert!(h.visual.debug_bounds("conversation-input").unwrap().size.height > empty.size.height);
+    assert!(h.requests.lock().unwrap().is_empty());
+    h.click("draft-remove-0");
+    assert!(
+        matches!(h.requests.lock().unwrap().as_slice(),[ComposerRequest::Drafts{action:DraftAction::Remove(id),..}] if id=="saved")
+    );
+    h.update(|v, _, cx| {
+        v.receive_drafts(Vec::new(), None, false, cx);
+        assert!(v.queue_bar(cx).is_none());
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    // GPUI retains removed selectors. Measure the still-mounted parent.
+    assert_eq!(h.visual.debug_bounds("conversation-input").unwrap(), empty);
+}
+
+#[::core::prelude::v1::test]
+fn phase2_save_entry_needs_content_and_an_authorized_card() {
+    use matou_native_runtime::protocol::DraftAction;
+    for (enabled, text) in [(false, "draft"), (true, "  "), (true, "draft")] {
+        let mut h = Harness::new(text);
+        h.update(|v, w, cx| {
+            if enabled {
+                continuation::add_card_actions(
+                    &mut v.composer.catalog.as_mut().unwrap().entries,
+                    v.strip_locale,
+                );
+            }
+            v.browse(w, cx);
+            let row = v
+                .composer
+                .rows(text, cx)
+                .into_iter()
+                .find(|&i| v.composer.entry(i).native == "save-draft");
+            assert_eq!(row.is_some(), enabled && !text.trim().is_empty());
+            if let Some(i) = row {
+                v.choose(v.composer.row_key(i), false, w, cx);
+            }
+        });
+        assert_eq!(
+            matches!(
+                h.requests.lock().unwrap().as_slice(),
+                [ComposerRequest::Drafts {
+                    action: DraftAction::Save,
+                    ..
+                }]
+            ),
+            enabled && !text.trim().is_empty()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn a08_overflow_and_external_overwrite_disable_auto_commit() {
+    for overflow in [true, false] {
+        let mut h = Harness::new("original");
+        h.update(|v, w, cx| {
+            v.composer.card = Some("voice-card".into());
+            v.open_card_action("dictate", w, cx);
+            v.test_dictation(1, "preview", w, cx);
+            if overflow {
+                v.input
+                    .draft
+                    .update(cx, |e, _| e.journal.as_mut().unwrap().overflow = true);
+            } else {
+                v.handle_runtime_update(
+                    ConversationUpdate::Draft(ConversationDraft {
+                        generation: "g".into(),
+                        version: 2,
+                        text: "external".into(),
+                        view: Default::default(),
+                    }),
+                    cx,
+                );
+            }
+            let id = v.voice_id().unwrap();
+            v.voice_snapshot(id, 3, "late".into(), cx);
+            v.voice_snapshot(id, 3, "duplicate".into(), cx);
+            assert_eq!(
+                v.input.draft.read(cx).text,
+                if overflow { "original" } else { "external" }
+            );
+            assert!(!v.voice_active());
+        });
+        assert!(h.actions.lock().unwrap().is_empty());
+    }
+}
+
+#[::core::prelude::v1::test]
+fn phase2_goal_draft_submit_uses_default_budget_without_parsing_control_words() {
+    use matou_native_runtime::protocol::{GoalPhase, GoalDecision, GoalChoice};
+    let mut h = Harness::new("clear");
+    h.update(|v, _, cx| {
+        v.receive_composer(goal_menu(2, false, GoalPhase::None), cx);
+        v.select_goal_draft(cx);
+    });
+    h.visual.simulate_keystrokes("enter");
+    let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+        panic!("goal did not bind");
+    };
+    assert_eq!(op.goal, Some(GoalDecision::NewObjective(GoalChoice::StartTokens(8_000))));
+    assert_eq!(op.binding.args, 0..5);
+    assert!(op.binding.token.is_none());
+    h.update(|v, _, cx| {
+        assert!(v.composer.menu.is_none());
+        assert_eq!(v.input.draft.read(cx).text, "clear");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn phase2_attachment_stays_left_with_or_without_goal() {
+    use matou_native_runtime::protocol::GoalPhase;
+    let mut harness = Harness::new("draft");
+    harness.update(|view, _, cx| {
+        view.receive_composer(goal_menu(2, false, GoalPhase::None), cx);
+        view.set_material_tray(|_| div().debug_selector(|| "test-attachment".into())
+            .size(px(32.)).into_any_element(), cx);
+    });
+    harness.visual.update(|window, cx| window.draw(cx).clear());
+    let card = harness.visual.debug_bounds("conversation-input-card").unwrap();
+    let attachment = harness.visual.debug_bounds("test-attachment").unwrap();
+    assert!(attachment.left() - card.left() <= px(14.));
+    harness.update(|view, _, cx| view.select_goal_draft(cx));
+    harness.visual.update(|window, cx| window.draw(cx).clear());
+    let mode = harness.visual.debug_bounds("composer-mode").unwrap();
+    let close = harness.visual.debug_bounds("composer-remove").unwrap();
+    let attachment = harness.visual.debug_bounds("test-attachment").unwrap();
+    assert_eq!(mode.size.height, px(26.));
+    assert_eq!(close.size, size(px(16.), px(16.)));
+    assert_eq!(attachment.left() - mode.right(), px(6.));
+    assert_eq!(attachment.center().y, mode.center().y);
+}
+
+#[cfg(target_os="macos")]
+#[::core::prelude::v1::test]
+fn phase2_dictation_blur_cancels_only_recording() {
+    for state in [0, 1, 2] {
+        let mut harness = Harness::new("draft");
+        harness.visual.update(|window, _| window.activate_window());
+        harness.cx.run_until_parked();
+        harness.update(|view, window, cx| {
+            view.composer.card = Some("voice-card".into());
+            view.open_card_action("dictate", window, cx);
+            if state != 0 {
+                view.test_dictation(1, "partial", window, cx);
+            }
+            if state == 2 {
+                view.stop_voice(cx);
+            }
+        });
+        harness.visual.update(|window, cx| window.draw(cx).clear());
+        let bar = harness.visual.debug_bounds("voice-bar").unwrap();
+        let card = harness.visual.debug_bounds("conversation-input-card").unwrap();
+        assert_eq!(bar.size.height, px(28.));
+        assert!(bar.right() < card.right() - px(20.));
+        harness.update(|_, window, _| window.blur());
+        harness.visual.update(|window, cx| window.draw(cx).clear());
+        harness.update(|view, window, cx| {
+            assert!(!view.input.focus.is_focused(window));
+            assert_eq!(view.voice_active(), state != 1, "state {state}");
+            if state == 2 {
+                view.test_dictation(3, "final", window, cx);
+                assert_eq!(view.input.draft.read(cx).text, "draftfinal");
+            }
+        });
+    }
+}
+
+#[cfg(target_os="macos")]
+#[::core::prelude::v1::test]
+fn a09_voice_controls_keep_focus_and_discard_duplicate_final() {
+    let mut h=Harness::new("draft");
+    h.update(|v,w,cx| {
+        v.composer.card=Some("voice-card".into());
+        v.open_card_action("dictate",w,cx);
+        v.test_dictation(1,"partial",w,cx);
+    });
+    h.click("voice-switch");
+    h.update(|v,w,cx| {
+        assert!(v.input.focus.is_focused(w));
+        v.test_dictation(1,"new",w,cx);
+    });
+    h.click("voice-stop");
+    h.update(|v,w,cx| {
+        assert!(v.input.focus.is_focused(w));
+        assert!(!v.composer_can_send());
+        let id=v.voice_id().unwrap();
+        v.voice_snapshot(id,3,"final".into(),cx);
+        v.voice_snapshot(id,3,"late".into(),cx);
+        assert_eq!(v.input.draft.read(cx).text,"draftfinal");
+    });
+    assert_eq!(h.actions.lock().unwrap().len(),1);
 }

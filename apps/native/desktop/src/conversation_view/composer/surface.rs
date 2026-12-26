@@ -56,11 +56,12 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
                 "theme" | "color" => "icons/palette.svg",
                 "keybindings" | "keymap" => "icons/keyboard.svg",
                 "dictate" => "icons/voice.svg",
+                "plan-mode" => "icons/plan.svg",
                 "new" => "icons/plus.svg",
                 "clear" => "icons/history.svg",
                 "files" | "open" | "projects" | "workspace" | "artifact" | "ide" => "icons/folder.svg",
                 "details" => "icons/graph-ring.svg",
-                "drafts" => "icons/document.svg",
+                "save-draft" => "icons/document.svg",
                 "side" | "btw" => "icons/layers.svg",
                 "rename" => "icons/pencil.svg",
                 "resume" | "recap" | "rewind" => "icons/history.svg",
@@ -262,35 +263,90 @@ impl ConversationView {
             })
             .map(str::to_owned)
     }
+    pub(crate) fn composer_cost(&self, cx: &App) -> Option<Div> {
+        let l = self.strip_locale;
+        let message = match self.composer.visible_pill(&self.input.draft.read(cx).text, l)? {
+            ModePill::PlanThenExecute(_) => l.text(
+                "仅本次任务，会调用模型并沿用当前权限",
+                "This task only. Uses the model with current permissions.",
+            ),
+            ModePill::Intent(DraftIntent::GoalDraft) => match self.composer.catalog.as_ref()?.provider {
+                ProviderId::Dsh => l.text(
+                    "将持续执行并消耗用量（默认最多 3 轮，可随时在上方暂停）",
+                    "Uses quota for up to 3 rounds by default. Pause above at any time.",
+                ),
+                ProviderId::Codex => l.text(
+                    "将持续执行并消耗用量（默认预算 8,000 tokens，可随时在上方暂停）",
+                    "Uses quota continuously. Default budget 8,000 tokens. Pause above at any time.",
+                ),
+                ProviderId::Claude => l.text(
+                    "将由 Claude 自行推进并可能多次消耗用量（可用停止键中断当前轮）",
+                    "Claude may use quota multiple times. Stop interrupts the current turn.",
+                ),
+                ProviderId::Antigravity => l.text(
+                    "将发送本次原生目标任务（不支持暂停与进度查询）",
+                    "Sends one native goal task. No pause or progress queries.",
+                ),
+            },
+            _ => return None,
+        };
+        Some(
+            div()
+                .debug_selector(|| "composer-cost".into())
+                .px(px(14.))
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(rgba(ConversationStyle::resolve(&self.skin).secondary))
+                .child(message),
+        )
+    }
+
     pub(crate) fn composer_tray(&self, cx: &mut Context<Self>) -> Option<Div> {
         let tray = self.composer.tray.as_ref().map(|f| f(cx));
-        if tray.is_none() && !self.composer.has_selection() && self.composer.file_retry.is_none() {
+        let pill = self.composer.visible_pill(&self.input.draft.read(cx).text,self.strip_locale);
+        let style = ConversationStyle::resolve(&self.skin);
+        let l = self.strip_locale;
+        if tray.is_none() && pill.is_none() && self.composer.restored.is_none() && self.composer.file_retry.is_none() {
             return None;
         }
-        let mut row = div()
-            .w_full()
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .children(tray);
-        if let Some(id) = self.composer.file_retry {
-            row = row.child(
-                Button::new("composer-discard-selection")
-                    .debug_selector(|| "composer-discard-selection".into())
-                    .small()
-                    .ghost()
-                    .child(self.strip_locale.text("放弃本次添加", "Discard selection"))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if v.composer.file_retry == Some(id) {
-                            v.composer.file_retry = None;
-                            v.composer.feedback = None;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        if let Some(saved) = &self.composer.restored {
+        let goal = matches!(pill, Some(ModePill::Intent(DraftIntent::GoalDraft) | ModePill::ExitingPlanForGoal));
+        let ink = Hsla::from(rgba(if goal { style.send_bg } else { style.text }));
+        let icon = match &pill {
+            Some(ModePill::Plan | ModePill::PlanThenExecute(_)) => Some(("icons/plan.svg", 12.5)),
+            _ if goal => Some(("icons/target.svg", 13.)),
+            Some(ModePill::Intent(DraftIntent::OneShotCommand(_)))
+                if self.composer.selected.as_ref().is_some_and(|choice| choice.key.id == "compact") =>
+                Some(("icons/compact.svg", 12.5)),
+            _ => None,
+        };
+        let mut row = div().min_w_0().max_w_full().flex().items_center().text_size(px(12.))
+            .rounded(px(999.)).bg(rgba(style.question_badge)).text_color(ink)
+            .map(|row| if let Some((asset, size)) = icon {
+                row.flex_none().h(px(26.)).pl(px(9.)).pr(px(6.)).gap(px(5.))
+                    .font_weight(FontWeight::MEDIUM).border(px(0.5))
+                    .border_color(ink.opacity(if goal { 0.38 } else { 0.16 }))
+                    .when(goal, |row| row.bg(ink.opacity(0.12)))
+                    .child(svg().path(asset).size(px(size)).flex_none().text_color(ink))
+            } else {
+                row.gap(px(4.)).pl(px(10.)).pr(px(4.)).line_height(px(26.))
+            });
+        let close = || div().id("composer-remove").debug_selector(|| "composer-remove".into())
+            .size(px(16.)).flex_none().rounded(px(999.)).flex().items_center().justify_center()
+            .line_height(px(16.)).cursor_pointer().hover(move |button| button.bg(ink.opacity(0.12)))
+            .child("×").on_click(cx.listener(|view, _, window, cx| view.cancel_choice(window, cx)));
+        let label = match &pill {
+            Some(ModePill::Plan) => Some(l.text("计划模式","Plan mode")),
+            Some(ModePill::ExitingPlanForGoal) => Some(l.text("正在退出计划并切入目标…","Leaving plan for goal…")),
+            Some(ModePill::PlanThenExecute(_)) => Some(l.text("先规划再执行","Plan then execute")),
+            Some(ModePill::Intent(DraftIntent::GoalDraft)) => Some(l.text("目标模式","Goal mode")),
+            _ => None,
+        };
+        if let Some(label) = label {
+            row = row.child(div().min_w_0().truncate().child(label));
+            if !matches!(pill,Some(ModePill::ExitingPlanForGoal)) {
+                row = row.child(close());
+            }
+        } else if let Some(saved) = &self.composer.restored {
             let locale = self.strip_locale;
             let source = match saved.source.as_str() {
                 "repo" => locale.text("当前项目", "Project"),
@@ -379,8 +435,10 @@ impl ConversationView {
                         })),
                 );
             }
-            row = row.child(
-                Button::new("composer-remove")
+            row = if icon.is_some() {
+                row.child(close())
+            } else {
+                row.child(Button::new("composer-remove")
                     .debug_selector(|| "composer-remove".into())
                     .small()
                     .ghost()
@@ -388,6 +446,25 @@ impl ConversationView {
                     .child("×")
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.cancel_choice(w, cx);
+                    })))
+            };
+        }
+        let mut row = div().w_full().min_w_0().px(px(12.)).pt(px(2.)).flex().flex_wrap().items_center().gap(px(6.))
+            .when(pill.is_some() || self.composer.restored.is_some(), |r| r.child(row.debug_selector(||"composer-mode".into())))
+            .when_some(tray, |r, tray| r.child(div().min_w_0().max_w_full().flex().text_color(rgba(style.secondary)).child(tray)));
+        if let Some(id) = self.composer.file_retry {
+            row = row.child(
+                Button::new("composer-discard-selection")
+                    .debug_selector(|| "composer-discard-selection".into())
+                    .small()
+                    .ghost()
+                    .child(self.strip_locale.text("放弃本次添加", "Discard selection"))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if v.composer.file_retry == Some(id) {
+                            v.composer.file_retry = None;
+                            v.composer.feedback = None;
+                            cx.notify();
+                        }
                     })),
             );
         }
@@ -812,6 +889,10 @@ impl ConversationView {
                 (locale.text("操作已失效", "Action expired").into(),
                     locale.text("会话状态已变化。请重新选择，草稿已保留。", "Session changed. Select again. Your draft is saved."),
                     vec![locale.text("关闭", "Close")])
+            } else if self.composer.confirm_plan_after_pause.as_ref().is_some_and(|(id,_)| *id==op.op_id) {
+                (locale.text("暂停当前目标并进入计划模式？","Pause the current goal and enter plan mode?").into(),
+                    locale.text("暂停后不会自动恢复目标。","The goal will stay paused until you resume it."),
+                    vec![locale.text("取消","Cancel"),locale.text("暂停并进入计划模式","Pause and plan")])
             } else if op.binding.key.source == "mcp" {
                 let entry = self.composer.lookup(&op.binding.key)?;
                 let (host, name) = matou_native_runtime::protocol::claude_mcp_prompt(&entry.native)?;
@@ -838,22 +919,6 @@ impl ConversationView {
                     ),
                     vec![locale.text("取消", "Cancel"), locale.text("重新加载", "Reload")],
                 )
-            } else if op.binding.key.id == "dsh-archive" {
-                (locale.text("保存 DSH 会话日志 ZIP", "Save DSH session logs as ZIP").into(),
-                    locale.text("含本会话及子任务的原始记录、工具内容、反馈和可用附件。可能含敏感信息，仅保存到本地。",
-                        "Includes session and subtask logs, tool data, feedback and available attachments. May contain sensitive data. Saved locally."),
-                    vec![locale.text("取消", "Cancel"), locale.text("选择保存位置…", "Save as…")])
-            } else if op.binding.key.id == "local-export" {
-                let count = self.loaded_chat_text().count();
-                let title = match locale {
-                    InterfaceLocale::Chinese => format!("导出 {count} 条消息为 Markdown"),
-                    InterfaceLocale::English if count == 1 => "Export 1 message as Markdown".into(),
-                    InterfaceLocale::English => format!("Export {count} messages as Markdown"),
-                };
-                (title, locale.text(
-                    "仅含本卡已加载的问答，不含草稿、附件、工具和子会话",
-                    "Only loaded messages in this card. Excludes drafts, attachments, tool data and sub-sessions.",
-                ), vec![locale.text("取消", "Cancel"), locale.text("选择保存位置…", "Save as…")])
             } else if op.binding.key.is_goal() {
                 goal_panel = self.goal_panel(op, text);
                 (goal_panel.title, goal_panel.detail.as_str(), goal_panel.buttons.iter().map(|b| b.0).collect())
@@ -1109,7 +1174,15 @@ impl ConversationView {
             // Keep catalog and selection order intact. Only the presentation
             // of a settings choice differs from a command or a reference.
             let setting = e.id == "permission-value";
-            let title = match e.id.as_str() {
+            let title = if matches!(menu,Menu::Browse) {
+                match e.browse_group() {
+                    0 => locale.text("添加材料","Add materials"),
+                    1 => locale.text("执行模式","Execution mode"),
+                    2 => locale.text("输入辅助","Input tools"),
+                    3 => locale.text("抽屉与会话动作","Conversation actions"),
+                    _ => locale.text("技能与插件","Skills and plugins"),
+                }
+            } else { match e.id.as_str() {
                 "permission-value" => locale.text("权限", "Permissions"),
                 _ => match group {
                     4 => locale.text("本卡会话","Conversation"),
@@ -1127,7 +1200,7 @@ impl ConversationView {
                         }
                     },
                 },
-            };
+            }};
             if previous != Some(title) {
                 previous = Some(title);
                 add(
@@ -1149,6 +1222,18 @@ impl ConversationView {
                 add(None, spacer(n));
             }
             let key = self.composer.row_key(i);
+            let mode_label = if matches!(menu, Menu::Browse) {
+                match e.id.as_str() {
+                    "session-plan" => locale.text("计划模式","Plan mode"),
+                    _ if key.is_goal() => locale.text("目标模式","Goal mode"),
+                    _ => &e.label,
+                }
+            } else { &e.label };
+            let checked = matches!(menu, Menu::Browse) && e.browse_group()==1 && match self.composer.mode_pill() {
+                Some(ModePill::Plan) => e.id=="session-plan" || e.native=="plan-mode",
+                Some(ModePill::ExitingPlanForGoal | ModePill::Intent(DraftIntent::GoalDraft)) => key.is_goal(),
+                _ => self.composer.selected.as_ref().is_some_and(|c| c.key.id == key.id && c.key.source == key.source && c.native == e.native),
+            };
             let preview_key = key.clone();
             let folder_key = key.clone();
             let disabled = e.disabled.is_some() || e.exact_only;
@@ -1198,7 +1283,10 @@ impl ConversationView {
                         .child(command_icon(e, color)))
                 })
                 .child(div().min_w_0().truncate().child(
-                    if setting { e.native.clone() } else { e.label.clone() }
+                    if setting { e.native.clone() }
+                    else if checked { format!("✓ {mode_label}") }
+                    else if e.native=="dictate" && self.voice_active() { locale.text("● 停止听写","● Stop dictation").into() }
+                    else { mode_label.to_owned() }
                 ))
                 .when(e.kind == Kind::Directory, |r| {
                     r.child(div().flex_1())

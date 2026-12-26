@@ -38,8 +38,11 @@ impl ConversationView {
             return;
         }
         if let Some(op) = self.setting_op(key) {
-            self.composer.activate(0);
-            self.composer.menu = Some(Menu::Confirm(op));
+            if op.binding.key.id == "dsh-archive" {
+                self.choose_archive_path(op, cx);
+            } else if op.binding.key.id == "local-export" {
+                self.save_export(op, cx);
+            }
         }
         cx.notify();
     }

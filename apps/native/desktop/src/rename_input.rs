@@ -10,6 +10,7 @@ pub(crate) mod composer_vim;
 pub(super) struct DraftJournal {
     pub pending: std::collections::VecDeque<(DraftEdit, String)>,
     pub overflow: bool,
+    pub voice: Option<crate::conversation_input::VoicePreview>,
     // Local editor marker only. Never serialized or replayed as a draft operation.
     token: Option<ComposerToken>,
     group: u64,
@@ -32,6 +33,9 @@ impl DraftJournal {
     // Follow committed replacements, even when the journal later coalesces
     // them. An edit through the token permanently revokes deletion by identity.
     fn track_token(&mut self, edit: Range<usize>, inserted: usize) {
+        if self.voice.as_mut().is_some_and(|span| !span.rebase(edit.clone(), inserted)) {
+            self.voice = None;
+        }
         let Some(token) = &mut self.token else { return };
         let r = &mut token.range;
         if edit.start <= r.end && edit.end >= r.end { token.inserted_space = false; }
@@ -850,15 +854,18 @@ impl RenameInput {
             let mut current = self.edit_state();
             current.group = state.group;
             if let Some(j) = &mut self.journal {
-                if j.token.is_some() {
+                if j.token.is_some() || j.voice.is_some() {
                     let edit = state.edit.map(|e| if redo { e } else {
                         HistoryRange { start: e.start, old_end: e.new_end, new_end: e.old_end }
                     });
                     if let Some(e) = edit.filter(|e| e.replacement(&self.text, &state.text).is_some()) {
                         j.track_token(e.start..e.old_end, e.new_end - e.start);
-                    } else if let Some(t) = &mut j.token {
-                        t.intact = false;
-                        t.range = 0..state.text.len();
+                    } else {
+                        j.voice = None;
+                        if let Some(t) = &mut j.token {
+                            t.intact = false;
+                            t.range = 0..state.text.len();
+                        }
                     }
                 }
                 let group = state.group;
@@ -1084,14 +1091,85 @@ impl RenameInput {
             .find(|i| *i > offset)
             .unwrap_or(self.text.len())
     }
+    pub(crate) fn voice_span(&self) -> Option<&crate::conversation_input::VoicePreview> {
+        let j = self.journal.as_ref()?;
+        j.voice.as_ref().filter(|s| {
+            !j.overflow
+                && s.owner.strong_count() > 0
+                && self.marked.is_none()
+                && self.text.is_char_boundary(s.offset)
+        })
+    }
+
+    fn display_document(&self) -> String {
+        let mut text = self.text.clone();
+        if let Some(span) = self.voice_span() {
+            text.insert_str(span.offset, &span.text);
+        }
+        text
+    }
+
+    fn display_offset(&self, at: usize) -> usize {
+        self.voice_span()
+            .map_or(at, |s| if at > s.offset { at + s.text.len() } else { at })
+    }
+
+    fn voice_selection(&self) -> Range<usize> {
+        self.voice_span()
+            .and_then(|s| s.selection.clone())
+            .unwrap_or_else(|| {
+                self.display_offset(self.selection.start)..self.display_offset(self.selection.end)
+            })
+    }
+
+    fn document_offset(&self, index: usize) -> usize {
+        let index = self.voice_span().map_or(index, |span| {
+            index - index.saturating_sub(span.offset).min(span.text.len())
+        });
+        self.text.floor_char_boundary(index)
+    }
+
+    // Keep hit testing, keyboard navigation and paint in displayed byte
+    // coordinates. The persisted caret always refers to committed text.
+    fn select_display_range(&mut self, range: Range<usize>) {
+        self.selection = self.document_offset(range.start)..self.document_offset(range.end);
+        if let Some(span) = self.journal.as_mut().and_then(|j| j.voice.as_mut()) {
+            span.selection =
+                (range.end > span.offset && range.start <= span.offset + span.text.len()).then_some(range);
+        }
+    }
+
+    pub(crate) fn place_voice_caret(&mut self, index: usize) {
+        self.select_display_range(index..index);
+    }
+
+    fn edit_voice_span(&mut self, cx: &mut Context<Self>) {
+        let Some(span) = self.voice_span() else { return };
+        let Some(selection) = span.selection.clone() else {
+            return;
+        };
+        let at = span.offset;
+        let text = self.journal.as_mut().unwrap().voice.take().unwrap().text;
+        if selection.start <= at && selection.end >= at + text.len() {
+            return;
+        }
+        self.replace(at..at, &text, false, cx);
+        self.selection =
+            self.text.floor_char_boundary(selection.start)..self.text.floor_char_boundary(selection.end);
+    }
+
     fn hit(&self, position: Point<Pixels>) -> usize {
+        self.document_offset(self.display_hit(position))
+    }
+
+    fn display_hit(&self, position: Point<Pixels>) -> usize {
         let index = if let Some(document) = &self.document {
             self.bounds
                 .zip(document.layout.as_ref())
                 .map_or(0, |(bounds, layout)| {
                     layout.index(
                         position - bounds.origin + point(px(0.), document.scroll),
-                        self.text.len(),
+                        self.text.len() + self.voice_span().map_or(0, |s| s.text.len()),
                     )
                 })
         } else {
@@ -1101,13 +1179,15 @@ impl RenameInput {
                     layout.closest_index_for_x(position.x - bounds.left() + self.scroll)
                 })
         };
-        self.text.floor_char_boundary(index)
+        index
     }
+
     pub(super) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.edit_voice_span(cx);
         self.replace(self.selection.clone(), text, false, cx);
     }
 
-    pub(super) fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &e.keystroke.key;
         let m = &e.keystroke.modifiers;
         let shortcut = if cfg!(target_os = "macos") {
@@ -1123,6 +1203,24 @@ impl RenameInput {
         let line = cfg!(target_os = "macos") && m.platform;
         if self.marked.is_some() && !matches!(key.as_str(), "escape") {
             return;
+        }
+        if self.voice_span().is_some() {
+            // Reuse the real editor's movement rules (graphemes, words,
+            // wrapped lines). No text-changing key enters this branch.
+            if matches!(key.as_str(),"left"|"right"|"home"|"end"|"up"|"down"|"pageup"|"pagedown")
+                || shortcut && matches!(key.as_str(),"a"|"c") {
+                let selection = self.voice_selection();
+                let displayed = self.display_document();
+                let span = self.journal.as_mut().unwrap().voice.take();
+                let original = std::mem::replace(&mut self.text, displayed);
+                self.selection = selection;
+                self.key(e, window, cx);
+                self.text = original;
+                self.journal.as_mut().unwrap().voice = span;
+                self.select_display_range(self.selection.clone());
+                return;
+            }
+            if key=="enter" || shortcut && key=="x" { self.edit_voice_span(cx); }
         }
         match key.as_str() {
             "escape" => cx.emit(RenameInputEvent::Cancel),
@@ -1230,6 +1328,7 @@ impl RenameInput {
                 self.move_to(offset, m.shift, cx);
             }
             "backspace" | "delete" => {
+                self.edit_voice_span(cx);
                 let mut range = self.selection.clone();
                 if range.is_empty() {
                     let cursor = self.cursor();
@@ -1295,12 +1394,13 @@ impl RenameInput {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let cursor = self.cursor();
+        let selection = self.voice_selection();
+        let cursor = if self.reversed {selection.start} else {selection.end};
         let show_placeholder = (self.handoff.is_some() || self.memory_field.is_some()) && self.text.is_empty();
         let text = SharedString::from(if show_placeholder {
             self.placeholder.clone()
         } else {
-            self.text.clone()
+            self.display_document()
         });
         let (font_size, line_height) = self
             .document
@@ -1337,6 +1437,8 @@ impl RenameInput {
             line_height,
         };
         let cursor = layout.position(cursor);
+        let start = layout.position(selection.start);
+        let end = layout.position(selection.end);
         let document = self.document.as_mut().unwrap();
         if document.follow_cursor
             || (document.composer_cursor.is_some()
@@ -1355,11 +1457,9 @@ impl RenameInput {
             .scroll
             .clamp(px(0.), (height - bounds.size.height).max(px(0.)));
         let origin = bounds.origin - point(px(0.), document.scroll);
-        let start = layout.position(self.selection.start);
-        let end = layout.position(self.selection.end);
         window.handle_input(&self.focus, ElementInputHandler::new(bounds, entity), cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if !self.selection.is_empty() {
+            if !selection.is_empty() {
                 let mut y = start.y.max(document.scroll - line_height);
                 y = (y / line_height).floor() * line_height;
                 while y <= end.y && origin.y + y < bounds.bottom() {
@@ -1396,7 +1496,7 @@ impl RenameInput {
                 }
                 y += height;
             }
-            if self.selection.is_empty() && self.focus.is_focused(window) {
+            if selection.is_empty() && self.focus.is_focused(window) {
                 window.paint_quad(fill(
                     Bounds::new(
                         origin + cursor + point(px(0.), px(2.)),
@@ -1464,7 +1564,12 @@ impl RenameInput {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked) = &self.marked {
+        let runs = if let Some(span) = self.voice_span().filter(|s| !s.text.is_empty()) {
+            [TextRun { len: span.offset, ..run.clone() },
+             TextRun { len: span.text.len(), color: rgba(span.color).into(), ..run.clone() },
+             TextRun { len: self.text.len()-span.offset, ..run }]
+                .into_iter().filter(|r|r.len>0).collect::<Vec<_>>()
+        } else if let Some(marked) = &self.marked {
             let before = TextRun {
                 len: marked.start,
                 ..run.clone()
@@ -1609,6 +1714,7 @@ impl EntityInputHandler for RenameInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit_voice_span(cx);
         let typing = range.is_none();
         let range = range
             .map(|r| self.bytes(r))
@@ -1633,6 +1739,7 @@ impl EntityInputHandler for RenameInput {
             }
             return;
         }
+        self.edit_voice_span(cx);
         if self.before_composition.is_none() {
             self.before_composition = Some(self.edit_state());
             self.typing = false;
@@ -1811,7 +1918,7 @@ impl Element for ComposerDocument {
         let max_height = px(crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT)
             - document.padding
             - COMPOSER_BOTTOM_PADDING;
-        let text = SharedString::from(editor.text.clone());
+        let text = SharedString::from(editor.display_document());
         let run = window.text_style().to_run(text.len());
         let mut style = Style::default();
         style.min_size.height = px(0.).into();
@@ -1963,7 +2070,19 @@ impl Render for RenameInput {
                     this.selecting = true;
                     this.typing = false;
                     let offset = this.hit(e.position);
-                    if e.click_count >= 3 {
+                    if this.voice_span().is_some() {
+                        let displayed = this.display_document();
+                        let pos = displayed.floor_char_boundary(this.display_hit(e.position));
+                        if e.click_count>=3 {
+                            this.select_display_range(0..displayed.len());
+                        } else if e.click_count==2 {
+                            let word=displayed.unicode_word_indices().find(|(i,w)| *i<=pos && pos<=*i+w.len());
+                            this.select_display_range(word.map_or(pos..pos,|(i,w)|i..i+w.len()));
+                        } else {
+                            this.place_voice_caret(pos);
+                        }
+                        this.reversed=false;
+                    } else if e.click_count >= 3 {
                         this.selection = 0..this.text.len();
                         this.reversed = false;
                     } else if e.click_count == 2 {
@@ -1983,7 +2102,14 @@ impl Render for RenameInput {
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.selecting {
-                    this.move_to(this.hit(e.position), true, cx);
+                    if this.voice_span().is_some() {
+                        let selection=this.voice_selection();
+                        let anchor=if this.reversed {selection.end} else {selection.start};
+                        let pos=this.display_document().floor_char_boundary(this.display_hit(e.position));
+                        this.select_display_range(anchor.min(pos)..anchor.max(pos));
+                        this.reversed=pos<anchor;
+                        cx.notify();
+                    } else { this.move_to(this.hit(e.position), true, cx); }
                 }
             }))
             .on_mouse_up(

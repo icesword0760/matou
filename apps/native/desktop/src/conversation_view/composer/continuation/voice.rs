@@ -1,12 +1,11 @@
-//! Voice is an optional local input method. Keep it outside the send pipeline:
-//! only the explicit insert action can touch this card's existing editor.
+//! The editor paints snapshots locally. Only a verified final result joins the draft journal.
 use super::*;
-use gpui_component::Disableable;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     ptr::NonNull,
     time::Duration,
 };
+use std::{rc::Rc, time::Instant};
 
 unsafe extern "C" {
     fn matou_voice_begin(english: c_int) -> *mut c_void;
@@ -51,78 +50,198 @@ impl Drop for Capture {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Ready,
     Authorizing,
     Recording,
     Finishing,
-    Review,
-    Failed(i32),
 }
 
-pub(super) struct Panel {
-    pub(super) focus: FocusHandle,
-    identity: (u64, u64),
+struct PendingVoiceCommit {
+    session_id: u64,
+    text: String,
+}
+
+pub(super) struct VoiceSession {
+    session_id: u64,
+    card_id: String,
+    connection: u64,
+    scope: u64,
+    draft_generation: String,
+    anchor_offset: usize,
+    anchor_version: u64,
     english: bool,
     phase: Phase,
+    interim_text: String,
+    detached_by_user_edit: bool,
+    pending_commit: Option<PendingVoiceCommit>,
+    owner: Rc<()>,
     capture: Option<Capture>,
-    text: String,
+    started: Option<Instant>,
     monitor: Option<Task<()>>,
-}
-impl Panel {
-    fn observe(&mut self, state: i32, text: String) -> bool {
-        let phase = match state {
-            0 => Phase::Authorizing,
-            1 => Phase::Recording,
-            2 => Phase::Finishing,
-            3 if !text.trim().is_empty() => Phase::Review,
-            3 => Phase::Failed(7),
-            n => Phase::Failed(n),
-        };
-        let changed = self.phase != phase || self.text != text;
-        self.phase = phase;
-        self.text = text;
-        if matches!(phase, Phase::Failed(_) | Phase::Review) {
-            self.capture = None;
-        }
-        changed
-    }
-    fn status(&self, l: InterfaceLocale) -> &'static str {
-        match self.phase{
-            Phase::Ready=>l.text("选择识别语言，准备好后再开始。","Choose the language before starting."),
-            Phase::Authorizing=>l.text("等待麦克风和语音识别授权…","Waiting for microphone and speech permission…"),
-            Phase::Recording=>l.text("正在听写 · 最长 60 秒","Listening · up to 60 seconds"),
-            Phase::Finishing=>l.text("录音已停止，正在整理文字…","Recording stopped. Processing…"),
-            Phase::Review=>l.text("请核对文字，放入草稿后仍可编辑。","Review the text. You can edit it in your draft."),
-            Phase::Failed(4)=>l.text("未取得授权。可继续打字，或在系统设置的隐私与安全性中检查权限。","Permission not granted. Keep typing or check Privacy & Security in System Settings."),
-            Phase::Failed(5)=>l.text("此语言的本机识别不可用。可换一种语言或继续打字。","On-device recognition is unavailable for this language. Try another language or type."),
-            Phase::Failed(7)=>l.text("未识别到文字，可重试或继续打字。","No speech recognized. Try again or type."),
-            Phase::Failed(8)=>l.text("另一张卡正在听写，请先结束。","Another card is dictating. Finish it first."),
-            Phase::Failed(9)=>l.text("需要从包含语音权限说明的 Mac 应用打开。","Open the packaged Mac app to use dictation."),
-            Phase::Failed(_)=>l.text("无法使用麦克风，可检查输入设备或继续打字。","Microphone unavailable. Check the input device or type."),
-        }
-    }
+    _blur: Subscription,
 }
 
 impl ConversationView {
-    fn voice_scope(&self) -> Option<(u64, u64)> {
-        let c = self.composer.catalog.as_ref()?;
-        Some((c.connection, c.scope))
+    fn cancel_recording_on_blur(&mut self, session_id: u64, cx: &mut Context<Self>) -> bool {
+        if !self.composer.continuation.voice.as_ref().is_some_and(|session| {
+            session.session_id == session_id && session.phase == Phase::Recording
+        }) {
+            return false;
+        }
+        self.composer.continuation.cancel_voice();
+        cx.notify();
+        true
     }
+
+    pub(in crate::conversation_view::composer) fn voice_id(&self) -> Option<u64> {
+        self.composer
+            .continuation
+            .voice
+            .as_ref()
+            .map(|s| s.session_id)
+    }
+
     pub(super) fn open_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(identity) = self.voice_scope() else {
+        if self.voice_active() {
+            self.stop_voice(cx);
+        } else {
+            self.begin_voice(self.strip_locale == InterfaceLocale::English, w, cx);
+        }
+    }
+
+    pub(in crate::conversation_view::composer) fn switch_voice(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(old) = self.composer.continuation.voice.take() else {
             return;
         };
-        let focus = cx.focus_handle().tab_stop(true);
-        w.focus(&focus);
-        self.composer.continuation.sheet = Some(Sheet::Voice(Panel {
-            focus,
-            identity,
-            phase: Phase::Ready,
-            english: self.strip_locale == InterfaceLocale::English,
-            capture: None,
+        let english = !old.english;
+        drop(old); // release the singleton microphone before requesting the next locale
+        self.begin_voice(english, w, cx);
+        cx.notify();
+    }
+
+    fn begin_voice(&mut self, english: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.input_ready(false) || self.input.composing(cx) {
+            return;
+        }
+        let Some(c) = &self.composer.catalog else {
+            return;
+        };
+        let Some(d) = &self.input.authority else {
+            return;
+        };
+        let Some(at) = self.input.draft.read(cx).composer_cursor() else {
+            self.composer.feedback = Some(
+                self.strip_locale
+                    .text(
+                        "请先将光标放到听写位置",
+                        "Place the caret before dictating.",
+                    )
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(card_id) = self.composer.card.clone() else {
+            return;
+        };
+        if c.connection == 0
+            || c.connection != self.composer.connection
+            || c.scope == 0
+            || self.composer.request.is_none()
+        {
+            return;
+        }
+        let session_id = super::super::events::sequence();
+        w.focus(&self.input.focus);
+        let mut session = VoiceSession {
+            session_id,
+            card_id,
+            connection: c.connection,
+            scope: c.scope,
+            draft_generation: d.generation.clone(),
+            anchor_offset: at,
+            anchor_version: d.version,
+            english,
+            phase: Phase::Authorizing,
+            interim_text: String::new(),
+            detached_by_user_edit: false,
+            pending_commit: None,
+            owner: Rc::new(()),
+            capture: Capture::begin(english),
+            started: None,
             monitor: None,
-            text: String::new(),
-        }));
+            _blur: cx.on_blur(&self.input.focus, w, move |v, _, cx| {
+                v.cancel_recording_on_blur(session_id, cx);
+            }),
+        };
+        let color = ConversationStyle::resolve(&self.skin).tertiary;
+        self.input.draft.update(cx, |e, cx| {
+            e.journal.as_mut().unwrap().voice = Some(crate::conversation_input::VoicePreview {
+                offset: at,
+                version: d.version,
+                text: String::new(),
+                owner: Rc::downgrade(&session.owner),
+                color,
+                selection: None,
+            });
+            cx.notify();
+        });
+        if !cfg!(test) {
+            session.monitor = Some(cx.spawn_in(w, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let next = this.update_in(cx, |v, w, cx| {
+                        if v.voice_id() != Some(session_id) {
+                            return false;
+                        }
+                        if !v.input.focus.is_focused(w) && v.cancel_recording_on_blur(session_id, cx) {
+                            return false;
+                        }
+                        let s = v.composer.continuation.voice.as_ref().unwrap();
+                        if s.pending_commit.is_some() {
+                            v.reconcile_voice(cx);
+                        } else {
+                            let (state, text) =
+                                s.capture.as_ref().map(Capture::read).unwrap_or_default();
+                            v.voice_snapshot(
+                                session_id,
+                                if s.capture.is_some() { state } else { 6 },
+                                text,
+                                cx,
+                            );
+                        }
+                        v.voice_id() == Some(session_id)
+                    });
+                    if !matches!(next, Ok(true)) {
+                        break;
+                    }
+                }
+            }));
+        }
+        self.composer.continuation.recognized = None;
+        self.composer.continuation.voice = Some(session);
+        cx.notify();
+    }
+
+    pub(in crate::conversation_view::composer) fn stop_voice(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.composer.continuation.voice else {
+            return;
+        };
+        match s.phase {
+            Phase::Authorizing => self.composer.continuation.cancel_voice(),
+            Phase::Recording => {
+                if let Some(capture) = &s.capture {
+                    capture.finish();
+                }
+                s.phase = Phase::Finishing;
+            }
+            Phase::Finishing => return,
+        }
         cx.notify();
     }
 
@@ -131,201 +250,247 @@ impl ConversationView {
         &mut self,
         state: i32,
         text: &str,
-        w: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Sheet::Voice(p)) = self.composer.continuation.sheet.as_mut() else {
-            panic!("dictation sheet is not open")
-        };
-        p.observe(state, text.to_owned());
-        self.insert_voice(w, cx);
+        self.voice_snapshot(self.voice_id().unwrap(), state, text.into(), cx);
     }
 
-    fn begin_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let scope = self.voice_scope();
-        let Some(Sheet::Voice(panel)) = self.composer.continuation.sheet.as_mut() else {
+    pub(in crate::conversation_view::composer) fn voice_snapshot(
+        &mut self,
+        id: u64,
+        state: i32,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self
+            .composer
+            .continuation
+            .voice
+            .as_mut()
+            .filter(|s| s.session_id == id && s.pending_commit.is_none())
+        else {
             return;
         };
-        if Some(panel.identity) != scope || panel.capture.is_some() {
+        match state {
+            0 => {}
+            1 | 2 => {
+                if state == 2 {
+                    s.phase = Phase::Finishing;
+                } else if s.phase != Phase::Finishing {
+                    s.phase = Phase::Recording;
+                    s.started.get_or_insert_with(Instant::now);
+                }
+                s.interim_text = text;
+            }
+            3 if !text.trim().is_empty() => {
+                s.capture = None;
+                s.phase = Phase::Finishing;
+                s.pending_commit = Some(PendingVoiceCommit {
+                    session_id: id,
+                    text,
+                });
+            }
+            _ => {
+                let l = self.strip_locale;
+                self.composer.feedback = Some(
+                    match state {
+                        4 => l.text(
+                            "未获得麦克风或语音识别权限，请检查系统设置。",
+                            "Check microphone and speech permissions.",
+                        ),
+                        5 => l.text(
+                            "此语言的本机识别不可用。",
+                            "On-device recognition unavailable for this language.",
+                        ),
+                        3 | 7 => l.text("未识别到文字。", "No speech recognized."),
+                        8 => l.text("另一张卡正在听写，请先结束。", "Another card is dictating."),
+                        9 => l.text(
+                            "请使用包含语音权限说明的 Mac 应用。",
+                            "Open the packaged Mac app to dictate.",
+                        ),
+                        _ => l.text("无法使用麦克风，请检查输入设备。", "Check the microphone."),
+                    }
+                    .into(),
+                );
+                self.composer.continuation.cancel_voice();
+            }
+        }
+        self.reconcile_voice(cx);
+        cx.notify();
+    }
+
+    // Called both by capture polling and by the local editor/authority observer.
+    pub(crate) fn reconcile_voice(&mut self, cx: &mut Context<Self>) {
+        if !self.voice_active() {
             return;
         }
-        w.focus(&panel.focus);
-        panel.text.clear();
-        let Some(capture) = Capture::begin(panel.english) else {
-            panel.phase = Phase::Failed(6);
+        let live = !self.locked();
+        let Some(s) = self.composer.continuation.voice.as_mut() else {
+            return;
+        };
+        let Some(d) = self.input.authority.as_ref().filter(|d| {
+            live && self.composer.card.as_ref() == Some(&s.card_id)
+                && self.composer.request.is_some()
+                && self.composer.connection == s.connection
+                && self
+                    .composer
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| (c.connection, c.scope) == (s.connection, s.scope))
+                && s.draft_generation == d.generation
+        }) else {
+            self.composer.continuation.cancel_voice();
             cx.notify();
             return;
         };
-        panel.phase = Phase::Authorizing;
-        panel.capture = Some(capture);
-        panel.monitor = Some(cx.spawn_in(w, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let next = this.update_in(cx, |v, w, cx| {
-                    let current = v.voice_scope();
-                    let Some(Sheet::Voice(p)) = v.composer.continuation.sheet.as_mut() else {
-                        return false;
-                    };
-                    let Some(capture) = &p.capture else {
-                        return false;
-                    };
-                    if current != scope
-                        || !p.focus.contains_focused(w, cx)
-                        || v.pinned_request.is_some()
-                    {
-                        v.composer.continuation.sheet = None;
-                        cx.notify();
-                        return false;
-                    }
-                    let (state, text) = capture.read();
-                    if p.observe(state, text) {
-                        cx.notify();
-                    }
-                    p.capture.is_some()
+        let editor = self.input.draft.read(cx);
+        if let Some(span) = editor
+            .journal
+            .as_ref()
+            .filter(|j| !j.overflow)
+            .and_then(|j| j.voice.as_ref())
+            .filter(|m| m.owner.ptr_eq(&Rc::downgrade(&s.owner)) && m.version == d.version)
+        {
+            s.anchor_offset = span.offset;
+            s.anchor_version = span.version;
+            if span.text != s.interim_text && !s.detached_by_user_edit && span.selection.is_none() {
+                self.input.draft.update(cx, |e, cx| {
+                    e.journal
+                        .as_mut()
+                        .unwrap()
+                        .voice
+                        .as_mut()
+                        .unwrap()
+                        .text
+                        .clone_from(&s.interim_text);
+                    cx.notify();
                 });
-                if !matches!(next, Ok(true)) {
-                    break;
-                }
             }
-        }));
+        } else {
+            s.detached_by_user_edit = true;
+        }
+        if s.pending_commit.is_none() || self.input.composing(cx) {
+            return;
+        }
+        if !s.detached_by_user_edit && !self.input.voice_stable(cx) {
+            if self.input.voice_edit_in_flight(cx) {
+                return;
+            }
+            s.detached_by_user_edit = true;
+        }
+        let pending = s.pending_commit.take().unwrap();
+        let at = s.anchor_offset;
+        let valid = pending.session_id == s.session_id
+            && d.version == s.anchor_version
+            && self.input.draft.read(cx).text.is_char_boundary(at);
+        let detached = s.detached_by_user_edit;
+        self.composer.continuation.voice = None;
+        if detached {
+            self.composer.continuation.recognized = Some(pending.text);
+        } else if valid {
+            self.input.draft.update(cx, |e, cx| {
+                e.restore_composer_caret(at);
+                e.complete_word(at..at, &pending.text, cx);
+            });
+        }
         cx.notify();
     }
 
-    fn insert_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Sheet::Voice(p)) = &self.composer.continuation.sheet else {
-            return;
-        };
-        if p.phase != Phase::Review
-            || p.text.trim().is_empty()
-            || Some(p.identity) != self.voice_scope()
-            || self.input.composing(cx)
-            || !self.input_ready(false)
-        {
-            return;
-        }
-        let text = p.text.trim().to_owned();
-        self.composer.continuation.sheet = None;
-        self.input
-            .draft
-            .update(cx, |editor, cx| editor.append_conversation_text(&text, cx));
-        self.sync_composer_draft(cx);
-        w.focus(&self.input.focus);
-        cx.notify();
-    }
-    pub(super) fn voice_body(&self, p: &Panel, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn voice_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let st = ConversationStyle::resolve(&self.skin);
         let l = self.strip_locale;
-        let style = ConversationStyle::resolve(&self.skin);
-        let mut body=div().id("voice-panel").min_h_0().flex_1().overflow_y_scroll()
-            .flex().flex_col().gap(px(12.))
-            .child(div().flex_none().text_size(px(13.)).text_color(rgba(style.secondary))
-                .child(l.text("需麦克风与语音识别权限。仅在这台 Mac 上处理，不保存录音、不调用模型、不自动发送。","Uses microphone and speech recognition permissions. Audio stays on this Mac, with no saved recording, model call or automatic send.")));
-        let available = p.capture.is_none();
-        let mut langs = div().flex_none().flex().gap(px(6.));
-        for (index, (english, label)) in [(false, "普通话"), (true, "English")]
-            .into_iter()
-            .enumerate()
-        {
-            langs = langs.child(
-                Button::new(("voice-lang", index))
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .disabled(!available)
-                    .when(english == p.english, |b| b.bg(rgba(style.hover)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(Sheet::Voice(p)) = &mut v.composer.continuation.sheet
-                            && p.capture.is_none()
-                        {
-                            p.english = english;
-                            if matches!(p.phase, Phase::Failed(_)) {
-                                p.phase = Phase::Ready;
+        let mut row = div()
+            .h(px(28.))
+            .border(px(0.5))
+            .border_color(rgba(st.border_l1))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .mx(px(10.))
+            .px(px(8.))
+            .rounded(px(999.))
+            .bg(rgba(st.selector_bg))
+            .text_color(rgba(st.secondary))
+            .text_size(px(12.))
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default());
+        row.style().align_self = Some(AlignSelf::FlexStart);
+        if self.composer.continuation.recognized.is_some() {
+            return Some(
+                row.child(
+                    Button::new("voice-copy")
+                        .debug_selector(|| "voice-copy".into())
+                        .small()
+                        .ghost()
+                        .label(l.text("复制识别全文", "Copy transcript"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(text) = v.composer.continuation.recognized.take() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
                             cx.notify();
-                        }
-                    })),
-            );
-        }
-        body = body.child(langs).child(
-            div()
-                .flex_none()
-                .text_size(px(13.))
-                .text_color(rgba(if matches!(p.phase, Phase::Failed(_)) {
-                    style.warning
-                } else {
-                    style.secondary
-                }))
-                .child(p.status(l)),
-        );
-        let mut actions = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.));
-        if p.phase == Phase::Review {
-            actions = actions.child(
-                Button::new("voice-insert")
-                    .primary()
-                    .small()
-                    .label(l.text("放入草稿", "Insert into draft"))
-                    .disabled(!self.input_ready(false) || self.input.composing(cx))
-                    .on_click(cx.listener(|v, _, w, cx| v.insert_voice(w, cx))),
-            );
-        }
-        if available {
-            actions = actions.child(
-                Button::new("voice-begin")
-                    .small()
-                    .when(p.phase != Phase::Review, |b| b.primary())
-                    .label(if p.phase == Phase::Ready {
-                        l.text("开始听写", "Start dictation")
-                    } else {
-                        l.text("重新听写", "Try again")
-                    })
-                    .on_click(cx.listener(|v, _, w, cx| v.begin_voice(w, cx))),
-            );
-        } else if p.phase == Phase::Recording {
-            actions = actions.child(
-                Button::new("voice-stop")
-                    .small()
-                    .primary()
-                    .label(l.text("停止并预览", "Stop and review"))
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        if let Some(Sheet::Voice(p)) = &mut v.composer.continuation.sheet
-                            && let Some(handle) = &p.capture
-                        {
-                            w.focus(&p.focus);
-                            handle.finish();
-                            p.phase = Phase::Finishing;
+                        })),
+                )
+                .child(
+                    Button::new("voice-ignore")
+                        .debug_selector(|| "voice-ignore".into())
+                        .small()
+                        .ghost()
+                        .label(l.text("忽略", "Dismiss"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.composer.continuation.recognized = None;
                             cx.notify();
-                        }
-                    })),
+                        })),
+                ),
             );
         }
-        actions = actions.child(
-            Button::new("voice-discard")
-                .small()
-                .ghost()
-                .label(l.text("取消", "Cancel"))
-                .on_click(cx.listener(|v, _, w, cx| {
-                    v.close_sheet();
-                    w.focus(&v.input.focus);
-                    cx.notify();
-                })),
-        );
-        body = body.child(actions);
-        if !p.text.is_empty() {
-            body = body.child(
-                div()
-                    .flex_none()
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .bg(rgba(style.hover))
-                    .child(p.text.clone()),
-            );
-        }
-        body
+        let s = self.composer.continuation.voice.as_ref()?;
+        let elapsed = s.started.map_or(0, |t| t.elapsed().as_secs().min(60));
+        let label = match s.phase {
+            Phase::Authorizing => l.text("正在授权…", "Authorizing…").to_string(),
+            Phase::Recording => format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
+            Phase::Finishing => l.text("整理尾字…", "Finishing…").to_string(),
+        };
+        let dot = div().size(px(7.)).rounded_full().bg(rgba(st.warning));
+        let dot = if s.phase == Phase::Recording {
+            dot.with_animation(
+                "voice-pulse",
+                Animation::new(Duration::from_millis(1400)).repeat(),
+                |dot, t| dot.opacity(0.7 + 0.3 * (t * std::f32::consts::TAU).cos()),
+            )
+            .into_any_element()
+        } else {
+            dot.into_any_element()
+        };
+        Some(
+            row.debug_selector(|| "voice-bar".into())
+                .child(dot)
+                .child(label)
+                .child(
+                    Button::new("voice-switch")
+                        .debug_selector(|| "voice-switch".into())
+                        .small()
+                        .ghost()
+                        .label(if s.english {
+                            "EN ⇄ 普通话"
+                        } else {
+                            "普通话 ⇄ EN"
+                        })
+                        .on_click(cx.listener(|v, _, w, cx| v.switch_voice(w, cx))),
+                )
+                .when(s.phase != Phase::Finishing, |r| {
+                    r.child(
+                        Button::new("voice-stop")
+                            .debug_selector(|| "voice-stop".into())
+                            .small()
+                            .ghost()
+                            .label(if s.phase == Phase::Recording {
+                                l.text("■ 停止", "■ Stop")
+                            } else {
+                                l.text("取消", "Cancel")
+                            })
+                            .on_click(cx.listener(|v, _, _, cx| v.stop_voice(cx))),
+                    )
+                }),
+        )
     }
 }

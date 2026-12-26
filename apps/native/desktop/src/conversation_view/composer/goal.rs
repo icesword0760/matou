@@ -98,7 +98,7 @@ impl ConversationView {
         let (key, view) = self.composer.current_goal()?;
         let style = ConversationStyle::resolve(&self.skin);
         let l = self.strip_locale;
-        let width = self.composer_width() - 32.;
+        let width = self.composer_width();
         let icon = |path| svg().path(path).size(px(14.)).text_color(rgba(style.tertiary));
         let button = |id: &'static str, glyph, tip: &'static str, action, cx: &mut Context<Self>| {
             let key = key.clone();
@@ -107,9 +107,9 @@ impl ConversationView {
                 .on_click(cx.listener(move |v, _, w, cx| v.goal_action(key.clone(), action, w, cx)))
         };
         let mut bar = div().debug_selector(|| "composer-goal".into())
-            .w_full().min_w_0().flex().items_center().min_h(px(36.)).gap(px(10.))
+            .w_full().min_w_0().flex().items_center().min_h(px(36.)).gap(px(if width<=350. {4.} else {10.}))
             .pl(px(12.)).pr(px(5.)).py(px(4.)).rounded(px(12.))
-            .bg(rgba(style.card_bg)).shadow(style.soft_shadow())
+            .bg(rgba(style.selector_bg))
             .border(px(0.5)).border_color(rgba(style.border_l1)).text_size(px(13.));
         let mut actions = div().flex_none().flex().items_center().gap(px(8.));
         if let Some((_, editor)) = &self.composer.goal_editor {
@@ -144,41 +144,56 @@ impl ConversationView {
                 _ => l.text("已暂停的目标", "Paused goal"),
             };
             let inspect = key.clone();
+            let compact = width <= 350. && view.phase != GoalPhase::Active;
             bar = bar.child(div().id("goal-status").flex_1().min_w_0().flex().items_center().gap(px(10.))
                 .cursor_pointer()
                 .child(icon("icons/goal.svg").flex_none())
-                .child(div().flex_none().line_height(px(24.)).font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(style.text)).child(title))
-                .when(width > 255., |d| d.child(div().min_w_0().truncate().line_height(px(20.))
+                .when(!compact, |d| d.child(div().min_w_0().truncate().line_height(px(24.)).font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(style.text)).child(title)))
+                .when(!compact && width > 255., |d| d.child(div().min_w_0().truncate().line_height(px(20.))
                     .text_color(rgba(style.secondary)).child(view.objective.clone())))
                 .on_click(cx.listener(move |v, _, w, cx| v.goal_action(inspect.clone(), Dock::Inspect, w, cx))));
-            if view.allows(GoalChoice::Edit) && width > 235. {
-                actions = actions.child(button("goal-edit", "icons/pencil.svg",
-                    l.text("编辑目标", "Edit goal"), Dock::Edit, cx));
+            let resume = view.allows(GoalChoice::Resume);
+            let extend = !resume && (view.allows(GoalChoice::ExtendTokens) || view.allows(GoalChoice::Extend));
+            if resume || extend {
+                let remaining = match view.usage {
+                    GoalUsage::Rounds { rounds, limit } => format!("{}{}",limit.saturating_sub(rounds),l.text(" 轮"," rounds")),
+                    GoalUsage::Tokens { used,budget:Some(limit) } => format!("{} tokens",limit.saturating_sub(used)),
+                    _ => l.text("不限","unlimited").into(),
+                };
+                let cost = if compact && extend {
+                    l.text("继续计费", "Paid").to_owned()
+                } else if compact {
+                    format!("{}{} · {}",l.text("余",""),remaining,l.text("持续计费","Paid"))
+                } else {
+                    format!("{}{} · {}",l.text("剩余 ","Left "),remaining,l.text("继续消耗用量","Uses quota"))
+                };
+                bar = bar.child(div().debug_selector(|| "goal-usage".into()).flex_none()
+                    .text_size(px(11.)).text_color(rgba(style.secondary)).child(cost));
             }
-            if view.allows(GoalChoice::Clear) && width > 235. {
-                actions = actions.child(button("goal-clear", "icons/trash-2.svg",
-                    l.text("清除目标", "Clear goal"), Dock::Change(GoalChoice::Clear), cx));
+            if view.allows(GoalChoice::Edit) && width > 500. {
+                actions = actions.child(button("goal-edit", "icons/pencil.svg", l.text("编辑目标", "Edit goal"), Dock::Edit, cx));
             }
-            if matches!(view.usage, GoalUsage::Native {..}) {
-                actions = actions.child(button("goal-inspect","icons/chevron-down.svg",l.text("查看目标","View goal"), Dock::Inspect,cx));
-            } else {
-            actions = actions.child(if view.phase == GoalPhase::Active {
-                button("goal-pause", "icons/pause.svg", l.text("暂停目标", "Pause goal"),
-                    Dock::Change(GoalChoice::Pause), cx)
-            } else if view.allows(GoalChoice::ExtendTokens) && !view.allows(GoalChoice::Resume) {
-                button("goal-extend", "icons/plus.svg", l.text("增加预算", "Increase budget"),
-                    Dock::Change(GoalChoice::ExtendTokens), cx)
+            if view.allows(GoalChoice::Clear) && width > 500. {
+                actions = actions.child(button("goal-clear", "icons/trash-2.svg", l.text("清除目标", "Clear goal"), Dock::Change(GoalChoice::Clear), cx));
+            }
+            let primary = if view.allows(GoalChoice::Pause) && view.phase==GoalPhase::Active {
+                Some(("goal-pause", l.text("暂停","Pause"),GoalChoice::Pause))
+            } else if resume {
+                Some(("goal-resume", if compact { l.text("恢复目标","Resume") } else { l.text("恢复目标","Resume goal") },GoalChoice::Resume))
+            } else if view.allows(GoalChoice::ExtendTokens) {
+                Some(("goal-extend",if compact {l.text("+8,000 tokens 并继续","+8,000 tokens · Resume")} else {l.text("增加 8,000 tokens 并继续","Add 8,000 tokens and resume")},GoalChoice::ExtendTokens))
             } else if view.allows(GoalChoice::Extend) {
-                button("goal-extend", "icons/plus.svg", l.text("增加 3 轮", "Add 3 rounds"),
-                    Dock::Change(GoalChoice::Extend), cx)
+                Some(("goal-extend",if compact {l.text("增加 3 轮并继续","+3 rounds · Resume")} else {l.text("增加 3 轮并继续","Add 3 rounds and resume")},GoalChoice::Extend))
+            } else { None };
+            if let Some((id,label,choice))=primary {
+                actions=actions.child(Button::new(id).debug_selector(move||id.into()).small().ghost().label(label)
+                    .on_click(cx.listener(move|v,_,w,cx|v.goal_action(key.clone(),Dock::Change(choice),w,cx))));
             } else {
-                button("goal-resume", "icons/play.svg", l.text("恢复目标", "Resume goal"),
-                    Dock::Change(GoalChoice::Resume), cx)
-            });
+                actions=actions.child(button("goal-inspect","icons/chevron-down.svg",l.text("查看目标","View goal"), Dock::Inspect,cx));
             }
         }
-        Some(div().w_full().max_w(px(style.composer_width)).px(px(16.)).pb(px(6.)).child(bar.child(actions)))
+        Some(div().w_full().max_w(px(style.composer_width)).pb(px(6.)).child(bar.child(actions)))
     }
 
     fn goal_action(&mut self, key: Key, action: Dock, w: &mut Window, cx: &mut Context<Self>) {
@@ -220,6 +235,15 @@ impl ConversationView {
                     op.goal = Some(GoalDecision::InlineEdit(objective.into()));
                     self.bind(op);
                 }
+                w.focus(&self.input.focus);
+            }
+            Dock::Change(choice @ (GoalChoice::Pause | GoalChoice::Resume | GoalChoice::Extend | GoalChoice::ExtendTokens)) => {
+                op.expected_turn = None;
+                op.goal = Some(match choice {
+                    GoalChoice::Extend | GoalChoice::ExtendTokens => GoalDecision::ExtendAndResume(choice),
+                    _ => GoalDecision::Confirm(choice),
+                });
+                self.submit_goal_control(op, cx);
                 w.focus(&self.input.focus);
             }
             Dock::Inspect | Dock::Change(_) => {

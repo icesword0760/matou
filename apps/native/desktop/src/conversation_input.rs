@@ -59,6 +59,29 @@ struct HistoryEdit {
     confirmed: bool,
 }
 
+// A zero-width journal marker. Only paint and hit testing see the extra
+// bytes. Dropping the recording invalidates even a retained history editor.
+pub(crate) struct VoicePreview {
+    pub owner: std::rc::Weak<()>,
+    pub offset: usize,
+    pub version: u64,
+    pub text: String,
+    pub color: u32,
+    pub selection: Option<std::ops::Range<usize>>,
+}
+
+impl VoicePreview {
+    pub fn rebase(&mut self, range: std::ops::Range<usize>, inserted: usize) -> bool {
+        self.selection = None;
+        if range.end <= self.offset {
+            self.offset = self.offset - range.len() + inserted;
+        } else if range.start < self.offset {
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) struct ConversationInput {
     pub(super) draft: Entity<RenameInput>,
     pub(super) focus: FocusHandle,
@@ -292,6 +315,19 @@ impl ConversationInput {
                 } else {
                     self.reported_composing = None;
                 }
+                // Only a matched acknowledgement proves that the local
+                // journal marker belongs to this new authority version.
+                if self.draft.read(cx).journal.as_ref().is_some_and(|j| j.voice.is_some()) {
+                    self.draft.update(cx, |e, _| {
+                        if let Some(j) = &mut e.journal && let Some(span) = &mut j.voice {
+                            if accepted && !j.overflow && span.version == current.version {
+                                span.version = draft.version;
+                            } else {
+                                j.voice = None;
+                            }
+                        }
+                    });
+                }
                 self.echoes_id |= request_id.is_some();
                 self.pending_edit = None;
                 self.conflict = !accepted;
@@ -416,6 +452,40 @@ impl ConversationInput {
         self.pending.is_some()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn voice_edit_in_flight(&self, cx: &App) -> bool {
+        !self.conflict
+            && self.reconnect == Reconnect::Clear
+            && !self.awaiting_snapshot
+            && (self.pending_edit.is_some()
+                || self
+                    .draft
+                    .read(cx)
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| !j.overflow && !j.pending.is_empty()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn voice_stable(&self, cx: &App) -> bool {
+        self.pending_edit.is_none()
+            && !self.conflict
+            && self.reconnect == Reconnect::Clear
+            && !self.awaiting_snapshot
+            && self.history_edit.is_none()
+            && self.pending.is_none()
+            && self
+                .draft
+                .read(cx)
+                .journal
+                .as_ref()
+                .is_some_and(|j| !j.overflow && j.pending.is_empty())
+            && self
+                .authority
+                .as_ref()
+                .is_some_and(|d| d.text == self.draft.read(cx).text)
+    }
+
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.draft.read(cx).composing()
     }
@@ -487,6 +557,8 @@ impl ConversationInput {
 }
 
 pub(super) fn sync_editor(view: &mut ConversationView, cx: &mut Context<ConversationView>) {
+    #[cfg(target_os="macos")]
+    view.reconcile_voice(cx);
     let input = &mut view.input;
     let (Some(send), Some(authority)) = (&view.send_action, &mut input.authority) else {
         return;
@@ -936,6 +1008,7 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
         .children(conflict)
         .children(view.continuation_bar(cx))
         .children(view.goal_bar(cx))
+        .children(view.queue_bar(cx))
         .child(
             div()
                 .relative()
@@ -967,7 +1040,7 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                         .pl(text_inset - px(4.))
                         .pr(px(4.))
                         .child(view.input.draft.clone())
-                        .when(view.input.draft.read(cx).text.is_empty(), |editor| {
+                        .when(view.input.draft.read(cx).text.is_empty() && view.input.draft.read(cx).voice_span().is_none(), |editor| {
                             let (placeholder, color) = if quiet_reconnecting.is_some() {
                                 (
                                     locale.text(
@@ -1020,6 +1093,8 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                             },
                         )),
                 )
+                .children(view.composer_cost(cx))
+                .children(view.voice_bar(cx))
                 .child(
                     div()
                         .flex()

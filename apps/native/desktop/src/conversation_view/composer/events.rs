@@ -83,6 +83,7 @@ impl Composer {
         if slash && self.card.is_some() && !self.commands.ready() {
             return vec![];
         }
+        let mut skill_count = 0;
         let mut rows: Vec<_> = c
             .entries
             .iter()
@@ -92,9 +93,16 @@ impl Composer {
                     || matches!(e.kind, Kind::Reference | Kind::Directory)
                     || (e.kind == Kind::File || e.id == "compact-task") && !matches!(self.menu, Some(Menu::Browse))
                     || (word.starts_with('$') || skills) && e.kind != Kind::Skill
-                    || all && e.kind == Kind::Skill
+                    || matches!(self.menu,Some(Menu::Browse)) && (
+                        matches!(e.kind,Kind::Model | Kind::Permission | Kind::CopyReply)
+                        || e.id == "card-action" && (e.native == "save-draft" && text.trim().is_empty() && self.tray.is_none()
+                            || e.native == "files" && !c.references))
                 {
                     return false;
+                }
+                if all && e.kind == Kind::Skill && !e.exact_only {
+                    skill_count += 1;
+                    if skill_count > 6 { return false; }
                 }
                 if e.id == "card-action" {
                     return matches!(self.menu,Some(Menu::Browse));
@@ -137,6 +145,18 @@ impl Composer {
             if slash && self.commands.ready() {
                 return (!e.matches(&q), 0, self.commands.rank(&e.native));
             }
+            if matches!(self.menu, Some(Menu::Browse)) {
+                let rank = match e.id.as_str() {
+                    "file" | "session-plan" | "acp-plan" => 0,
+                    "project-file" | "dsh-goal" | "codex-goal" | "native-goal" => 1,
+                    "compact" | "compact-task" => 2,
+                    "card-action" if e.native=="dictate" => 0,
+                    "card-action" if e.native=="clear" => 6,
+                    "dsh-feedback" | "codex-feedback" => 7,
+                    _ => 3,
+                };
+                return (false, e.browse_group(), rank);
+            }
             let order = if q.is_empty() {
                 match e.id.as_str() {
                     "file" | "project-file" | "compact" | "compact-task" => 0,
@@ -174,6 +194,20 @@ impl Composer {
     }
 }
 impl Entry {
+    pub(super) fn browse_group(&self) -> u8 {
+        match self.id.as_str() {
+            "file" | "project-file" => 0,
+            "card-action" if self.native == "files" => 0,
+            "card-action" if self.native == "plan-mode" => 1,
+            "session-plan" | "acp-plan" | "compact" | "compact-task" | "codex-review" | "dsh-goal"
+            | "codex-goal" | "native-goal" => 1,
+            "card-action" if matches!(self.native.as_str(), "dictate" | "save-draft") => 2,
+            "claude-plugins" => 4,
+            _ if self.kind == Kind::Skill => 4,
+            _ => 3,
+        }
+    }
+
     pub(super) fn group(&self) -> u8 {
         if self.id=="card-action" {return 4;}
         match self.kind {
@@ -241,7 +275,7 @@ impl ConversationView {
         }
     }
     pub(crate) fn composer_can_send(&self) -> bool {
-        self.composer.file_retry.is_none() && self.input_ready(false)
+        !self.voice_active() && self.composer.file_retry.is_none() && self.input_ready(false)
     }
     pub(super) fn can_prepare_files(&self) -> bool {
         (!self.composer.material_wait || self.composer.material_missing)
@@ -252,7 +286,7 @@ impl ConversationView {
             return !self.locked() && self.composer.pending.is_none()
                 && self.composer.submitted.is_none() && self.composer.catalog.is_some();
         }
-        self.composer.file_retry.is_none() && self.input_ready(op.is_some_and(Submit::pauses_goal))
+        !self.voice_active() && self.composer.file_retry.is_none() && self.input_ready(op.is_some_and(Submit::pauses_goal))
     }
     pub(super) fn input_ready(&self, allow_pause: bool) -> bool {
         !self.composer.material_wait && self.input_available(allow_pause)
@@ -372,6 +406,18 @@ impl ConversationView {
         }
     }
     pub(super) fn cancel_choice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.selected.is_none()
+            && let Some(task) = self.composer.typed_plan_task(&self.input.draft.read(cx).text,self.strip_locale)
+            && let Some(token) = task.token {
+            self.composer.close();
+            self.input.draft.update(cx, |editor,cx| {
+                editor.mark_composer_token(token,false);
+                editor.remove_composer_token(cx);
+            });
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
         if self.composer.restored.is_none() && matches!(self.composer.mode_pill(), Some(ModePill::Plan)) {
             if let Some(exit) = self.plan_exit_goal_op() {
                 self.confirm_policy(exit);
@@ -799,7 +845,7 @@ impl ConversationView {
             if !visible || self.composer.lookup(&key).is_none() { return; }
             let Some(op) = self.setting_op(key) else { return };
             self.composer.close();
-            self.confirm_policy(op);
+            self.choose_plan_or_policy(op,cx);
             w.focus(&self.input.focus);
             cx.notify();
             return;
@@ -937,9 +983,9 @@ impl ConversationView {
             return;
         }
         if key.is_goal() && token.is_none() {
-            if let Some(op) = self.setting_op(key) {
+            if e.disabled.is_none() && matches!(self.composer.menu, Some(Menu::Browse)) {
                 self.composer.close();
-                self.open_goal(op, cx);
+                self.select_goal_draft(cx);
                 w.focus(&self.input.focus);
             }
             return;
@@ -1257,6 +1303,10 @@ impl ConversationView {
 
     pub(super) fn select_goal_draft(&mut self, cx: &mut Context<Self>) {
         if self.composer.transition.in_flight() || self.composer.submitted.is_some() { return; }
+        if self.composer.current_goal().is_some() {
+            self.composer.feedback=Some(self.strip_locale.text("请先在上方处理现有目标。","Manage the existing goal above first.").into());
+            return;
+        }
         if self.composer.facts.plan.active() {
             if let Some(exit) = self.plan_exit_goal_op() {
                 self.composer.select_goal_after_exit = Some(exit.op_id);
@@ -1270,6 +1320,29 @@ impl ConversationView {
         ) else { return };
         let key = self.composer.key(index);
         self.select_choice(Choice { native: "goal".into(), key, token: None, use_body: true }, cx);
+    }
+
+    pub(super) fn choose_plan_or_policy(&mut self, op: Submit, cx: &mut Context<Self>) {
+        if matches!(op.binding.key.version.as_str(), "plan" | "plan-on") && self.composer.facts.goal_active()
+        {
+            let Some((key, goal)) = self.composer.current_goal() else {
+                return;
+            };
+            if !goal.allows(matou_native_runtime::protocol::GoalChoice::Pause) {
+                self.composer.feedback = Some(
+                    self.strip_locale
+                        .text("请先停止当前目标。", "Stop the current goal first.")
+                        .into(),
+                );
+                return;
+            }
+            self.composer.confirm_plan_after_pause = Some((op.op_id, key));
+            cx.notify();
+            self.composer.activate(0);
+            self.composer.menu = Some(Menu::Confirm(op));
+        } else {
+            self.confirm_policy(op);
+        }
     }
 
     // Only the combined action's explicit confirmation can interrupt a goal.
@@ -1507,14 +1580,9 @@ impl ConversationView {
             cx.notify();
             return;
         }
-        if op.binding.key.id == "dsh-archive" {
-            if i == 1 { self.choose_archive_path(op, cx); }
-            cx.notify();
-            return;
-        }
-        if op.binding.key.id == "local-export" {
-            if i == 1 {
-                self.save_export(op, cx);
+        if let Some((_, goal)) = self.composer.confirm_plan_after_pause.take_if(|(id,_)|*id==op.op_id) {
+            if i==1 && !self.locked() && self.composer.current_goal().is_some_and(|(key,_)|key==goal) {
+                self.pause_then_enter_plan(op.binding.key,cx);
             }
             cx.notify();
             return;
@@ -1704,6 +1772,13 @@ impl ConversationView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(target_os="macos")]
+        if self.voice_active() && self.composer.menu.is_none() && e.keystroke.key=="escape" && !self.input.composing(cx) {
+            w.prevent_default();
+            cx.stop_propagation();
+            self.stop_voice(cx);
+            return true;
+        }
         if self.composer.menu.is_none() {
             if self.composer.vim == crate::rename_input::composer_vim::Mode::Off
                 || self.input.composing(cx)
@@ -1785,7 +1860,7 @@ impl ConversationView {
         } else if let Some(Menu::Confirm(op)) = &self.composer.menu && op.binding.key.is_goal() {
             self.goal_panel(op, &text).buttons.len()
         } else if matches!(&self.composer.menu, Some(Menu::Confirm(op)) if op.changes_policy()
-            || matches!(op.binding.key.id.as_str(), "acp-plan" | "codex-review" | "local-export" | "dsh-archive")) {
+            || matches!(op.binding.key.id.as_str(), "acp-plan" | "codex-review")) {
             2
         } else if confirm {
             3
@@ -2351,6 +2426,15 @@ impl ConversationView {
                 }
                 if self.agent_card_action.is_some() {
                     continuation::add_card_actions(&mut entries, locale);
+                    if matches!(provider, ProviderId::Claude | ProviderId::Antigravity)
+                        && entries.iter().any(|e|e.id=="permission-value" && (e.version=="plan" || e.source=="plan")) {
+                        entries.push(Entry {
+                            id:"card-action".into(), source:"card:plan-mode".into(), version:"1".into(),
+                            label:locale.text("计划模式","Plan mode").into(),native:"plan-mode".into(),
+                            aliases:vec![],detail:locale.text("当前会话","This session").into(),
+                            kind:Kind::Command(Args::None),disabled:None,exact_only:false,
+                        });
+                    }
                 }
                 if files {
                     entries.push(Entry {

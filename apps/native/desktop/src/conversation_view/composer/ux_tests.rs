@@ -452,16 +452,12 @@ fn command_routes() {
             let mut d = Desk::new(360., AppTheme::Light, InterfaceLocale::English, 10);
             for i in 0..4 {
                 if route == "browse" {
-                    d.hit(i, "composer-plus");
-                    d.hit(
-                        i,
-                        match name {
-                            "compact" => "composer-row-0",
-                            // Row 1 is the native permission command.
-                            "model" => "composer-row-2",
-                            _ => "composer-row-3",
-                        },
-                    );
+                    if name=="model" {
+                        d.hit(i,"composer-current-model");
+                    } else {
+                        d.hit(i,"composer-plus");
+                        d.hit(i,if name=="compact" {"composer-row-0"} else {"composer-row-1"});
+                    }
                     if name == "review" {
                         d.keys("t a r g e t");
                         // Use draft is immediately before Remove and has no selector.
@@ -1004,7 +1000,7 @@ fn loaded_at(height: f32) {
                     rows.len(),
                     match id {
                         "9" => 271,
-                        "composer-plus" => 4,
+                        "composer-plus" => 8,
                         _ => 1002,
                     }
                 );
@@ -1083,14 +1079,14 @@ fn navigation_matrix() {
         if menu.top() < px(0.) {
             failures.push((height, "top clipping"));
         }
-        // Browse has one command group heading, then four actions and All skills.
-        for (keys, n) in [("up", 4), ("down", 0), ("down", 1), ("up", 0), ("up", 4)] {
+        // Two actions and six skills under three headings precede All skills.
+        for (keys, n) in [("up", 8), ("down", 0), ("down", 1), ("up", 0), ("up", 8)] {
             d.keys(keys);
-            let (b, full) = visible(&mut d, height, "browse", 1 + n, n);
+            let (b, full) = visible(&mut d, height, "browse", n + (n+1).min(3), n);
             if !full {
                 failures.push((height, "browse"));
             }
-            if n == 4 {
+            if n == 8 {
                 assert_eq!(b, d.bounds("composer-all-skills"));
             }
         }
@@ -1279,10 +1275,8 @@ fn group_navigation() {
             (0, 1),
             (1, 3),
             (2, 4),
-            (3, 5),
-            (4, 6),
-            (5, 8),
-            (6, 9),
+            (3, 6),
+            (4, 7),
             (0, 1),
         ] {
             if child != 1 || d.card(0, |v, _, _| v.composer.active) != 0 {
@@ -1376,9 +1370,9 @@ fn page_popup_boundary() {
                         <= px(1.)
                 );
             }
-            for (keys, n) in [("up", 4), ("down", 0), ("up", 4)] {
+            for (keys, n) in [("up", 8), ("down", 0), ("up", 8)] {
                 d.keys(keys);
-                assert!(visible(&mut d, height, "link cycle", 1 + n, n).1);
+                assert!(visible(&mut d, height, "link cycle", n + (n+1).min(3), n).1);
             }
             d.keys("enter");
             assert!(visible(&mut d, height, "first skill", 2, 0).1);
