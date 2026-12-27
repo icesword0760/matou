@@ -51,6 +51,26 @@ fn skill_command(wrapper: &str, file: bool) -> Option<String> {
     Some(format!("/{name} {args}").trim_end().to_owned())
 }
 
+// Claude CLI journals native /goal submissions as a <command-name>/goal</command-name>
+// wrapper whose <command-args> contains the user's actual goal objective.
+fn goal_command(wrapper: &str) -> Option<String> {
+    let rest = wrapper
+        .trim()
+        .strip_prefix("<command-name>/goal</command-name>")?
+        .trim_start();
+    let rest = rest
+        .strip_prefix("<command-message>goal</command-message>")?
+        .trim_start();
+    let args = rest
+        .strip_prefix("<command-args>")?
+        .strip_suffix("</command-args>")?
+        .trim();
+    if args.is_empty() || args.contains('\0') {
+        return None;
+    }
+    Some(args.to_owned())
+}
+
 // AskUserQuestion writes its human reply alongside the tool output. Only
 // accept the structured answers of the adjacent, verified request. Never
 // parse the generated result string, which may also contain instructions.
@@ -180,6 +200,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                     && record["isMeta"] != true
                     && record["isApiErrorMessage"] != true
                     && record["isSynthetic"] != true
+                    && record["message"]["model"] != "<synthetic>"
                     && rec_uuid.is_some()
                     && let Some(parent) = rec_parent
                 {
@@ -206,6 +227,7 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
             || record["isCompactSummary"] == true
             || record["isApiErrorMessage"] == true
             || record["isSynthetic"] == true
+            || record["message"]["model"] == "<synthetic>"
             || record.get("local_command_source").is_some()
         {
             continue;
@@ -344,6 +366,12 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                 if user && fragment.trim_start().starts_with("<command-") {
                     if let Some((_, file)) = &paired && content.is_string() && let Some(label) = skill_command(fragment, *file) {
                         text.push_str(clip(&label, ROW_BYTES, &mut clipped));
+                    } else if content.is_string()
+                        && let Some(objective) = goal_command(fragment)
+                        && visible_text(&objective)
+                        && !internal(&objective)
+                    {
+                        text.push_str(clip(&objective, ROW_BYTES, &mut clipped));
                     }
                     continue;
                 }
@@ -997,5 +1025,80 @@ mod tests {
         assert_eq!(view.rows[2].payload, json!("继续按正式规则扫描"));
         assert_eq!(view.rows[3].kind, Kind::Compaction);
         assert_eq!(view.rows[4].payload, json!("已按 4500/18000 扫描完成"));
+    }
+
+    #[test]
+    fn goal_command_restored_and_synthetic_model_assistant_skipped() {
+        let view = messages(vec![
+            json!({
+                "type": "assistant",
+                "uuid": "plan-reply",
+                "parentUuid": null,
+                "message": {"model": "deepseek-flash", "content": "只读评估完毕。", "stop_reason": "end_turn"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "syn-no-resp",
+                "parentUuid": "plan-reply",
+                "message": {
+                    "model": "<synthetic>",
+                    "content": [{"type": "text", "text": "No response requested."}],
+                    "stop_reason": "stop_sequence"
+                }
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-goal",
+                "parentUuid": "syn-no-resp"
+            }),
+            json!({
+                "type": "user",
+                "uuid": "goal-u1",
+                "parentUuid": "att-goal",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/goal</command-name>\n            <command-message>goal</command-message>\n            <command-args>继续原开工目标。仅改 src/engine.js 边界开关（>= 4500）。</command-args>"
+                }
+            }),
+            json!({
+                "type": "system",
+                "subtype": "local_command",
+                "uuid": "sys-goal",
+                "parentUuid": "goal-u1"
+            }),
+            json!({
+                "type": "user",
+                "isMeta": true,
+                "uuid": "meta-goal",
+                "parentUuid": "sys-goal",
+                "message": {"role": "user", "content": "A session-scoped Stop hook is now active"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-work",
+                "parentUuid": "meta-goal",
+                "message": {
+                    "model": "deepseek-flash",
+                    "content": [{"type": "text", "text": "已开始核对状态并修改边界开关。"}],
+                    "stop_reason": "end_turn"
+                }
+            }),
+            json!({
+                "type": "last-prompt",
+                "leafUuid": "a-work"
+            }),
+        ]);
+        let serialized = serde_json::to_string(&view.rows).unwrap();
+        assert!(
+            !serialized.contains("No response requested."),
+            "synthetic assistant placeholder must not leak into timeline: {serialized}"
+        );
+        assert_eq!(view.rows.len(), 3, "expected plan reply + goal user prompt + assistant reply: {serialized}");
+        assert_eq!(view.rows[0].kind, Kind::Assistant);
+        assert_eq!(view.rows[0].payload, json!("只读评估完毕。"));
+        assert_eq!(view.rows[1].kind, Kind::User);
+        assert_eq!(view.rows[1].payload, json!("继续原开工目标。仅改 src/engine.js 边界开关（>= 4500）。"));
+        assert_eq!(view.rows[2].kind, Kind::Assistant);
+        assert_eq!(view.rows[2].payload, json!("已开始核对状态并修改边界开关。"));
     }
 }
