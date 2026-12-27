@@ -2142,8 +2142,14 @@ impl ConversationView {
         }
         if let Some(text) = replay_text(row) {
             if kind == HistoryItemKind::Assistant {
-                let markdown =
-                    conversation_skin::assistant_markdown(key.clone(), text, &self.skin, window, cx);
+                let markdown = conversation_skin::assistant_markdown(
+                    key.clone(),
+                    text,
+                    &self.skin,
+                    Some(&self.markdown_hscroll),
+                    window,
+                    cx,
+                );
                 return if inline {
                     let hover_group = SharedString::from(format!("{key}:assistant-group"));
                     let copied = self.copied_message.as_ref().is_some_and(|(id, _)| id == &key);

@@ -171,6 +171,7 @@ pub struct ConversationView {
     replay: ReplayTimeline,
     list: ListState,
     scrollbar_hovered: bool,
+    pub(super) markdown_hscroll: crate::conversation_skin::MarkdownScrollMap,
     expanded_tools: HashSet<TimelineItemId>,
     pub(super) send_action: Option<Arc<dyn Fn(ConversationAction) -> bool>>,
     pub(super) send_command: Option<Arc<dyn Fn(WorkerCommand) -> bool>>,
@@ -282,6 +283,7 @@ impl ConversationView {
             replay: ReplayTimeline::default(),
             list,
             scrollbar_hovered: false,
+            markdown_hscroll: Default::default(),
             expanded_tools: HashSet::new(),
             send_action: None,
             send_command: None,
@@ -1747,6 +1749,7 @@ impl ConversationView {
                             item_key.clone(),
                             text,
                             &self.skin,
+                            Some(&self.markdown_hscroll),
                             window,
                             cx,
                         ))

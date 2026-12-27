@@ -897,12 +897,39 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
     blocks
 }
 
+pub(super) type MarkdownScrollMap =
+    std::cell::RefCell<std::collections::HashMap<SharedString, ScrollHandle>>;
+
+fn resolve_hscroll_handle(
+    store: Option<&MarkdownScrollMap>,
+    scroll_key: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> ScrollHandle {
+    if let Some(store) = store {
+        let mut map = store.borrow_mut();
+        if let Some(existing) = map.get(&scroll_key) {
+            return existing.clone();
+        }
+        if map.len() < 128 {
+            let handle = ScrollHandle::new();
+            map.insert(scroll_key, handle.clone());
+            return handle;
+        }
+    }
+    window
+        .use_keyed_state(scroll_key, cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone()
+}
+
 fn render_markdown_table(
     key: &SharedString,
     offset: usize,
     table: &MarkdownTable,
     base_style: &TextViewStyle,
     skin: &ResolvedSkin,
+    hscroll_store: Option<&MarkdownScrollMap>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -1006,14 +1033,12 @@ fn render_markdown_table(
         );
     }
 
-    let table_scroll = window
-        .use_keyed_state(
-            SharedString::from(format!("{key}:table-scroll:{offset}")),
-            cx,
-            |_, _| ScrollHandle::new(),
-        )
-        .read(cx)
-        .clone();
+    let table_scroll = resolve_hscroll_handle(
+        hscroll_store,
+        SharedString::from(format!("{key}:table-scroll:{offset}")),
+        window,
+        cx,
+    );
 
     let inner_table = div()
         .min_w_full()
@@ -1191,6 +1216,7 @@ fn render_markdown_code_block(
     block: &MarkdownCodeBlock,
     base_style: &TextViewStyle,
     skin: &ResolvedSkin,
+    hscroll_store: Option<&MarkdownScrollMap>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -1328,7 +1354,12 @@ fn render_markdown_code_block(
         .child(actions);
 
     let cell_width = measure_mono_cell_width(&mono_family, mono_size, style.text, window);
-    let code_scroll = ui_state.read(cx).scroll.clone();
+    let code_scroll = resolve_hscroll_handle(
+        hscroll_store,
+        SharedString::from(format!("{key}:code-scroll:{offset}")),
+        window,
+        cx,
+    );
 
     let body = if let Some(diagram_text) = &block.diagram_code {
         let max_cols = diagram_text
@@ -1474,6 +1505,7 @@ pub(super) fn assistant_markdown(
     key: SharedString,
     source: &str,
     skin: &ResolvedSkin,
+    hscroll_store: Option<&MarkdownScrollMap>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -1505,6 +1537,7 @@ pub(super) fn assistant_markdown(
                         table,
                         &style,
                         skin,
+                        hscroll_store,
                         window,
                         cx,
                     ));
@@ -1518,6 +1551,7 @@ pub(super) fn assistant_markdown(
                         code_block,
                         &style,
                         skin,
+                        hscroll_store,
                         window,
                         cx,
                     ));
@@ -2007,6 +2041,109 @@ mod tests {
             "dragging diagram horizontal scrollbar did not reveal step 3: before={:?}, after={:?}, hbar={hbar:?}, row0={row0_before:?}",
             row0_before.left(),
             row0_after.left()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn wide_table_preserves_horizontal_scroll_offset_across_task_switch_unmount() {
+        use matou_native_runtime::conversation::{
+            ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+        };
+        struct SwitchHost {
+            show_conversation: bool,
+            conversation: gpui::Entity<ConversationView>,
+        }
+        impl gpui::Render for SwitchHost {
+            fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                if self.show_conversation {
+                    div().size_full().child(self.conversation.clone())
+                } else {
+                    div().size_full().child("other task")
+                }
+            }
+        }
+
+        let md = "| 规则编码 | 例外类型 | 适用客户范围 | 核定上限（元） | 终审放行要求 |\n|---|---|---|---|---|\n| `EX-CAP-A` | 常规单笔例外豁免 | 标准研发与运营租户 | `4500` | 运营主管单人复核 |\n| `EX-CAP-B` | 政企大额批量例外 | 政企多租户与集团客户 | `18000` | 必须经过 `复核闸门-R7`（`CHK-7712`） |";
+        let blocks = markdown_blocks(md);
+        let table_offset = blocks[0].offset;
+
+        let mut cx = TestAppContext::single();
+        let light = resolve_builtin_skin(AppTheme::Light, 1);
+        let host = cx.add_window(|_, cx| {
+            let conversation = cx.new(|cx| {
+                let mut v = ConversationView::new(light.clone(), cx);
+                v.apply(
+                    EventEnvelope {
+                        meta: EventMeta {
+                            provider: ProviderId::Claude,
+                            card_id: "card".into(),
+                            session_id: "session".into(),
+                            generation: 1,
+                            sequence: 1,
+                        },
+                        event: ConversationEvent::MessageDone {
+                            turn_id: "t1".into(),
+                            item_id: "m1".into(),
+                            role: matou_native_runtime::conversation::MessageRole::Assistant,
+                            text: md.into(),
+                        },
+                    },
+                    cx,
+                );
+                v
+            });
+            SwitchHost {
+                show_conversation: true,
+                conversation,
+            }
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(380.), px(900.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let r2_sel: &'static str =
+            Box::leak(format!("conversation-md-table-{table_offset}-r2").into_boxed_str());
+        let hbar_sel: &'static str =
+            Box::leak(format!("conversation-md-tablehbar-{table_offset}").into_boxed_str());
+        let before_left = visual.debug_bounds(r2_sel).expect("row 2 bounds").left();
+        let hbar = visual.debug_bounds(hbar_sel).expect("table hbar bounds");
+        let start = point(hbar.left() + px(28.), hbar.center().y);
+        let end = point(hbar.right() - px(24.), hbar.center().y);
+        std::thread::sleep(Duration::from_millis(20));
+        visual.simulate_mouse_move(start, None, Modifiers::none());
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        std::thread::sleep(Duration::from_millis(20));
+        visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let after_drag_left = visual.debug_bounds(r2_sel).expect("row 2 after drag").left();
+        assert!(
+            after_drag_left < before_left - px(80.),
+            "drag must scroll table right first: before={before_left:?}, after={after_drag_left:?}"
+        );
+
+        // Switch away to another task (unmounts ConversationView for 2 full frames)
+        host.update(&mut visual, |h, _window, cx| {
+            h.show_conversation = false;
+            cx.notify();
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        // Switch back to the original task
+        host.update(&mut visual, |h, _window, cx| {
+            h.show_conversation = true;
+            cx.notify();
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let after_return_left = visual.debug_bounds(r2_sel).expect("row 2 after return").left();
+        assert!(
+            (after_return_left - after_drag_left).abs() < px(2.),
+            "table horizontal scroll reset across task switch: dragged={after_drag_left:?}, returned={after_return_left:?}"
         );
     }
 }
