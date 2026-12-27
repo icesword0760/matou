@@ -1022,6 +1022,12 @@ impl ConversationView {
                     && self.request_scroll.bounds().contains(&position)))
     }
 
+    pub fn has_unsent_empty_conversation(&self) -> bool {
+        self.timeline.items().is_empty()
+            && self.replay.is_empty()
+            && !self.composer.has_submitted()
+    }
+
     pub(super) fn distance_from_tail(&self) -> Pixels {
         self.list.max_offset_for_scrollbar().height + self.list.scroll_px_offset_for_scrollbar().y
     }

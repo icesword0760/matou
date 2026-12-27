@@ -1622,6 +1622,7 @@ struct DeferredPreview {
 struct SessionLoader {
     imports: workspace_import::Imports,
     history: bool,
+    unsent_empty_history: bool,
     conversation: bool,
     provider: &'static str,
     confirm_running: bool,
@@ -1796,6 +1797,11 @@ impl SessionLoader {
     fn preview_empty_message(&self, locale: InterfaceLocale) -> Option<&'static str> {
         if self.loading_detail {
             Some(locale.text(SESSION_LOADER_LOADING_PREVIEW, "Loading the preview…"))
+        } else if self.unsent_empty_history && self.error.is_none() && self.events.is_empty() {
+            Some(locale.text(
+                "当前会话尚未发送消息，暂无历史记录",
+                "No messages have been sent in this session yet",
+            ))
         } else if self.history && self.error.is_none() && self.events.is_empty() {
             Some(locale.text(
                 "当前会话还没有可显示的历史内容",
@@ -15997,6 +16003,7 @@ impl Workspace {
         self.dialog = Some(TabDialog::SessionLoader(SessionLoader {
             imports: Default::default(),
             history,
+            unsent_empty_history: false,
             conversation,
             provider,
             confirm_running: false,
@@ -16784,6 +16791,15 @@ impl Workspace {
     }
 
     fn loader_detail_result(&mut self, results: &[Value], cx: &mut Context<Self>) {
+        let unsent_empty = matches!(
+            &self.dialog,
+            Some(TabDialog::SessionLoader(state)) if state.history
+        ) && match &self.dialog {
+            Some(TabDialog::SessionLoader(state)) => self
+                .conversation_view(&state.session_id)
+                .is_some_and(|view| view.read(cx).has_unsent_empty_conversation()),
+            _ => false,
+        };
         let Some(TabDialog::SessionLoader(state)) = &mut self.dialog else {
             return;
         };
@@ -16822,8 +16838,20 @@ impl Workspace {
         }
         state.loading_detail = false;
         if let Some(error) = result["error"].as_str() {
-            state.error = Some(error.to_owned());
+            if unsent_empty && is_missing_session_history_error(error) {
+                state.unsent_empty_history = true;
+                state.error = None;
+                state.events.clear();
+                state.first_event = Some(0);
+                state.total_events = 0;
+                state.has_earlier = false;
+                state.reset_preview(&self.dialog_controls[1]);
+            } else {
+                state.unsent_empty_history = false;
+                state.error = Some(error.to_owned());
+            }
         } else if let Some(rows) = result["events"].as_array() {
+            state.unsent_empty_history = false;
             state.detail_model = result["model"].as_str().map(str::to_owned);
             state.detail_permission = result["permissionMode"].as_str().map(str::to_owned);
             let page = &result["page"];
@@ -28997,6 +29025,16 @@ fn loader_content_count(count: usize, locale: InterfaceLocale) -> String {
     }
 }
 
+fn is_missing_session_history_error(error: &str) -> bool {
+    matches!(
+        error,
+        "Codex 会话不存在或不属于当前工作目录"
+            | "Codex 会话不存在或不属于当前项目"
+            | "DSH 会话不存在或不属于当前工作目录"
+            | "Provider session was not found in this working directory"
+    )
+}
+
 fn loader_event_label(
     kind: &str,
     tool_name: Option<&str>,
@@ -32223,6 +32261,99 @@ mod conversation_workspace_tests {
                 conv.read(cx).owns_vertical_scroll_at(center, cx),
                 "conversation view must own vertical scroll inside its composer draft box so carousel never steals wheel events"
             );
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn unsent_codex_history_not_found_shows_friendly_empty_state_instead_of_error() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "unsent-codex-handoff";
+        let mut app = TestAppContext::single();
+        let (host, _drain) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+
+        // 1) Unsent empty Codex card: NOT_FOUND from catalog becomes friendly empty state.
+        host.update(&mut app, |v, window, cx| {
+            v.locale = InterfaceLocale::Chinese;
+            if let Some(nodes) = v.graph["nodes"].as_array_mut() {
+                for node in nodes {
+                    if node["sessionId"].as_str() == Some(card) {
+                        node["currentMode"] = serde_json::json!("codex");
+                        node["cwd"] = serde_json::json!("/project");
+                        node["historyProviderSessionId"] =
+                            serde_json::json!("019c0000-0000-7000-8000-000000000001");
+                    }
+                }
+            }
+            v.open_session_loader_mode(card, true, window, cx);
+            let req_id = match &v.dialog {
+                Some(TabDialog::SessionLoader(state)) => {
+                    assert!(state.history);
+                    state.pending_detail.as_ref().and_then(|r| r.request_id).unwrap()
+                }
+                _ => panic!("expected session history dialog"),
+            };
+            let reply = serde_json::json!({
+                "provider": "codex",
+                "requestId": req_id,
+                "cwd": "/project",
+                "providerSessionId": "019c0000-0000-7000-8000-000000000001",
+                "error": "Codex 会话不存在或不属于当前工作目录",
+            });
+            v.loader_detail_result(&[reply], cx);
+            let Some(TabDialog::SessionLoader(state)) = &v.dialog else {
+                panic!("dialog closed unexpectedly");
+            };
+            assert!(state.error.is_none(), "unsent card must not show red error");
+            assert!(state.unsent_empty_history);
+            assert_eq!(
+                state.preview_empty_message(InterfaceLocale::Chinese),
+                Some("当前会话尚未发送消息，暂无历史记录")
+            );
+            v.dialog = None;
+        })
+        .unwrap();
+
+        // 2) Started card (has timeline message): NOT_FOUND must still surface genuine error.
+        deliver(
+            &mut app,
+            host,
+            card,
+            [(
+                1,
+                ConversationEvent::MessageDone {
+                    turn_id: "t1".into(),
+                    item_id: "m1".into(),
+                    role: MessageRole::User,
+                    text: "已发送消息".into(),
+                },
+            )],
+        );
+        host.update(&mut app, |v, window, cx| {
+            v.open_session_loader_mode(card, true, window, cx);
+            let req_id = match &v.dialog {
+                Some(TabDialog::SessionLoader(state)) => {
+                    state.pending_detail.as_ref().and_then(|r| r.request_id).unwrap()
+                }
+                _ => panic!("expected session history dialog"),
+            };
+            let reply = serde_json::json!({
+                "provider": "codex",
+                "requestId": req_id,
+                "cwd": "/project",
+                "providerSessionId": "019c0000-0000-7000-8000-000000000001",
+                "error": "Codex 会话不存在或不属于当前工作目录",
+            });
+            v.loader_detail_result(&[reply], cx);
+            let Some(TabDialog::SessionLoader(state)) = &v.dialog else {
+                panic!("dialog closed unexpectedly");
+            };
+            assert_eq!(
+                state.error.as_deref(),
+                Some("Codex 会话不存在或不属于当前工作目录")
+            );
+            assert!(!state.unsent_empty_history);
         })
         .unwrap();
     }
