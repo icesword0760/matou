@@ -2351,10 +2351,19 @@ impl Fault {
 
 fn error_response(status: StatusCode, kind: &str, message: &str) -> Response<GatewayBody> {
     let payload = json!({ "type": "error", "error": { "type": kind, "message": message } });
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONNECTION, "close")
+        .header(header::CONNECTION, "close");
+    if status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        builder = builder.header("x-should-retry", "false");
+    }
+    builder
         .body(full_body(Bytes::from(payload.to_string())))
         .expect("static gateway response")
 }

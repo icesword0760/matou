@@ -852,6 +852,32 @@ fn request_egress_freeze_blocks_both_official_keyed_and_oauth_targets() -> Resul
     Ok(())
 }
 
+#[test]
+fn non_retryable_auth_and_permission_error_responses_set_x_should_retry_false() {
+    let auth = error_response(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "账号「ChatGPT」需要重新登录，请在设置中登录后重试。",
+    );
+    assert_eq!(auth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        auth.headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    let forbidden = error_response(StatusCode::FORBIDDEN, "permission_error", "账号已禁用");
+    assert_eq!(
+        forbidden
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    let server_err = error_response(StatusCode::BAD_GATEWAY, "api_error", "temporary");
+    assert!(server_err.headers().get("x-should-retry").is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn authenticated_http_connect_https_proxy_and_socks_tls_forward_end_to_end() -> Result<()> {
