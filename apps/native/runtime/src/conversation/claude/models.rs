@@ -79,17 +79,7 @@ impl ClaudeAdapter {
             .to_owned();
         self.applied_image_model(&current, crate::host::provider_model_discovery::direct_flash_images);
         let all_ids: Vec<&str> = entries.iter().map(|(_, id)| id.as_str()).collect();
-        let values: Vec<_> = entries
-            .iter()
-            .filter(|(_, id)| {
-                if id == &current || !id.starts_with("matou-role/") {
-                    return true;
-                }
-                let base = matou_native_core::model_windows::without_context_suffix(id);
-                base == id || !all_ids.contains(&base)
-            })
-            .map(|(_, id)| id.clone())
-            .collect();
+        let values = dedup_claude_role_menu_values(&all_ids, &current);
         if values.contains(&current) {
             let effort = self.efforts(&current, &reply["response"]["applied"]["effort"], &id);
             self.menu = Some(Menu {
@@ -261,5 +251,65 @@ impl ClaudeAdapter {
             return *result;
         }
         OperationOutcome::Unknown
+    }
+}
+
+fn dedup_claude_role_menu_values(all_ids: &[&str], current: &str) -> Vec<String> {
+    let current_base = current
+        .starts_with("matou-role/")
+        .then(|| matou_native_core::model_windows::without_context_suffix(current))
+        .filter(|&base| base != current);
+    all_ids
+        .iter()
+        .filter(|&&id| {
+            if id == current || !id.starts_with("matou-role/") {
+                return true;
+            }
+            if current_base == Some(id) {
+                return false;
+            }
+            let base = matou_native_core::model_windows::without_context_suffix(id);
+            base == id || !all_ids.contains(&base)
+        })
+        .map(|&id| id.to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dedup_claude_role_menu_values;
+
+    #[test]
+    fn claude_role_menu_dedups_context_suffix_even_when_suffixed_role_is_current() {
+        let all = [
+            "matou-role/opus[1m]",
+            "matou-role/opus",
+            "matou-role/fable",
+            "matou-role/sonnet",
+            "matou-role/haiku",
+        ];
+        assert_eq!(
+            dedup_claude_role_menu_values(&all, "matou-role/sonnet"),
+            vec![
+                "matou-role/opus",
+                "matou-role/fable",
+                "matou-role/sonnet",
+                "matou-role/haiku",
+            ]
+        );
+        assert_eq!(
+            dedup_claude_role_menu_values(&all, "matou-role/opus[1m]"),
+            vec![
+                "matou-role/opus[1m]",
+                "matou-role/fable",
+                "matou-role/sonnet",
+                "matou-role/haiku",
+            ]
+        );
+        let suffix_only = ["matou-role/opus[1m]", "matou-role/sonnet"];
+        assert_eq!(
+            dedup_claude_role_menu_values(&suffix_only, "matou-role/sonnet"),
+            vec!["matou-role/opus[1m]", "matou-role/sonnet"]
+        );
     }
 }
