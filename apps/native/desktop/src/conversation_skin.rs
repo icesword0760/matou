@@ -199,6 +199,7 @@ struct MarkdownBlock {
     text: SharedString,
     top_gap: f32,
     marker: Option<String>,
+    list_depth: u8,
     heading_size: Option<f32>,
     table: Option<MarkdownTable>,
     code_block: Option<MarkdownCodeBlock>,
@@ -624,9 +625,136 @@ fn table_column_min_px(max_units: f32, token_units: f32) -> f32 {
     token_px.max(prose_floor)
 }
 
-// The non-scrollable TextView passes is_last=true to every root child.
-// Parse boundaries once per message revision and give TextView the rich text
-// inside each block. A fenced example or a nested list stays inside its parent.
+fn list_item_marker(number: Option<u64>, depth: u8) -> String {
+    match number {
+        Some(n) => format!("{n}."),
+        None => match depth {
+            0 => "•".to_owned(),
+            1 => "▪".to_owned(),
+            _ => "◦".to_owned(),
+        },
+    }
+}
+
+fn dedent_list_segment(segment: &str, indent: usize, references: &str) -> SharedString {
+    let trimmed = segment.trim_end();
+    let mut lines = trimmed.lines();
+    let mut text = lines.next().unwrap_or_default().trim_start_matches([' ', '\t']).to_owned();
+    for line in lines {
+        let spaces = line.bytes().take(indent).take_while(|b| *b == b' ').count();
+        text.push('\n');
+        text.push_str(&line[spaces..]);
+    }
+    text.push_str(references);
+    text.into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_markdown_list<'a>(
+    source: &'a str,
+    events: &mut pulldown_cmark::OffsetIter<'a, pulldown_cmark::DefaultBrokenLinkCallback>,
+    list_span: std::ops::Range<usize>,
+    mut number: Option<u64>,
+    depth: u8,
+    initial_gap: f32,
+    references: &str,
+    blocks: &mut Vec<MarkdownBlock>,
+) {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+
+    let mut item_gap = initial_gap;
+    while let Some((event, item)) = events.next() {
+        if event == Event::End(TagEnd::List(number.is_some())) && item == list_span {
+            break;
+        }
+        if event != Event::Start(Tag::Item) {
+            continue;
+        }
+
+        let line_start = source[..item.start].rfind('\n').map_or(0, |i| i + 1);
+        let col = item.start - line_start;
+        let raw_item = &source[item.clone()];
+        let marker_end = raw_item.find(char::is_whitespace).unwrap_or(raw_item.len());
+        let after_marker = raw_item[marker_end..].trim_start_matches([' ', '\t']);
+        let body_offset = item.start + (raw_item.len() - after_marker.len());
+        let dedent = col + (body_offset - item.start);
+
+        let mut marker = Some(list_item_marker(number, depth));
+        let mut seg_start = body_offset;
+        let mut seg_offset = item.start;
+        let mut emitted_any = false;
+
+        while let Some((child, span)) = events.next() {
+            if child == Event::End(TagEnd::Item) && span == item {
+                break;
+            }
+            if let Event::TaskListMarker(checked) = child
+                && span.start == body_offset
+            {
+                marker = Some(if checked { "☑" } else { "☐" }.into());
+                let ws = source[span.end..item.end]
+                    .bytes()
+                    .take_while(|b| *b == b' ' || *b == b'\t')
+                    .count();
+                seg_start = span.end + ws;
+            } else if let Event::Start(Tag::List(sub_number)) = child {
+                let before = source
+                    .get(seg_start..span.start)
+                    .unwrap_or_default()
+                    .trim_matches(['\r', '\n']);
+                if !before.trim().is_empty() || !emitted_any {
+                    blocks.push(MarkdownBlock {
+                        offset: seg_offset,
+                        text: dedent_list_segment(before, dedent, references),
+                        top_gap: if emitted_any { 4. } else { item_gap },
+                        marker: marker.take().or_else(|| Some(String::new())),
+                        list_depth: depth,
+                        heading_size: None,
+                        table: None,
+                        code_block: None,
+                    });
+                    emitted_any = true;
+                }
+                push_markdown_list(
+                    source,
+                    events,
+                    span.clone(),
+                    sub_number,
+                    depth.saturating_add(1),
+                    4.,
+                    references,
+                    blocks,
+                );
+                seg_start = span.end;
+                seg_offset = span.end;
+            }
+        }
+
+        let tail = source
+            .get(seg_start..item.end)
+            .unwrap_or_default()
+            .trim_matches(['\r', '\n']);
+        if !tail.trim().is_empty() || !emitted_any {
+            blocks.push(MarkdownBlock {
+                offset: seg_offset,
+                text: dedent_list_segment(tail, dedent, references),
+                top_gap: if emitted_any { 4. } else { item_gap },
+                marker: marker.take().or_else(|| Some(String::new())),
+                list_depth: depth,
+                heading_size: None,
+                table: None,
+                code_block: None,
+            });
+        }
+        number = number.map(|n| n.saturating_add(1));
+        item_gap = if depth == 0 { 6. } else { 4. };
+    }
+}
+
+// The non-scrollable TextView passes is_last=true to every root child, and
+// gpui-component's nested ListItem reuses a constant "li" element ID that drops
+// text on items 2..N. Flatten lists recursively here so every item gets its
+// own unique offset and TextView block.
 fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
@@ -643,52 +771,17 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
 
     while let Some((event, range)) = events.next() {
         let gap = if blocks.is_empty() { 0. } else { 16. };
-        if let Event::Start(Tag::List(mut number)) = event {
-            let mut item_gap = gap;
-            while let Some((event, item)) = events.next() {
-                if event == Event::End(TagEnd::List(number.is_some())) {
-                    break;
-                }
-                if event != Event::Start(Tag::Item) {
-                    continue;
-                }
-
-                let mut marker = number.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
-                let raw = source[item.clone()].trim_end();
-                let marker_end = raw.find(char::is_whitespace).unwrap_or(raw.len());
-                let mut body = raw[marker_end..].trim_start_matches([' ', '\t']);
-                let indent = raw.len() - body.len();
-                for (child, span) in events.by_ref() {
-                    if child == Event::End(TagEnd::Item) && span == item {
-                        break;
-                    }
-                    if let Event::TaskListMarker(checked) = child
-                        && span.start == item.start + indent
-                    {
-                        marker = if checked { "☑" } else { "☐" }.into();
-                        body = source[span.end..item.end].trim_start_matches([' ', '\t']);
-                    }
-                }
-                let mut lines = body.lines();
-                let mut text = lines.next().unwrap_or_default().to_owned();
-                for line in lines {
-                    let spaces = line.bytes().take(indent).take_while(|b| *b == b' ').count();
-                    text.push('\n');
-                    text.push_str(&line[spaces..]);
-                }
-                text.push_str(&references);
-                blocks.push(MarkdownBlock {
-                    offset: item.start,
-                    text: text.into(),
-                    top_gap: item_gap,
-                    marker: Some(marker),
-                    heading_size: None,
-                    table: None,
-                    code_block: None,
-                });
-                number = number.map(|n| n.saturating_add(1));
-                item_gap = 6.;
-            }
+        if let Event::Start(Tag::List(number)) = event {
+            push_markdown_list(
+                source,
+                &mut events,
+                range,
+                number,
+                0,
+                gap,
+                &references,
+                &mut blocks,
+            );
             continue;
         }
 
@@ -805,6 +898,7 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     text: SharedString::default(),
                     top_gap: gap,
                     marker: None,
+                    list_depth: 0,
                     heading_size: None,
                     table: Some(MarkdownTable {
                         alignments,
@@ -847,6 +941,7 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 text: format!("{raw}{references}").into(),
                 top_gap: gap,
                 marker: None,
+                list_depth: 0,
                 heading_size: None,
                 table: None,
                 code_block: Some(MarkdownCodeBlock {
@@ -889,6 +984,7 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             text: format!("{raw}{references}").into(),
             top_gap: gap,
             marker: None,
+            list_depth: 0,
             heading_size,
             table: None,
             code_block: None,
@@ -1568,7 +1664,9 @@ pub(super) fn assistant_markdown(
             .w_full()
             .h_auto();
             if let Some(marker) = &block.marker {
+                let indent_px = f32::from(block.list_depth.min(4)) * 18.;
                 row.debug_selector(|| format!("conversation-md-item-{}", block.offset))
+                    .when(indent_px > 0., |el| el.pl(px(indent_px)))
                     .flex()
                     .items_start()
                     .child(div().min_w(px(18.)).flex_none().child(marker.clone()))
@@ -1597,19 +1695,82 @@ mod tests {
     fn markdown_keeps_heading_levels_list_numbers_and_multiline_blocks() {
         let markdown = "# A\n\n## **B**\n\n### C\n\n7. First\n   - nested\n8. Second\n\n```rust\n- literal\n```\n\n> quote\n\n| A | B |\n|---|---|\n| 1 | 2 |";
         let blocks = markdown_blocks(markdown);
-        assert_eq!(blocks.len(), 8);
+        assert_eq!(blocks.len(), 9);
         assert_eq!(blocks[0].heading_size, Some(21.));
         assert_eq!(blocks[1].heading_size, Some(19.));
         assert_eq!(blocks[1].text.as_str(), "**B**");
         assert_eq!(blocks[2].heading_size, Some(18.));
         assert_eq!(blocks[3].marker.as_deref(), Some("7."));
-        assert_eq!(blocks[3].text.as_str(), "First\n- nested");
-        assert_eq!(blocks[4].marker.as_deref(), Some("8."));
-        assert_eq!(blocks[5].text.as_str(), "```rust\n- literal\n```");
-        assert_eq!(blocks[6].text.as_str(), "> quote");
-        let table = blocks[7].table.as_ref().expect("parsed markdown table");
+        assert_eq!(blocks[3].list_depth, 0);
+        assert_eq!(blocks[3].text.as_str(), "First");
+        assert_eq!(blocks[4].marker.as_deref(), Some("▪"));
+        assert_eq!(blocks[4].list_depth, 1);
+        assert_eq!(blocks[4].text.as_str(), "nested");
+        assert_eq!(blocks[5].marker.as_deref(), Some("8."));
+        assert_eq!(blocks[5].list_depth, 0);
+        assert_eq!(blocks[6].text.as_str(), "```rust\n- literal\n```");
+        assert_eq!(blocks[7].text.as_str(), "> quote");
+        let table = blocks[8].table.as_ref().expect("parsed markdown table");
         assert_eq!(table.header, vec![SharedString::from("A"), SharedString::from("B")]);
         assert_eq!(table.rows, vec![vec![SharedString::from("1"), SharedString::from("2")]]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn nested_list_with_many_items_renders_every_sub_item_with_distinct_block_and_visible_bounds() {
+        use matou_native_runtime::conversation::{
+            ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+        };
+        let md = "**管理层变更摘要（只读核对）**\n\n- 核对结果：共 12 批、异常 27 条。\n- 异常编号：\n  - 第 1 批：B01-TX2；第 2 批：B02-TX2；第 3 批：B03-TX2；第 4 批：B04-TX2\n  - 第 5 批：B05-TX2、B05-TX3\n  - 第 6 批：B06-TX1、B06-TX2、B06-TX3\n  - 第 7 批：B07-TX1、B07-TX2、B07-TX3\n  - 第 8 批：B08-TX1、B08-TX2、B08-TX3\n  - 第 9 批：B09-TX1、B09-TX2、B09-TX3\n  - 第 10 批：B10-TX1、B10-TX2、B10-TX3\n  - 第 11 批：B11-TX1、B11-TX2、B11-TX3\n  - 第 12 批：B12-TX1、B12-TX2、B12-TX3\n- 规则核验：等额交易均触发人工复核。";
+        let blocks = markdown_blocks(md);
+        let nested: Vec<&MarkdownBlock> = blocks.iter().filter(|b| b.list_depth == 1).collect();
+        assert_eq!(nested.len(), 9, "all 9 nested items must be flattened as distinct blocks");
+        assert!(nested[0].text.contains("B01-TX2"));
+        assert!(nested[1].text.contains("B05-TX2"));
+        assert!(nested[8].text.contains("B12-TX3"));
+        let offsets: std::collections::HashSet<usize> = blocks.iter().map(|b| b.offset).collect();
+        assert_eq!(offsets.len(), blocks.len(), "every flattened block must have a unique offset");
+
+        let mut cx = TestAppContext::single();
+        let light = resolve_builtin_skin(AppTheme::Light, 1);
+        let host = cx.add_window(|_, cx| {
+            let mut v = ConversationView::new(light.clone(), cx);
+            v.apply(
+                EventEnvelope {
+                    meta: EventMeta {
+                        provider: ProviderId::Claude,
+                        card_id: "card".into(),
+                        session_id: "session".into(),
+                        generation: 1,
+                        sequence: 1,
+                    },
+                    event: ConversationEvent::MessageDone {
+                        turn_id: "t1".into(),
+                        item_id: "m1".into(),
+                        role: matou_native_runtime::conversation::MessageRole::Assistant,
+                        text: md.into(),
+                    },
+                },
+                cx,
+            );
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(900.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        for item in &nested {
+            let sel: &'static str =
+                Box::leak(format!("conversation-md-item-{}", item.offset).into_boxed_str());
+            let bounds = visual
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("missing rendered bounds for nested item: {}", item.text));
+            assert!(
+                bounds.size.width > px(100.) && bounds.size.height >= px(18.),
+                "nested item '{}' collapsed to invisible bounds: {bounds:?}",
+                item.text
+            );
+        }
     }
 
     #[::core::prelude::v1::test]
