@@ -421,7 +421,8 @@ impl ConversationView {
             cx.notify();
             return;
         }
-        if self.composer.restored.is_none() && matches!(self.composer.mode_pill(), Some(ModePill::Plan)) {
+        if matches!(self.composer.mode_pill(), Some(ModePill::Plan)) {
+            self.composer.restored = None;
             if let Some(exit) = self.plan_exit_goal_op() {
                 self.confirm_policy(exit);
             }

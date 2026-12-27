@@ -6923,3 +6923,30 @@ fn right_drawer_folding_middle_file_preserves_later_quote_text_and_line_numbers(
         });
     }
 }
+
+#[::core::prelude::v1::test]
+fn plan_pill_close_exits_plan_even_when_hidden_restored_command_exists() {
+    use matou_native_runtime::protocol::{DraftChoice, GoalPhase};
+    let mut h = Harness::new("saved draft body");
+    h.update(|v, w, cx| {
+        v.receive_composer(goal_menu(2, true, GoalPhase::None), cx);
+        v.composer.facts.permission = None;
+        v.composer.restored = Some(Box::new(DraftChoice {
+            name: "goal".into(),
+            source: "command".into(),
+            token: None,
+            use_body: true,
+        }));
+        assert!(matches!(v.composer.mode_pill(), Some(ModePill::Plan)));
+        v.cancel_choice(w, cx);
+        assert!(
+            v.composer.restored.is_none(),
+            "stale hidden restored choice should be cleared"
+        );
+        assert!(
+            matches!(v.composer.menu, Some(Menu::Confirm(_))),
+            "first click on Plan pill close must open plan-exit confirmation instead of being swallowed"
+        );
+        assert_eq!(v.input.draft.read(cx).text, "saved draft body");
+    });
+}
