@@ -10910,6 +10910,15 @@ impl Workspace {
         (self.carousel_viewport_width(window) - f64::from(self.right_drawer.width(window.viewport_size().width.into()))).max(0.)
     }
 
+    fn pointer_over_right_drawer(&self, position: Point<Pixels>, window: &Window) -> bool {
+        let drawer_width = self.right_drawer.width(window.viewport_size().width.into());
+        if drawer_width <= 0. {
+            return false;
+        }
+        let bounds = self.carousel_scroll.bounds();
+        bounds.contains(&position) && position.x >= bounds.right() - px(drawer_width)
+    }
+
     fn carousel_viewport_width(&self, window: &Window) -> f64 {
         // The fixed sidebar is border-box sized, including its right divider.
         // Use the current window width even when the scroll handle has stale bounds.
@@ -11688,6 +11697,9 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pointer_over_right_drawer(event.position, window) {
+            return;
+        }
         self.cancel_hover_restore();
         let delta = event.delta.pixel_delta(px(16.));
         let horizontal = event.modifiers.shift || delta.x.abs() >= delta.y.abs();
@@ -11841,10 +11853,12 @@ impl Workspace {
             .unwrap_or(0.);
         self.pointer_position = Some(position);
         let bounds = self.carousel_scroll.bounds();
-        let inside = bounds.contains(&position);
+        let usable_right =
+            bounds.right() - px(self.right_drawer.width(window.viewport_size().width.into()));
+        let inside = bounds.contains(&position) && position.x < usable_right;
         let direction = if inside && position.x <= bounds.left() + px(84.) {
             -1
-        } else if inside && position.x >= bounds.right() - px(84.) {
+        } else if inside && position.x >= usable_right - px(84.) {
             1
         } else {
             0
@@ -25079,6 +25093,7 @@ impl Render for Workspace {
                 this.stop_edge_browse(true);
                 if event.button == MouseButton::Left
                     && !this.carousel_has_overlay(window)
+                    && !this.pointer_over_right_drawer(event.position, window)
                     && this.carousel_hit(event.position, false).is_none()
                 {
                     this.carousel_drag = Some((event.position, this.carousel_drag_offset()));
@@ -26103,7 +26118,9 @@ impl Render for Workspace {
                                 this.move_carousel(offset + dx, event.position, window, cx);
                                 cx.stop_propagation();
                             }
-                        } else if event.pressed_button.is_none() && bounds.contains(&event.position)
+                        } else if event.pressed_button.is_none()
+                            && bounds.contains(&event.position)
+                            && !this.pointer_over_right_drawer(event.position, window)
                             && !this.carousel_has_overlay(window)
                         {
                             let resize_card = this.resize_card_at(event.position, window);
@@ -26122,7 +26139,9 @@ impl Render for Workspace {
                                 this.edge_intent(event.position, window, cx);
                             }
                             this.hover_card(this.carousel_hit(event.position, true), cx);
-                        } else if !bounds.contains(&event.position) {
+                        } else if !bounds.contains(&event.position)
+                            || this.pointer_over_right_drawer(event.position, window)
+                        {
                             if this.hovered_resize_card.take().is_some() {
                                 cx.notify();
                             }
@@ -26183,7 +26202,7 @@ impl Render for Workspace {
                 let x = if direction < 0 {
                     bounds.left() + px(6.)
                 } else {
-                    bounds.right() - px(9.)
+                    bounds.right() - px(drawer_width as f32) - px(9.)
                 };
                 let track = Bounds::new(
                     point(x, bounds.top() + px(18.)),
@@ -31867,6 +31886,60 @@ mod conversation_workspace_tests {
         draw(&mut visual);
         host.update(&mut app, |ws, _, _| assert!(ws.right_drawer.card().is_none()))
             .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn right_drawer_pointer_does_not_trigger_carousel_edge_browse() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "aside-edge-guard";
+        let mut app = TestAppContext::single();
+        let (host, _) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        let draw = |v: &mut VisualTestContext| {
+            v.update(|w, cx| w.draw(cx).clear());
+            v.update(|w, cx| w.draw(cx).clear());
+        };
+        visual.simulate_resize(size(px(1120.), px(670.)));
+        draw(&mut visual);
+
+        host.update(&mut app, |ws, _, cx| {
+            // Simulate a second card sitting to the right of the main card so
+            // nearest_hidden_card(+1) would match if right-edge browse armed.
+            ws.card_geometry = vec![
+                (card.to_owned(), 10., 460.),
+                ("branch-card".to_owned(), 482., 460.),
+            ];
+            ws.conversation_view(card)
+                .unwrap()
+                .update(cx, |v, cx| v.open_asides(cx));
+        })
+        .unwrap();
+        draw(&mut visual);
+
+        let drawer = visual
+            .debug_bounds("right-drawer")
+            .expect("right drawer bounds");
+        // Hover over the right drawer's top-right '+' button (within 84px of window right edge).
+        let plus_pos = point(drawer.right() - px(48.), drawer.top() + px(24.));
+        visual.simulate_mouse_move(plus_pos, None, Modifiers::none());
+        draw(&mut visual);
+
+        host.update(&mut app, |ws, window, _| {
+            assert!(
+                ws.pointer_over_right_drawer(plus_pos, window),
+                "pointer inside right drawer must be recognized"
+            );
+            assert_eq!(
+                ws.edge_direction, 0,
+                "hovering right drawer '+' must never arm carousel edge browse"
+            );
+            assert!(
+                ws.edge_next_at.is_none(),
+                "hovering right drawer must never schedule edge scroll"
+            );
+        })
+        .unwrap();
     }
 
     #[::core::prelude::v1::test]
