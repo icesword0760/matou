@@ -1755,7 +1755,11 @@ fn index_transcript(
         if let Some(model) = assistant_history_model(&row) {
             entry.launch_model = Some(model.to_owned());
         }
-        let (has_text, tool) = message_content(&message["content"]);
+        let (has_text, tool) = if row["type"] == "api-request-blob" {
+            (false, false)
+        } else {
+            message_content(&message["content"])
+        };
         if has_text {
             entry.message_count += 1;
         }
@@ -3212,6 +3216,12 @@ mod tests {
             }
         }
         assert_eq!(before, (fs::read(&path)?, fs::metadata(&path)?.modified()?));
+        let listed = read(Some(&projects), cwd, None).map_err(anyhow::Error::msg)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].message_count, 6,
+            "catalog list message_count must exclude api-request-blob rows so left list matches right preview total"
+        );
         Ok(())
     }
 
