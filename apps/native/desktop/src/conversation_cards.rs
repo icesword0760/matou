@@ -1105,6 +1105,9 @@ pub(super) fn render_approval(
                     .line_height(px(20.))
                     .text_color(rgba(style.tertiary)),
             );
+            if let Some(preview) = approval_change_preview(card.input, &style, locale) {
+                body = body.child(preview);
+            }
             if let Some(editor) = &controls.editor {
                 if enabled {
                     body = body.child(div().h(px(74.)).flex().flex_col().child(editor.clone()));
@@ -1349,6 +1352,239 @@ pub(super) fn render_approval(
         }
     }));
     Some(panel)
+}
+
+const APPROVAL_PREVIEW_MAX_LINES: usize = 24;
+const APPROVAL_PREVIEW_MAX_CHARS: usize = 2000;
+
+fn clip_preview_lines(text: &str, prefix: &str, locale: InterfaceLocale) -> String {
+    let mut out = String::new();
+    let total_lines = text.lines().count().max(usize::from(!text.is_empty()));
+    let mut used_chars = 0usize;
+    let mut shown_lines = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= APPROVAL_PREVIEW_MAX_LINES || used_chars >= APPROVAL_PREVIEW_MAX_CHARS {
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(prefix);
+        let remaining = APPROVAL_PREVIEW_MAX_CHARS.saturating_sub(used_chars);
+        if line.chars().count() > remaining {
+            out.extend(line.chars().take(remaining));
+            out.push('…');
+            used_chars = APPROVAL_PREVIEW_MAX_CHARS;
+            shown_lines += 1;
+            break;
+        }
+        out.push_str(line);
+        used_chars += line.chars().count();
+        shown_lines += 1;
+    }
+    if shown_lines < total_lines {
+        let omitted = total_lines - shown_lines;
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&match locale {
+            InterfaceLocale::Chinese => format!("… 还有 {omitted} 行（共 {total_lines} 行）"),
+            InterfaceLocale::English => format!("… {omitted} more lines ({total_lines} total)"),
+        });
+    }
+    out
+}
+
+fn diff_block(
+    label: &str,
+    content: &str,
+    prefix: &str,
+    bg: u32,
+    accent: u32,
+    style: &ConversationStyle,
+    locale: InterfaceLocale,
+) -> Div {
+    let mono = if cfg!(windows) { "Consolas" } else { "Menlo" };
+    let rendered = clip_preview_lines(content, prefix, locale);
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(6.))
+        .bg(rgba(bg))
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(accent))
+                .child(label.to_owned()),
+        )
+        .child(
+            conversation_text(&rendered)
+                .font_family(mono)
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(rgba(style.text)),
+        )
+}
+
+fn approval_change_preview(
+    input: &Value,
+    style: &ConversationStyle,
+    locale: InterfaceLocale,
+) -> Option<Div> {
+    let obj = input.as_object()?;
+    let mut blocks: Vec<Div> = Vec::new();
+    let del_bg = 0xD9382914;
+    let del_ink = 0xB42318FF;
+    let add_bg = 0x168A4C16;
+    let add_ink = 0x116B3AFF;
+
+    let old_str = obj.get("old_string").and_then(Value::as_str);
+    let new_str = obj.get("new_string").and_then(Value::as_str);
+    if old_str.is_some() || new_str.is_some() {
+        let replace_all = obj.get("replace_all").and_then(Value::as_bool) == Some(true);
+        if replace_all {
+            blocks.push(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(style.warning))
+                    .child(locale.text("范围：全局替换（replace_all）", "Scope: Replace all occurrences")),
+            );
+        }
+        if let Some(old) = old_str {
+            blocks.push(diff_block(
+                locale.text("− 拟替换原文", "− Original"),
+                old,
+                "- ",
+                del_bg,
+                del_ink,
+                style,
+                locale,
+            ));
+        }
+        if let Some(new) = new_str {
+            blocks.push(diff_block(
+                locale.text("+ 拟改为新文", "+ Replacement"),
+                new,
+                "+ ",
+                add_bg,
+                add_ink,
+                style,
+                locale,
+            ));
+        }
+    } else if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+        let shown = edits.len().min(6);
+        for (i, edit) in edits.iter().take(shown).enumerate() {
+            let Some(eobj) = edit.as_object() else { continue };
+            let old = eobj.get("old_string").and_then(Value::as_str);
+            let new = eobj.get("new_string").and_then(Value::as_str);
+            if old.is_none() && new.is_none() {
+                continue;
+            }
+            if edits.len() > 1 {
+                blocks.push(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .text_color(rgba(style.secondary))
+                        .child(match locale {
+                            InterfaceLocale::Chinese => format!("第 {} / {} 处修改", i + 1, edits.len()),
+                            InterfaceLocale::English => format!("Edit {} of {}", i + 1, edits.len()),
+                        }),
+                );
+            }
+            if let Some(old) = old {
+                blocks.push(diff_block(
+                    locale.text("− 拟替换原文", "− Original"),
+                    old,
+                    "- ",
+                    del_bg,
+                    del_ink,
+                    style,
+                    locale,
+                ));
+            }
+            if let Some(new) = new {
+                blocks.push(diff_block(
+                    locale.text("+ 拟改为新文", "+ Replacement"),
+                    new,
+                    "+ ",
+                    add_bg,
+                    add_ink,
+                    style,
+                    locale,
+                ));
+            }
+        }
+        if edits.len() > shown {
+            let rest = edits.len() - shown;
+            blocks.push(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(rgba(style.secondary))
+                    .child(match locale {
+                        InterfaceLocale::Chinese => format!("… 其余 {rest} 处修改"),
+                        InterfaceLocale::English => format!("… {rest} more edits"),
+                    }),
+            );
+        }
+    } else if let Some(patch) = obj
+        .get("patch")
+        .or_else(|| obj.get("diff"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        blocks.push(diff_block(
+            locale.text("拟应用补丁", "Proposed patch"),
+            patch,
+            "",
+            style.selector_bg,
+            style.secondary,
+            style,
+            locale,
+        ));
+    } else if let Some(content) = obj.get("content").and_then(Value::as_str) {
+        let total_lines = content.lines().count().max(usize::from(!content.is_empty()));
+        let label = match locale {
+            InterfaceLocale::Chinese => format!("+ 拟写入内容（共 {total_lines} 行）"),
+            InterfaceLocale::English => format!("+ Proposed file content ({total_lines} lines)"),
+        };
+        blocks.push(diff_block(
+            &label,
+            content,
+            "+ ",
+            add_bg,
+            add_ink,
+            style,
+            locale,
+        ));
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+
+    Some(
+        div()
+            .debug_selector(|| "approval-diff-preview".into())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .mt(px(2.))
+            .children(blocks),
+    )
 }
 
 pub(super) fn visible_arguments(input: &Value, locale: InterfaceLocale) -> String {
@@ -2657,5 +2893,57 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn edit_and_write_approvals_render_before_after_change_preview() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.strip_locale = InterfaceLocale::Chinese;
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::ApprovalRequested {
+                        tool_id: None,
+                        request_id: "edit-thresholds".into(),
+                        tool: "Edit".into(),
+                        input: json!({
+                            "file_path": "D:\\MatouTest\\pm-blackbox\\projects\\pulse-audit\\src\\thresholds.js",
+                            "old_string": "const INCLUSIVE_BOUNDARY = false;\nconst LOG_LEVEL = 'info';",
+                            "new_string": "const INCLUSIVE_BOUNDARY = true;\nconst LOG_LEVEL = 'info';"
+                        }),
+                        options: vec![
+                            ApprovalOption {
+                                id: "once".into(),
+                                label: "允许一次".into(),
+                                kind: ApprovalOptionKind::Allow,
+                            },
+                            ApprovalOption {
+                                id: "deny".into(),
+                                label: "拒绝".into(),
+                                kind: ApprovalOptionKind::Deny,
+                            },
+                        ],
+                        supports_updated_input: false,
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(508.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let detail = visual.debug_bounds("approval-detail").expect("file target detail");
+        let preview = visual
+            .debug_bounds("approval-diff-preview")
+            .expect("Edit approval must show before/after change preview");
+        assert!(
+            preview.top() >= detail.bottom() && preview.size.height >= px(60.),
+            "diff preview must sit below file path and show both original and replacement blocks: {preview:?}"
+        );
     }
 }
