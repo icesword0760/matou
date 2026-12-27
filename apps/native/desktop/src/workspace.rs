@@ -7761,7 +7761,7 @@ impl Workspace {
                     || (self.is_stopped_session(session_id)
                         && !self.stopped_remove_available(session_id))
                     || self
-                        .removal_dialog_text(session_id, *scope)
+                        .removal_dialog_text(session_id, *scope, None)
                         .is_none_or(|text| {
                             text.choices.is_some() != (self.dialog_controls.len() == 5)
                         })
@@ -17525,7 +17525,7 @@ impl Workspace {
         }
         let (Some(scene_id), Some(text)) = (
             self.active_scene_id(),
-            self.removal_dialog_text(id, RemoveScope::NodeOnly),
+            self.removal_dialog_text(id, RemoveScope::NodeOnly, Some(cx)),
         ) else {
             return;
         };
@@ -17576,33 +17576,70 @@ impl Workspace {
         branch
     }
 
-    fn removal_dialog_text(&self, id: &str, scope: RemoveScope) -> Option<RemovalDialogText> {
+    fn is_unstarted_card(&self, id: &str, cx: Option<&App>) -> bool {
+        self.conversation.is_awaiting_choice(id)
+            || cx.is_some_and(|cx| {
+                self.conversation_view(id)
+                    .is_some_and(|v| v.read(cx).is_choose_agent_stage_visible())
+            })
+    }
+
+    fn removal_dialog_text(
+        &self,
+        id: &str,
+        scope: RemoveScope,
+        cx: Option<&App>,
+    ) -> Option<RemovalDialogText> {
         let current = self.graph_node(id)?;
-        let title = match self.locale {
-            InterfaceLocale::Chinese => format!("移除节点“{}”？", current["title"].as_str()?),
-            InterfaceLocale::English => format!("Remove node \"{}\"?", current["title"].as_str()?),
+        let unstarted = self.is_unstarted_card(id, cx);
+        let display_name = if unstarted {
+            self.locale.text("新建会话", "New Session")
+        } else {
+            current["title"].as_str()?
+        };
+        let title = if unstarted {
+            match self.locale {
+                InterfaceLocale::Chinese => format!("移除未启动的“{display_name}”空卡？"),
+                InterfaceLocale::English => format!("Remove unstarted \"{display_name}\" card?"),
+            }
+        } else {
+            match self.locale {
+                InterfaceLocale::Chinese => format!("移除节点“{display_name}”？"),
+                InterfaceLocale::English => format!("Remove node \"{display_name}\"?"),
+            }
         };
         let mut node_only = RemovalImpact::default();
         node_only.add(current);
         let branch = self.removal_branch_impact(current);
         if branch.sessions == 1 {
-            let body = match self.locale {
-                InterfaceLocale::Chinese => format!(
-                    "{}。移除后，该会话会从会话列表和 DAG 中消失。",
-                    node_only.label(self.locale)
-                ),
-                InterfaceLocale::English => format!(
-                    "{}. Once removed, the session disappears from the session list and the DAG.",
-                    node_only.label(self.locale)
-                ),
+            let body = if unstarted {
+                self.locale
+                    .text(
+                        "该卡片尚未启动任何 Agent，无对话历史。移除后仅关闭此空卡，不影响其他画布或已有会话。",
+                        "This card has not started any agent and has no conversation history. Removing it only closes this blank card without affecting other canvases or existing sessions.",
+                    )
+                    .to_owned()
+            } else {
+                match self.locale {
+                    InterfaceLocale::Chinese => format!(
+                        "{}。移除后，该会话会从会话列表和 DAG 中消失。",
+                        node_only.label(self.locale)
+                    ),
+                    InterfaceLocale::English => format!(
+                        "{}. Once removed, the session disappears from the session list and the DAG.",
+                        node_only.label(self.locale)
+                    ),
+                }
             };
             return Some(RemovalDialogText {
                 title,
                 body,
-                files_unchanged: Some(self.locale.text(
-                    "项目文件和自有 Worktree 保持原样。",
-                    "Project files and owned worktrees stay as they are.",
-                )),
+                files_unchanged: (!unstarted).then(|| {
+                    self.locale.text(
+                        "项目文件和自有 Worktree 保持原样。",
+                        "Project files and owned worktrees stay as they are.",
+                    )
+                }),
                 choices: None,
                 warning: None,
                 confirm: self.locale.text("移除", "Remove").into(),
@@ -22559,7 +22596,7 @@ impl Workspace {
                     false,
                 ),
                 TabDialog::RemoveSession { session_id, scope, .. } => {
-                    let text = self.removal_dialog_text(session_id, *scope)?;
+                    let text = self.removal_dialog_text(session_id, *scope, Some(cx))?;
                     let body = div()
                         .px(px(24.))
                         .text_color(if dark {
@@ -31988,6 +32025,45 @@ mod conversation_workspace_tests {
             topbar_add_terminal_tooltip(InterfaceLocale::English, false),
             "Add local terminal (Ctrl+Shift+T)"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn unstarted_new_session_card_removal_dialog_identifies_blank_card() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "unstarted-blank-card";
+        let mut app = TestAppContext::single();
+        let (host, _) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+
+        host.update(&mut app, |ws, _, cx| {
+            ws.locale = InterfaceLocale::Chinese;
+            if let Some(nodes) = ws.graph["nodes"].as_array_mut() {
+                for node in nodes {
+                    if node["sessionId"].as_str() == Some(card) {
+                        node["title"] = serde_json::json!("Codex");
+                    }
+                }
+            }
+            ws.conversation.set_awaiting_choice(card, true, cx);
+            let blank = ws
+                .removal_dialog_text(card, RemoveScope::NodeOnly, Some(cx))
+                .expect("blank card dialog text");
+            assert_eq!(blank.title, "移除未启动的“新建会话”空卡？");
+            assert!(
+                blank.body.contains("尚未启动任何 Agent")
+                    && !blank.title.contains("Codex"),
+                "blank card dialog must never scare user with default provider name: {:?}",
+                (blank.title, blank.body)
+            );
+
+            ws.conversation.set_awaiting_choice(card, false, cx);
+            let started = ws
+                .removal_dialog_text(card, RemoveScope::NodeOnly, Some(cx))
+                .expect("started card dialog text");
+            assert_eq!(started.title, "移除节点“Codex”？");
+            assert!(started.body.contains("影响 1 个会话"));
+        })
+        .unwrap();
     }
 
     #[::core::prelude::v1::test]
