@@ -1167,11 +1167,15 @@ impl State {
                         .map_err(|_| CachedPreparationFailure {
                             message: CONNECTION_ERROR.to_owned(),
                             cacheable: true,
+                            status_code: StatusCode::BAD_GATEWAY.as_u16(),
                         })?;
                         prepared.map_err(|error| CachedPreparationFailure {
                             cacheable: error
                                 .downcast_ref::<LaunchIssue>()
                                 .is_none_or(LaunchIssue::cacheable_for_request),
+                            status_code: error
+                                .downcast_ref::<LaunchIssue>()
+                                .map_or(StatusCode::BAD_GATEWAY.as_u16(), LaunchIssue::gateway_status_code),
                             message: launch_issue_message(self.locale, &error),
                         })
                     })
@@ -1183,7 +1187,11 @@ impl State {
                             "Subscription account changed. Restart this Claude session.",
                         ));
                     }
-                    Err(error) => return Err(Fault::bad_gateway(error.message.clone())),
+                    Err(error) => {
+                        let status = StatusCode::from_u16(error.status_code)
+                            .unwrap_or(StatusCode::BAD_GATEWAY);
+                        return Err(Fault::with_status(status, error.message.clone()));
+                    }
                 }
             }
         };
@@ -1195,7 +1203,13 @@ impl State {
                 tokio::task::spawn_blocking(move || service.connection(&binding, failed_generation))
                     .await
                     .map_err(|_| Fault::bad_gateway(CONNECTION_ERROR))?
-                    .map_err(|error| Fault::bad_gateway(launch_issue_message(self.locale, &error)))
+                    .map_err(|error| {
+                        let status = error
+                            .downcast_ref::<LaunchIssue>()
+                            .and_then(|issue| StatusCode::from_u16(issue.gateway_status_code()).ok())
+                            .unwrap_or(StatusCode::BAD_GATEWAY);
+                        Fault::with_status(status, launch_issue_message(self.locale, &error))
+                    })
             }
         };
         let mut revoked = Box::pin(binding.cancelled());
@@ -2283,6 +2297,10 @@ impl Fault {
         Self(StatusCode::BAD_GATEWAY, message.into(), None)
     }
 
+    fn with_status(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self(status, message.into(), None)
+    }
+
     fn connection(kind: io::ErrorKind) -> Self {
         Self(
             StatusCode::BAD_GATEWAY,
@@ -2320,6 +2338,10 @@ impl Fault {
     fn response(self) -> Response<GatewayBody> {
         let kind = if self.0.is_server_error() {
             "api_error"
+        } else if self.0 == StatusCode::UNAUTHORIZED {
+            "authentication_error"
+        } else if self.0 == StatusCode::FORBIDDEN {
+            "permission_error"
         } else {
             "invalid_request_error"
         };

@@ -122,6 +122,32 @@ impl LaunchIssue {
         )
     }
 
+    /// HTTP status code for the local Claude request gateway.
+    /// Deterministic auth / account blocks must NOT return 502, otherwise the
+    /// Anthropic SDK in Claude Code CLI blindly retries 10 times (~3 min)
+    /// while hiding the real sign-in / account guidance behind a generic retry banner.
+    pub(crate) fn gateway_status_code(&self) -> u16 {
+        match self {
+            Self::CredentialInvalid
+            | Self::CredentialUnavailable(CredentialIssue {
+                reason: CredentialReason::SignInRequired,
+                ..
+            }) => 401,
+            Self::AccountUnavailable
+            | Self::ModelsMissing
+            | Self::UnsupportedPlatform
+            | Self::CredentialUnavailable(CredentialIssue {
+                reason: CredentialReason::Disabled | CredentialReason::QuotaExhausted,
+                ..
+            }) => 403,
+            Self::ServiceNotStarted
+            | Self::CredentialUnavailable(CredentialIssue {
+                reason: CredentialReason::Unavailable,
+                ..
+            }) => 502,
+        }
+    }
+
     pub(crate) fn localized(&self, locale: InterfaceLocale) -> LaunchMessage {
         LaunchMessage(self.message(locale), None)
     }
@@ -342,6 +368,7 @@ pub(crate) type TargetPreparationResult = Result<Arc<TargetBinding>, CachedPrepa
 pub(crate) struct CachedPreparationFailure {
     pub(crate) message: String,
     pub(crate) cacheable: bool,
+    pub(crate) status_code: u16,
 }
 
 impl Default for SubscriptionTargetCache {
@@ -1823,6 +1850,7 @@ mod tests {
                         Err(CachedPreparationFailure {
                             message: "quota".into(),
                             cacheable: false,
+                            status_code: 403,
                         })
                     })
                     .await
@@ -1836,6 +1864,7 @@ mod tests {
                         Err(CachedPreparationFailure {
                             message: "other".into(),
                             cacheable: false,
+                            status_code: 502,
                         })
                     })
                     .await
@@ -1854,5 +1883,31 @@ mod tests {
             cache.invalidate_failures();
             assert!(cache.cell(&target).get().is_none());
         });
+    }
+
+    #[test]
+    fn launch_issue_maps_deterministic_account_errors_to_non_retryable_gateway_status() {
+        let sign_in = LaunchIssue::CredentialUnavailable(CredentialIssue {
+            account: "ChatGPT".into(),
+            reason: CredentialReason::SignInRequired,
+            retry_after: None,
+        });
+        assert_eq!(sign_in.gateway_status_code(), 401);
+        assert_eq!(LaunchIssue::CredentialInvalid.gateway_status_code(), 401);
+
+        let quota = LaunchIssue::CredentialUnavailable(CredentialIssue {
+            account: "ChatGPT".into(),
+            reason: CredentialReason::QuotaExhausted,
+            retry_after: Some("18:00".into()),
+        });
+        assert_eq!(quota.gateway_status_code(), 403);
+        let disabled = LaunchIssue::CredentialUnavailable(CredentialIssue {
+            account: "ChatGPT".into(),
+            reason: CredentialReason::Disabled,
+            retry_after: None,
+        });
+        assert_eq!(disabled.gateway_status_code(), 403);
+        assert_eq!(LaunchIssue::AccountUnavailable.gateway_status_code(), 403);
+        assert_eq!(LaunchIssue::ServiceNotStarted.gateway_status_code(), 502);
     }
 }
