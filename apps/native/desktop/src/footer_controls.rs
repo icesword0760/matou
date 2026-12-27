@@ -828,8 +828,8 @@ impl Workspace {
         self.dismiss_permission_menu(window, cx);
         self.dismiss_hud_wiring_overlay(window, cx);
         let git = (menu == FooterMenu::Git).then(|| {
-            let placeholder = self.locale.text("搜索 matou 分支", "Search Matou branches");
-            let search = self.new_git_input(placeholder, false, cx);
+            let placeholder = git_branch_search_placeholder(cwd.as_deref(), self.locale);
+            let search = self.new_git_input(&placeholder, false, cx);
             let subscription = cx.subscribe_in(
                 &search,
                 window,
@@ -4633,5 +4633,48 @@ mod environment_tests {
             Some(Command::LocateSessionEnvironment { request_id: 3, session_id, path: sent })
             if session_id == "session" && sent == path)
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn git_branch_search_placeholder_uses_active_repo_name() {
+        assert_eq!(
+            git_branch_search_placeholder(
+                Some(std::path::Path::new("/projects/pulse-audit")),
+                InterfaceLocale::Chinese
+            ),
+            "搜索 pulse-audit 分支"
+        );
+        assert_eq!(
+            git_branch_search_placeholder(
+                Some(std::path::Path::new("/projects/pulse-billing")),
+                InterfaceLocale::English
+            ),
+            "Search pulse-billing branches"
+        );
+        assert_eq!(
+            git_branch_search_placeholder(None, InterfaceLocale::Chinese),
+            "搜索分支"
+        );
+        assert_eq!(
+            git_branch_search_placeholder(None, InterfaceLocale::English),
+            "Search branches"
+        );
+    }
+}
+
+fn git_branch_search_placeholder(
+    cwd: Option<&std::path::Path>,
+    locale: InterfaceLocale,
+) -> String {
+    let repo = cwd
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (repo, locale) {
+        (Some(name), InterfaceLocale::Chinese) => format!("搜索 {name} 分支"),
+        (Some(name), InterfaceLocale::English) => format!("Search {name} branches"),
+        (None, InterfaceLocale::Chinese) => "搜索分支".to_owned(),
+        (None, InterfaceLocale::English) => "Search branches".to_owned(),
     }
 }
