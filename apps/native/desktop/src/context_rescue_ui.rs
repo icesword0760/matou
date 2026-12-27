@@ -308,13 +308,26 @@ impl Workspace {
         self.schedule_footer_handoff_brief(window, cx);
     }
 
-    fn handoff_chars(value: u64) -> String {
-        if value >= 1_000_000 {
-            format!("{:.1}M", value as f64 / 1_000_000.)
-        } else if value >= 1_000 {
-            format!("{:.1}K", value as f64 / 1_000.)
-        } else {
-            value.to_string()
+    fn handoff_chars(value: u64, locale: InterfaceLocale) -> String {
+        match locale {
+            InterfaceLocale::Chinese => {
+                if value >= 1_000_000 {
+                    format!("约 {:.1}M 字符", value as f64 / 1_000_000.)
+                } else if value >= 1_000 {
+                    format!("约 {:.1}K 字符", value as f64 / 1_000.)
+                } else {
+                    format!("{value} 字符")
+                }
+            }
+            InterfaceLocale::English => {
+                if value >= 1_000_000 {
+                    format!("~{:.1}M chars", value as f64 / 1_000_000.)
+                } else if value >= 1_000 {
+                    format!("~{:.1}K chars", value as f64 / 1_000.)
+                } else {
+                    format!("{value} chars")
+                }
+            }
         }
     }
 
@@ -800,7 +813,10 @@ impl Workspace {
             let files = brief["modifiedFileCount"].as_u64().unwrap_or_default();
             let tools = brief["recentToolCount"].as_u64().unwrap_or_default();
             let turns = brief["includedTurns"].as_u64().unwrap_or_default();
-            let chars = Self::handoff_chars(brief["estimatedChars"].as_u64().unwrap_or_default());
+            let chars = Self::handoff_chars(
+                brief["estimatedChars"].as_u64().unwrap_or_default(),
+                locale,
+            );
             let summary = if !brief.is_object() {
                 locale.text("交接单", "Brief").to_owned()
             } else {
@@ -1963,5 +1979,33 @@ mod tests {
         assert!(drain().iter().any(|command| matches!(command,
             Command::SubmitHandoffPreview { content_mode: Mode::Full, supplement: Some(text), brief_id: Some(id), .. }
                 if text == &body && id == "long")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn handoff_chars_includes_character_unit_and_approx_marker() {
+        assert_eq!(
+            Workspace::handoff_chars(926, InterfaceLocale::Chinese),
+            "926 字符"
+        );
+        assert_eq!(
+            Workspace::handoff_chars(1_250, InterfaceLocale::Chinese),
+            "约 1.2K 字符"
+        );
+        assert_eq!(
+            Workspace::handoff_chars(1_500_000, InterfaceLocale::Chinese),
+            "约 1.5M 字符"
+        );
+        assert_eq!(
+            Workspace::handoff_chars(926, InterfaceLocale::English),
+            "926 chars"
+        );
+        assert_eq!(
+            Workspace::handoff_chars(1_250, InterfaceLocale::English),
+            "~1.2K chars"
+        );
+        assert_eq!(
+            Workspace::handoff_chars(1_500_000, InterfaceLocale::English),
+            "~1.5M chars"
+        );
     }
 }
