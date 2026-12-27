@@ -69,11 +69,22 @@ pub(super) fn apply(skin: &ResolvedSkin) -> ComponentTheme {
     theme.scrollbar_thumb = if skin.is_custom {
         rgba(colors.muted).into()
     } else if dark {
-        rgb(0x545557).into()
+        rgb(0x6b6d72).into()
     } else {
-        rgb(0xd4d4d4).into()
+        rgb(0xa8a8a8).into()
     };
-    theme.scrollbar_thumb_hover = theme.scrollbar_thumb;
+    theme.scrollbar_thumb_hover = if skin.is_custom {
+        rgba(colors.text).into()
+    } else if dark {
+        rgb(0x8e9199).into()
+    } else {
+        rgb(0x787878).into()
+    };
+    theme.scrollbar = if dark {
+        rgba(0xffffff12).into()
+    } else {
+        rgba(0x0000000d).into()
+    };
     theme.list = theme.background;
     theme.list_hover = theme.accent;
     theme.list_active = theme.selection;
@@ -1014,8 +1025,22 @@ fn render_markdown_table(
         .h_auto()
         .overflow_x_scroll()
         .track_scroll(&table_scroll)
-        .when(num_cols >= 4, |el| el.pb(px(10.)))
+        .when(num_cols >= 4, |el| el.pb(px(14.)))
         .child(inner_table);
+
+    let table_hbar = div()
+        .debug_selector(move || format!("conversation-md-tablehbar-{offset}"))
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(16.))
+        .child(
+            Scrollbar::horizontal(&table_scroll)
+                .id(SharedString::from(format!("{key}:tablehbar:{offset}")))
+                .scroll_size(size(px(table.min_width_px), px(0.)))
+                .scrollbar_show(ScrollbarShow::Always),
+        );
 
     div()
         .debug_selector(move || format!("conversation-md-table-{offset}"))
@@ -1030,7 +1055,7 @@ fn render_markdown_table(
         .rounded(px(colors.radius_sm))
         .overflow_hidden()
         .child(scroll_body)
-        .child(Scrollbar::horizontal(&table_scroll).scrollbar_show(ScrollbarShow::Always))
+        .child(table_hbar)
 }
 
 fn longest_backtick_run(text: &str) -> usize {
@@ -1134,7 +1159,16 @@ fn render_diagram_grid(
                 .children(cells),
         );
     }
+    let max_cols = text
+        .lines()
+        .map(line_display_columns)
+        .max()
+        .unwrap_or(1);
+    let diagram_width = cell_width * (max_cols as f32);
     div()
+        .w(diagram_width)
+        .min_w(diagram_width)
+        .flex_none()
         .flex()
         .flex_col()
         .font_family(mono_family)
@@ -1290,6 +1324,12 @@ fn render_markdown_code_block(
     let code_scroll = ui_state.read(cx).scroll.clone();
 
     let body = if let Some(diagram_text) = &block.diagram_code {
+        let max_cols = diagram_text
+            .lines()
+            .map(line_display_columns)
+            .max()
+            .unwrap_or(1);
+        let diagram_content_width = cell_width * (max_cols as f32) + px(24.);
         let scroller = div()
             .id(SharedString::from(format!("{key}:codediagram:{offset}")))
             .w_full()
@@ -1298,7 +1338,7 @@ fn render_markdown_code_block(
             .track_scroll(&code_scroll)
             .px(px(12.))
             .pt(px(4.))
-            .pb(px(14.))
+            .pb(px(16.))
             .child(render_diagram_grid(
                 offset,
                 diagram_text,
@@ -1308,12 +1348,25 @@ fn render_markdown_code_block(
                 style.text,
                 cell_width,
             ));
+        let hbar = div()
+            .debug_selector(move || format!("conversation-md-codehbar-{offset}"))
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(16.))
+            .child(
+                Scrollbar::horizontal(&code_scroll)
+                    .id(SharedString::from(format!("{key}:codehbar:{offset}")))
+                    .scroll_size(size(diagram_content_width, px(0.)))
+                    .scrollbar_show(ScrollbarShow::Always),
+            );
         div()
             .relative()
             .w_full()
             .min_w_0()
             .child(scroller)
-            .child(Scrollbar::horizontal(&code_scroll).scrollbar_show(ScrollbarShow::Always))
+            .child(hbar)
     } else {
         let ticks = "`".repeat(longest_backtick_run(&block.code).max(2) + 1);
         let fenced_md: SharedString = match block.highlight_lang {
@@ -1366,14 +1419,27 @@ fn render_markdown_code_block(
                 .track_scroll(&code_scroll)
                 .px(px(12.))
                 .pt(px(4.))
-                .pb(px(14.))
+                .pb(px(16.))
                 .child(div().min_w_full().w(unwrapped_width).flex_none().child(rich));
+            let hbar = div()
+                .debug_selector(move || format!("conversation-md-codehbar-{offset}"))
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(16.))
+                .child(
+                    Scrollbar::horizontal(&code_scroll)
+                        .id(SharedString::from(format!("{key}:codehbar:{offset}")))
+                        .scroll_size(size(unwrapped_width + px(24.), px(0.)))
+                        .scrollbar_show(ScrollbarShow::Always),
+                );
             div()
                 .relative()
                 .w_full()
                 .min_w_0()
                 .child(scroller)
-                .child(Scrollbar::horizontal(&code_scroll).scrollbar_show(ScrollbarShow::Always))
+                .child(hbar)
         }
     };
 
@@ -1832,6 +1898,89 @@ mod tests {
         assert!(
             tb.bottom() <= pb.top() + px(0.5),
             "table ({tb:?}) must not overlap following paragraph ({pb:?})"
+        );
+
+        // Dragging the table's horizontal scrollbar thumb must actually scroll columns leftward!
+        let hbar_sel: &'static str =
+            Box::leak(format!("conversation-md-tablehbar-{table_offset}").into_boxed_str());
+        let hbar = visual.debug_bounds(hbar_sel).expect("table horizontal scrollbar bounds");
+        let start = point(hbar.left() + px(28.), hbar.center().y);
+        let end = point(hbar.right() - px(24.), hbar.center().y);
+        let before_left = r3.left();
+        std::thread::sleep(Duration::from_millis(20));
+        visual.simulate_mouse_move(start, None, Modifiers::none());
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        std::thread::sleep(Duration::from_millis(20));
+        visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
+        let r3_after = visual.debug_bounds(r3_sel).expect("table row after hbar drag");
+        assert!(
+            r3_after.left() < before_left - px(80.),
+            "dragging table horizontal scrollbar did not scroll content: before={before_left:?}, after={:?}, hbar={hbar:?}, tb={tb:?}, r3={r3:?}",
+            r3_after.left()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn wide_cjk_diagram_scrolls_horizontally_when_dragging_visible_scrollbar() {
+        use matou_native_runtime::conversation::{
+            ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+        };
+        let md = "```\n┌──────────────────┐     ┌──────────────────┐     ┌────────────────────────┐\n│  1. 交易入池初筛 │ ──▶ │  2. 例外阈值校验 │ ──▶ │  3. 复核闸门-R7 (终审) │\n│   币种 / 时区    │     │  4500 / 18000    │     │   校验码: CHK-7712     │\n└──────────────────┘     └──────────────────┘     └────────────────────────┘\n```";
+        let blocks = markdown_blocks(md);
+        let code_offset = blocks[0].offset;
+
+        let mut cx = TestAppContext::single();
+        let light = resolve_builtin_skin(AppTheme::Light, 1);
+        let host = cx.add_window(|_, cx| {
+            let mut v = ConversationView::new(light.clone(), cx);
+            v.apply(
+                EventEnvelope {
+                    meta: EventMeta {
+                        provider: ProviderId::Claude,
+                        card_id: "card".into(),
+                        session_id: "session".into(),
+                        generation: 1,
+                        sequence: 1,
+                    },
+                    event: ConversationEvent::MessageDone {
+                        turn_id: "t1".into(),
+                        item_id: "m1".into(),
+                        role: matou_native_runtime::conversation::MessageRole::Assistant,
+                        text: md.into(),
+                    },
+                },
+                cx,
+            );
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(380.), px(900.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let row0_sel: &'static str =
+            Box::leak(format!("conversation-md-diagram-{code_offset}-r0").into_boxed_str());
+        let hbar_sel: &'static str =
+            Box::leak(format!("conversation-md-codehbar-{code_offset}").into_boxed_str());
+        let row0_before = visual.debug_bounds(row0_sel).expect("diagram row 0 bounds");
+        let hbar = visual.debug_bounds(hbar_sel).expect("diagram horizontal scrollbar bounds");
+        let start = point(hbar.left() + px(28.), hbar.center().y);
+        let end = point(hbar.right() - px(24.), hbar.center().y);
+        std::thread::sleep(Duration::from_millis(20));
+        visual.simulate_mouse_move(start, None, Modifiers::none());
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        std::thread::sleep(Duration::from_millis(20));
+        visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let row0_after = visual.debug_bounds(row0_sel).expect("diagram row 0 after drag");
+        assert!(
+            row0_after.left() < row0_before.left() - px(80.),
+            "dragging diagram horizontal scrollbar did not reveal step 3: before={:?}, after={:?}, hbar={hbar:?}, row0={row0_before:?}",
+            row0_before.left(),
+            row0_after.left()
         );
     }
 }
