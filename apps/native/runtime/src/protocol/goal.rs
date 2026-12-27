@@ -159,7 +159,10 @@ impl GoalView {
             GoalUsage::Native { can_query } => {
                 return match choice {
                     Read => can_query,
-                    StartNative => self.phase == None,
+                    StartNative => {
+                        matches!(self.phase, None | Complete)
+                            || (self.phase == Inactive && self.objective.is_empty())
+                    }
                     Clear => {
                         can_query
                             && matches!(self.phase, Active | Complete | Inactive)
@@ -317,6 +320,23 @@ mod submit_tests {
         for choice in [GoalChoice::Clear, GoalChoice::Edit, GoalChoice::Extend, GoalChoice::ExtendTokens, GoalChoice::Resume, GoalChoice::Start(3), GoalChoice::StartTokens(8_000), GoalChoice::StartNative] {
             assert!(!choice.independent_control());
         }
+    }
+
+    #[test]
+    fn resumed_native_goal_without_objective_allows_starting_new_goal() {
+        let mut resumed = GoalView::native("t1".into(), true);
+        resumed.phase = GoalPhase::Inactive;
+        assert!(
+            resumed.allows(GoalChoice::StartNative),
+            "resumed Claude session with no active objective must allow StartNative"
+        );
+        resumed.objective = "existing objective".into();
+        assert!(
+            !resumed.allows(GoalChoice::StartNative),
+            "inactive native goal with an existing objective must not silently overwrite"
+        );
+        resumed.phase = GoalPhase::Active;
+        assert!(!resumed.allows(GoalChoice::StartNative));
     }
 }
 
