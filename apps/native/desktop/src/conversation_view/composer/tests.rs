@@ -6950,3 +6950,33 @@ fn plan_pill_close_exits_plan_even_when_hidden_restored_command_exists() {
         assert_eq!(v.input.draft.read(cx).text, "saved draft body");
     });
 }
+
+#[::core::prelude::v1::test]
+fn plan_pill_close_click_keeps_confirm_open_when_composer_unfocused() {
+    use matou_native_runtime::protocol::GoalPhase;
+    let mut h = Harness::new("saved draft body");
+    h.update(|v, w, cx| {
+        v.receive_composer(goal_menu(2, true, GoalPhase::None), cx);
+        v.composer.facts.permission = None;
+        w.blur();
+        assert!(!v.input.focus.is_focused(w));
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.click("composer-remove");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, w, cx| {
+        assert!(
+            v.input.focus.is_focused(w),
+            "clicking Plan pill close must focus composer so sync_composer_focus keeps confirm open"
+        );
+        assert!(
+            matches!(v.composer.menu, Some(Menu::Confirm(_))),
+            "plan-exit confirmation must stay open after render frame"
+        );
+        assert_eq!(v.input.draft.read(cx).text, "saved draft body");
+    });
+    assert!(
+        h.visual.debug_bounds("composer-menu").is_some(),
+        "plan-exit confirmation menu must be visibly rendered"
+    );
+}

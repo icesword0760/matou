@@ -423,9 +423,11 @@ impl ConversationView {
         }
         if matches!(self.composer.mode_pill(), Some(ModePill::Plan)) {
             self.composer.restored = None;
+            self.composer.close();
             if let Some(exit) = self.plan_exit_goal_op() {
                 self.confirm_policy(exit);
             }
+            w.focus(&self.input.focus);
             cx.notify();
             return;
         }

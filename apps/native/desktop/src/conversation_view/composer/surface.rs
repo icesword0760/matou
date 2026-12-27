@@ -333,6 +333,7 @@ impl ConversationView {
         let close = || div().id("composer-remove").debug_selector(|| "composer-remove".into())
             .size(px(16.)).flex_none().rounded(px(999.)).flex().items_center().justify_center()
             .line_height(px(16.)).cursor_pointer().hover(move |button| button.bg(ink.opacity(0.12)))
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .child("×").on_click(cx.listener(|view, _, window, cx| view.cancel_choice(window, cx)));
         let label = match &pill {
             Some(ModePill::Plan) => Some(l.text("计划模式","Plan mode")),
