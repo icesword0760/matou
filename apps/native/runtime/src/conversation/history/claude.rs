@@ -65,7 +65,13 @@ fn goal_command(wrapper: &str) -> Option<String> {
         .strip_prefix("<command-args>")?
         .strip_suffix("</command-args>")?
         .trim();
-    if args.is_empty() || args.contains('\0') {
+    if args.is_empty()
+        || args.contains('\0')
+        || matches!(
+            args.to_ascii_lowercase().as_str(),
+            "clear" | "pause" | "resume" | "status" | "stop" | "cancel"
+        )
+    {
         return None;
     }
     Some(args.to_owned())
@@ -1084,14 +1090,27 @@ mod tests {
                 }
             }),
             json!({
+                "type": "user",
+                "uuid": "goal-clear",
+                "parentUuid": "a-work",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/goal</command-name>\n            <command-message>goal</command-message>\n            <command-args>clear</command-args>"
+                }
+            }),
+            json!({
                 "type": "last-prompt",
-                "leafUuid": "a-work"
+                "leafUuid": "goal-clear"
             }),
         ]);
         let serialized = serde_json::to_string(&view.rows).unwrap();
         assert!(
             !serialized.contains("No response requested."),
             "synthetic assistant placeholder must not leak into timeline: {serialized}"
+        );
+        assert!(
+            !serialized.contains("\"clear\""),
+            "control subcommand /goal clear must not replay as a user chat bubble: {serialized}"
         );
         assert_eq!(view.rows.len(), 3, "expected plan reply + goal user prompt + assistant reply: {serialized}");
         assert_eq!(view.rows[0].kind, Kind::Assistant);

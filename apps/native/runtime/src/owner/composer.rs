@@ -2181,8 +2181,9 @@ impl ConversationCard {
                 }
                 changed
             };
+            let first_publish = self.composer.scope == 0;
             let changed = paths_changed || self.composer.advertised != self.active_target()
-                || self.composer.scope == 0
+                || first_publish
                 || self.composer.materials_enabled != self.materials_available()
                 || self.composer.enabled != self.compact_available();
             let next = {
@@ -2198,6 +2199,9 @@ impl ConversationCard {
                     self.composer.requested = false;
                 }
                 self.catalog(live, updates);
+                if first_publish && self.outbox.has_saved() {
+                    updates.push(self.outbox.update(None));
+                }
             }
             if let Some((db, _)) = store
                 && let Some((s, rows, coverage)) = self.materials.path_reply(db, self.worker_generation)
@@ -2761,6 +2765,47 @@ mod goal_gate_tests {
             !card.validates(&ambiguous_op),
             "Goal pill submit must still reject restored draft starting with an ambiguous slash"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn locked_subscribe_publishes_saved_outbox_drafts_after_gate_unlocks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Uuid::new_v4().to_string();
+        let draft_path = conversation_mode_path(root.path(), &id).with_extension("drafts");
+        std::fs::create_dir_all(draft_path.parent().unwrap())?;
+        std::fs::write(
+            &draft_path,
+            serde_json::json!([
+                {"id": "d1", "text": "A：管理层变更摘要", "view": {}, "reattach": false, "uncertain": false},
+                {"id": "d2", "text": "B：暂存日志调整", "view": {}, "reattach": false, "uncertain": false}
+            ])
+            .to_string(),
+        )?;
+
+        let mut owner = super::super::submit_tests::fixture(root.path(), &id, ProviderId::Claude)?;
+        let card = owner.conversation_cards.get_mut(&id).unwrap();
+        card.outbox = super::super::outbox::Outbox::load(root.path(), &id);
+        card.gate.status = Some(RestoreStatus::Checking);
+        card.composer.scope = 0;
+
+        // Subscribing while restore gate is locked returns nothing yet.
+        assert!(card.subscribe().is_empty());
+
+        // Once restore gate unlocks, first poll_composer must publish both catalog and saved drafts.
+        card.gate.status = None;
+        let mut updates = Vec::new();
+        card.poll_composer(&mut updates);
+        let drafts = updates.iter().find_map(|u| match u {
+            ConversationUpdate::Composer(ComposerUpdate::Drafts { rows, .. }) => Some(rows),
+            _ => None,
+        });
+        let rows = drafts.expect("saved drafts must publish on first catalog after restore gate unlocks");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, crate::protocol::DraftStatus::Saved);
+        assert_eq!(rows[1].status, crate::protocol::DraftStatus::Saved);
+        assert!(rows[0].text.contains("A：管理层变更摘要"));
+        assert!(rows[1].text.contains("B：暂存日志调整"));
         Ok(())
     }
 }
