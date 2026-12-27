@@ -58,6 +58,25 @@ use matou_native_desktop::theme_tokens::{AppTheme, ThemePalette, ThemePreference
 // The source-including desktop examples use these official-theme fixture helpers.
 #[allow(unused_imports)]
 use matou_native_desktop::theme_tokens::{read_theme_preference, write_theme_preference};
+
+fn topbar_add_card_tooltip(locale: InterfaceLocale, mac: bool) -> &'static str {
+    if mac {
+        locale.text("横向新增会话卡 (⌘D)", "Add conversation card (⌘D)")
+    } else {
+        locale.text("横向新增会话卡 (Ctrl+D)", "Add conversation card (Ctrl+D)")
+    }
+}
+
+fn topbar_add_terminal_tooltip(locale: InterfaceLocale, mac: bool) -> &'static str {
+    if mac {
+        locale.text("横向新增普通本地终端 (⇧⌘T)", "Add local terminal (⇧⌘T)")
+    } else {
+        locale.text(
+            "横向新增普通本地终端 (Ctrl+Shift+T)",
+            "Add local terminal (Ctrl+Shift+T)",
+        )
+    }
+}
 use matou_native_runtime::history::{
     HistoryCursor, HistoryGapCode, HistoryLine, HistoryPage as OfflineHistoryPage,
     HistorySearchOptions,
@@ -19164,7 +19183,7 @@ impl Workspace {
             } else {
                 self.button(
                     split_btn.cursor_pointer().tooltip({
-                        let label = self.locale.text("横向新增会话卡 (⌘D)", "Add conversation card");
+                        let label = topbar_add_card_tooltip(self.locale, cfg!(target_os = "macos"));
                         move |_, cx| cx.new(|_| CardTooltip(label.into())).into()
                     }),
                     &self.control_focus["split"],
@@ -19203,9 +19222,10 @@ impl Workspace {
             } else {
                 self.button(
                     shell_btn.cursor_pointer().tooltip({
-                        let label = self
-                            .locale
-                            .text("横向新增普通本地终端 (⇧⌘T)", "Add local terminal");
+                        let label = topbar_add_terminal_tooltip(
+                            self.locale,
+                            cfg!(target_os = "macos"),
+                        );
                         move |_, cx| cx.new(|_| CardTooltip(label.into())).into()
                     }),
                     &self.control_focus["plain-terminal"],
@@ -31940,6 +31960,34 @@ mod conversation_workspace_tests {
             );
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn topbar_shortcut_tooltips_match_platform_modifiers() {
+        assert_eq!(
+            topbar_add_card_tooltip(InterfaceLocale::Chinese, true),
+            "横向新增会话卡 (⌘D)"
+        );
+        assert_eq!(
+            topbar_add_card_tooltip(InterfaceLocale::Chinese, false),
+            "横向新增会话卡 (Ctrl+D)"
+        );
+        assert_eq!(
+            topbar_add_terminal_tooltip(InterfaceLocale::Chinese, true),
+            "横向新增普通本地终端 (⇧⌘T)"
+        );
+        assert_eq!(
+            topbar_add_terminal_tooltip(InterfaceLocale::Chinese, false),
+            "横向新增普通本地终端 (Ctrl+Shift+T)"
+        );
+        assert_eq!(
+            topbar_add_card_tooltip(InterfaceLocale::English, false),
+            "Add conversation card (Ctrl+D)"
+        );
+        assert_eq!(
+            topbar_add_terminal_tooltip(InterfaceLocale::English, false),
+            "Add local terminal (Ctrl+Shift+T)"
+        );
     }
 
     #[::core::prelude::v1::test]
