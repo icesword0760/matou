@@ -234,6 +234,8 @@ pub(crate) struct Composer {
     drawer_generation: u64,
     review: diff::Review,
     diff: Option<diff::Preview>,
+    diff_key: Option<Key>,
+    workspace_diff_cache: Option<diff::Preview>,
     archive: Option<archive::Pending>,
     #[cfg(test)]
     pub(crate) clipboard: Option<Box<dyn Fn(&str) -> bool>>,
@@ -849,6 +851,10 @@ impl Composer {
         self.drawer_generation = 0;
         self.review = Default::default();
         self.diff = None;
+        self.diff_key = None;
+        self.workspace_diff_cache = None;
+        self.inspector.pending_return = None;
+        self.continuation.reset_drawer_page();
     }
 }
 

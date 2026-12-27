@@ -351,6 +351,7 @@ impl ConversationView {
         cx.notify();
     }
     pub(in crate::conversation_view) fn refresh_composer_editors(&self, cx: &mut Context<Self>) {
+        self.refresh_aside_skins(cx);
         let search = self.composer.menu.as_ref().and_then(Menu::search);
         let goal = self.composer.goal_editor.as_ref().map(|(_, editor)| editor);
         let note = self.composer.feedback_form.as_ref().map(|form| &form.editor);
@@ -1778,7 +1779,9 @@ impl ConversationView {
         #[cfg(target_os="macos")]
         if e.keystroke.key == "escape" && self.composer.menu.is_none()
             && self.drawer_token().is_some() && self.composer.drawer.0.borrow().recording_focus {
-            self.dismiss_drawer(cx);
+            if !self.step_back_drawer_transient(cx) {
+                self.dismiss_drawer(cx);
+            }
             cx.stop_propagation();
             return true;
         }

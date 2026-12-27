@@ -1,12 +1,7 @@
 //! One live activity view for the card, independent of the project board.
 //! Only a matching live request can open a reply or an approval.
 use super::*;
-use crate::conversation_style::ConversationStyle;
 use crate::conversation_view::{RequestState, TimelineKind, ToolStatus, process_group};
-use gpui_component::{
-    Sizable,
-    button::{Button, ButtonVariants},
-};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Filter {
@@ -55,6 +50,10 @@ fn subtask(kind: &TimelineKind) -> bool {
             .is_some_and(|k| matches!(k, "agent" | "subtask" | "delegate" | "spawn"))
 }
 
+fn close_for_activity(width: f32, pending: bool) -> bool {
+    pending || width < 960.
+}
+
 fn request_status(state: &RequestState, t: InterfaceLocale) -> &'static str {
     match state {
         RequestState::Pending => t.text("待处理", "Pending"),
@@ -74,7 +73,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.strip_locale;
-        let style = ConversationStyle::resolve(&self.skin);
+        let style = crate::right_drawer::DrawerPalette::for_skin(&self.skin);
         let trace = name == "trace";
         let agents = matches!(name, "agents" | "subagents" | "list-agents");
         let filter = self.composer.activity_filter;
@@ -83,6 +82,8 @@ impl ConversationView {
             .flex()
             .flex_wrap()
             .items_center()
+            .px(px(12.))
+            .pb(px(6.))
             .gap(px(4.));
         for (i, (value, label)) in [
             (Filter::All, t.text("全部", "All")),
@@ -98,13 +99,33 @@ impl ConversationView {
                 continue;
             }
             choices = choices.child(
-                Button::new(("activity-filter", i))
-                    .ghost()
-                    .small()
-                    .label(label)
-                    .when(filter == value, |b| {
-                        b.bg(rgba(style.hover)).text_color(rgba(style.text))
-                    })
+                div()
+                    .id(("activity-filter", i))
+                    .debug_selector(move || format!("activity-filter-{i}"))
+                    .h(px(25.))
+                    .px(px(7.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgba(if filter == value {
+                        style.accent
+                    } else {
+                        style.border
+                    }))
+                    .bg(rgba(if filter == value {
+                        style.accent_soft
+                    } else {
+                        style.muted_bg
+                    }))
+                    .text_color(rgba(if filter == value {
+                        style.accent
+                    } else {
+                        style.secondary
+                    }))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.))
+                    .cursor_pointer()
+                    .child(label)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.composer.activity_filter = value;
                         cx.notify();
@@ -118,6 +139,7 @@ impl ConversationView {
               "Subtasks reported here are read-only. Open a row to inspect it. Manage assignments and branches on their cards.")));
         }
         let mut count = 0usize;
+        let mut truncated = false;
         for item in self.timeline.items().iter().rev() {
             let state = category(&item.kind);
             if !matches!(filter, Filter::All | Filter::Agents) && filter != state {
@@ -188,6 +210,10 @@ impl ConversationView {
                 }
                 _ => continue,
             };
+            if count == 150 {
+                truncated = true;
+                break;
+            }
             let id = item.id.clone();
             let position = self.live_rows.positions.get(&id).copied().or_else(|| {
                 let group = self.timeline.process_group_for(&id)?;
@@ -196,12 +222,15 @@ impl ConversationView {
             let target = position.and_then(|i| self.anchor_at(self.replay.prefix_len() + i));
             let row = div()
                 .id(("activity-event", count))
+                .debug_selector(move || format!("activity-event-{count}"))
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .px(px(8.))
-                .py(px(7.))
+                .py(px(6.))
+                .mx(px(12.))
+                .text_size(px(12.))
                 .rounded(px(7.))
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .child(
@@ -209,26 +238,31 @@ impl ConversationView {
                         .flex_none()
                         .text_size(px(12.))
                         .text_color(rgba(if state == Filter::Attention {
-                            style.warning
+                            style.warning_text
                         } else {
                             style.secondary
                         }))
                         .child(detail),
                 );
             rows = rows.child(
-                row.when(target.is_some() || self.request_is_pending(&id), |el| {
+                row.when(target.is_none() && !self.request_is_pending(&id), |el| {
+                    el.text_color(rgba(style.secondary))
+                })
+                .when(target.is_some() || self.request_is_pending(&id), |el| {
                     el.cursor_pointer()
-                        .hover(|s| s.bg(rgba(style.hover)))
+                        .hover(|s| s.bg(rgba(style.muted_bg)))
                         .on_click(cx.listener(move |view, _, w, cx| {
                             if view.request_is_pending(&id) {
-                                view.close_sheet();
+                                view.dismiss_drawer(cx);
                                 view.composer.close();
                                 view.open_request(id.clone(), cx);
                             } else if let Some(index) =
                                 target.as_ref().and_then(|a| view.anchor_index(a))
                             {
-                                view.close_sheet();
-                                view.composer.close();
+                                if close_for_activity(w.viewport_size().width / px(1.), false) {
+                                    view.dismiss_drawer(cx);
+                                    view.composer.close();
+                                }
                                 view.reveal_activity(&id, w, cx);
                                 view.list.scroll_to(ListOffset {
                                     item_ix: index,
@@ -242,9 +276,19 @@ impl ConversationView {
                 }),
             );
             count += 1;
-            if count >= 150 {
-                break;
-            }
+        }
+        if truncated {
+            rows = rows.child(
+                div()
+                    .id("activity-limit")
+                    .debug_selector(|| "activity-limit".into())
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_size(px(11.))
+                    .text_color(rgba(style.secondary))
+                    .child(t.text("仅显示最近 150 条活动", "Showing the latest 150 activities")),
+            );
         }
         if count == 0 {
             let note = if filter != Filter::All {
@@ -262,7 +306,15 @@ impl ConversationView {
                     "No background tasks since connecting",
                 )
             };
-            rows = rows.child(div().flex_none().child(note));
+            rows = rows.child(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgba(style.secondary))
+                    .child(note),
+            );
         }
         rows
     }
@@ -270,8 +322,15 @@ impl ConversationView {
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestState,TimelineKind,ToolStatus,category,Filter};
-    #[test]
+    use super::{Filter, RequestState, TimelineKind, ToolStatus, category, close_for_activity};
+    #[::core::prelude::v1::test]
+    fn ordinary_activity_keeps_wide_drawer_open_but_approval_and_narrow_return_the_stage() {
+        assert!(!close_for_activity(960., false));
+        assert!(!close_for_activity(1400., false));
+        assert!(close_for_activity(959., false));
+        assert!(close_for_activity(1400., true));
+    }
+    #[::core::prelude::v1::test]
     fn unsettled_activity_stays_distinct_from_finished_work() {
         let question = |state| TimelineKind::Question {
             request_id: "q".into(),

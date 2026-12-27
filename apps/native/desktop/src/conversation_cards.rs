@@ -1240,11 +1240,14 @@ pub(super) fn render_approval(
         move |view, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape"
                 && let Some(controls) = view.request_controls.get_mut(&id)
-                && controls
-                    .editor
-                    .as_ref()
-                    .is_some_and(|editor| !editor.read(cx).composing())
+                && let Some(editor) = &controls.editor
             {
+                if editor.read(cx).composing() {
+                    editor.update(cx, |e, cx| e.replace_and_mark_text_in_range(None, "", None, window, cx));
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 controls.editor = None;
                 controls.error = None;
                 if let Some(focus) = controls.edit_focus.take() {

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     conversation_materials::{Intent, render_pixels},
-    conversation_style::ConversationStyle,
+    right_drawer::DrawerPalette,
 };
 use gpui_component::{
     Sizable,
@@ -23,6 +23,14 @@ pub(super) struct Panel {
     sequence: u64,
     page: Option<Page>,
     notice: Option<&'static str>,
+    return_snapshot: Option<FilesReturnSnapshot>,
+}
+
+struct FilesReturnSnapshot {
+    root: PathBuf,
+    path: PathBuf,
+    local: bool,
+    page: Option<Page>,
 }
 
 enum Page {
@@ -215,7 +223,7 @@ impl ConversationView {
         cx.spawn(async move |this, cx| {
             let page = task.await;
             let _ = this.update(cx, |v, cx| {
-                if v.composer.files.sequence == seq && v.drawer_request(DrawerKind::Files,seq) {
+                if v.composer.files.sequence == seq && v.drawer_request(DrawerKind::Files, seq) {
                     v.composer.files.page = Some(page);
                     v.composer.drawer.notify(cx);
                     cx.notify();
@@ -226,129 +234,278 @@ impl ConversationView {
         cx.notify();
     }
 
+    /// Enter only once: repeated activation must never replace the original page.
+    pub(super) fn enter_files_directories(&mut self, cx: &mut Context<Self>) {
+        let panel = &mut self.composer.files;
+        if matches!(panel.page, Some(Page::Directories(_))) {
+            return;
+        }
+        panel.return_snapshot = Some(FilesReturnSnapshot {
+            root: panel.root.clone(),
+            path: panel.path.clone(),
+            local: panel.local,
+            page: panel.page.take(),
+        });
+        let mut choices = self.project_folders.clone();
+        if let Some(current) = &self.agent_directory {
+            choices.retain(|(_, path)| path != Path::new(current));
+            choices.insert(
+                0,
+                (
+                    self.strip_locale.text("当前卡片", "Current card").into(),
+                    current.into(),
+                ),
+            );
+        }
+        let sequence = events::sequence();
+        self.composer.files.sequence = sequence;
+        self.composer.files.page = Some(Page::Directories(choices));
+        self.composer.files.notice = None;
+        self.drawer_next(sequence, String::new());
+        self.composer.drawer.notify(cx);
+        cx.notify();
+    }
+
+    /// Both the back button and Escape revoke picker callbacks before restoring.
+    pub(super) fn exit_files_directories(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.composer.files.page, Some(Page::Directories(_))) {
+            return false;
+        }
+        let Some(snapshot) = self.composer.files.return_snapshot.take() else {
+            return false;
+        };
+        let sequence = events::sequence();
+        self.drawer_next(sequence, snapshot.path.to_string_lossy().into_owned());
+        let panel = &mut self.composer.files;
+        panel.sequence = sequence;
+        panel.root = snapshot.root;
+        panel.path = snapshot.path;
+        panel.local = snapshot.local;
+        panel.page = snapshot.page;
+        panel.notice = None;
+        if panel.page.is_none() {
+            // The original read was invalidated on entry; start a new one.
+            let path = panel.path.clone();
+            self.browse_relative(path, cx);
+        }
+        self.composer.drawer.notify(cx);
+        cx.notify();
+        true
+    }
+
+    fn select_files_directory(&mut self, sequence: u64, path: PathBuf, cx: &mut Context<Self>) {
+        if self.composer.files.sequence == sequence
+            && self.drawer_request(DrawerKind::Files, sequence)
+            && matches!(self.composer.files.page, Some(Page::Directories(_)))
+        {
+            self.open_project_root(Some(path), cx);
+        }
+    }
+
+    fn open_files_editor(&mut self, editor: &Path, cx: &mut Context<Self>) {
+        let p = &self.composer.files;
+        let opened = checked(&p.root, &p.path)
+            .and_then(|path| external(editor, &path))
+            .and_then(|mut cmd| cmd.spawn().ok());
+        if let Some(mut child) = opened {
+            let _ = std::thread::Builder::new()
+                .name("editor-wait".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        } else {
+            self.composer.files.notice = Some(
+                self.strip_locale
+                    .text("无法打开编辑器。", "Could not open editor."),
+            );
+            cx.notify();
+        }
+    }
+
     pub(super) fn project_files(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = &self.composer.files;
         let l = self.strip_locale;
-        let st = ConversationStyle::resolve(&self.skin);
+        let palette = DrawerPalette::for_skin(&self.skin);
         let path = p.root.join(&p.path);
-        let breadcrumb = p.path.parent().map(Path::to_owned);
-        let mut group = div()
+        let selecting = matches!(p.page, Some(Page::Directories(_)));
+        let tool = |id: &'static str, icon: &'static str, label: &'static str| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .small()
+                .w(px(26.))
+                .h(px(26.))
+                .icon(gpui_component::Icon::default().path(icon).size(px(13.5)))
+                .tooltip(label)
+        };
+        let mut crumbs = div()
+            .id("files-breadcrumbs")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
             .flex()
             .items_center()
-            .flex_none()
-            .flex_wrap()
-            .gap(px(6.));
-        if let Some(parent) = breadcrumb {
-            group = group.child(
-                Button::new("browse-up")
-                    .ghost()
-                    .small()
-                    .label(l.text("上一级", "Up"))
-                    .on_click(
+            .gap(px(4.))
+            .text_size(px(12.));
+        let root_name = p
+            .root
+            .file_name()
+            .unwrap_or(p.root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        crumbs = crumbs.child(
+            div()
+                .id("files-root")
+                .flex_none()
+                .cursor_pointer()
+                .text_color(rgba(palette.secondary))
+                .child(if root_name.is_empty() {
+                    l.text("项目", "Project").to_owned()
+                } else {
+                    root_name
+                })
+                .on_click(cx.listener(|v, _, _, cx| v.browse_relative(PathBuf::new(), cx))),
+        );
+        let mut relative = PathBuf::new();
+        for (n, component) in p.path.components().enumerate() {
+            relative.push(component);
+            let target = relative.clone();
+            crumbs = crumbs
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgba(palette.secondary))
+                        .child("/"),
+                )
+                .child(
+                    div()
+                        .id(("files-crumb", n))
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(rgba(if target == p.path {
+                            palette.text
+                        } else {
+                            palette.secondary
+                        }))
+                        .child(component.as_os_str().to_string_lossy().into_owned())
+                        .on_click(
+                            cx.listener(move |v, _, _, cx| v.browse_relative(target.clone(), cx)),
+                        ),
+                );
+        }
+        let mut tools = div().flex_none().flex().items_center().gap(px(2.));
+        if !selecting {
+            if let Some(parent) = p.path.parent().map(Path::to_owned) {
+                tools = tools.child(
+                    tool("browse-up", "icons/arrow-up.svg", l.text("上一级", "Up")).on_click(
                         cx.listener(move |v, _, _, cx| v.browse_relative(parent.clone(), cx)),
                     ),
+                );
+            }
+            tools = tools.child(
+                tool(
+                    "browse-roots",
+                    "icons/folder-input.svg",
+                    l.text("选择目录", "Folders"),
+                )
+                .on_click(cx.listener(|v, _, _, cx| v.enter_files_directories(cx))),
             );
-        }
-        group = group.child(
-            Button::new("browse-roots")
-                .small()
-                .ghost()
-                .label(l.text("选择目录", "Folders"))
-                .on_click(cx.listener(|v, _, _, cx| {
-                    let mut choices = v.project_folders.clone();
-                    if let Some(current) = &v.agent_directory {
-                        choices.retain(|(_, path)| path != Path::new(current));
-                        choices.insert(
-                            0,
-                            (
-                                v.strip_locale.text("当前卡片", "Current card").into(),
-                                current.into(),
-                            ),
-                        );
-                    }
-                    v.composer.files.sequence = events::sequence();
-                    v.drawer_next(v.composer.files.sequence, String::new());
-                    v.composer.files.page = Some(Page::Directories(choices));
+            let copy = path.to_string_lossy().into_owned();
+            tools = tools.child(
+                tool(
+                    "file-copy-path",
+                    "icons/copy.svg",
+                    l.text("复制路径", "Copy path"),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    v.composer.files.notice =
+                        Some(v.strip_locale.text("已复制路径", "Path copied"));
                     cx.notify();
                 })),
-        );
-        if matches!(
-            p.page,
-            Some(Page::Folder(..) | Page::Text(..) | Page::Image(_))
-        ) {
-            let copy = path.to_string_lossy().to_string();
-            group = group.child(
-                Button::new("file-copy-path")
-                    .small()
-                    .ghost()
-                    .label(l.text("复制路径", "Copy path"))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        v.composer.files.notice =
-                            Some(v.strip_locale.text("已复制路径", "Path copied"));
-                        cx.notify();
-                    })),
             );
             if let Some((name, editor)) = available_editor() {
-                group = group.child(
-                    Button::new("file-editor")
-                        .small()
-                        .ghost()
-                        .label(format!("{name} ↗"))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            let p = &v.composer.files;
-                            let opened = checked(&p.root, &p.path)
-                                .and_then(|path| external(&editor, &path))
-                                .and_then(|mut cmd| cmd.spawn().ok());
-                            if let Some(mut child) = opened {
-                                let _ = std::thread::Builder::new()
-                                    .name("editor-wait".into())
-                                    .spawn(move || {
-                                        let _ = child.wait();
-                                    });
-                            } else {
-                                v.composer.files.notice = Some(
-                                    v.strip_locale
-                                        .text("无法打开编辑器。", "Could not open editor."),
-                                );
-                                cx.notify();
-                            }
-                        })),
+                tools = tools.child(
+                    tool("file-editor", "icons/panel-right-open.svg", name)
+                        .on_click(cx.listener(move |v, _, _, cx| v.open_files_editor(&editor, cx))),
                 );
             }
         }
+        let toolbar = div()
+            .h(px(38.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(rgba(palette.border))
+            .when(selecting, |d| {
+                d.child(
+                    Button::new("files-dirs-back")
+                        .debug_selector(|| "files-dirs-back".into())
+                        .small()
+                        .ghost()
+                        .label(l.text("‹ 返回", "‹ Back"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.exit_files_directories(cx);
+                        })),
+                )
+            })
+            .when(!selecting, |d| d.child(crumbs))
+            .child(tools);
         let mut inner = div()
             .id("project-list")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .p(px(10.))
             .flex()
             .flex_col()
-            .gap(px(3.));
+            .gap(px(2.));
         let row = |n: usize| {
             div()
-                .id(("project-file", n)).debug_selector(move || format!("project-file-{n}"))
+                .id(("project-file", n))
+                .debug_selector(move || format!("project-file-{n}"))
                 .flex_none()
                 .cursor_pointer()
                 .w_full()
-                .py(px(6.))
+                .min_h(px(30.))
                 .px(px(8.))
                 .rounded(px(7.))
-                .text_size(px(13.))
-                .hover(|r| r.bg(rgba(st.hover)))
+                .text_size(px(12.5))
+                .text_color(rgba(palette.text))
+                .hover(|r| r.bg(rgba(palette.accent_soft)))
+        };
+        let empty = |text: &'static str| {
+            div()
+                .flex_1()
+                .min_h(px(100.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .p(px(16.))
+                .text_size(px(12.))
+                .text_color(rgba(palette.secondary))
+                .child(text)
         };
         match &p.page {
-            None => inner = inner.child(l.text("正在读取…", "Reading…")),
+            None => inner = inner.child(empty(l.text("正在读取…", "Reading…"))),
             Some(Page::Directories(choices)) => {
-                inner=inner.child(div().text_color(rgba(st.secondary)).child(l.text("仅在本机查看其他目录。不会更改 Agent 的工作目录或授予访问权限。","View other folders locally. This does not change the agent’s workspace or permissions.")));
+                inner = inner.child(div().rounded(px(8.)).p(px(10.)).mb(px(6.))
+                    .bg(rgba(palette.accent_soft)).text_size(px(12.)).text_color(rgba(palette.secondary))
+                    .child(l.text("仅在本机查看其他目录。不会更改 Agent 的工作目录或授予访问权限。", "View folders locally. The agent’s workspace and permissions stay unchanged.")));
                 for (i, (label, dir)) in choices.iter().enumerate() {
                     let dir = dir.clone();
                     inner = inner.child(
                         row(i)
-                            .child(label.clone())
+                            .py(px(7.))
+                            .child(div().child(label.clone()))
                             .child(
                                 div()
-                                    .text_color(rgba(st.secondary))
+                                    .text_color(rgba(palette.secondary))
                                     .text_size(px(11.))
                                     .child(dir.display().to_string()),
                             )
@@ -375,9 +532,7 @@ impl ConversationView {
                                     && let Some(path) = paths.pop()
                                 {
                                     let _ = this.update(cx, |v, cx| {
-                                        if v.composer.files.sequence == sequence && v.drawer_request(DrawerKind::Files,sequence) {
-                                            v.open_project_root(Some(path), cx);
-                                        }
+                                        v.select_files_directory(sequence, path, cx);
                                     });
                                 }
                             })
@@ -387,66 +542,191 @@ impl ConversationView {
             }
             Some(Page::Folder(rows, partial)) => {
                 if rows.is_empty() {
-                    inner = inner.child(l.text("没有可显示的文件", "No files to show"));
+                    inner = inner.child(empty(l.text("没有可显示的文件", "No files to show")));
                 }
                 for (i, (name, directory)) in rows.iter().enumerate() {
                     let relative = p.path.join(name);
                     inner = inner.child(
                         row(i)
+                            .h(px(30.))
                             .flex()
                             .items_center()
-                            .gap(px(7.))
-                            .child(svg().size(px(15.)).text_color(rgba(st.secondary)).path(
-                                if *directory {
-                                    "icons/folder.svg"
-                                } else {
-                                    "icons/document.svg"
-                                },
-                            ))
-                            .child(div().truncate().child(name.clone()))
+                            .gap(px(8.))
+                            .child(
+                                svg()
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .text_color(rgba(if *directory {
+                                        palette.accent
+                                    } else {
+                                        palette.secondary
+                                    }))
+                                    .path(if *directory {
+                                        "icons/folder.svg"
+                                    } else {
+                                        "icons/document.svg"
+                                    }),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.browse_relative(relative.clone(), cx)
                             })),
                     );
                 }
                 if *partial {
-                    inner = inner.child(l.text(
-                        "目录过大，仅显示前 512 项。",
-                        "Showing the first 512 entries.",
-                    ));
+                    inner = inner.child(
+                        div()
+                            .p(px(8.))
+                            .rounded(px(7.))
+                            .bg(rgba(palette.warning_bg))
+                            .text_color(rgba(palette.warning_text))
+                            .text_size(px(12.))
+                            .child(l.text(
+                                "目录过大，仅显示前 512 项。",
+                                "Showing the first 512 entries.",
+                            )),
+                    );
                 }
             }
             Some(Page::Text(text, partial)) => {
-                if *partial {
-                    inner = inner.child(l.text("只读预览前 128 KiB", "Read-only · First 128 KiB"));
-                }
-                inner = inner.child(div().debug_selector(|| "project-preview".into()).w_full().min_w_0().text_size(px(13.)).child(
-                    crate::conversation_view::replay::selectable_text(
-                        format!("preview:{}", p.sequence).into(),
-                        text,
-                        w,
-                        cx,
-                    ),
-                ));
+                let name = p
+                    .path
+                    .file_name()
+                    .unwrap_or(p.path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                inner = inner.child(
+                    div()
+                        .flex_none()
+                        .rounded(px(10.))
+                        .bg(rgba(palette.muted_bg))
+                        .border_1()
+                        .border_color(rgba(palette.border))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .min_h(px(36.))
+                                .px(px(10.))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .border_b_1()
+                                .border_color(rgba(palette.border))
+                                .text_size(px(12.))
+                                .child(name)
+                                .when(*partial, |d| {
+                                    d.child(
+                                        div()
+                                            .rounded(px(5.))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .bg(rgba(palette.warning_bg))
+                                            .text_color(rgba(palette.warning_text))
+                                            .text_size(px(10.))
+                                            .child(l.text(
+                                                "只读预览前 128 KiB",
+                                                "Read-only · First 128 KiB",
+                                            )),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "project-preview".into())
+                                .w_full()
+                                .min_w_0()
+                                .p(px(10.))
+                                .text_size(px(13.))
+                                .child(crate::conversation_view::replay::selectable_text(
+                                    format!("preview:{}", p.sequence).into(),
+                                    text,
+                                    w,
+                                    cx,
+                                )),
+                        ),
+                );
             }
             Some(Page::Image(image)) => {
                 inner = inner.child(
-                    img(image.clone())
-                        .w_full()
-                        .h(px(240.))
-                        .object_fit(ObjectFit::Contain),
-                )
+                    div()
+                        .flex_none()
+                        .rounded(px(10.))
+                        .bg(rgba(palette.muted_bg))
+                        .border_1()
+                        .border_color(rgba(palette.border))
+                        .overflow_hidden()
+                        .child(
+                            img(image.clone())
+                                .w_full()
+                                .h(px(240.))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                );
             }
             Some(Page::Unsupported) => {
-                inner = inner.child(l.text("不能预览这种文件。", "No preview for this type."))
+                let mut state =
+                    empty(l.text("暂不支持预览此类文件", "No preview for this file type")).child(
+                        svg()
+                            .path("icons/document.svg")
+                            .size(px(28.))
+                            .text_color(rgba(palette.secondary)),
+                    );
+                if let Some((name, editor)) = available_editor() {
+                    state = state.child(
+                        Button::new("file-open-unsupported")
+                            .small()
+                            .ghost()
+                            .label(format!("{name} ↗"))
+                            .on_click(
+                                cx.listener(move |v, _, _, cx| v.open_files_editor(&editor, cx)),
+                            ),
+                    );
+                }
+                inner = inner.child(state);
             }
             Some(Page::Failure) => {
-                inner = inner.child(l.text(
+                let mut state = empty(l.text(
                     "文件已变化或超出所选目录。",
                     "File changed or outside the selected folder.",
-                ))
+                ));
+                if let Some(parent) = p.path.parent().map(Path::to_owned) {
+                    state = state.child(
+                        Button::new("file-failure-up")
+                            .small()
+                            .ghost()
+                            .label(l.text("返回上一级", "Back to parent"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.browse_relative(parent.clone(), cx)
+                            })),
+                    );
+                } else {
+                    state = state
+                        .child(
+                            Button::new("file-retry")
+                                .debug_selector(|| "file-retry".into())
+                                .small()
+                                .ghost()
+                                .label(l.text("重试", "Retry"))
+                                .on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.browse_relative(PathBuf::new(), cx)
+                                    }),
+                                ),
+                        )
+                        .child(
+                            Button::new("file-choose-folder")
+                                .debug_selector(|| "file-choose-folder".into())
+                                .small()
+                                .ghost()
+                                .label(l.text("选择其他目录", "Choose another folder"))
+                                .on_click(cx.listener(|v, _, _, cx| v.enter_files_directories(cx))),
+                        );
+                }
+                inner = inner.child(state);
             }
         }
+        let mut show_footer = false;
         let mut footer = div()
             .flex_none()
             .flex()
@@ -466,11 +746,19 @@ impl ConversationView {
                     continue;
                 }
                 let file = path.clone();
+                show_footer = true;
                 footer = footer.child(
                     Button::new(if references {
                         "file-use-path"
                     } else {
                         "file-use-image"
+                    })
+                    .debug_selector(move || {
+                        if references {
+                            "file-use-path".into()
+                        } else {
+                            "file-use-image".into()
+                        }
                     })
                     .small()
                     .primary()
@@ -491,10 +779,11 @@ impl ConversationView {
                 );
             }
         }
-        if !p.local && !matches!(p.page, Some(Page::Directories(_))) {
+        if !p.local && !selecting {
+            show_footer = true;
             footer = footer.child(
                 div()
-                    .text_color(rgba(st.secondary))
+                    .text_color(rgba(palette.secondary))
                     .text_size(px(12.))
                     .child(l.text(
                         "外部目录仅本机预览，可手动复制路径。",
@@ -505,26 +794,138 @@ impl ConversationView {
         div()
             .flex()
             .flex_col()
-            .gap(px(9.))
             .flex_1()
             .min_h_0()
-            .child(
+            .min_w_0()
+            .text_color(rgba(palette.text))
+            .child(toolbar)
+            .children(p.notice.map(|notice| {
                 div()
-                    .text_color(rgba(st.secondary))
-                    .line_height(px(17.))
+                    .px(px(12.))
+                    .py(px(6.))
                     .text_size(px(12.))
-                    .child(path.display().to_string()),
-            )
-            .child(group)
-            .children(p.notice)
+                    .text_color(rgba(palette.secondary))
+                    .child(notice)
+            }))
             .child(inner)
-            .child(footer)
+            .when(show_footer, |d| {
+                d.child(
+                    footer
+                        .p(px(10.))
+                        .border_t_1()
+                        .border_color(rgba(palette.border)),
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+
+    #[::core::prelude::v1::test]
+    fn directory_back_preserves_loaded_pages_and_rejects_late_system_picker() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let image = render_pixels(::image::RgbaImage::new(1, 1));
+        for (local, page) in [
+            (true, Page::Folder(vec![("child".into(), true)], true)),
+            (true, Page::Text("keep preview".into(), true)),
+            (false, Page::Image(image.clone())),
+            (false, Page::Failure),
+            (true, Page::Unsupported),
+        ] {
+            host.update(&mut cx, |v, _, cx| {
+                let root = PathBuf::from("/original-root");
+                let path = PathBuf::from("original-path");
+                let kind = std::mem::discriminant(&page);
+                v.open_drawer(DrawerKind::Files, events::sequence(), String::new(), cx);
+                v.composer.files = Panel {
+                    root: root.clone(),
+                    path: path.clone(),
+                    local,
+                    page: Some(page),
+                    ..Default::default()
+                };
+                v.enter_files_directories(cx);
+                let picker_sequence = v.composer.files.sequence;
+                let picker_token = v.drawer_token().unwrap();
+                v.enter_files_directories(cx);
+                assert_eq!(v.composer.files.sequence, picker_sequence);
+                assert!(v.exit_files_directories(cx));
+                assert!(!v.drawer_accepts(&picker_token));
+                assert_ne!(v.composer.files.sequence, picker_sequence);
+                assert_eq!(v.composer.files.root, root);
+                assert_eq!(v.composer.files.path, path);
+                assert_eq!(v.composer.files.local, local);
+                assert_eq!(
+                    std::mem::discriminant(v.composer.files.page.as_ref().unwrap()),
+                    kind
+                );
+                match v.composer.files.page.as_ref().unwrap() {
+                    Page::Folder(rows, partial) => {
+                        assert_eq!(rows[0].0, "child");
+                        assert!(partial);
+                    }
+                    Page::Text(text, partial) => {
+                        assert_eq!(text, "keep preview");
+                        assert!(partial);
+                    }
+                    Page::Image(actual) => assert!(Arc::ptr_eq(actual, &image)),
+                    Page::Failure | Page::Unsupported => {}
+                    Page::Directories(_) => panic!("selector replaced saved page"),
+                }
+                v.select_files_directory(picker_sequence, PathBuf::from("/late-choice"), cx);
+                assert_eq!(v.composer.files.root, root);
+                assert!(!v.exit_files_directories(cx));
+            })
+            .unwrap();
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn directory_back_restarts_invalidated_read_and_picker_recomputes_locality() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("readme.txt"), "preview").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        host.update(&mut cx, |v, _, cx| {
+            v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+            v.open_project_browser(cx);
+            assert!(v.composer.files.page.is_none());
+            let reading = v.composer.files.sequence;
+            v.enter_files_directories(cx);
+            assert!(v.exit_files_directories(cx));
+            assert_ne!(v.composer.files.sequence, reading);
+            assert_eq!(
+                v.drawer_token().unwrap().request_id,
+                v.composer.files.sequence
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        host.update(&mut cx, |v, _, cx| {
+            assert!(matches!(
+                v.composer.files.page,
+                Some(Page::Folder(_, false))
+            ));
+            v.enter_files_directories(cx);
+            let sequence = v.composer.files.sequence;
+            v.select_files_directory(sequence, outside.path().into(), cx);
+            assert_eq!(v.composer.files.root, outside.path());
+            assert!(!v.composer.files.local);
+            assert!(v.composer.files.return_snapshot.is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
     #[::core::prelude::v1::test]
     fn local_files_never_follow_replaced_or_foreign_paths() {
         let tmp = tempfile::tempdir().unwrap();

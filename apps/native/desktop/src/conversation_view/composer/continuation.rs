@@ -18,6 +18,10 @@ use matou_native_runtime::protocol::{DraftAction, DraftSlot, DraftStatus};
 #[derive(Default)]
 pub(crate) struct State {
     skill_key: Option<Key>,
+    skill_verifying: bool,
+    skill_error: Option<String>,
+    archive_loading_id: Option<String>,
+    archive_scroll: ScrollHandle,
     archive_pending: std::collections::VecDeque<DrawerAsyncToken>,
     archive_error: Option<String>,
     archive_body: Option<(Vec<Line>, bool)>,
@@ -39,6 +43,7 @@ pub(crate) struct State {
     origin: Option<String>,
     asides: Vec<AsideThread>,
     selected_aside: Option<String>,
+    aside_tab_scroll: gpui::ScrollHandle,
     focus: bool,
     pub(super) deferred: Option<AgentCardAction>,
     note: Option<String>,
@@ -63,6 +68,7 @@ impl State {
 struct AsideThread {
     scroll: gpui::ScrollHandle,
     requests: Entity<ConversationView>,
+    requests_focus: FocusHandle,
     identity: AsideIdentity,
     scope: std::rc::Rc<std::cell::Cell<u64>>,
     active: std::rc::Rc<std::cell::Cell<bool>>,
@@ -74,7 +80,8 @@ struct AsideThread {
     pending_send: Option<(u64, u64, String)>,
     permission: String,
     can_abandon_remote: bool,
-    abandon_confirm: bool,
+    abandon_confirm_generation: Option<u64>,
+    worker_established: bool,
     rows: Vec<Line>,
     editor: Entity<RenameInput>,
     error: Option<String>,
@@ -127,6 +134,25 @@ pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
 }
 
 impl ConversationView {
+    pub(super) fn focus_main_after_drawer(&mut self) {
+        self.composer.continuation.focus = true;
+    }
+
+    fn skill_problem(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        let s = &mut self.composer.continuation;
+        s.skill_verifying = false;
+        if self
+            .drawer_token()
+            .is_some_and(|t| t.kind == DrawerKind::SkillPreview)
+        {
+            self.composer.continuation.skill_error = Some(message.into());
+            self.composer.drawer.notify(cx);
+        } else {
+            self.composer.feedback = Some(message.into());
+        }
+        cx.notify();
+    }
+
     pub(super) fn request_skill_text(
         &mut self,
         key: Option<Key>,
@@ -134,35 +160,39 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let l = self.strip_locale;
+        let expired = l.text(
+            "技能已失效，请关闭预览后重新选择技能。",
+            "Skill expired. Close the preview and select it again.",
+        );
         let Some(scope) = self.composer.catalog.as_ref().map(|c| c.scope) else {
+            self.skill_problem(expired, cx);
             return;
         };
-        if self.composer.continuation.skill_read.as_ref().is_some_and(|(id,key,_)|
-            key.is_none() || self.drawer_request(DrawerKind::SkillPreview,*id)) {
+        if self
+            .composer
+            .continuation
+            .skill_read
+            .as_ref()
+            .is_some_and(|(id, key, _)| {
+                key.is_none() || self.drawer_request(DrawerKind::SkillPreview, *id)
+            })
+        {
             return;
         }
         let skill = if let Some(k) = &key {
             let Some(item) = self.composer.lookup(k).filter(|item| {
                 item.kind == Kind::Skill && item.disabled.is_none() && item.source != "mcp"
             }) else {
-                self.dismiss_drawer(cx);
-                self.composer.feedback = Some(
-                    l.text(
-                        "技能已更新，请重新选择。",
-                        "Skill changed. Select it again.",
-                    )
-                    .into(),
-                );
-                cx.notify();
+                self.skill_problem(expired, cx);
                 return;
             };
             Some((item.native.clone(), k.version.clone()))
         } else {
             None
         };
-        let request_id = super::events::sequence();
+        let request_id = events::sequence();
         self.composer.close();
-        if self.composer.dispatch(
+        if !self.composer.dispatch(
             l,
             ComposerRequest::SkillText {
                 scope,
@@ -170,20 +200,33 @@ impl ConversationView {
                 skill,
             },
         ) {
-            if let Some(k) = &key {
-                if expand {
-                    self.drawer_next(request_id, k.version.clone());
-                } else {
-                    self.open_drawer(DrawerKind::SkillPreview, request_id, k.version.clone(), cx);
-                    self.composer.continuation.skill_key = Some(k.clone());
-                }
+            self.skill_problem(
+                l.text(
+                    "核对失败，请重试或关闭后重新选择技能。",
+                    "Check failed. Retry or select the skill again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if let Some(k) = &key {
+            if expand {
+                self.drawer_next(request_id, k.version.clone());
+            } else {
+                self.open_drawer(DrawerKind::SkillPreview, request_id, k.version.clone(), cx);
+                self.composer.continuation.skill_key = Some(k.clone());
             }
-            self.composer.continuation.skill_read = Some((request_id, key, expand));
+        } else {
             self.composer.feedback = Some(
                 l.text("正在核对本项目的技能…", "Checking project skills…")
                     .into(),
             );
         }
+        let s = &mut self.composer.continuation;
+        s.skill_read = Some((request_id, key, expand));
+        s.skill_error = None;
+        s.skill_verifying = expand;
+        self.composer.drawer.notify(cx);
         cx.notify();
     }
 
@@ -201,70 +244,113 @@ impl ConversationView {
             .skill_read
             .as_ref()
             .is_none_or(|r| r.0 != request_id)
+            || self
+                .composer
+                .catalog
+                .as_ref()
+                .is_none_or(|c| c.scope != scope)
         {
             return;
         }
-        if self.composer.catalog.as_ref().is_none_or(|c| c.scope != scope) { return; }
         let (_, key, expand) = self.composer.continuation.skill_read.take().unwrap();
-        if let Some(k) = &key && (!self.drawer_request(DrawerKind::SkillPreview, request_id)
-            || self.drawer_token().is_none_or(|t| t.source_version != k.version)) { return; }
-        self.composer.feedback = None;
-        match (key, body) {
-            (None, Some(_)) => {
-                self.composer.request_commands();
-                self.composer.feedback = Some(
+        let Some(key) = key else {
+            self.composer.feedback = Some(
+                if body.is_some() {
+                    self.composer.request_commands();
                     l.text("当前项目的技能已重新加载。", "Project skills reloaded.")
-                        .into(),
-                );
-            }
-            (Some(key), Some(text)) if !text.is_empty() && self.composer.lookup(&key).is_some() => {
-                let item = self.composer.lookup(&key).unwrap();
-                let title = format!("{} · {}", item.native, item.source_label(l));
-                if expand {
-                    if !matches!(&self.composer.drawer.0.borrow().panel, RightDrawer::SkillPreview{token,body,..}
-                        if token.source_version == key.version && body == &text && self.composer.continuation.skill_key.as_ref()==Some(&key))
-                    {
-                        return;
-                    }
-                    if self.input.composing(cx) {
-                        return;
-                    }
-                    self.input.draft.update(cx, |e, cx| {
-                        let trigger = e.composer_cursor().is_some_and(|at| at == e.text.len())
-                            && e.text.starts_with(['/', '$'])
-                            && !e.text.contains(char::is_whitespace);
-                        if trigger {
-                            e.complete_word(0..e.text.len(), &text, cx);
-                        } else {
-                            e.append_conversation_text(&text, cx);
-                        }
-                    });
-                    self.dismiss_drawer(cx);
-                    self.composer.feedback = Some(
-                        l.text("正文已放入草稿，尚未发送。", "Added as text. Nothing sent.")
-                            .into(),
-                    );
                 } else {
-                    if let RightDrawer::SkillPreview { title: name, body, .. } = &mut self.composer.drawer.0.borrow_mut().panel {
-                        *name = title;
-                        *body = text;
-                    }
-                }
-            }
-            _ => {
-                self.dismiss_drawer(cx);
-                self.composer.feedback = Some(
                     l.text(
-                        "未能核实当前技能，请重新加载。草稿已保留。",
-                        "Could not verify the skill. Reload and try again. Draft kept.",
+                        "未能重新加载技能，草稿已保留。",
+                        "Skill reload failed. Draft kept.",
                     )
-                    .into(),
-                );
-            }
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
+        if !self.drawer_request(DrawerKind::SkillPreview, request_id)
+            || self
+                .drawer_token()
+                .is_none_or(|t| t.source_version != key.version)
+            || self.composer.continuation.skill_key.as_ref() != Some(&key)
+        {
+            return;
         }
+        self.composer.continuation.skill_verifying = false;
+        let item = self
+            .composer
+            .lookup(&key)
+            .filter(|i| i.kind == Kind::Skill && i.disabled.is_none() && i.source != "mcp");
+        let (Some(item), Some(text)) = (item, body.filter(|s| !s.is_empty())) else {
+            self.skill_problem(
+                l.text(
+                    "未能核实技能，请关闭预览后重新选择。",
+                    "Could not verify the skill. Close and select it again.",
+                ),
+                cx,
+            );
+            return;
+        };
+        let changed = {
+            let mut slot = self.composer.drawer.0.borrow_mut();
+            let RightDrawer::SkillPreview {
+                title, body, token, ..
+            } = &mut slot.panel
+            else {
+                return;
+            };
+            if token.source_version != key.version {
+                return;
+            }
+            let changed = *body != text;
+            if changed {
+                *title = format!("{} · {}", item.native, item.source_label(l));
+                body.clone_from(&text);
+            }
+            changed
+        };
+        if expand {
+            if self.input.composing(cx) {
+                self.skill_problem(
+                    l.text(
+                        "主输入框正在输入法组字，请先完成组字再放入",
+                        "Finish composing in the main input first.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            if changed {
+                self.skill_problem(
+                    l.text(
+                        "技能内容已更新，请核对后重新放入",
+                        "Skill changed. Review it before adding again.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            self.input.draft.update(cx, |e, cx| {
+                let trigger = e.composer_cursor().is_some_and(|at| at == e.text.len())
+                    && e.text.starts_with(['/', '$'])
+                    && !e.text.contains(char::is_whitespace);
+                if trigger {
+                    e.complete_word(0..e.text.len(), &text, cx);
+                } else {
+                    e.append_conversation_text(&text, cx);
+                }
+            });
+            self.dismiss_drawer(cx);
+            self.focus_main_after_drawer();
+            self.composer.feedback = Some(
+                l.text("正文已放入草稿，尚未发送。", "Added as text. Nothing sent.")
+                    .into(),
+            );
+        }
+        self.composer.drawer.notify(cx);
         cx.notify();
     }
-
     pub(crate) fn voice_active(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -661,19 +747,34 @@ impl ConversationView {
         self.open_project_root(None,cx);
     }
 
-    pub(crate) fn session_details(&mut self,title:String,workspace:Option<String>,limits:Vec<String>,accounts:bool,related:Vec<String>,cx:&mut Context<Self>){
+    pub(crate) fn session_details(
+        &mut self,
+        title: String,
+        workspace: Option<String>,
+        limits: Vec<String>,
+        accounts: bool,
+        related: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.composer.close();
-        self.composer.inspector=super::inspector::Details{title,workspace,limits,accounts,related,..Default::default()};
-        self.composer.activity_filter=Default::default();
+        let token = self.drawer_token();
+        let return_snapshot = self
+            .composer
+            .inspector
+            .take_account_return(accounts, token.as_ref());
+        self.composer.inspector = super::inspector::Details {
+            title,
+            workspace,
+            limits,
+            accounts,
+            related,
+            return_snapshot,
+            ..Default::default()
+        };
+        self.composer.activity_filter = Default::default();
         self.open_drawer(DrawerKind::Details, events::sequence(), String::new(), cx);
         cx.notify();
     }
-    // Compatibility name for activity controls; only revokes the drawer lease.
-    pub(super) fn close_sheet(&mut self) {
-        self.composer.invalidate_drawer();
-        self.composer.continuation.focus=true;
-    }
-
     pub(super) fn direct_history_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
         match name {
             "reload-skills"
@@ -690,7 +791,10 @@ impl ConversationView {
             "status" | "usage-limits" | "credits" | "statusline" | "session" | "stats" | "limits"
                 if self.agent_card_action.is_some() =>self.composer.continuation.deferred=Some(AgentCardAction::Details),
             "login" | "logout" | "auth" | "account" if self.agent_card_action.is_some() =>
-                self.composer.continuation.deferred=Some(AgentCardAction::AccountScope),
+            {
+                self.composer.inspector.pending_return = None;
+                self.composer.continuation.deferred = Some(AgentCardAction::AccountScope);
+            }
             "config" | "settings" | "provider" | "setup" | "providers" if self.agent_card_action.is_some() =>
                 self.composer.continuation.deferred=Some(AgentCardAction::AgentSettings),
             "diagnostics" | "doctor" | "warnings" if self.agent_card_action.is_some()=>
@@ -800,6 +904,7 @@ impl ConversationView {
                 // The legacy archive protocol replies in order and carries no request id.
                 let Some(token) = s.archive_pending.pop_front() else { return };
                 if !self.drawer_accepts(&token) { return; }
+                self.composer.continuation.archive_loading_id = None;
                 self.composer.continuation.archive_body = Some((rows, partial));
                 if let RightDrawer::PreviousSegments { reading, .. } = &mut self.composer.drawer.0.borrow_mut().panel {
                     *reading = Some(title);
@@ -835,37 +940,46 @@ impl ConversationView {
                 }
                 aside.rows = rows;
                 if phase != AsidePhase::ShutdownUnconfirmed || !can_abandon_remote {
-                    aside.abandon_confirm = false;
+                    aside.abandon_confirm_generation = None;
                 }
+                aside.worker_established = true;
                 aside.phase = phase;
                 aside.permission = permission;
                 aside.error = error;
                 aside.can_abandon_remote = can_abandon_remote;
+                if visible && s.selected_aside.as_ref() == Some(&identity.aside_id)
+                    && matches!(phase, AsidePhase::Closing | AsidePhase::ShutdownUnconfirmed) {
+                    self.composer.drawer.0.borrow_mut().focus_pending = true;
+                }
             }
             Update::AsideClosed { identity } => {
                 let Some(index) = s.asides.iter().position(|a| a.identity == identity) else { return };
                 s.asides.remove(index).active.set(false);
                 if s.selected_aside.as_ref() == Some(&identity.aside_id) {
-                    s.selected_aside = s.asides.first().map(|a| a.identity.aside_id.clone());
+                    s.selected_aside = s.asides.get(index.min(s.asides.len().saturating_sub(1))).map(|a| a.identity.aside_id.clone());
+                    s.aside_tab_scroll.scroll_to_item(index.min(s.asides.len().saturating_sub(1)));
                     if visible && let Some(next) = s.selected_aside.clone() {
                         self.drawer_next(events::sequence(), next);
+                        self.composer.drawer.0.borrow_mut().focus_pending = true;
                     }
                 }
                 if self.composer.continuation.asides.is_empty() && self.drawer_token().is_some_and(|t| t.kind == DrawerKind::Aside) {
                     self.dismiss_drawer(cx);
+                    self.focus_main_after_drawer();
                 }
             }
             Update::AsideError { identity, send_request_id, message } => {
                 let Some(aside) = s.asides.iter_mut().find(|a| a.identity == identity) else { return };
                 if aside.pending_send.as_ref().is_some_and(|p| Some(p.0) == send_request_id) {
                     aside.pending_send = None;
-                    aside.phase = if aside.phase == AsidePhase::Starting { AsidePhase::DraftOnly } else { AsidePhase::Idle };
+                    aside.phase = if aside.phase == AsidePhase::Starting && !aside.worker_established { AsidePhase::DraftOnly } else { AsidePhase::Idle };
                 }
                 aside.error = Some(message);
             }
             Update::Error(error) if !s.archive_pending.is_empty() => {
                 let token = s.archive_pending.pop_front().unwrap();
                 if !self.drawer_accepts(&token) { return; }
+                self.composer.continuation.archive_loading_id = None;
                 self.composer.continuation.archive_error = Some(error);
             }
             Update::Error(error) => {
@@ -1222,9 +1336,12 @@ impl ConversationView {
             return Some(
                 panel.child(
                     row()
-                        .justify_end()
+                        // A side-chat branch preview shares the stage with the open drawer.
+                        .when(!(branch && self.drawer_token().is_some_and(|t| t.kind == DrawerKind::Aside)),
+                            |row| row.justify_end())
                         .child(
                             Button::new("context-dismiss")
+                                .debug_selector(|| "context-dismiss".into())
                                 .ghost()
                                 .small()
                                 .label(l.text("取消", "Cancel"))
@@ -1382,11 +1499,70 @@ impl ConversationView {
 }
 
 impl ConversationView {
-    fn drawer_body(&self, panel: &RightDrawer, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn read_archive(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !matches!(
+            &self.composer.drawer.0.borrow().panel,
+            RightDrawer::PreviousSegments { reading: None, .. }
+        ) {
+            return;
+        }
+        self.drawer_next(events::sequence(), id.to_owned());
+        let Some(token) = self.drawer_token() else {
+            return;
+        };
+        let sent = self.composer.dispatch(
+            self.strip_locale,
+            ComposerRequest::Continuation {
+                scope: token.scope,
+                action: Action::OpenArchive { id: id.to_owned() },
+            },
+        );
+        let s = &mut self.composer.continuation;
+        s.archive_loading_id = sent.then(|| id.to_owned());
+        s.archive_error = (!sent).then(|| {
+            self.strip_locale
+                .text("无法读取，请重试。", "Could not load. Retry.")
+                .into()
+        });
+        if sent {
+            s.archive_pending.push_back(token);
+        }
+        self.composer.drawer.notify(cx);
+        cx.notify();
+    }
+
+    fn drawer_body(
+        &self,
+        panel: &RightDrawer,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let lease = self.drawer_token()?;
         let l = self.strip_locale;
         let s = &self.composer.continuation;
         let st = ConversationStyle::resolve(&self.skin);
+        let p = crate::right_drawer::DrawerPalette::for_skin(&self.skin);
+        let warning = |message: &str| {
+            div()
+                .flex_none()
+                .rounded(px(8.))
+                .p(px(9.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .bg(rgba(p.warning_bg))
+                .text_color(rgba(p.warning_text))
+                .child(message.to_owned())
+        };
+        let empty = |label: &'static str| {
+            div()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .items_center()
+                .text_size(px(13.))
+                .text_color(rgba(p.secondary))
+                .child(label)
+        };
         let mut main = div()
             .flex()
             .flex_col()
@@ -1396,7 +1572,11 @@ impl ConversationView {
             .p(px(14.))
             .gap(px(10.));
         let mut body = div()
-            .id("drawer-segment-scroll")
+            .id(if s.archive_body.is_some() {
+                "drawer-segment-reading"
+            } else {
+                "drawer-segment-scroll"
+            })
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1415,7 +1595,7 @@ impl ConversationView {
                         .min_w_0()
                         .py(px(6.))
                         .px(px(10.))
-                        .when(item.user, |r| r.bg(rgba(st.user_bubble)).rounded(px(12.)))
+                        .when(item.user, |r| r.bg(rgba(st.user_bubble)).rounded(px(14.)))
                         .child(crate::conversation_view::replay::selectable_text(
                             format!("segment-{n}").into(),
                             &item.text,
@@ -1429,111 +1609,222 @@ impl ConversationView {
             RightDrawer::Closed => return None,
             RightDrawer::GitDiff { .. } => return Some(self.diff_panel(cx)),
             RightDrawer::Files { .. } => {
-                return Some(main.child(self.project_files(w, cx)).into_any_element());
+                return Some(self.project_files(w, cx).into_any_element());
             }
-            RightDrawer::Details { .. } => return Some(main.child(self.details_body(cx)).into_any_element()),
-            RightDrawer::SkillPreview { body: text, .. } => {
+            RightDrawer::Details { .. } => return Some(self.details_body(cx).into_any_element()),
+            RightDrawer::SkillPreview {
+                title, body: text, ..
+            } => {
+                if let Some(message) = &s.skill_error {
+                    main = main.child(warning(message));
+                }
                 if text.is_empty() {
                     return Some(
-                        main.child(l.text("正在核对技能…", "Checking skill…"))
-                            .into_any_element(),
+                        main.when(s.skill_error.is_none(), |r| {
+                            r.child(empty(l.text("正在核对技能…", "Checking skill…")))
+                        })
+                        .into_any_element(),
                     );
                 }
                 let selected = s.skill_key.clone()?;
-                main = main
+                let copy = text.clone();
+                let header = div()
+                    .h(px(36.))
+                    .px(px(8.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .border_b_1()
+                    .border_color(rgba(p.border))
                     .child(
                         div()
-                            .text_color(rgba(st.secondary))
-                            .text_size(px(12.))
-                            .child(l.text(
-                                "仅展开可编辑的文字，不运行命令或附带权限。",
-                                "Editable text only. No command or permission is applied.",
-                            )),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                            .child(format!("{title} / SKILL.md")),
                     )
                     .child(
-                        div().child(
-                            Button::new("expand-skill-body")
-                                .debug_selector(|| "expand-skill-body".into())
-                                .primary()
-                                .small()
-                                .label(l.text("放入主输入框", "Add text to draft"))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if v.drawer_accepts(&lease) {
-                                        v.request_skill_text(Some(selected.clone()), true, cx)
-                                    }
-                                })),
-                        ),
+                        Button::new("copy-skill-body")
+                            .ghost()
+                            .size(px(24.))
+                            .p_0()
+                            .flex_none()
+                            .tooltip(l.text("复制正文", "Copy text"))
+                            .child(
+                                svg()
+                                    .path("icons/copy.svg")
+                                    .size(px(14.))
+                                    .text_color(rgba(p.secondary)),
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                            }),
+                    )
+                    .child(
+                        Button::new("expand-skill-body")
+                            .debug_selector(|| "expand-skill-body".into())
+                            .primary()
+                            .small()
+                            .flex_none()
+                            .disabled(s.skill_verifying)
+                            .label(if s.skill_verifying {
+                                l.text("正在核对…", "Checking…")
+                            } else {
+                                l.text("放入主输入框", "Add to draft")
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.drawer_accepts(&lease)
+                                    && !v.composer.continuation.skill_verifying
+                                {
+                                    v.request_skill_text(Some(selected.clone()), true, cx);
+                                }
+                            })),
                     );
-                body = body.child(crate::conversation_view::replay::selectable_text(
-                    "skill-body-preview".into(),
-                    text,
-                    w,
-                    cx,
-                ));
+                let notice = div().flex_none().flex().items_start().gap(px(7.)).p(px(9.))
+                    .rounded(px(8.)).bg(rgba(p.accent_soft)).text_color(rgba(p.accent))
+                    .text_size(px(12.)).line_height(px(18.))
+                    .child(svg().path("icons/book-open.svg").text_color(rgba(p.accent)).size(px(15.)).mt(px(2.)).flex_none())
+                    .child(div().flex_1().min_w_0().child(l.text(
+                        "只读预览 · 仅展开可编辑文字，不运行命令或附带权限",
+                        "Read-only preview · Adds editable text without running commands or granting permissions.")));
+                let preview = div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(10.))
+                    .bg(rgba(p.muted_bg))
+                    .border_1()
+                    .border_color(rgba(p.border))
+                    .child(header)
+                    .child(body.p(px(12.)).child(
+                        crate::conversation_view::replay::selectable_text(
+                            "skill-body-preview".into(),
+                            text,
+                            w,
+                            cx,
+                        ),
+                    ));
+                return Some(main.child(notice).child(preview).into_any_element());
             }
             RightDrawer::PreviousSegments { reading: None, .. } => {
+                body = body.track_scroll(&s.archive_scroll);
                 if let Some(error) = &s.archive_error {
-                    body = body.child(div().text_color(rgba(st.warning)).child(error.clone()));
+                    main = main.child(warning(error));
+                }
+                if s.archives.is_empty() {
+                    return Some(
+                        main.child(empty(l.text("暂无旧段记录", "No earlier segments")))
+                            .into_any_element(),
+                    );
                 }
                 for (n, entry) in s.archives.iter().enumerate().rev() {
                     let id = entry.id.clone();
+                    let loading = s.archive_loading_id.as_ref() == Some(&id);
+                    let row = div().flex().items_center().justify_between().gap(px(8.));
                     body = body.child(
                         div()
                             .id(("segment", n))
                             .debug_selector(|| "segment-entry".into())
                             .flex_none()
                             .cursor_pointer()
-                            .rounded(px(8.))
-                            .p(px(10.))
-                            .bg(rgba(st.selector_bg))
-                            .hover(|r| r.bg(rgba(st.hover)))
-                            .child(format!(
-                                "{} · {} · {} {}",
-                                n + 1,
-                                entry.title,
-                                entry.count,
-                                l.text("条消息", "messages")
-                            ))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.drawer_next(events::sequence(), id.clone());
-                                if let Some(t) = v.drawer_token() {
-                                    v.composer.continuation.archive_error = None;
-                                    if v.composer.dispatch(
-                                        v.strip_locale,
-                                        ComposerRequest::Continuation {
-                                            scope: t.scope,
-                                            action: Action::OpenArchive { id: id.clone() },
-                                        },
-                                    ) {
-                                        v.composer.continuation.archive_pending.push_back(t);
-                                    }
-                                    cx.notify();
-                                }
-                            })),
+                            .rounded(px(10.))
+                            .p(px(12.))
+                            .border_1()
+                            .border_color(rgba(p.border))
+                            .hover(|r| r.bg(rgba(p.muted_bg)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(13.))
+                                            .child(entry.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .rounded_full()
+                                            .flex_none()
+                                            .px(px(7.))
+                                            .text_size(px(11.))
+                                            .bg(rgba(p.muted_bg))
+                                            .text_color(rgba(p.secondary))
+                                            .child(format!(
+                                                "{} {}",
+                                                entry.count,
+                                                l.text("条", "messages")
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                row.mt(px(5.))
+                                    .text_size(px(12.))
+                                    .text_color(rgba(p.secondary))
+                                    .child(format!("{} {}", l.text("分段", "Segment"), n + 1))
+                                    .child(div().text_color(rgba(p.accent)).child(if loading {
+                                        l.text("正在读取…", "Loading…")
+                                    } else {
+                                        l.text("查看对话 ›", "View conversation ›")
+                                    })),
+                            )
+                            .on_click(cx.listener(move |v, _, _, cx| v.read_archive(&id, cx))),
                     );
                 }
             }
-            RightDrawer::PreviousSegments { reading: Some(_), .. } => {
+            RightDrawer::PreviousSegments {
+                reading: Some(_), ..
+            } => {
                 let (rows, partial) = s.archive_body.as_ref()?;
                 main = main.child(
-                    Button::new("segment-back")
-                        .debug_selector(|| "segment-back".into())
-                        .small()
-                        .ghost()
-                        .label(l.text("‹ 返回列表", "‹ Back to list"))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let RightDrawer::PreviousSegments { reading, .. } =
-                                &mut v.composer.drawer.0.borrow_mut().panel
-                            {
-                                *reading = None;
-                            }
-                            v.composer.continuation.archive_body = None;
-                            cx.notify();
-                        })),
+                    div()
+                        .h(px(36.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Button::new("segment-back")
+                                .debug_selector(|| "segment-back".into())
+                                .small()
+                                .ghost()
+                                .label(l.text("‹ 返回列表", "‹ Back to list"))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if !v.drawer_accepts(&lease) {
+                                        return;
+                                    }
+                                    v.drawer_next(events::sequence(), String::new());
+                                    if let RightDrawer::PreviousSegments { reading, .. } =
+                                        &mut v.composer.drawer.0.borrow_mut().panel
+                                    {
+                                        *reading = None;
+                                    }
+                                    v.composer.continuation.archive_body = None;
+                                    v.composer.drawer.notify(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .when(*partial, |row| {
+                            row.child(
+                                div()
+                                    .rounded_full()
+                                    .px(px(8.))
+                                    .text_size(px(11.))
+                                    .bg(rgba(p.warning_bg))
+                                    .text_color(rgba(p.warning_text))
+                                    .child(l.text("节选文字", "Excerpt")),
+                            )
+                        }),
                 );
-                if *partial {
-                    body = body.child(l.text("仅展示当时可用的对话文字。", "Only available text is shown."));
-                }
                 for (n, row) in rows.iter().enumerate() {
                     body = body.child(text_row(n, row, w, cx));
                 }
@@ -1541,6 +1832,7 @@ impl ConversationView {
         }
         Some(main.child(body).into_any_element())
     }
+
 }
 
 impl ConversationView {
@@ -1620,6 +1912,30 @@ impl ConversationView {
         .any(|e| Self::cancel_marked(e, w, cx))
     }
 
+    pub(super) fn step_back_drawer_transient(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.drawer_token().map(|t| t.kind) {
+            Some(DrawerKind::GitDiff) if self.exit_diff_transient(cx) => {}
+            Some(DrawerKind::Files) => return self.exit_files_directories(cx),
+            Some(DrawerKind::Aside) if self.cancel_aside_confirmation() => {}
+            _ => return false,
+        }
+        self.composer.drawer.notify(cx);
+        cx.notify();
+        true
+    }
+
+    fn escape_drawer(&mut self, lease: &DrawerAsyncToken, w: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_focused_ime(w, cx) || !self.drawer_accepts(lease) {
+            return;
+        }
+        if !self.step_back_drawer_transient(cx) {
+            self.dismiss_drawer(cx);
+            w.focus(&self.input.focus);
+        }
+        w.prevent_default();
+        cx.stop_propagation();
+    }
+
     pub(crate) fn render_right_drawer(
         &self,
         name: String,
@@ -1633,14 +1949,18 @@ impl ConversationView {
             let mut slot = host.0.borrow_mut();
             (slot.focus.clone()?, std::mem::take(&mut slot.focus_pending))
         };
-        let recording = lease.kind != DrawerKind::Aside && self.voice_active() && self.input.focus.is_focused(w);
+        let recording = lease.kind != DrawerKind::Aside
+            && self.voice_active()
+            && self.input.focus.is_focused(w);
         if pending {
             if recording {
                 host.0.borrow_mut().recording_focus = true;
             } else {
                 if lease.kind == DrawerKind::Aside {
-                    if let Some(a) = self.selected_aside() { w.focus(&a.editor.read(cx).focus); }
-                } else { w.focus(&focus); }
+                    self.focus_selected_aside(w, cx);
+                } else {
+                    w.focus(&focus);
+                }
             }
         }
         let slot = host.0.borrow();
@@ -1651,10 +1971,14 @@ impl ConversationView {
             RightDrawer::GitDiff { .. } => ("icons/git-branch.svg", l.text("Git 差异", "Git diff")),
             RightDrawer::SkillPreview { title, .. } => ("icons/layers.svg", title.as_str()),
             RightDrawer::Files { .. } => ("icons/folder.svg", l.text("项目文件", "Project files")),
-            RightDrawer::Details { .. } if self.composer.inspector.accounts => {
-                ("icons/graph-ring.svg", l.text("账号与使用范围", "Account scope"))
-            }
-            RightDrawer::Details { .. } => ("icons/graph-ring.svg", l.text("会话详情", "Session details")),
+            RightDrawer::Details { .. } if self.composer.inspector.accounts => (
+                "icons/graph-ring.svg",
+                l.text("账号与使用范围", "Account scope"),
+            ),
+            RightDrawer::Details { .. } => (
+                "icons/graph-ring.svg",
+                l.text("会话详情", "Session details"),
+            ),
             RightDrawer::PreviousSegments { reading, .. } => (
                 "icons/history.svg",
                 reading
@@ -1664,9 +1988,49 @@ impl ConversationView {
         };
         let st = ConversationStyle::resolve(&self.skin);
         let body = self.drawer_body(&slot.panel, w, cx)?;
-        let aside_header = lease.kind == DrawerKind::Aside;
+        let palette = crate::right_drawer::DrawerPalette::for_skin(&self.skin);
+        let header = if lease.kind == DrawerKind::Aside {
+            self.aside_tabs(cx)
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    svg()
+                        .path(icon)
+                        .size(px(15.))
+                        .flex_none()
+                        .text_color(rgba(palette.secondary)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(relative(0.43))
+                        .truncate()
+                        .rounded_full()
+                        .bg(rgba(palette.muted_bg))
+                        .px(px(7.))
+                        .text_size(px(11.))
+                        .line_height(px(20.))
+                        .text_color(rgba(palette.secondary))
+                        .child(name),
+                )
+                .into_any_element()
+        };
         Some(
             crate::right_drawer::frame(width, &st)
+                .text_color(rgba(palette.text))
                 .track_focus(&focus)
                 .on_mouse_down_out(cx.listener(|v, _, _, _| {
                     v.composer.drawer.0.borrow_mut().recording_focus = false;
@@ -1674,7 +2038,9 @@ impl ConversationView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, _, w, cx| {
-                        if v.drawer_token().is_some_and(|t| t.kind == DrawerKind::Aside) {
+                        if v.drawer_token()
+                            .is_some_and(|t| t.kind == DrawerKind::Aside)
+                        {
                             // Preserve the nested editor or approval control focus.
                         } else if v.voice_active() && v.input.focus.is_focused(w) {
                             w.prevent_default();
@@ -1686,15 +2052,19 @@ impl ConversationView {
                     }),
                 )
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                    if v.drawer_token()
+                        .is_some_and(|t| t.kind == DrawerKind::Aside)
+                    {
+                        v.aside_tab_key(e, w, cx);
+                    }
+                }))
                 .on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
                     if !v.drawer_accepts(&lease) {
                         return;
                     }
                     if e.keystroke.key == "escape" {
-                        if v.cancel_focused_ime(w, cx) { return; }
-                        v.dismiss_drawer(cx);
-                        w.focus(&v.input.focus);
-                        cx.stop_propagation();
+                        v.escape_drawer(&lease, w, cx);
                     } else if lease.kind == DrawerKind::GitDiff {
                         v.diff_key(e, w, cx);
                     }
@@ -1704,38 +2074,27 @@ impl ConversationView {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .px(px(14.))
-                        .h(px(50.))
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .h(px(48.))
                         .border_b_1()
-                        .border_color(rgba(st.border_l1))
-                        .child(
-                            svg()
-                                .path(if aside_header { "icons/message-circle.svg" } else { icon })
-                                .size(px(15.))
-                                .flex_none()
-                                .text_color(rgba(st.secondary)),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if aside_header { l.text("旁聊", "Side chat").to_owned() } else { title.to_owned() }),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(rgba(st.secondary))
-                                .child(if aside_header { format!("· {name}") } else { name }),
-                        )
+                        .border_color(rgba(palette.border))
+                        .child(header)
                         .child(
                             Button::new("drawer-close")
-                                .small()
+                                .debug_selector(|| "drawer-close".into())
                                 .ghost()
-                                .label(l.text("收起 ⇥", "Collapse ⇥"))
+                                .flex_none()
+                                .size(px(28.))
+                                .p_0()
+                                .rounded(px(7.))
+                                .tooltip(l.text("收起抽屉 (Esc)", "Close drawer (Esc)"))
+                                .child(
+                                    svg()
+                                        .path("icons/x.svg")
+                                        .size(px(15.))
+                                        .text_color(rgba(palette.secondary)),
+                                )
                                 .on_click(cx.listener(|v, _, w, cx| {
                                     v.dismiss_drawer(cx);
                                     w.focus(&v.input.focus);
@@ -1746,9 +2105,23 @@ impl ConversationView {
                 .into_any_element(),
         )
     }
+
 }
 
 impl State {
+    pub(super) fn reset_drawer_page(&mut self) {
+        // Archive replies have no id. Keep every FIFO position until its reply arrives.
+        self.archive_loading_id = None;
+        self.archive_error = None;
+        self.archive_body = None;
+        self.skill_key = None;
+        self.skill_error = None;
+        self.skill_verifying = false;
+        if self.skill_read.as_ref().is_some_and(|(_, key, _)| key.is_some()) {
+            self.skill_read = None;
+        }
+    }
+
     pub(super) fn rebind_asides(&mut self, scope: u64) {
         for aside in &self.asides { aside.scope.set(scope); }
     }
@@ -1804,6 +2177,9 @@ impl ConversationView {
             .selected_aside
             .clone()
             .unwrap_or_default();
+        if let Some(index) = self.composer.continuation.asides.iter().position(|a| a.identity.aside_id == version) {
+            self.composer.continuation.aside_tab_scroll.scroll_to_item(index);
+        }
         self.open_drawer(DrawerKind::Aside, events::sequence(), version, cx);
     }
 
@@ -1910,13 +2286,16 @@ impl ConversationView {
                 )
                 .into(),
             can_abandon_remote: false,
-            abandon_confirm: false,
+            abandon_confirm_generation: None,
+            worker_established: false,
             scroll: gpui::ScrollHandle::new(),
             requests,
+            requests_focus: cx.focus_handle(),
             rows: vec![],
             editor,
             error: None,
         });
+        s.aside_tab_scroll.scroll_to_item(s.asides.len() - 1);
         if self
             .drawer_token()
             .is_some_and(|t| t.kind == DrawerKind::Aside)
@@ -2006,15 +2385,11 @@ impl ConversationView {
             a.phase = AsidePhase::Closing;
             a.active.set(false);
         }
-        if self
-            .composer
-            .continuation
-            .asides
-            .iter()
-            .all(|a| matches!(a.phase, AsidePhase::Closing))
-        {
-            self.dismiss_drawer(cx);
+        if self.drawer_token().is_some_and(|t| t.kind == DrawerKind::Aside) {
+            self.composer.drawer.0.borrow_mut().focus_pending = true;
         }
+        // Retain the recovery surface until runtime confirms the close.
+        cx.notify();
     }
 
     pub(crate) fn aside_badge(
@@ -2074,78 +2449,222 @@ impl ConversationView {
         true
     }
 
+    pub(super) fn refresh_aside_skins(&self, cx: &mut Context<Self>) {
+        for a in &self.composer.continuation.asides {
+            a.editor
+                .update(cx, |editor, _| editor.set_composer_skin(&self.skin));
+            a.requests
+                .update(cx, |view, cx| view.set_skin(self.skin.clone(), cx));
+        }
+    }
+
+    pub(super) fn cancel_aside_confirmation(&mut self) -> bool {
+        let generation = self.drawer_token().map(|t| t.drawer_generation);
+        let mut cancelled = false;
+        for a in &mut self.composer.continuation.asides {
+            cancelled |= a.abandon_confirm_generation.is_some()
+                && a.abandon_confirm_generation == generation;
+            a.abandon_confirm_generation = None;
+        }
+        cancelled
+    }
+
+    pub(super) fn focus_selected_aside(&self, w: &mut Window, cx: &App) {
+        if let Some(a) = self.selected_aside()
+            && !matches!(
+                a.phase,
+                AsidePhase::Closing | AsidePhase::ShutdownUnconfirmed
+            )
+        {
+            w.focus(&a.editor.read(cx).focus);
+        } else if let Some(focus) = &self.composer.drawer.0.borrow().focus {
+            w.focus(focus);
+        }
+    }
+
+    fn select_aside(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_aside_confirmation();
+        self.composer.continuation.selected_aside = Some(id.clone());
+        self.drawer_next(events::sequence(), id);
+        for a in &self.composer.continuation.asides {
+            a.viewing_bottom.set(false);
+        }
+        if let Some(index) = self.composer.continuation.asides.iter().position(|a| {
+            Some(&a.identity.aside_id) == self.composer.continuation.selected_aside.as_ref()
+        }) {
+            self.composer
+                .continuation
+                .aside_tab_scroll
+                .scroll_to_item(index);
+        }
+        self.focus_selected_aside(w, cx);
+        cx.notify();
+    }
+
+    pub(super) fn aside_tab_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if e.keystroke.key != "tab" || !e.keystroke.modifiers.control {
+            return false;
+        }
+        let s = &self.composer.continuation;
+        if s.asides.is_empty() {
+            return false;
+        }
+        let current = s
+            .asides
+            .iter()
+            .position(|a| Some(&a.identity.aside_id) == s.selected_aside.as_ref())
+            .unwrap_or(0);
+        let next = if e.keystroke.modifiers.shift {
+            (current + s.asides.len() - 1) % s.asides.len()
+        } else {
+            (current + 1) % s.asides.len()
+        };
+        self.select_aside(s.asides[next].identity.aside_id.clone(), w, cx);
+        w.prevent_default();
+        cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn aside_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.composer.continuation;
+        let l = self.strip_locale;
+        let p = crate::right_drawer::DrawerPalette::for_skin(&self.skin);
+        let mut tabs = div()
+            .id("aside-tabs")
+            .debug_selector(|| "aside-tabs".into())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_scroll()
+            .track_scroll(&s.aside_tab_scroll)
+            .flex()
+            .items_center()
+            .gap(px(4.));
+        for (n, tab) in s.asides.iter().enumerate() {
+            let id = tab.identity.aside_id.clone();
+            let identity = tab.identity.clone();
+            let selected = Some(&id) == s.selected_aside.as_ref();
+            let title = tab
+                .rows
+                .iter()
+                .find(|r| r.user)
+                .map(|r| {
+                    r.text
+                        .chars()
+                        .take(64)
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("{} {}", l.text("旁聊", "Chat"), n + 1));
+            tabs = tabs.child(
+                div()
+                    .id(("aside-tab", n))
+                    .debug_selector(move || format!("aside-tab-{n}"))
+                    .flex_none()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .text_color(rgba(if selected { p.accent } else { p.secondary }))
+                    .when(selected, |d| d.bg(rgba(p.accent_soft)))
+                    .hover(|d| d.bg(rgba(p.muted_bg)))
+                    .cursor_pointer()
+                    .when(tab.unread.get(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgba(p.accent)),
+                        )
+                    })
+                    .child(div().max_w(px(108.)).truncate().child(title))
+                    .child(
+                        div()
+                            .id(("aside-close", n))
+                            .debug_selector(move || format!("aside-close-{n}"))
+                            .flex_none()
+                            .size(px(16.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child("×")
+                            .hover(|d| d.bg(rgba(p.muted_bg)))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                cx.stop_propagation();
+                                v.close_aside(identity.clone(), cx);
+                                if v.drawer_token().is_none() {
+                                    w.focus(&v.input.focus);
+                                } else {
+                                    v.focus_selected_aside(w, cx);
+                                }
+                            })),
+                    )
+                    .on_click(cx.listener(move |v, _, w, cx| v.select_aside(id.clone(), w, cx))),
+            );
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(tabs)
+            .child(
+                Button::new("aside-add")
+                    .debug_selector(|| "aside-add".into())
+                    .ghost()
+                    .small()
+                    .flex_none()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .label("+")
+                    .disabled(s.asides.len() >= 5)
+                    .tooltip(l.text(
+                        "每卡最多 5 个标签，全应用最多 8 个存活旁聊",
+                        "Up to 5 tabs per card, 8 live chats per app",
+                    ))
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.cancel_aside_confirmation();
+                        v.new_aside(cx);
+                        if let Some(index) = v.composer.continuation.asides.len().checked_sub(1) {
+                            v.composer
+                                .continuation
+                                .aside_tab_scroll
+                                .scroll_to_item(index);
+                        }
+                        v.focus_selected_aside(w, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn aside_body(&self, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let token = self.drawer_token()?;
         let s = &self.composer.continuation;
         let l = self.strip_locale;
         let st = ConversationStyle::resolve(&self.skin);
+        let p = crate::right_drawer::DrawerPalette::for_skin(&self.skin);
         let a = self.selected_aside()?;
-        let mut tabs = div().flex().flex_wrap().gap(px(4.)).items_center();
-        for (n, tab) in s.asides.iter().enumerate() {
-            let id = tab.identity.aside_id.clone();
-            let identity = tab.identity.clone();
-            let selected = Some(&id) == s.selected_aside.as_ref();
-            let title = tab.rows.iter().find(|row| row.user)
-                .map(|row| row.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(12).collect::<String>())
-                .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| format!("{} {}", l.text("旁聊", "Chat"), n + 1));
-            tabs = tabs.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .rounded(px(7.))
-                    .when(selected, |r| r.bg(rgba(st.selector_bg)))
-                    .child(
-                        Button::new(("aside-tab", n))
-                            .debug_selector(move || format!("aside-tab-{n}"))
-                            .ghost()
-                            .small()
-                            .label(format!(
-                                "{}{}",
-                                title,
-                                if tab.unread.get() { " ●" } else { "" }
-                            ))
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.composer.continuation.selected_aside = Some(id.clone());
-                                v.drawer_next(events::sequence(), id.clone());
-                                for a in &v.composer.continuation.asides {
-                                    a.viewing_bottom.set(false);
-                                }
-                                if let Some(a) = v.selected_aside() {
-                                    w.focus(&a.editor.read(cx).focus);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(("aside-close", n))
-                            .ghost()
-                            .small()
-                            .label("×")
-                            .on_click(
-                                cx.listener(move |v, _, _, cx| v.close_aside(identity.clone(), cx)),
-                            ),
-                    ),
-            );
-        }
-        tabs = tabs.child(
-            Button::new("aside-add")
-                .debug_selector(|| "aside-add".into())
-                .ghost()
-                .small()
-                .label("+")
-                .disabled(s.asides.len() >= 5)
-                .tooltip(l.text("每卡最多 5 个标签，全应用最多 8 个存活旁聊", "Up to 5 tabs per card, 8 live chats per app"))
-                .on_click(cx.listener(|v, _, w, cx| {
-                    v.new_aside(cx);
-                    if let Some(a) = v.selected_aside() {
-                        w.focus(&a.editor.read(cx).focus);
-                    }
-                })),
-        );
         let bottom = a.scroll.max_offset().height + a.scroll.offset().y <= px(1.);
-        a.viewing_bottom
-            .set(a.editor.read(cx).focus.is_focused(w) && bottom);
+        a.viewing_bottom.set(
+            bottom
+                && (a.editor.read(cx).focus.is_focused(w)
+                    || a.requests_focus.contains_focused(w, cx)),
+        );
         if a.viewing_bottom.get() && a.unread.replace(false) {
             self.composer.drawer.notify(cx);
         }
@@ -2158,84 +2677,134 @@ impl ConversationView {
             .track_scroll(&a.scroll)
             .flex()
             .flex_col()
-            .gap(px(10.));
+            .gap(px(14.))
+            .px(px(14.))
+            .py(px(14.))
+            .text_color(rgba(p.text));
+        if a.phase == AsidePhase::DraftOnly && a.rows.is_empty() {
+            body = body.child(div().id("aside-empty").debug_selector(|| "aside-empty".into())
+                .flex_none().mt(px(28.)).p(px(14.)).rounded(px(12.)).bg(rgba(p.muted_bg)).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(l.text("开始一段独立旁聊", "Start a side chat")))
+                .child(div().text_size(px(12.)).line_height(px(18.)).text_color(rgba(p.secondary)).child(l.text(
+                    "带入主会话已完成内容进行快速追问，回答不会干扰主任务；关闭标签或重启应用后自动清除。服务商可能保留原始日志。",
+                    "Ask about completed main-chat context without interrupting the task. Tabs clear when closed or after quitting. Providers may retain logs."))));
+        }
         for (n, row) in a.rows.iter().enumerate() {
+            let text = crate::conversation_view::replay::selectable_text(
+                format!("aside-line-{n}").into(),
+                &row.text,
+                w,
+                cx,
+            );
             body = body.child(
                 div()
                     .flex_none()
-                    .p(px(8.))
-                    .when(row.user, |r| r.bg(rgba(st.user_bubble)).rounded(px(10.)))
-                    .child(crate::conversation_view::replay::selectable_text(
-                        format!("aside-line-{n}").into(),
-                        &row.text,
-                        w,
-                        cx,
-                    )),
+                    .w_full()
+                    .flex()
+                    .when(row.user, |d| d.justify_end())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(relative(1.))
+                            .when(!row.user, |d| d.flex_1())
+                            .when(row.user, |d| {
+                                d.max_w(relative(0.86))
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .bg(rgba(st.user_bubble))
+                                    .rounded(px(14.))
+                            })
+                            .child(text),
+                    ),
             );
             if !row.user {
                 let answer = row.text.clone();
                 let lease = token.clone();
                 body = body.child(
-                    Button::new(("bring-back", n))
-                        .debug_selector(move || format!("bring-back-{n}"))
-                        .ghost()
-                        .small()
-                        .label(l.text("带回主输入框 ↵", "Add to main draft ↵"))
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            if v.aside_bring_back(&lease, &answer, cx) {
-                                w.focus(&v.input.focus);
-                            }
-                        })),
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Button::new(("bring-back", n))
+                                .debug_selector(move || format!("bring-back-{n}"))
+                                .ghost()
+                                .small()
+                                .label(l.text("带回主输入框 ↵", "Add to main draft ↵"))
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if v.aside_bring_back(&lease, &answer, cx) {
+                                        w.focus(&v.input.focus);
+                                    }
+                                })),
+                        ),
                 );
             }
         }
         if let Some(error) = &a.error {
-            body = body.child(div().text_color(rgba(st.warning)).child(error.clone()));
+            body = body.child(
+                div()
+                    .flex_none()
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(rgba(p.warning_bg))
+                    .text_color(rgba(p.warning_text))
+                    .child(error.clone()),
+            );
         }
         let mut main = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .p(px(12.))
             .gap(px(8.))
-            .child(tabs)
-            .child(
+            .child(body);
+        if s.asides.len() >= 5
+            || a.error.as_ref().is_some_and(|e| {
+                matches!(
+                    e.as_str(),
+                    "每张卡片最多 5 个旁聊标签，请先关闭不用的标签。"
+                        | "最多同时运行 8 个旁聊，请先关闭不用的旁聊并确认退出。"
+                )
+            })
+        {
+            main = main.child(
                 div()
+                    .mx(px(12.))
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(rgba(p.warning_bg))
                     .text_size(px(12.))
-                    .text_color(rgba(st.secondary))
+                    .text_color(rgba(p.warning_text))
                     .child(l.text(
-                        "临时旁聊不随应用重启恢复。服务商可能保留原始日志。",
-                        "Tabs disappear after quitting. Providers may retain their own logs.",
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgba(st.warning))
-                    .child(a.permission.clone()),
-            )
-            .child(body)
-            .when(s.asides.len() >= 5, |r| {
-                r.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgba(st.warning))
-                        .child(l.text(
                         "每卡最多 5 个标签；全应用最多 8 个存活旁聊。请先关闭不用的旁聊。",
                         "Up to 5 tabs per card and 8 live chats per app. Close unused chats first.",
                     )),
-                )
-            });
+            );
+        }
         if a.requests.read(cx).pinned_request.is_some() {
             main = main.child(
                 div()
+                    .track_focus(&a.requests_focus)
                     .max_h(relative(0.6))
                     .min_h_0()
                     .child(a.requests.clone()),
             );
         }
-        if a.phase == AsidePhase::ShutdownUnconfirmed {
+        if a.phase == AsidePhase::Closing {
+            main = main.child(
+                div()
+                    .id("aside-closing")
+                    .debug_selector(|| "aside-closing".into())
+                    .min_h(px(96.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
+                    .text_color(rgba(p.secondary))
+                    .child(l.text("正在关闭旁聊…", "Closing side chat…")),
+            );
+        } else if a.phase == AsidePhase::ShutdownUnconfirmed {
             let identity = a.identity.clone();
             main = main.child(
                 Button::new("aside-reclaim")
@@ -2244,32 +2813,40 @@ impl ConversationView {
                     .small()
                     .label(l.text("重试强制清理", "Retry force cleanup"))
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        v.cancel_aside_confirmation();
                         v.continuity(
                             Action::ForceReclaim {
                                 identity: identity.clone(),
                             },
                             cx,
-                        )
+                        );
                     })),
             );
             if a.can_abandon_remote {
                 let identity = a.identity.clone();
-                let confirmed = a.abandon_confirm;
+                let lease = token.clone();
+                let confirmed = a.abandon_confirm_generation == Some(token.drawer_generation);
                 main = main
-                    .child(div().text_color(rgba(st.warning)).child(l.text(
-                        "本地连接已断开，远端进程可能尚未结束。",
-                        "Local connection closed; remote work may still be running.",
-                    )))
+                    .child(
+                        div()
+                            .mx(px(12.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgba(p.warning_bg))
+                            .text_color(rgba(p.warning_text))
+                            .text_size(px(12.))
+                            .child(l.text(
+                                "本地连接已断开，远端进程可能尚未结束。",
+                                "Local connection closed; remote work may still be running.",
+                            )),
+                    )
                     .child(
                         Button::new("aside-abandon")
                             .debug_selector(|| "aside-abandon".into())
                             .ghost()
                             .small()
                             .label(if confirmed {
-                                l.text(
-                                    "确认强制放弃远端跟踪并释放本地名额",
-                                    "Confirm abandon tracking and release local slot",
-                                )
+                                l.text("确认放弃远端跟踪", "Confirm abandon remote tracking")
                             } else {
                                 l.text(
                                     "强制放弃远端跟踪并释放本地名额…",
@@ -2277,7 +2854,15 @@ impl ConversationView {
                                 )
                             })
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                if confirmed {
+                                if !v.drawer_accepts(&lease) {
+                                    return;
+                                }
+                                let still_confirmed = v.selected_aside().is_some_and(|a| {
+                                    a.identity == identity
+                                        && a.abandon_confirm_generation
+                                            == Some(lease.drawer_generation)
+                                });
+                                if still_confirmed {
                                     v.continuity(
                                         Action::AbandonRemote {
                                             identity: identity.clone(),
@@ -2291,73 +2876,79 @@ impl ConversationView {
                                     .iter_mut()
                                     .find(|a| a.identity == identity)
                                 {
-                                    a.abandon_confirm = true;
+                                    a.abandon_confirm_generation = Some(lease.drawer_generation);
                                     cx.notify();
                                 }
                             })),
                     );
+                if confirmed {
+                    main = main.child(
+                        Button::new("aside-abandon-cancel")
+                            .debug_selector(|| "aside-abandon-cancel".into())
+                            .ghost()
+                            .small()
+                            .label(l.text("取消", "Cancel"))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.cancel_aside_confirmation();
+                                cx.notify();
+                            })),
+                    );
+                }
             }
-        } else if !matches!(a.phase, AsidePhase::Closing) {
+        } else {
             let busy = matches!(
                 a.phase,
                 AsidePhase::Starting | AsidePhase::Running | AsidePhase::WaitingRequest
             );
             let identity = a.identity.clone();
-            main = main
+            let lease = token.clone();
+            let mut toolbar = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
                 .child(
                     div()
-                        .h(px(90.))
-                        .flex_none()
-                        .bg(rgba(st.input_bg))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(rgba(st.input_border))
-                        .child(a.editor.clone())
-                        .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
-                            // RenameInput consumes Escape itself. Cancel only its
-                            // marked range before the event reaches the editor.
-                            if e.keystroke.key == "escape" && v.cancel_focused_ime(w, cx) {
-                                return;
-                            }
-                            if e.keystroke.key == "enter"
-                                && !e.keystroke.modifiers.shift
-                                && v.selected_aside()
-                                    .is_some_and(|a| !a.editor.read(cx).composing())
-                            {
-                                v.aside_send(cx);
-                                cx.stop_propagation();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("side-send")
-                        .debug_selector(|| "side-send".into())
-                        .primary()
-                        .small()
-                        .label(if busy {
-                            l.text("停止旁聊", "Stop aside")
-                        } else {
-                            l.text("发送", "Send")
-                        })
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if busy {
-                                v.continuity(
-                                    Action::StopAside {
-                                        identity: identity.clone(),
-                                    },
-                                    cx,
-                                );
-                            } else {
-                                v.aside_send(cx);
-                            }
-                        })),
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(rgba(p.warning_text)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgba(p.secondary))
+                                .child(if a.permission.trim().is_empty() {
+                                    l.text(
+                                        "临时会话 · Enter 发送",
+                                        "Temporary chat · Enter to send",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    a.permission.clone()
+                                }),
+                        ),
                 );
             if !busy && a.rows.last().is_some_and(|r| !r.user) {
                 let identity = a.identity.clone();
-                main = main.child(
+                toolbar = toolbar.child(
                     Button::new("side-keep")
+                        .debug_selector(|| "side-keep".into())
                         .ghost()
                         .small()
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(p.border))
                         .label(l.text("保留为分支", "Keep as branch"))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.continuity(
@@ -2369,6 +2960,82 @@ impl ConversationView {
                         })),
                 );
             }
+            toolbar = toolbar.child(
+                div()
+                    .id("side-send")
+                    .debug_selector(|| "side-send".into())
+                    .flex_none()
+                    .size(px(28.))
+                    .rounded_full()
+                    .bg(rgba(if busy { p.warning_text } else { p.accent }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(
+                        svg()
+                            .path(if busy {
+                                "icons/pause.svg"
+                            } else {
+                                "icons/arrow-up.svg"
+                            })
+                            .size(px(14.))
+                            .text_color(rgba(if busy { p.on_warning } else { p.on_accent })),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if busy {
+                            v.continuity(
+                                Action::StopAside {
+                                    identity: identity.clone(),
+                                },
+                                cx,
+                            );
+                        } else {
+                            v.aside_send(cx);
+                        }
+                    })),
+            );
+            main = main.child(
+                div()
+                    .flex_none()
+                    .mx(px(12.))
+                    .mb(px(12.))
+                    .rounded(px(14.))
+                    .bg(rgba(st.input_bg))
+                    .border_1()
+                    .border_color(rgba(p.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .pb(px(8.))
+                    .child(
+                        div()
+                            .debug_selector(|| "aside-editor-area".into())
+                            .min_h(px(46.))
+                            .max_h(px(120.))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(a.editor.clone())
+                            .capture_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
+                                if e.keystroke.key == "escape" {
+                                    v.escape_drawer(&lease, w, cx);
+                                    return;
+                                }
+                                if e.keystroke.key == "enter"
+                                    && !e.keystroke.modifiers.shift
+                                    && v.selected_aside()
+                                        .is_some_and(|a| !a.editor.read(cx).composing())
+                                {
+                                    v.aside_send(cx);
+                                    w.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            })),
+                    )
+                    .child(div().px(px(10.)).child(toolbar)),
+            );
         }
         Some(main.into_any_element())
     }
@@ -2376,6 +3043,15 @@ impl ConversationView {
 
 #[cfg(test)]
 impl ConversationView {
+    pub(super) fn aside_confirming_for_test(&self) -> bool {
+        self.drawer_token().is_some_and(|t| self.selected_aside().is_some_and(|a|
+            a.abandon_confirm_generation == Some(t.drawer_generation)))
+    }
+
+    pub(super) fn aside_preview_for_test(&self) -> bool {
+        self.composer.continuation.preview.is_some()
+    }
+
     pub(super) fn aside_test_ids(&self) -> Vec<AsideIdentity> {
         self.composer
             .continuation
@@ -2398,5 +3074,17 @@ impl ConversationView {
             .iter()
             .map(|a| a.requests.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+impl State {
+    pub(super) fn skill_status(&self) -> (bool, Option<&str>, bool) {
+        (self.skill_verifying, self.skill_error.as_deref(), self.focus)
+    }
+
+    pub(super) fn archive_status(&self) -> (usize, Option<&str>, Option<&str>, ScrollHandle) {
+        (self.archive_pending.len(), self.archive_loading_id.as_deref(),
+         self.archive_error.as_deref(), self.archive_scroll.clone())
     }
 }

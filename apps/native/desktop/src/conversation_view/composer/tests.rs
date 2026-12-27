@@ -5641,9 +5641,1285 @@ fn aside_failed_close_ipc_preserves_retry_without_entering_closing() {
         assert!(v.drawer_token().is_some());
         assert_eq!(v.aside_badge(cx), Some((1, AsideStatus::Selected)));
         v.composer.request = Some(Arc::new(|_| true));
-        v.aside_test_close(identity, cx);
-        assert!(v.drawer_token().is_none());
+        v.aside_test_close(identity.clone(), cx);
+        // v2.3 keeps recovery reachable until the worker confirms shutdown.
+        assert!(v.drawer_token().is_some());
         assert_eq!(v.aside_badge(cx), Some((1, AsideStatus::Running)));
+        v.receive_continuation(matou_native_runtime::conversation::continuation::Update::AsideClosed { identity }, cx);
+        assert!(v.drawer_token().is_none());
+        assert_eq!(v.aside_badge(cx), None);
         assert_eq!(v.input.draft.read(cx).text, "main");
     });
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_skill_changed_body_requires_another_explicit_check() {
+    let mut h = Harness::new("draft");
+    h.update(|v, _, cx| {
+        let key = v.composer.key(3);
+        for (expand, text) in [(false, "initial"), (true, "changed")] {
+            v.request_skill_text(Some(key.clone()), expand, cx);
+            v.skill_read(
+                7,
+                v.drawer_token().unwrap().request_id,
+                Some(text.into()),
+                cx,
+            );
+        }
+        assert_eq!(v.input.draft.read(cx).text, "draft");
+        assert!(matches!(&v.composer.drawer.0.borrow().panel,
+            RightDrawer::SkillPreview { body, .. } if body == "changed"));
+    });
+}
+#[::core::prelude::v1::test]
+fn right_drawer_files_selector_back_revokes_picker_and_reloads_inflight_page() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("readme.txt"), "preview").unwrap();
+    let mut h = Harness::new("preserve");
+    h.update(|v, _, cx| {
+        v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+        v.open_project_browser(cx);
+        v.enter_files_directories(cx);
+        let picker = v.drawer_token().unwrap();
+        assert!(v.exit_files_directories(cx));
+        assert!(!v.drawer_accepts(&picker));
+        assert!(!v.exit_files_directories(cx));
+    });
+    h.cx.run_until_parked();
+    h.click("project-file-0");
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("project-preview").is_some());
+    h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "preserve"));
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_files_selector_preserves_preview_and_escape_returns_before_closing() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("readme.txt"), "preview").unwrap();
+    let mut h = Harness::new("preserve");
+    h.update(|v, _, cx| {
+        v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+        v.open_project_browser(cx);
+    });
+    h.cx.run_until_parked();
+    h.click("project-file-0");
+    h.cx.run_until_parked();
+    h.click("browse-roots");
+    h.update(|v, _, cx| {
+        let picker = v.drawer_token().unwrap();
+        // A repeated entry cannot replace the saved preview with the selector itself.
+        v.enter_files_directories(cx);
+        assert_eq!(v.drawer_token(), Some(picker));
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("project-preview").is_some());
+    h.update(|v, _, _| assert!(v.drawer_token().is_some()));
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, _, _| assert!(v.drawer_token().is_none()));
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_files_external_previews_cannot_attach_and_root_failure_can_recover() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "local").unwrap();
+    std::fs::write(outside.path().join("a.txt"), "outside").unwrap();
+    ::image::RgbaImage::new(1, 1)
+        .save(outside.path().join("b.png"))
+        .unwrap();
+    let mut h = Harness::new("preserve");
+    h.update(|v, _, cx| {
+        let mut snap = snapshot(ProviderId::Codex, 2);
+        snap.references = true;
+        snap.entries
+            .push(entry("project-file", "project", Kind::File));
+        snap.entries.push(entry("image", "image", Kind::File));
+        v.install_composer(snap, cx);
+        v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+        v.open_project_browser(cx);
+    });
+    h.cx.run_until_parked();
+    h.click("project-file-0");
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("file-use-path").is_some());
+    assert!(h.visual.debug_bounds("file-use-image").is_none());
+    // GPUI retains old selector bounds between frames. Use a fresh window so
+    // a previously visible local action cannot satisfy an external-page check.
+    let mut h = Harness::new("preserve");
+    h.update(|v, _, cx| {
+        let mut snap = snapshot(ProviderId::Codex, 2);
+        snap.references = true;
+        snap.entries
+            .push(entry("project-file", "project", Kind::File));
+        snap.entries.push(entry("image", "image", Kind::File));
+        v.install_composer(snap, cx);
+        v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+        v.open_project_browser(cx);
+    });
+    h.cx.run_until_parked();
+    h.update(|v, _, cx| v.open_project_root(Some(outside.path().into()), cx));
+    h.cx.run_until_parked();
+    for n in ["project-file-0", "project-file-1"] {
+        h.click(n);
+        h.cx.run_until_parked();
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        assert!(h.visual.debug_bounds("file-use-path").is_none());
+        assert!(h.visual.debug_bounds("file-use-image").is_none());
+        h.update(|v, _, cx| v.open_project_root(Some(outside.path().into()), cx));
+        h.cx.run_until_parked();
+    }
+    h.update(|v, _, cx| v.open_project_root(Some(root.path().join("missing")), cx));
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("file-retry").is_some());
+    assert!(h.visual.debug_bounds("file-choose-folder").is_some());
+    h.click("file-choose-folder");
+    h.click("files-dirs-back");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("file-retry").is_some());
+}
+
+#[::core::prelude::v1::test]
+fn aside_closing_keeps_recovery_visible_and_selects_nearest_tab() {
+    use matou_native_runtime::conversation::continuation::{AsidePhase, Update};
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        v.aside_test_add(cx);
+        v.aside_test_add(cx);
+        let ids = v.aside_test_ids();
+        v.receive_continuation(
+            Update::AsideClosed {
+                identity: ids[2].clone(),
+            },
+            cx,
+        );
+        assert_eq!(v.drawer_token().unwrap().source_version, ids[1].aside_id);
+        v.receive_continuation(aside_snapshot(ids[1].clone(), None, 0), cx);
+        v.aside_test_close(ids[0].clone(), cx);
+        v.aside_test_close(ids[1].clone(), cx);
+        assert!(
+            v.drawer_token().is_some(),
+            "Closing must remain visible for a failed shutdown"
+        );
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, w, cx| {
+        assert!(
+            v.composer
+                .drawer
+                .0
+                .borrow()
+                .focus
+                .as_ref()
+                .unwrap()
+                .is_focused(w)
+        );
+        let mut snapshot = aside_snapshot(v.aside_test_ids()[0].clone(), None, 0);
+        if let Update::AsideSnapshot {
+            phase,
+            error,
+            can_abandon_remote,
+            ..
+        } = &mut snapshot
+        {
+            *phase = AsidePhase::ShutdownUnconfirmed;
+            *error = Some("remote may remain".into());
+            *can_abandon_remote = true;
+        }
+        v.receive_continuation(snapshot, cx);
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, w, _| {
+        assert!(
+            v.composer
+                .drawer
+                .0
+                .borrow()
+                .focus
+                .as_ref()
+                .unwrap()
+                .is_focused(w)
+        )
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_second_escape_dismisses_and_restores_main_focus() {
+    let mut h = Harness::new("keep");
+    h.update(|v, _, cx| v.open_asides(cx));
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, w, cx| {
+        v.aside_editor_for_test().update(cx, |e, cx| {
+            e.replace_and_mark_text_in_range(None, "pin", None, w, cx)
+        })
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, _, cx| {
+        assert!(!v.aside_editor_for_test().read(cx).composing());
+        assert!(v.drawer_token().is_some());
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, _| {
+        assert!(v.drawer_token().is_none());
+        assert!(v.input.focus.is_focused(w));
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_shift_enter_preserves_multiline_draft_across_keyboard_tabs() {
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| v.open_asides(cx));
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.visual.simulate_input("first");
+    h.visual.simulate_keystrokes("shift-enter");
+    h.visual.simulate_input("second");
+    h.update(|v, _, cx| {
+        assert_eq!(v.aside_editor_for_test().read(cx).text, "first\nsecond");
+    });
+    h.click("aside-add");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.visual.simulate_keystrokes("ctrl-shift-tab");
+    h.update(|v, _, cx| assert_eq!(v.aside_editor_for_test().read(cx).text, "first\nsecond"));
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn aside_retry_distinguishes_uncreated_worker_from_established_stopped_worker() {
+    use matou_native_runtime::conversation::continuation::{Action, AsidePhase, Update};
+    for established in [false, true] {
+        let mut h = Harness::new("main");
+        h.update(|v, _, cx| {
+            v.open_asides(cx);
+            v.aside_editor_for_test()
+                .update(cx, |e, cx| e.set_model_text("preserve draft".into(), cx));
+            v.aside_test_send(cx);
+        });
+        let (identity, send_id) = match h.requests.lock().unwrap().last().unwrap() {
+            ComposerRequest::Continuation {
+                action:
+                    Action::CreateAside {
+                        identity,
+                        send_request_id,
+                        ..
+                    },
+                ..
+            } => (identity.clone(), *send_request_id),
+            _ => panic!("first send must create"),
+        };
+        h.update(|v, _, cx| {
+            // In the stopped-worker case runtime emits Error then its real snapshot.
+            v.receive_continuation(
+                Update::AsideError {
+                    identity: identity.clone(),
+                    send_request_id: Some(send_id),
+                    message: "first send interrupted".into(),
+                },
+                cx,
+            );
+            if established {
+                v.receive_continuation(aside_snapshot(identity.clone(), None, 0), cx);
+            }
+            assert_eq!(v.aside_editor_for_test().read(cx).text, "preserve draft");
+            v.aside_test_send(cx);
+        });
+        let log = h.requests.lock().unwrap();
+        assert!(match log.last().unwrap() {
+            ComposerRequest::Continuation {
+                action: Action::Ask { .. },
+                ..
+            } => established,
+            ComposerRequest::Continuation {
+                action: Action::CreateAside { .. },
+                ..
+            } => !established,
+            _ => false,
+        });
+        drop(log);
+        if established {
+            h.update(|v, _, cx| {
+                // A snapshot proving creation must also protect an error arriving afterward.
+                let mut snapshot = aside_snapshot(identity.clone(), None, 0);
+                if let Update::AsideSnapshot { phase, .. } = &mut snapshot {
+                    *phase = AsidePhase::Starting;
+                }
+                v.receive_continuation(snapshot, cx);
+            });
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn aside_keep_branch_cancel_preview_keeps_live_thread_and_draft() {
+    use matou_native_runtime::conversation::continuation::Action;
+    let mut h = Harness::new("main");
+    h.visual.simulate_resize(size(px(1200.), px(800.)));
+    let mut before = vec![];
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        before = v.aside_test_ids();
+        v.receive_continuation(aside_snapshot(before[0].clone(), None, 1), cx);
+        v.aside_editor_for_test()
+            .update(cx, |e, cx| e.set_model_text("next question".into(), cx));
+    });
+    h.click("side-keep");
+    assert!(matches!(
+        h.requests.lock().unwrap().last(),
+        Some(ComposerRequest::Continuation {
+            action: Action::KeepAside { .. },
+            ..
+        })
+    ));
+    h.update(|v, _, cx| {
+        use matou_native_runtime::conversation::continuation::{Preview, Purpose, Update};
+        v.receive_continuation(
+            Update::Preview(Preview {
+                ticket: "aside-keep".into(),
+                purpose: Purpose::Branch,
+                source: "side chat".into(),
+                count: 1,
+                last: "reply".into(),
+                edit: String::new(),
+                native: false,
+                partial: false,
+                attachments: false,
+                files: vec![],
+                files_unavailable: None,
+                worktree: None,
+            }),
+            cx,
+        );
+    });
+    h.update(|v, _, _| {
+        assert!(v.aside_preview_for_test());
+        assert_eq!(v.drawer_token().unwrap().kind, DrawerKind::Aside);
+    });
+    h.click("context-dismiss");
+    h.update(|v, _, _| assert!(!v.aside_preview_for_test()));
+    h.update(|v, _, cx| {
+        v.receive_continuation(
+            matou_native_runtime::conversation::continuation::Update::Cancelled,
+            cx,
+        );
+        assert_eq!(v.drawer_token().unwrap().kind, DrawerKind::Aside);
+        assert_eq!(v.aside_test_ids(), before);
+        assert_eq!(v.aside_editor_for_test().read(cx).text, "next question");
+        assert_eq!(v.input.draft.read(cx).text, "main");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_confirmation_expires_on_tab_change_cross_card_and_escape() {
+    use matou_native_runtime::conversation::continuation::{AsidePhase, Update};
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        v.aside_test_add(cx);
+        let id = v.aside_test_ids()[1].clone();
+        let mut snapshot = aside_snapshot(id, None, 0);
+        if let Update::AsideSnapshot {
+            phase,
+            can_abandon_remote,
+            ..
+        } = &mut snapshot
+        {
+            *phase = AsidePhase::ShutdownUnconfirmed;
+            *can_abandon_remote = true;
+        }
+        v.receive_continuation(snapshot, cx);
+    });
+    h.click("aside-abandon");
+    h.click("aside-tab-0");
+    h.click("aside-tab-1");
+    h.update(|v, _, _| assert!(!v.aside_confirming_for_test()));
+    h.click("aside-abandon");
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, _, _| {
+        assert!(
+            v.drawer_token().is_some(),
+            "first Esc exits danger confirmation"
+        )
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, _, _| assert!(!v.aside_confirming_for_test()));
+    h.click("aside-abandon");
+    h.update(|v, _, cx| {
+        // Replacing the shared drawer bypasses this card's dismiss path.
+        assert!(v.aside_confirming_for_test());
+        let other = cx.new(|cx| ConversationView::new(v.skin.clone(), cx));
+        other.update(cx, |b, cx| {
+            b.bind_drawer(v.composer.drawer.clone(), "other");
+            b.session_details("other card".into(), None, vec![], false, vec![], cx);
+        });
+        v.open_asides(cx);
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, _, _| assert!(!v.aside_confirming_for_test()));
+    h.click("aside-abandon");
+    h.click("drawer-close");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        assert!(!v.aside_confirming_for_test());
+    });
+    assert!(
+        h.requests.lock().unwrap().is_empty(),
+        "no cleanup may be dispatched by a stale confirmation"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn aside_narrow_five_long_titles_keep_add_close_and_keyboard_accessible() {
+    use matou_native_runtime::conversation::continuation::{Line, Update};
+    for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+        let mut h = Harness::new("main");
+        h.visual.simulate_resize(size(px(320.), px(650.)));
+        h.update(|v, _, cx| {
+            v.strip_locale = locale;
+            v.open_asides(cx);
+            for _ in 1..5 {
+                v.aside_test_add(cx);
+            }
+            for id in v.aside_test_ids() {
+                let mut snapshot = aside_snapshot(id, None, 0);
+                if let Update::AsideSnapshot { rows, .. } = &mut snapshot {
+                    *rows = vec![Line {
+                        user: true,
+                        text: "这是一段非常非常长的中文标题 Long English title".into(),
+                        time: None,
+                    }];
+                }
+                v.receive_continuation(snapshot, cx);
+            }
+        });
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        let add = h
+            .visual
+            .debug_bounds("aside-add")
+            .expect("add remains laid out");
+        let close = h
+            .visual
+            .debug_bounds("drawer-close")
+            .expect("close remains laid out");
+        assert!(add.right() <= px(320.) && close.right() <= px(320.));
+        let slots = h.visual.debug_bounds("aside-tabs").unwrap();
+        assert!(slots.right() <= add.left());
+        h.visual.simulate_keystrokes("ctrl-tab");
+        h.update(|v, _, _| {
+            assert_eq!(
+                v.drawer_token().unwrap().source_version,
+                v.aside_test_ids()[0].aside_id
+            )
+        });
+    }
+}
+
+#[::core::prelude::v1::test]
+fn aside_live_editor_and_approval_view_follow_all_skin_changes() {
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        v.aside_test_add(cx);
+        let ids = v.aside_test_ids();
+        let custom = crate::skin_engine::resolve_custom_skin(
+            matou_native_core::skin_pack::parse_and_validate_skin_pack(
+                "crimson-02",
+                include_bytes!("../../../fixtures/skins/crimson-02.matouskin"),
+            )
+            .unwrap(),
+            2,
+            1.,
+        )
+        .unwrap();
+        for skin in [
+            resolve_builtin_skin(AppTheme::Light, 0),
+            resolve_builtin_skin(AppTheme::Dark, 1),
+            custom,
+        ] {
+            v.set_skin(skin.clone(), cx);
+            assert_eq!(v.aside_test_ids(), ids);
+            for nested in v.aside_test_requests() {
+                assert!(Arc::ptr_eq(&nested.read(cx).skin, &skin));
+            }
+            let actual = v.aside_editor_for_test().read(cx).text_color;
+            let expected = cx.new(|cx| {
+                let mut e = crate::rename_input::RenameInput::instructions(
+                    String::new(),
+                    cx.focus_handle(),
+                    cx,
+                );
+                e.set_composer_skin(&skin);
+                e
+            });
+            assert_eq!(actual, expected.read(cx).text_color);
+        }
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_approval_preedit_escape_then_edit_exit_then_drawer_dismiss() {
+    use matou_native_runtime::conversation::continuation::Update;
+    use matou_native_runtime::conversation::{ConversationEvent, EventEnvelope, EventMeta};
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        v.receive_continuation(
+            Update::AsideRequest {
+                identity: v.aside_test_ids()[0].clone(),
+                frame: EventEnvelope {
+                    meta: EventMeta {
+                        card_id: "card".into(),
+                        session_id: "aside".into(),
+                        generation: 1,
+                        sequence: 1,
+                        provider: ProviderId::Codex,
+                    },
+                    event: ConversationEvent::ApprovalRequested {
+                        request_id: "approval".into(),
+                        tool_id: None,
+                        tool: "Write".into(),
+                        input: serde_json::json!({"path":"report"}),
+                        options: vec![],
+                        supports_updated_input: true,
+                    },
+                },
+            },
+            cx,
+        );
+    });
+    let created = std::rc::Rc::new(std::cell::RefCell::new(Vec::<
+        Entity<crate::rename_input::RenameInput>,
+    >::new()));
+    let capture = created.clone();
+    let mut observer = None;
+    h.update(|_, _, cx| {
+        observer = Some(
+            cx.observe_new::<crate::rename_input::RenameInput>(move |_, _, cx| {
+                capture.borrow_mut().push(cx.entity())
+            }),
+        );
+    });
+    h.click("conversation-request-edit");
+    let editor = created
+        .borrow()
+        .last()
+        .expect("approval edit creates real document editor")
+        .clone();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|_, w, cx| {
+        assert!(editor.read(cx).focus.is_focused(w));
+        editor.update(cx, |e, cx| {
+            e.replace_and_mark_text_in_range(None, "zhong", None, w, cx)
+        });
+        assert!(editor.read(cx).composing());
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, cx| {
+        assert!(v.drawer_token().is_some());
+        assert!(!editor.read(cx).composing());
+        assert!(
+            editor.read(cx).focus.is_focused(w),
+            "first Esc retains approval editor"
+        );
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, cx| {
+        assert!(v.drawer_token().is_some());
+        assert!(
+            !editor.read(cx).focus.is_focused(w),
+            "second Esc exits approval edit only"
+        );
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("conversation-request-edit").is_some());
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, _| {
+        assert!(v.drawer_token().is_none());
+        assert!(v.input.focus.is_focused(w));
+    });
+    drop(observer);
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn details_scope_return_preserves_inventory_filter_and_real_related_cards() {
+    let mut h = Harness::new("keep draft");
+    h.update(|v, _, cx| {
+        v.session_details("Current".into(), None, vec![], false, vec![], cx);
+        v.composer.activity_filter = activity::Filter::Attention;
+        v.composer.inspector.inventory = Some(Some(vec![]));
+    });
+    h.click("details-scope");
+    h.update(|v, _, cx| {
+        assert!(v.composer.inspector.pending_return.is_some());
+        v.session_details(
+            "Current".into(),
+            None,
+            vec![],
+            true,
+            vec!["Current".into(), "Second".into(), "Third".into()],
+            cx,
+        );
+        assert_eq!(v.composer.inspector.related.len(), 3);
+        assert!(v.composer.inspector.return_snapshot.is_some());
+    });
+    h.click("details-back");
+    h.update(|v, _, cx| {
+        assert!(!v.composer.inspector.accounts);
+        assert!(v.composer.activity_filter == activity::Filter::Attention);
+        assert!(matches!(v.composer.inspector.inventory, Some(Some(ref rows)) if rows.is_empty()));
+        assert!(v.composer.inspector.reading.is_none());
+        assert_eq!(v.input.draft.read(cx).text, "keep draft");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn details_scope_cancels_mcp_and_rejects_cross_generation_pending_return() {
+    let mut h = Harness::new("");
+    h.update(|v, _, cx| v.session_details("Current".into(), None, vec![], false, vec![], cx));
+    h.click("inspect-mcp");
+    let mut old = None;
+    h.update(|v, _, _| {
+        assert!(v.composer.inspector.reading.is_some());
+        old = v.drawer_token();
+    });
+    h.click("details-scope");
+    h.update(|v, _, cx| {
+        assert!(v.composer.inspector.reading.is_none());
+        assert!(!v.drawer_accepts(old.as_ref().unwrap()));
+        v.receive_composer(
+            matou_native_runtime::protocol::ComposerUpdate::McpInventory {
+                scope: 7,
+                request_id: old.as_ref().unwrap().request_id,
+                entries: Some(vec![]),
+            },
+            cx,
+        );
+        assert!(v.composer.inspector.inventory.is_none());
+        let pending = v.composer.inspector.pending_return.take();
+        v.dismiss_drawer(cx);
+        v.session_details("New".into(), None, vec![], false, vec![], cx);
+        v.composer.inspector.pending_return = pending;
+        v.session_details("New".into(), None, vec![], true, vec!["New".into()], cx);
+        assert!(v.composer.inspector.return_snapshot.is_none());
+        assert!(v.composer.inspector.pending_return.is_none());
+    });
+}
+
+#[::core::prelude::v1::test]
+fn details_rejected_scope_external_account_entry_drops_pending_return() {
+    for command in ["account", "login", "auth", "logout"] {
+        let mut h = Harness::new("");
+        h.update(|v, _, cx| {
+            v.agent_card_action = Some(std::rc::Rc::new(|_, _, _| {}));
+            v.session_details("Current".into(), None, vec![], false, vec![], cx);
+        });
+        h.click("details-scope");
+        h.update(|v, _, cx| {
+            assert!(v.composer.inspector.pending_return.is_some());
+            v.direct_history_command(command, cx);
+            assert!(v.composer.inspector.pending_return.is_none());
+            v.session_details(
+                "Current".into(),
+                None,
+                vec![],
+                true,
+                vec!["Current".into()],
+                cx,
+            );
+            assert!(v.composer.inspector.return_snapshot.is_none());
+        });
+    }
+}
+
+fn details_activity_frames(
+    v: &mut ConversationView,
+    count: usize,
+    approval: bool,
+    cx: &mut Context<ConversationView>,
+) {
+    use matou_native_runtime::conversation::{
+        ConversationEvent as E, EventEnvelope, EventMeta, MessageRole,
+    };
+    v.composer.card = Some("here".into());
+    live_wire(v, cx, 7, 2);
+    for n in 0..count {
+        let event = if approval {
+            E::ApprovalRequested {
+                request_id: format!("approval-{n}"),
+                tool_id: None,
+                tool: "Write".into(),
+                input: serde_json::json!({"path":"example.txt"}),
+                options: vec![],
+                supports_updated_input: false,
+            }
+        } else {
+            E::MessageDone {
+                item_id: format!("message-{n}"),
+                turn_id: "turn".into(),
+                role: MessageRole::Assistant,
+                text: format!("Reply {n}"),
+            }
+        };
+        v.apply(
+            EventEnvelope {
+                meta: EventMeta {
+                    provider: ProviderId::Codex,
+                    card_id: "here".into(),
+                    session_id: "session".into(),
+                    generation: 1,
+                    sequence: n as u64 + 1,
+                },
+                event,
+            },
+            cx,
+        );
+    }
+    v.session_details("Current".into(), None, vec![], false, vec![], cx);
+}
+
+#[::core::prelude::v1::test]
+fn details_wide_activity_stays_open_narrow_and_pending_approval_close() {
+    for (width, approval, stays_open) in [
+        (1200., false, true),
+        (960., false, true),
+        (800., false, false),
+        (1200., true, false),
+    ] {
+        let mut h = Harness::new("keep draft");
+        h.visual.simulate_resize(size(px(width), px(1800.)));
+        h.update(|v, _, cx| details_activity_frames(v, 1, approval, cx));
+        h.click("activity-event-0");
+        h.update(|v, _, cx| {
+            assert_eq!(
+                v.drawer_token().is_some(),
+                stays_open,
+                "width={width}, approval={approval}"
+            );
+            assert_eq!(v.input.draft.read(cx).text, "keep draft");
+            if approval {
+                assert!(v.pinned_request.is_some());
+            }
+        });
+    }
+}
+
+#[::core::prelude::v1::test]
+fn details_activity_limit_shows_only_when_matching_count_exceeds_150() {
+    for (count, truncated) in [(150, false), (151, true)] {
+        let mut h = Harness::new("");
+        h.visual.simulate_resize(size(px(1200.), px(8000.)));
+        h.update(|v, _, cx| details_activity_frames(v, count, false, cx));
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        assert_eq!(h.visual.debug_bounds("activity-limit").is_some(), truncated);
+        assert!(h.visual.debug_bounds("activity-event-149").is_some());
+        assert!(h.visual.debug_bounds("activity-event-150").is_none());
+    }
+}
+
+fn drawer_diff_report(
+    range: matou_native_runtime::protocol::ChangeRange,
+    patch: Option<matou_native_runtime::protocol::GitPatch>,
+) -> matou_native_runtime::protocol::ChangeReport {
+    matou_native_runtime::protocol::ChangeReport {
+        range,
+        patch,
+        version: "test-version".into(),
+        base: Some("main".into()),
+        commits: vec![("abc".into(), "commit".into())],
+        turns: vec![],
+        stale: false,
+    }
+}
+fn drawer_diff_open(h: &mut Harness) {
+    use matou_native_runtime::protocol::{ComposerUpdate, GitChanges, GitPatch};
+    h.update(|v, _, cx| {
+        live_wire(v, cx, 7, 2);
+        let Ok(Plan::Open(key)) = v.composer.plan(v.strip_locale, "/diff") else {
+            panic!()
+        };
+        v.open_diff(key, cx);
+        let request_id = v.drawer_token().unwrap().request_id;
+        let patch = GitPatch {
+            text: "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n".into(),
+            partial: false,
+        };
+        v.receive_composer(
+            ComposerUpdate::Diff {
+                scope: 7,
+                request_id,
+                changes: GitChanges::Patch {
+                    unstaged: patch.clone(),
+                    staged: patch,
+                },
+            },
+            cx,
+        );
+    });
+}
+#[::core::prelude::v1::test]
+fn right_drawer_diff_restores_staged_workspace_after_history_and_cancels_late_quote() {
+    use matou_native_runtime::protocol::{ChangeRange, ComposerUpdate, GitPatch};
+    let mut h = Harness::new("preserve");
+    drawer_diff_open(&mut h);
+    h.click("git-tab-1");
+    h.click("diff-range");
+    h.update(|v, _, cx| {
+        let id = v.drawer_token().unwrap().request_id;
+        v.receive_composer(
+            ComposerUpdate::Change {
+                scope: 7,
+                request_id: id,
+                result: Some(drawer_diff_report(ChangeRange::Workspace, None)),
+            },
+            cx,
+        );
+    });
+    // The hidden patch must not receive keyboard Tab while the range page is visible.
+    h.visual.simulate_keystrokes("tab");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("diff-range-back").is_some());
+    // Commit is the third option after unstaged/staged/branch; pick branch.
+    h.click("range-row-2");
+    h.update(|v, _, cx| {
+        let id = v.drawer_token().unwrap().request_id;
+        let patch = GitPatch {
+            text: "diff --git a/old b/old\n@@ -1 +1 @@\n-before\n+history\n".into(),
+            partial: false,
+        };
+        v.receive_composer(
+            ComposerUpdate::Change {
+                scope: 7,
+                request_id: id,
+                result: Some(drawer_diff_report(ChangeRange::Branch, Some(patch))),
+            },
+            cx,
+        );
+    });
+    h.click("comment-line-3");
+    let mut old_request = 0;
+    h.update(|v, _, _| old_request = v.drawer_token().unwrap().request_id);
+    h.click("diff-scope-reset");
+    h.update(|v, _, cx| {
+        v.receive_composer(
+            ComposerUpdate::Change {
+                scope: 7,
+                request_id: old_request,
+                result: Some(drawer_diff_report(
+                    ChangeRange::Branch,
+                    Some(GitPatch {
+                        text: "late".into(),
+                        partial: false,
+                    }),
+                )),
+            },
+            cx,
+        );
+        assert_eq!(v.input.draft.read(cx).text, "preserve");
+        assert!(matches!(
+            v.composer.diff,
+            Some(diff::Preview::Patches { active: 1, .. })
+        ));
+        assert!(v.drawer_token().is_some());
+    });
+}
+#[::core::prelude::v1::test]
+fn right_drawer_diff_return_revokes_pending_commit_and_uncached_failure_is_retryable() {
+    use matou_native_runtime::protocol::{ChangeRange, ComposerUpdate, GitPatch};
+    let mut h = Harness::new("draft");
+    drawer_diff_open(&mut h);
+    h.click("diff-range");
+    h.update(|v, _, cx| {
+        let id = v.drawer_token().unwrap().request_id;
+        v.receive_composer(
+            ComposerUpdate::Change {
+                scope: 7,
+                request_id: id,
+                result: Some(drawer_diff_report(ChangeRange::Workspace, None)),
+            },
+            cx,
+        );
+    });
+    h.click("range-row-3");
+    let mut late = 0;
+    h.update(|v, _, _| late = v.drawer_token().unwrap().request_id);
+    h.click("diff-range-back");
+    h.update(|v, _, cx| {
+        v.receive_composer(
+            ComposerUpdate::Change {
+                scope: 7,
+                request_id: late,
+                result: Some(drawer_diff_report(
+                    ChangeRange::Commit("abc".into()),
+                    Some(GitPatch {
+                        text: "late".into(),
+                        partial: false,
+                    }),
+                )),
+            },
+            cx,
+        );
+        assert!(v.composer.review.choices.is_none());
+        assert!(matches!(
+            v.composer.diff,
+            Some(diff::Preview::Patches { .. })
+        ));
+        v.composer.workspace_diff_cache = None;
+        let key = v
+            .composer
+            .diff_key
+            .as_ref()
+            .expect("workspace key survives drawer initialization");
+        assert!(v.composer.lookup(key).is_some());
+        v.composer.request = Some(std::sync::Arc::new(|_| false));
+        v.restore_workspace_diff(cx);
+        assert!(matches!(v.composer.diff, Some(diff::Preview::Notice(_))));
+        assert!(v.drawer_token().is_some());
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("diff-retry").is_some());
+    h.update(|v, _, _| v.composer.request = Some(Arc::new(|_| true)));
+    h.click("diff-retry");
+    h.update(|v, _, cx| {
+        assert!(v.composer.diff.is_none());
+        let request_id = v.drawer_token().unwrap().request_id;
+        v.receive_composer(
+            ComposerUpdate::Diff {
+                scope: 7,
+                request_id,
+                changes: matou_native_runtime::protocol::GitChanges::MissingGit,
+            },
+            cx,
+        );
+        assert!(matches!(v.composer.diff, Some(diff::Preview::Notice(_))));
+    });
+}
+#[::core::prelude::v1::test]
+fn right_drawer_diff_all_collapsed_home_end_tab_remain_safe() {
+    let mut h = Harness::new("draft");
+    drawer_diff_open(&mut h);
+    h.click("diff-file-0");
+    h.visual.simulate_keystrokes("end home end tab home end");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("diff-file-0").is_some());
+    h.update(|v, _, _| assert!(v.drawer_token().is_some()));
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_skill_retry_stale_key_ime_and_deferred_focus() {
+    let mut h = Harness::new("draft");
+    h.update(|v, w, cx| {
+        let key = v.composer.key(3);
+        v.request_skill_text(Some(key.clone()), false, cx);
+        v.skill_read(7, v.drawer_token().unwrap().request_id, Some("body".into()), cx);
+        let request = v.composer.request.take();
+        v.request_skill_text(Some(key.clone()), true, cx);
+        assert!(matches!(v.composer.continuation.skill_status(), (false, Some(_), _)));
+        v.composer.request = request;
+        v.composer.catalog.as_mut().unwrap().revision += 1;
+        v.request_skill_text(Some(key.clone()), true, cx);
+        assert!(matches!(v.composer.continuation.skill_status(), (false, Some(s), _) if s.contains("expired")));
+        v.composer.catalog.as_mut().unwrap().revision -= 1;
+        v.request_skill_text(Some(key.clone()), true, cx);
+        let request = v.drawer_token().unwrap();
+        v.request_skill_text(Some(key.clone()), true, cx);
+        assert!(v.drawer_accepts(&request));
+        assert!(v.composer.continuation.skill_status().0);
+        w.focus(&v.input.focus);
+        v.input.draft.update(cx, |e, cx| e.replace_and_mark_text_in_range(None, "pin", None, w, cx));
+        v.skill_read(7, request.request_id, Some("body".into()), cx);
+        assert!(matches!(v.composer.continuation.skill_status(), (false, Some(s), _) if s.contains("composing")));
+        assert!(v.cancel_focused_ime(w, cx));
+        assert_eq!(v.input.draft.read(cx).text, "draft");
+        v.request_skill_text(Some(key), true, cx);
+        v.skill_read(7, v.drawer_token().unwrap().request_id, Some("body".into()), cx);
+        assert!(v.drawer_token().is_none());
+        assert!(v.input.draft.read(cx).text.ends_with("body"));
+        assert!(v.composer.continuation.skill_status().2);
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.update(|v, w, _| assert!(v.input.focus.is_focused(w)));
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_archive_fifo_discards_stale_errors_and_success_even_across_cards() {
+    use matou_native_runtime::conversation::continuation::{Archive, Update};
+    for (fail, switch) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = Harness::new("draft");
+        h.update(|v, _, cx| {
+            let host = DrawerHost::default();
+            v.bind_drawer(host.clone(), "first");
+            v.receive_continuation(
+                Update::Archives(
+                    (0..24)
+                        .map(|i| Archive {
+                            id: i.to_string(),
+                            title: format!("Segment {i}"),
+                            count: 5,
+                        })
+                        .collect(),
+                ),
+                cx,
+            );
+            v.open_drawer(
+                DrawerKind::PreviousSegments,
+                events::sequence(),
+                String::new(),
+                cx,
+            );
+            v.read_archive("A", cx);
+            if switch {
+                let other = cx.new(|cx| ConversationView::new(v.skin.clone(), cx));
+                other.update(cx, |b, cx| {
+                    b.bind_drawer(host.clone(), "second");
+                    b.session_details("Other".into(), None, vec![], false, vec![], cx);
+                });
+                v.open_drawer(
+                    DrawerKind::PreviousSegments,
+                    events::sequence(),
+                    String::new(),
+                    cx,
+                );
+            }
+            v.read_archive("B", cx);
+            assert_eq!(v.composer.continuation.archive_status().0, 2);
+            v.receive_continuation(
+                if fail {
+                    Update::Error("stale".into())
+                } else {
+                    Update::Read {
+                        title: "A".into(),
+                        rows: vec![],
+                        partial: false,
+                    }
+                },
+                cx,
+            );
+            assert!(matches!(
+                v.composer.continuation.archive_status(),
+                (1, Some("B"), None, _)
+            ));
+            assert!(matches!(
+                host.0.borrow().panel,
+                RightDrawer::PreviousSegments { reading: None, .. }
+            ));
+        });
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.update(|v, _, _| {
+            v.composer
+                .continuation
+                .archive_status()
+                .3
+                .set_offset(point(px(0.), px(-100.)))
+        });
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.update(|v,_,cx| {
+            assert_eq!(v.composer.continuation.archive_status().3.offset().y, px(-100.));
+            v.receive_continuation(Update::Read {title:"B".into(), rows:vec![], partial:false}, cx);
+            assert!(matches!(&v.composer.drawer.0.borrow().panel, RightDrawer::PreviousSegments {reading:Some(s),..} if s=="B"));
+        });
+        h.click("segment-back");
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.update(|v, _, _| {
+            let (pending, loading, error, scroll) = v.composer.continuation.archive_status();
+            assert_eq!((pending, loading, error), (0, None, None));
+            assert_eq!(scroll.offset().y, px(-100.));
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[::core::prelude::v1::test]
+fn right_drawer_recording_esc_exits_selectors_then_closes_without_blur() {
+    for kind in [DrawerKind::GitDiff, DrawerKind::Files] {
+        let mut h = Harness::new("draft");
+        h.update(|v, w, cx| {
+            v.composer.card = Some("voice".into());
+            v.open_card_action("dictate", w, cx);
+            v.test_dictation(1, "partial", w, cx);
+            v.open_drawer(kind, events::sequence(), String::new(), cx);
+            if kind == DrawerKind::GitDiff {
+                v.composer.review.choices = Some(drawer_diff_report(
+                    matou_native_runtime::protocol::ChangeRange::Workspace,
+                    None,
+                ));
+                v.composer.diff = Some(diff::Preview::Notice("test"));
+            } else {
+                v.enter_files_directories(cx);
+            }
+        });
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        for open in [true, false] {
+            h.visual.simulate_keystrokes("escape");
+            h.visual.update(|w, cx| w.draw(cx).clear());
+            h.update(|v, w, _| {
+                assert_eq!(v.drawer_token().is_some(), open);
+                assert!(v.composer.review.choices.is_none());
+                assert!(v.voice_active());
+                assert!(v.input.focus.is_focused(w));
+            });
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn aside_multiline_editor_grows_within_compact_box_and_keeps_caret_across_tabs() {
+    let mut h = Harness::new("main");
+    h.update(|v, _, cx| v.open_asides(cx));
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    let short = h.visual.debug_bounds("aside-editor-area").unwrap();
+    assert!(short.size.height >= px(46.) && short.size.height <= px(120.));
+    h.update(|v, _, cx| {
+        v.aside_editor_for_test()
+            .update(cx, |e, cx| e.set_model_text("long line\n".repeat(40), cx))
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    let tall = h.visual.debug_bounds("aside-editor-area").unwrap();
+    assert!(tall.size.height > short.size.height && tall.size.height <= px(120.));
+    h.visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-down left"
+    } else {
+        "ctrl-end left"
+    });
+    h.click("aside-add");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.visual.simulate_keystrokes("ctrl-shift-tab");
+    h.visual.simulate_input("X");
+    h.update(|v, _, cx| {
+        let text = &v.aside_editor_for_test().read(cx).text;
+        assert!(
+            text.ends_with("long lineX\n"),
+            "switching tabs preserves the caret before the final newline: {text:?}"
+        );
+    });
+}
+
+#[::core::prelude::v1::test]
+fn aside_close_button_never_selects_the_tab_being_closed() {
+    let mut h = Harness::new("main");
+    let mut active = String::new();
+    h.update(|v, _, cx| {
+        v.open_asides(cx);
+        v.aside_test_add(cx);
+        active = v.aside_test_ids()[1].aside_id.clone();
+    });
+    h.click("aside-close-0");
+    h.update(|v, _, _| {
+        assert_eq!(v.aside_test_ids().len(), 1);
+        assert_eq!(v.drawer_token().unwrap().source_version, active);
+    });
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_escape_revokes_inflight_quote_and_commit_without_late_navigation() {
+    use matou_native_runtime::protocol::{ChangeRange, ComposerUpdate, GitPatch};
+    for quote in [true, false] {
+        let mut h = Harness::new("keep");
+        drawer_diff_open(&mut h);
+        if quote {
+            h.click("comment-line-3");
+        } else {
+            h.click("diff-range");
+            h.update(|v, _, cx| {
+                let request_id = v.drawer_token().unwrap().request_id;
+                v.receive_composer(
+                    ComposerUpdate::Change {
+                        scope: 7,
+                        request_id,
+                        result: Some(drawer_diff_report(ChangeRange::Workspace, None)),
+                    },
+                    cx,
+                );
+            });
+            h.click("range-row-3");
+        }
+        let mut before = None;
+        h.update(|v, _, _| before = v.drawer_token());
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.visual.simulate_keystrokes("escape");
+        h.update(|v, _, cx| {
+            let old = before.unwrap();
+            assert!(!v.drawer_accepts(&old));
+            let range = if quote {
+                ChangeRange::Unstaged
+            } else {
+                ChangeRange::Commit("abc".into())
+            };
+            let patch = GitPatch {
+                text: "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                partial: false,
+            };
+            v.receive_composer(
+                ComposerUpdate::Change {
+                    scope: 7,
+                    request_id: old.request_id,
+                    result: Some(drawer_diff_report(range, Some(patch))),
+                },
+                cx,
+            );
+            assert_eq!(v.drawer_token().unwrap().kind, DrawerKind::GitDiff);
+            assert!(v.composer.review.choices.is_none());
+            assert!(matches!(
+                v.composer.diff,
+                Some(diff::Preview::Patches { active: 0, .. })
+            ));
+            assert_eq!(v.input.draft.read(cx).text, "keep");
+        });
+    }
+}
+
+#[::core::prelude::v1::test]
+fn right_drawer_folding_middle_file_preserves_later_quote_text_and_line_numbers() {
+    use matou_native_runtime::protocol::{ChangeRange, ComposerUpdate, GitChanges, GitPatch};
+    for (line, expected, number) in [(10, "> -old", 90_000), (11, "> +new", 100_000)] {
+        let mut h = Harness::new("draft");
+        h.visual.simulate_resize(size(px(1000.), px(1000.)));
+        let patch=GitPatch{text: "diff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/m b/m\n@@ -2 +2 @@\n-a\n+b\ndiff --git a/dir/last.rs b/dir/last.rs\n@@ -90000 +100000 @@\n-old\n+new\n".into(),partial:false};
+        h.update(|v, _, cx| {
+            live_wire(v, cx, 7, 2);
+            let Ok(Plan::Open(key)) = v.composer.plan(v.strip_locale, "/diff") else {
+                panic!()
+            };
+            v.open_diff(key, cx);
+            let request_id = v.drawer_token().unwrap().request_id;
+            v.receive_composer(
+                ComposerUpdate::Diff {
+                    scope: 7,
+                    request_id,
+                    changes: GitChanges::Patch {
+                        unstaged: patch.clone(),
+                        staged: patch.clone(),
+                    },
+                },
+                cx,
+            );
+        });
+        h.click("diff-file-1");
+        h.click(if line == 10 {
+            "comment-line-10"
+        } else {
+            "comment-line-11"
+        });
+        h.update(|v, _, cx| {
+            let request_id = v.drawer_token().unwrap().request_id;
+            v.receive_composer(
+                ComposerUpdate::Change {
+                    scope: 7,
+                    request_id,
+                    result: Some(drawer_diff_report(ChangeRange::Unstaged, Some(patch))),
+                },
+                cx,
+            );
+            let text = &v.input.draft.read(cx).text;
+            assert!(
+                text.contains("dir/last.rs")
+                    && text.contains(&number.to_string())
+                    && text.contains(expected),
+                "{text}"
+            );
+            assert!(v.drawer_token().is_none());
+        });
+    }
 }
