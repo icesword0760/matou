@@ -87,6 +87,7 @@ pub struct ClaudeAdapter {
     // Only a fresh session with no attempted work or uncertain writes qualifies.
     settings_only: bool,
     session_busy: Option<bool>,
+    requires_action: bool,
     last_turn_id: Option<String>,
     completed_turns: Vec<String>,
     deferred_end: Option<ConversationEvent>,
@@ -161,6 +162,7 @@ impl ClaudeAdapter {
             background: BackgroundTasks::default(),
             settings_only: false,
             session_busy: None,
+            requires_action: false,
             last_turn_id: None,
             completed_turns: Vec::new(),
             deferred_end: None,
@@ -229,6 +231,7 @@ impl ClaudeAdapter {
         self.background = BackgroundTasks::default();
         self.settings_only = flag == "--session-id";
         self.session_busy = None;
+        self.requires_action = false;
         self.last_turn_id = None;
         self.completed_turns.clear();
         self.deferred_end = None;
@@ -530,6 +533,30 @@ impl ClaudeAdapter {
                     self.compaction.lifecycle(&frame);
                     self.skills.lifecycle(&frame);
                 }
+            ClaudeInbound::Unknown(frame) if frame["type"] == "tool_progress"
+                && self.matches_session(&frame["session_id"])
+                && frame["isReplay"] != true => {
+                    if let Some(tool_id) = frame["tool_use_id"].as_str().filter(|id| !id.is_empty()) {
+                        for resolution in self.permissions.confirm_tool_progress(tool_id) {
+                            self.emit(resolution);
+                        }
+                        let elapsed = frame["elapsed_time_seconds"]
+                            .as_f64()
+                            .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                            .map(|secs| secs.floor() as u64);
+                        if elapsed.is_some() {
+                            self.emit(ConversationEvent::ToolUpdated {
+                                tool_id: tool_id.to_owned(),
+                                name: frame["tool_name"].as_str().map(str::to_owned),
+                                input: None,
+                                activity: Some(crate::conversation::ToolActivityMetadata {
+                                    elapsed_seconds: elapsed,
+                                    ..Default::default()
+                                }),
+                            });
+                        }
+                    }
+                }
             // Local command notices are reported by the operation, never as
             // assistant replies that could also become the last copied answer.
             ClaudeInbound::Assistant(frame) if self.local.running()
@@ -648,11 +675,27 @@ impl ClaudeAdapter {
             match frame["state"].as_str() {
                 Some("idle") => {
                     self.session_busy = Some(false);
+                    self.requires_action = false;
                     self.release_deferred_end();
                     self.expire_completed_turns();
                 }
-                Some("running" | "requires_action") => self.session_busy = Some(true),
-                _ => self.settings_only = false,
+                Some("requires_action") => {
+                    self.session_busy = Some(true);
+                    self.requires_action = true;
+                }
+                Some("running") => {
+                    self.session_busy = Some(true);
+                    let leaving_action = std::mem::replace(&mut self.requires_action, false);
+                    if leaving_action && self.permissions.all_pending_sent_cleanly() {
+                        for resolution in self.permissions.confirm_all_sent() {
+                            self.emit(resolution);
+                        }
+                    }
+                }
+                _ => {
+                    self.requires_action = false;
+                    self.settings_only = false;
+                }
             }
         } else if let Some(event) = self.background.observe(frame, self.last_turn_id.as_deref()) {
             self.emit(event);
@@ -951,11 +994,11 @@ impl ClaudeAdapter {
         outcome: RequestOutcome,
     ) -> Result<(), AdapterError> {
         // A failed write may have placed part of the JSON line on the pipe.
-        self.permissions.mark_sent(id, outcome);
         let written = self.write(&ClaudeOutbound::ControlResponse {
             request_id: id.into(),
             response: Ok(response),
         });
+        self.permissions.mark_sent(id, outcome, written.is_ok());
         self.emit(resolved(id.into(), RequestOutcome::DeliveryUnknown));
         let message = match written {
             Ok(()) => "Claude has not confirmed the answer".into(),

@@ -24,6 +24,7 @@ struct Pending {
     root_turn: Option<String>,
     action: Action,
     sent: Option<RequestOutcome>,
+    write_ok: bool,
 }
 
 pub(super) enum Action {
@@ -130,6 +131,7 @@ impl Permissions {
                 },
                 action: request.action,
                 sent: None,
+                write_ok: false,
             },
         );
     }
@@ -152,10 +154,60 @@ impl Permissions {
         Ok(&entry.action)
     }
 
-    pub fn mark_sent(&mut self, id: &str, outcome: RequestOutcome) {
+    pub fn mark_sent(&mut self, id: &str, outcome: RequestOutcome, write_ok: bool) {
         if let Some(entry) = self.pending.get_mut(id) {
             entry.sent = Some(outcome);
+            entry.write_ok = write_ok;
         }
+    }
+
+    pub fn all_pending_sent_cleanly(&self) -> bool {
+        !self.pending.is_empty()
+            && self
+                .pending
+                .values()
+                .all(|entry| entry.sent.is_some() && entry.write_ok)
+    }
+
+    pub fn confirm_all_sent(&mut self) -> Vec<ConversationEvent> {
+        let mut matched: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(id, entry)| {
+                let outcome = entry.sent.filter(|_| entry.write_ok)?;
+                Some((entry.meta.sequence, id.clone(), outcome))
+            })
+            .collect();
+        matched.sort_by_key(|(seq, _, _)| *seq);
+        matched
+            .into_iter()
+            .map(|(_, id, outcome)| {
+                self.pending.remove(&id);
+                resolved(id, outcome)
+            })
+            .collect()
+    }
+
+    pub fn confirm_tool_progress(&mut self, tool_use_id: &str) -> Vec<ConversationEvent> {
+        let mut matched: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.tool_use_id != tool_use_id {
+                    return None;
+                }
+                let outcome = entry.sent?;
+                Some((entry.meta.sequence, id.clone(), outcome))
+            })
+            .collect();
+        matched.sort_by_key(|(seq, _, _)| *seq);
+        matched
+            .into_iter()
+            .map(|(_, id, outcome)| {
+                self.pending.remove(&id);
+                resolved(id, outcome)
+            })
+            .collect()
     }
 
     pub fn cancel(&mut self, id: &str) -> Option<ConversationEvent> {

@@ -106,6 +106,7 @@ pub struct TimelinePage<'a> {
 /// The read model for a single card. Sequences may restart in each generation.
 pub struct TimelineRequest {
     pub meta: EventMeta,
+    pub tool_id: Option<String>,
     pub kind: RequestKind,
     pub supports_updated_input: bool,
     pub cancel_supported: bool,
@@ -453,13 +454,14 @@ impl Timeline {
                 supports_updated_input,
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Approval, request_id.clone());
-                self.observe_request(&meta, &id, tool_id);
+                self.observe_request(&meta, &id, tool_id.clone());
                 self.insert(id.clone(), sequence, || TimelineKind::Approval {
                     request_id,
                     state: RequestState::Pending,
                 });
                 self.requests.entry(id).or_insert(TimelineRequest {
                     meta,
+                    tool_id,
                     kind: RequestKind::Approval {
                         tool,
                         input,
@@ -476,13 +478,14 @@ impl Timeline {
                 cancel_supported,
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Question, request_id.clone());
-                self.observe_request(&meta, &id, tool_id);
+                self.observe_request(&meta, &id, tool_id.clone());
                 self.insert(id.clone(), sequence, || TimelineKind::Question {
                     request_id,
                     state: RequestState::Pending,
                 });
                 self.requests.entry(id).or_insert(TimelineRequest {
                     meta,
+                    tool_id,
                     kind: RequestKind::Question { questions },
                     supports_updated_input: false,
                     cancel_supported,
@@ -735,6 +738,22 @@ impl Timeline {
 
     pub fn request(&self, id: &TimelineItemId) -> Option<&TimelineRequest> {
         self.requests.get(id)
+    }
+
+    /// Returns `Some(elapsed_seconds)` when this request's linked tool call is
+    /// currently running (`status == None`), or `None` once the tool has ended
+    /// (or if no linked tool exists).
+    pub fn request_running_tool(&self, request: &TimelineRequest) -> Option<Option<u64>> {
+        let tool_id = request.tool_id.as_deref()?;
+        let item_id = self.tools.get(&(request.meta.generation, tool_id.to_owned()))?;
+        match &self.item(item_id)?.kind {
+            TimelineKind::Tool {
+                status: None,
+                detail,
+                ..
+            } => Some(detail.activity.as_ref().and_then(|a| a.elapsed_seconds)),
+            _ => None,
+        }
     }
 
     pub fn item(&self, id: &TimelineItemId) -> Option<&TimelineItem> {

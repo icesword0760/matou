@@ -663,6 +663,7 @@ impl Tool {
             locations: self.locations.clone(),
             replay,
             pending: self.status == ToolCallStatus::Pending,
+            elapsed_seconds: None,
         }
     }
 

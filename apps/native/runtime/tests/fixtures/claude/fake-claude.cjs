@@ -372,6 +372,15 @@ function onLine(line) {
     assert.equal(frame.response.request_id, expectedId);
     assert.equal(frame.response.subtype, 'success');
     if (scenario === 'interrupt-with-unconfirmed-permission') return;
+    if (scenario === 'long-tool-running') {
+      emit({type: 'system', subtype: 'session_state_changed', session_id: sessionId, state: 'running', sdk_host_only: true});
+      emit({type: 'tool_progress', session_id: sessionId, tool_use_id: 'toolu_fixture', tool_name: 'Bash', elapsed_time_seconds: 12.6});
+      return;
+    }
+    if (scenario === 'long-tool-progress-only') {
+      emit({type: 'tool_progress', session_id: sessionId, tool_use_id: 'toolu_fixture', tool_name: 'Bash', elapsed_time_seconds: 7.2});
+      return;
+    }
     if (scenario !== 'no-permission-receipt' && !(scenario === 'questions' && prompt === 'cancel')) {
       toolResult(scenario === 'questions' ? 'toolu_question' : 'toolu_fixture', frame.response.response.behavior === 'deny');
     }
@@ -477,6 +486,12 @@ function onLine(line) {
     case 'interrupt-error':
       system();
       break;
+    case 'long-tool-running':
+      system();
+      emit({type: 'system', subtype: 'session_state_changed', session_id: sessionId, state: 'requires_action', sdk_host_only: true});
+      emit(permission());
+      break;
+    case 'long-tool-progress-only':
     case 'resume-requests':
     case 'interrupt-with-unconfirmed-permission':
     case 'permissions':

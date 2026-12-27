@@ -165,6 +165,8 @@ pub struct ToolActivityMetadata {
     pub locations: Vec<String>,
     pub replay: bool,
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

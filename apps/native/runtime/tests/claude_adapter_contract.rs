@@ -978,3 +978,58 @@ fn restore_uses_control_reply_without_a_prompt_and_rejects_unknown_id() {
     assert!(adapter.resume(RESUME_ID.into()).is_err());
     assert!(adapter.restore_facts().is_none());
 }
+
+#[test]
+fn long_running_tool_confirms_approval_before_tool_result_via_session_state_and_tool_progress() {
+    for (scenario, expected_elapsed) in [
+        ("long-tool-running", 12u64),
+        ("long-tool-progress-only", 7u64),
+    ] {
+        let fixture = Fixture::new(scenario);
+        let mut adapter = fixture.adapter();
+        let item = requested(&fixture, &mut adapter, "run long batch");
+        let decision = ApprovalDecision::Allow {
+            option_id: "allow".into(),
+            updated_input: None,
+        };
+        assert_eq!(
+            adapter
+                .answer_approval(&item.meta, "req_permission", decision)
+                .unwrap_err()
+                .code,
+            "delivery_unknown"
+        );
+        let events = collect_until(&mut adapter, |event| {
+            matches!(
+                event,
+                ConversationEvent::ToolUpdated {
+                    tool_id,
+                    activity: Some(activity),
+                    ..
+                } if tool_id == "toolu_fixture" && activity.elapsed_seconds == Some(expected_elapsed)
+            )
+        });
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.event, ConversationEvent::ToolEnded { .. })),
+            "{scenario} must confirm approval before ToolEnded arrives"
+        );
+        let resolved_count = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.event,
+                    ConversationEvent::RequestResolved {
+                        request_id,
+                        outcome: RequestOutcome::Answered,
+                    } if request_id == "req_permission"
+                )
+            })
+            .count();
+        assert_eq!(
+            resolved_count, 1,
+            "{scenario} must emit RequestResolved(Answered) exactly once"
+        );
+    }
+}

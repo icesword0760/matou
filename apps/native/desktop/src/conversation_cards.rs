@@ -887,6 +887,56 @@ pub(super) fn approval_summary(style: &ConversationStyle, result: &str, tool: &s
         .child(if name.is_empty() { result.to_owned() } else { format!("{result} · {name}") })
 }
 
+fn approval_running_label(
+    result: &str,
+    tool: &str,
+    elapsed: Option<u64>,
+    locale: InterfaceLocale,
+) -> String {
+    let name = tool.split_whitespace().collect::<Vec<_>>().join(" ");
+    let running = match elapsed.filter(|secs| *secs > 0) {
+        Some(secs) => match locale {
+            InterfaceLocale::Chinese => format!("执行中 {secs}s"),
+            InterfaceLocale::English => format!("Running {secs}s"),
+        },
+        None => locale.text("执行中…", "Running…").to_owned(),
+    };
+    if name.is_empty() {
+        format!("{result} · {running}")
+    } else {
+        format!("{result} · {name} · {running}")
+    }
+}
+
+fn approval_running_summary(
+    style: &ConversationStyle,
+    accent: u32,
+    result: &str,
+    tool: &str,
+    elapsed: Option<u64>,
+    locale: InterfaceLocale,
+) -> Div {
+    let label = approval_running_label(result, tool, elapsed, locale);
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(style.tool_row_height))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(13.))
+        .line_height(px(style.tool_row_height))
+        .text_color(rgba(style.secondary))
+        .child(
+            div()
+                .flex_none()
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgba(accent)),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(label))
+}
+
 pub(super) fn render_approval(
     view: &ConversationView,
     id: &TimelineItemId,
@@ -901,6 +951,17 @@ pub(super) fn render_approval(
     if let RequestKind::Approval { tool, .. } = &request.kind
         && let Some(result) = approval_result(state, controls.submitted_decision, view.strip_locale)
     {
+        if state == RequestState::Acknowledged
+            && controls.submitted_decision == Some(ApprovalOptionKind::Allow)
+            && let Some(elapsed) = view.timeline.request_running_tool(request)
+        {
+            let accent = view.skin.surface(crate::skin_engine::SurfaceRole::Document).accent;
+            return Some(
+                approval_running_summary(&style, accent, result, tool, elapsed, view.strip_locale)
+                    .id(("approval-result", item.sequence))
+                    .debug_selector(|| format!("approval-result-running-{}", item.sequence)),
+            );
+        }
         return Some(
             approval_summary(&style, result, tool)
                 .id(("approval-result", item.sequence))
@@ -2944,6 +3005,128 @@ mod tests {
         assert!(
             preview.top() >= detail.bottom() && preview.size.height >= px(60.),
             "diff preview must sit below file path and show both original and replacement blocks: {preview:?}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn acknowledged_allow_approval_shows_running_status_until_tool_ends() {
+        use matou_native_runtime::conversation::{ToolActivityMetadata, ToolStatus};
+
+        assert_eq!(
+            approval_running_label("已允许", "Bash", None, InterfaceLocale::Chinese),
+            "已允许 · Bash · 执行中…"
+        );
+        assert_eq!(
+            approval_running_label("已允许", "Bash", Some(14), InterfaceLocale::Chinese),
+            "已允许 · Bash · 执行中 14s"
+        );
+        assert_eq!(
+            approval_running_label("Allowed", "Bash", Some(14), InterfaceLocale::English),
+            "Allowed · Bash · Running 14s"
+        );
+
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.strip_locale = InterfaceLocale::Chinese;
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::ToolStarted {
+                        tool_id: "toolu_batch".into(),
+                        item_id: "toolu_batch".into(),
+                        name: "Bash".into(),
+                        input: json!({ "command": "node src/batch-audit.js" }),
+                        activity: None,
+                    },
+                ),
+                cx,
+            );
+            view.apply(
+                event(
+                    2,
+                    ConversationEvent::ApprovalRequested {
+                        request_id: "req_batch".into(),
+                        tool_id: Some("toolu_batch".into()),
+                        tool: "Bash".into(),
+                        input: json!({ "command": "node src/batch-audit.js" }),
+                        options: vec![ApprovalOption {
+                            id: "allow".into(),
+                            label: "允许一次".into(),
+                            kind: ApprovalOptionKind::Allow,
+                        }],
+                        supports_updated_input: false,
+                    },
+                ),
+                cx,
+            );
+            let approval_id = view.timeline.items()[1].id.clone();
+            view.request_controls.get_mut(&approval_id).unwrap().submitted_decision =
+                Some(ApprovalOptionKind::Allow);
+            view.apply(
+                event(
+                    3,
+                    ConversationEvent::RequestResolved {
+                        request_id: "req_batch".into(),
+                        outcome: RequestOutcome::Answered,
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(508.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let running_bounds = visual
+            .debug_bounds("approval-result-running-2")
+            .expect("approved running tool must render running summary");
+        assert_eq!(running_bounds.size.height, px(24.));
+        host.update(&mut cx, |view, _, cx| {
+            let req = view.timeline.request(&view.timeline.items()[1].id).unwrap();
+            assert_eq!(view.timeline.request_running_tool(req), Some(None));
+            view.apply(
+                event(
+                    4,
+                    ConversationEvent::ToolUpdated {
+                        tool_id: "toolu_batch".into(),
+                        name: Some("Bash".into()),
+                        input: None,
+                        activity: Some(ToolActivityMetadata {
+                            elapsed_seconds: Some(14),
+                            ..Default::default()
+                        }),
+                    },
+                ),
+                cx,
+            );
+            let req = view.timeline.request(&view.timeline.items()[1].id).unwrap();
+            assert_eq!(view.timeline.request_running_tool(req), Some(Some(14)));
+            view.apply(
+                event(
+                    5,
+                    ConversationEvent::ToolEnded {
+                        tool_id: "toolu_batch".into(),
+                        status: ToolStatus::Succeeded,
+                        output: Some(json!("done")),
+                    },
+                ),
+                cx,
+            );
+            let req = view.timeline.request(&view.timeline.items()[1].id).unwrap();
+            assert_eq!(view.timeline.request_running_tool(req), None);
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(
+            visual
+                .debug_bounds("approval-result-2")
+                .expect("ended tool must settle to standard approval summary")
+                .size
+                .height,
+            px(24.)
         );
     }
 }
