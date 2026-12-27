@@ -88,6 +88,22 @@ impl Composer {
         self.submitted.is_some()
     }
 
+    pub(in crate::conversation_view) fn owns_vertical_scroll_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> bool {
+        (self.menu.is_some() && self.scroll.bounds().contains(&position))
+            || self
+                .goal_editor
+                .as_ref()
+                .is_some_and(|(_, editor)| editor.read(cx).contains_position(position))
+            || self
+                .feedback_form
+                .as_ref()
+                .is_some_and(|form| form.editor.read(cx).contains_position(position))
+    }
+
     pub(in crate::conversation_view) fn active_model_summary(&self) -> Option<String> {
         let catalog = self.catalog.as_ref()?;
         let model = catalog

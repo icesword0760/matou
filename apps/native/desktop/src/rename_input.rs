@@ -460,6 +460,15 @@ impl RenameInput {
         }
     }
 
+    pub fn contains_position(&self, position: Point<Pixels>) -> bool {
+        self.bounds.is_some_and(|bounds| bounds.contains(&position))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bounds_for_test(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
+    }
+
     /// The conversation composer opts into the reference's 14/24 rhythm while
     /// every other document input keeps the frozen 13/20.8 defaults.
     pub fn set_document_typography(&mut self, font_size: Pixels, line_height: Pixels) {

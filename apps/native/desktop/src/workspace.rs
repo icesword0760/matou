@@ -11791,7 +11791,7 @@ impl Workspace {
                 && hit.unwrap_or_else(|| self.carousel_hit(event.position, false))
                     .filter(|id| self.carousel_mounted_conversations.contains(id))
                     .and_then(|id| self.conversation_view(&id))
-                    .is_some_and(|view| view.read(cx).owns_vertical_scroll_at(event.position));
+                    .is_some_and(|view| view.read(cx).owns_vertical_scroll_at(event.position, cx));
             if over_terminal || over_conversation_scroll {
                 return;
             }
@@ -32183,6 +32183,48 @@ mod conversation_workspace_tests {
             cmd,
             Command::FocusSession { session_id, .. } if session_id == "handoff-target-card"
         )));
+    }
+
+    #[::core::prelude::v1::test]
+    fn vertical_wheel_over_composer_draft_scrolls_draft_instead_of_carousel() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "draft-scroll-card";
+        let mut app = TestAppContext::single();
+        let (host, _drain) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(1280.), px(850.)));
+        let long_draft = (1..=40)
+            .map(|i| format!("交接草稿第 {i} 行：用于验证竖向滚轮在草稿框内滚动"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        host.update(&mut app, |v, _, cx| {
+            let conv = v.conversation_view(card).unwrap().clone();
+            conv.update(cx, |view, cx| {
+                view.input
+                    .draft
+                    .update(cx, |editor, cx| editor.set_model_text(long_draft.clone(), cx));
+            });
+            cx.notify();
+        })
+        .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        host.update(&mut app, |v, _, cx| {
+            let conv = v.conversation_view(card).unwrap().clone();
+            let draft_bounds = conv
+                .read(cx)
+                .input
+                .draft
+                .read(cx)
+                .bounds_for_test()
+                .expect("draft bounds");
+            let center = draft_bounds.center();
+            assert!(
+                conv.read(cx).owns_vertical_scroll_at(center, cx),
+                "conversation view must own vertical scroll inside its composer draft box so carousel never steals wheel events"
+            );
+        })
+        .unwrap();
     }
 
     #[::core::prelude::v1::test]

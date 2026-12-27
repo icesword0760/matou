@@ -1012,9 +1012,11 @@ impl ConversationView {
         cx.notify();
     }
 
-    pub fn owns_vertical_scroll_at(&self, position: Point<Pixels>) -> bool {
+    pub fn owns_vertical_scroll_at(&self, position: Point<Pixels>, cx: &App) -> bool {
         !(self.history_open && self.send_action.is_some())
             && (self.list.viewport_bounds().contains(&position)
+                || self.input.draft.read(cx).contains_position(position)
+                || self.composer.owns_vertical_scroll_at(position, cx)
                 || (self.pinned_request.is_some()
                     && self.request_scroll.max_offset().height > px(0.)
                     && self.request_scroll.bounds().contains(&position)))
