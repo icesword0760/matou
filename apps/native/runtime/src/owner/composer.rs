@@ -707,7 +707,17 @@ impl ConversationCard {
     fn goal_target<'a>(&'a self, op: &'a Submit) -> Option<(&'a str, &'a str)> {
         use crate::protocol::{CommandSource, GoalChoice, GoalDecision, GoalInput};
         let key = &op.binding.key;
-        if !op.controls_goal_readonly() && (!self.append_offsets.is_empty() || !self.history.uncertain.is_empty()) { return None; }
+        let draft_uncertain = !self.append_offsets.is_empty() || !self.history.uncertain.is_empty();
+        if !op.controls_goal_readonly()
+            && draft_uncertain
+            && op.consumes_draft()
+            && (op.binding.token.is_some()
+                || self
+                    .check_text(&self.draft.text, false, &self.append_offsets, &self.history.uncertain)
+                    .is_err())
+        {
+            return None;
+        }
         let view = match (self.spec.provider, key.id.as_str()) {
             (ProviderId::Codex, "codex-goal") if key.source == "thread/goal" => {
                 let live = self.worker.models.lock().unwrap();
@@ -1053,7 +1063,8 @@ impl ConversationCard {
                 )
                 && (if op.changes_policy() {
                     matches!(self.state, EngineState::Ready { idle: true, background_tasks: 0, .. })
-                        && c.uncertain.is_empty() && self.history.uncertain.is_empty()
+                        && c.uncertain.is_empty()
+                        && (op.is_session_switch() || self.history.uncertain.is_empty())
                         && self.permission_source(&c.menu).is_some()
                         && c.permission == self.live_permission(&c.menu)
                         && c.permission.and_then(|fact| fact.policy_change(self.spec.provider,
@@ -2615,6 +2626,141 @@ mod goal_gate_tests {
         let op = goal(card, GoalPhase::Paused, GoalChoice::Resume);
         card.composer.uncertain.push(op.clone());
         assert!(!card.validates(&op), "unknown resume must not retry");
+        Ok(())
+    }
+
+    #[test]
+    fn session_permission_switch_and_goal_pill_allow_restored_draft_with_file_paths() -> Result<()> {
+        use crate::protocol::{ClaudeMode, PermissionFact};
+        let root = tempfile::tempdir()?;
+        let id = format!("restored-path-draft-{}", Uuid::new_v4());
+        let mut owner = super::super::submit_tests::fixture(root.path(), &id, ProviderId::Claude)?;
+        let card = owner.conversation_cards.get_mut(&id).unwrap();
+        card.subscribe();
+        let draft = "已批准开工。仅改 src/engine.js 与 src/thresholds.js 边界开关。";
+        card.set_draft(draft.into());
+        card.history = super::super::draft_edits::History::restored(draft);
+        assert!(
+            !card.history.uncertain.is_empty(),
+            "restored draft with relative paths records slash offsets in history.uncertain"
+        );
+
+        let plan = PermissionFact::Claude(ClaudeMode::Plan);
+        {
+            let mut live = card.worker.models.lock().unwrap();
+            live.permission = Some((card.worker_generation, plan));
+            live.material_scope = Some("1".into());
+        }
+        let mut updates = Vec::new();
+        card.poll_composer(&mut updates);
+
+        // Exiting Plan mode via pill/menu is a pure session switch and must not be
+        // blocked by slashes inside a restored draft.
+        let mut exit_plan = Submit {
+            op_id: 10,
+            expected_turn: None,
+            generation: card.draft.generation.clone(),
+            version: card.draft.version,
+            feedback: None,
+            goal: None,
+            selected_skill_token: false,
+            binding: Binding {
+                key: Key {
+                    connection: 1,
+                    scope: card.composer.scope,
+                    revision: card.composer.revision,
+                    id: "permission-value".into(),
+                    source: "plan".into(),
+                    version: "default".into(),
+                },
+                token: None,
+                args: 0..0,
+                consume: 0..0,
+                follow_up: false,
+            },
+        };
+        exit_plan.confirm_policy();
+        assert!(
+            card.validates(&exit_plan),
+            "exiting Plan mode must succeed even when a restored draft contains file paths"
+        );
+
+        // After switching to default permission, submitting that same restored prose draft
+        // via Goal Mode pill (no slash token) must succeed; ambiguous leading slash must fail.
+        let default_perm = PermissionFact::Claude(ClaudeMode::Default);
+        {
+            let mut live = card.worker.models.lock().unwrap();
+            live.permission = Some((card.worker_generation, default_perm));
+            live.material_scope = Some("2".into());
+        }
+        let view = GoalView {
+            ticket: "goal-ticket".into(),
+            phase: GoalPhase::Inactive,
+            objective: String::new(),
+            usage: GoalUsage::Native { can_query: true },
+        };
+        let items = Arc::new(Discovery::Ready(vec![DiscoveredCommand {
+            name: "goal".into(),
+            source: CommandSource::NativeGoal(view),
+            skill_ticket: None,
+        }]));
+        let scope = Scope {
+            provider: ProviderId::Claude,
+            scope_id: card.composer.scope,
+        };
+        let mut catalog = Catalog::new(scope);
+        catalog.replace_announcement(scope, Some(items.clone()));
+        *card.worker.discovery.lock().unwrap() = Some((card.worker_generation, items));
+        card.composer.discovery_seq = 3;
+        card.composer.discovery = Some(catalog);
+        card.poll_composer(&mut updates);
+
+        let goal_op = Submit {
+            op_id: 11,
+            expected_turn: None,
+            generation: card.draft.generation.clone(),
+            version: card.draft.version,
+            feedback: None,
+            goal: Some(GoalDecision::NewObjective(GoalChoice::StartNative)),
+            selected_skill_token: false,
+            binding: Binding {
+                key: Key {
+                    connection: 1,
+                    scope: card.composer.scope,
+                    revision: card.composer.revision,
+                    id: "native-goal".into(),
+                    source: format!("native-goal:{}", card.composer.discovery_seq),
+                    version: "goal-ticket".into(),
+                },
+                token: None,
+                args: 0..card.draft.text.len(),
+                consume: 0..card.draft.text.len(),
+                follow_up: false,
+            },
+        };
+        assert!(
+            card.validates(&goal_op),
+            "Goal pill submit must accept restored plain-text draft containing file paths"
+        );
+
+        let ambiguous = "/foo/bar check this";
+        card.set_draft(ambiguous.into());
+        card.history = super::super::draft_edits::History::restored(ambiguous);
+        let ambiguous_op = Submit {
+            op_id: 12,
+            generation: card.draft.generation.clone(),
+            version: card.draft.version,
+            binding: Binding {
+                args: 0..card.draft.text.len(),
+                consume: 0..card.draft.text.len(),
+                ..goal_op.binding.clone()
+            },
+            ..goal_op
+        };
+        assert!(
+            !card.validates(&ambiguous_op),
+            "Goal pill submit must still reject restored draft starting with an ambiguous slash"
+        );
         Ok(())
     }
 }
