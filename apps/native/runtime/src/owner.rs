@@ -1471,6 +1471,7 @@ struct ConversationCard {
     pending_run_id: Option<String>,
     _control_guard: Option<crate::host_control::RunControlGuard>,
     conversation_run_id: Option<String>,
+    synced_work_status: Option<&'static str>,
     binding_recorded: bool,
     gate: RestoreGate,
     submitted: bool,
@@ -1767,6 +1768,7 @@ impl ConversationCard {
             resume_expected: None,
             launch_metadata: Value::Null,
             conversation_run_id: None,
+            synced_work_status: None,
             gate: Default::default(),
             binding_recorded: false,
             submitted: resume.is_some(),
@@ -1952,6 +1954,7 @@ impl ConversationCard {
             pending_run_id: None,
             _control_guard: None,
             conversation_run_id: None,
+            synced_work_status: None,
             binding_recorded: false,
             submitted: resume.is_some(),
             user_submitted_turn: false,
@@ -2538,6 +2541,48 @@ fn conversation_update(card_id: &str, update: ConversationUpdate) -> OwnerEvent 
     OwnerEvent::Conversation {
         card_id: card_id.into(),
         update,
+    }
+}
+
+fn conversation_work_status(state: EngineState) -> &'static str {
+    match state {
+        EngineState::Starting | EngineState::Recovering | EngineState::Switching => "starting",
+        EngineState::Ready { waiting: true, .. } => "needs-input",
+        EngineState::Ready {
+            root_running: true, ..
+        } => "running",
+        EngineState::Ready { .. } | EngineState::Stopping => "idle",
+        EngineState::RecoveryFailed => "error",
+        EngineState::Stopped | EngineState::StopUnconfirmed => "exited",
+    }
+}
+
+fn conversation_provider_kind(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::Claude => "claude-code",
+        ProviderId::Codex => "codex",
+        ProviderId::Dsh => "dsh",
+        ProviderId::Antigravity => "antigravity",
+    }
+}
+
+fn conversation_provider_title(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::Claude => "Claude Code",
+        ProviderId::Codex => "Codex",
+        ProviderId::Dsh => "DSH",
+        ProviderId::Antigravity => "Antigravity",
+    }
+}
+
+fn truncate_notification_text(text: &str, max_chars: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -5295,11 +5340,13 @@ impl ShellOwner {
                     continue;
                 }
             }
+            let previous_state = card.state;
             let previous_generation = card.worker_generation;
             let mut updates = card.poll_events_with_store(staging, 128, Some((&self.connection, &self.generation)));
             if card.spec.provider == ProviderId::Codex && previous_generation != card.worker_generation {
                 self.conversation_replay.remove(&card_id);
             }
+            let mut persisted_run = false;
             // A staged Ready is provisional until the handoff commits.
             if !(staging && self.restore_verification_v1)
                 && let Some(ready) = updates.iter().find_map(|update| match update {
@@ -5312,6 +5359,7 @@ impl ShellOwner {
             }) {
                 match self.persist_conversation_identity(&card_id, &mut card, &ready, true) {
                     Ok(domain_events) => {
+                        persisted_run = true;
                         events.extend(domain_events);
                         card.worker.checkpoints.enable(self.exclusive_directory(&card_id,&card.spec.cwd).ok());
                         if let Some(root)=card.continuation.root_for_handoff()
@@ -5385,6 +5433,16 @@ impl ShellOwner {
             card.advance_queue(&mut updates);
             card.advance_continuation(&mut updates);
             self.record_conversation_updates(&card_id, &updates);
+            if !staging {
+                self.sync_conversation_activity_and_notifications(
+                    &card_id,
+                    &mut card,
+                    previous_state,
+                    persisted_run,
+                    &updates,
+                    &mut events,
+                );
+            }
             if self
                 .mode_switches
                 .get(&card_id)
@@ -5405,6 +5463,180 @@ impl ShellOwner {
             self.conversation_cards.insert(card_id, card);
         }
         events
+    }
+
+    fn sync_conversation_activity_and_notifications(
+        &mut self,
+        card_id: &str,
+        card: &mut ConversationCard,
+        previous_state: EngineState,
+        persisted_run: bool,
+        updates: &[ConversationUpdate],
+        events: &mut Vec<OwnerEvent>,
+    ) {
+        let desired_status = conversation_work_status(card.state);
+        let settled_or_run = card.conversation_run_id.is_some()
+            || matches!(
+                card.state,
+                EngineState::Ready { .. }
+                    | EngineState::RecoveryFailed
+                    | EngineState::Stopped
+                    | EngineState::StopUnconfirmed
+            );
+        if settled_or_run && (persisted_run || card.synced_work_status != Some(desired_status)) {
+            match self.set_work_status(card_id, events, |_| Some(desired_status)) {
+                Ok(()) => card.synced_work_status = Some(desired_status),
+                Err(error) => diagnostic(
+                    events,
+                    card_id,
+                    format!("persist conversation work status: {error:#}"),
+                ),
+            }
+        }
+        let Some(run_id) = card.conversation_run_id.clone() else {
+            return;
+        };
+
+        let prev_waiting = matches!(previous_state, EngineState::Ready { waiting: true, .. });
+        let curr_waiting = matches!(card.state, EngineState::Ready { waiting: true, .. });
+        let prev_running = matches!(previous_state, EngineState::Ready { root_running: true, .. });
+        let curr_running = matches!(card.state, EngineState::Ready { root_running: true, .. });
+
+        let mut attention_body: Option<String> = None;
+        let mut turn_completed = false;
+        let mut turn_failed: Option<String> = None;
+        for update in updates {
+            let ConversationUpdate::Envelope(envelope) = update else {
+                continue;
+            };
+            match &envelope.event {
+                conversation::ConversationEvent::ApprovalRequested { tool, .. } => {
+                    let tool = tool.trim();
+                    attention_body = Some(if tool.is_empty() {
+                        "等待审批".to_owned()
+                    } else {
+                        format!("等待审批：{tool}")
+                    });
+                }
+                conversation::ConversationEvent::QuestionRequested { questions, .. } => {
+                    let prompt = questions
+                        .first()
+                        .map(|q| q.prompt.trim())
+                        .filter(|text| !text.is_empty());
+                    attention_body = Some(match prompt {
+                        Some(text) => truncate_notification_text(text, 120),
+                        None => "等待你的回答".to_owned(),
+                    });
+                }
+                conversation::ConversationEvent::TurnEnded {
+                    reason: conversation::TurnEndReason::Completed,
+                    ..
+                } => {
+                    turn_completed = true;
+                }
+                conversation::ConversationEvent::TurnEnded {
+                    reason: conversation::TurnEndReason::Failed,
+                    detail,
+                    ..
+                } => {
+                    turn_failed = Some(
+                        detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(|text| truncate_notification_text(text, 160))
+                            .unwrap_or_else(|| "执行失败".to_owned()),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let provider = conversation_provider_kind(card.spec.provider);
+        let title = conversation_provider_title(card.spec.provider);
+        let subtitle = card
+            .spec
+            .cwd
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        let replacement_key = format!("conversation-attention:{card_id}");
+
+        let payload = if curr_waiting && (!prev_waiting || attention_body.is_some()) {
+            Some(json!({
+                "eventType": "needs-input",
+                "title": title,
+                "subtitle": subtitle,
+                "body": attention_body.unwrap_or_else(|| "等待审批或确认".to_owned()),
+                "sound": true,
+                "cooldownKey": "needs-input",
+                "replacementKey": replacement_key,
+                "operation": "upsert",
+            }))
+        } else if let Some(detail) = turn_failed.filter(|_| !curr_waiting && card.user_submitted_turn) {
+            Some(json!({
+                "eventType": "error",
+                "title": title,
+                "subtitle": subtitle,
+                "body": detail,
+                "sound": true,
+                "cooldownKey": "Stop",
+                "replacementKey": replacement_key,
+                "operation": "upsert",
+            }))
+        } else if !curr_waiting
+            && card.user_submitted_turn
+            && (turn_completed
+                || (prev_running
+                    && !curr_running
+                    && matches!(card.state, EngineState::Ready { .. })))
+        {
+            Some(json!({
+                "eventType": "completed",
+                "title": title,
+                "subtitle": subtitle,
+                "body": "回复已完成",
+                "sound": true,
+                "cooldownKey": "Stop",
+                "replacementKey": replacement_key,
+                "operation": "upsert",
+            }))
+        } else if prev_waiting && !curr_waiting {
+            Some(json!({
+                "eventType": "needs-input",
+                "replacementKey": replacement_key,
+                "operation": "dismiss",
+            }))
+        } else {
+            None
+        };
+
+        if let Some(payload) = payload {
+            let id = (self.next_id)();
+            match sessions::publish_provider_notification(
+                &mut self.connection,
+                &command(
+                    format!("conversation-notification-{id}"),
+                    "agent.notification",
+                    id,
+                ),
+                card_id,
+                &run_id,
+                &self.generation,
+                provider,
+                payload,
+                now(),
+            ) {
+                Ok(commit) => events.push(OwnerEvent::Domain(commit)),
+                Err(error) => diagnostic(
+                    events,
+                    card_id,
+                    format!("publish conversation notification: {error:#}"),
+                ),
+            }
+        }
     }
 
     pub(crate) fn set_run_control(&mut self, control: RunControl, bin: Option<PathBuf>) {
@@ -19412,6 +19644,243 @@ mod status_version_tests {
             ready_draft.expect("Ready draft").text,
             "连接中预先写好的草稿"
         );
+        fixture.owner.shutdown()?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "conversation-fake"))]
+    #[test]
+    fn conversation_cards_sync_task_activity_and_publish_attention_notifications() -> Result<()> {
+        use super::switch_fixture::SwitchFixture;
+
+        let mut fixture = SwitchFixture::new()?;
+        let card_id = fixture.card().to_owned();
+        let root = fixture.path().canonicalize()?;
+        fixture.change_kind("claude-code")?;
+        fixture.owner.data_root = Some(root.clone());
+        let task_id: String = fixture.owner.connection.query_row(
+            "SELECT task_id FROM sessions WHERE id = ?",
+            [&card_id],
+            |row| row.get(0),
+        )?;
+        fixture.owner.connection.execute(
+            "UPDATE sessions SET work_status='exited' WHERE id=?",
+            [&card_id],
+        )?;
+        let run_id = "conv-run-activity-1".to_owned();
+        sessions::start_run(
+            &mut fixture.owner.connection,
+            &command("conv-start-1".into(), "session.run-start", "conv:start:1".into()),
+            &StartRunInput {
+                id: run_id.clone(),
+                session_id: card_id.clone(),
+                runtime_generation: fixture.owner.generation.clone(),
+                pid: None,
+                cols: 80,
+                rows: 24,
+                now: now(),
+            },
+            now(),
+        )?;
+        fixture
+            .owner
+            .open_conversation_card(&root, &card_id, None, false)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = fixture.owner.poll(Duration::from_millis(15))?;
+            if matches!(
+                fixture.owner.conversation_cards[&card_id].state,
+                EngineState::Ready { .. }
+            ) {
+                break;
+            }
+        }
+        assert!(matches!(
+            fixture.owner.conversation_cards[&card_id].state,
+            EngineState::Ready { .. }
+        ));
+
+        // 1) Initial settled Ready state is synced immediately to task_activity (demo adapter may start waiting or idle).
+        let mut card = fixture
+            .owner
+            .conversation_cards
+            .remove(&card_id)
+            .expect("card");
+        card.conversation_run_id = Some(run_id);
+        card.user_submitted_turn = true;
+        let idle = EngineState::Ready {
+            root_running: false,
+            waiting: false,
+            idle: true,
+            background_tasks: 0,
+        };
+        let running = EngineState::Ready {
+            root_running: true,
+            waiting: false,
+            idle: false,
+            background_tasks: 0,
+        };
+        let waiting = EngineState::Ready {
+            root_running: true,
+            waiting: true,
+            idle: false,
+            background_tasks: 0,
+        };
+        let mut events = Vec::new();
+        card.state = idle;
+        fixture.owner.sync_conversation_activity_and_notifications(
+            &card_id,
+            &mut card,
+            EngineState::Starting,
+            true,
+            &[],
+            &mut events,
+        );
+        let activity = fixture.owner.task_activity()?;
+        let row = activity
+            .iter()
+            .find(|a| a.task_id == task_id)
+            .expect("task activity");
+        assert_eq!((row.running_count, row.needs_input_count), (0, 0));
+
+        // 2) Entering running sets work_status='running' -> running_count = 1.
+        card.state = running;
+        events.clear();
+        fixture.owner.sync_conversation_activity_and_notifications(
+            &card_id,
+            &mut card,
+            idle,
+            false,
+            &[],
+            &mut events,
+        );
+        let activity = fixture.owner.task_activity()?;
+        let row = activity
+            .iter()
+            .find(|a| a.task_id == task_id)
+            .expect("task activity");
+        assert_eq!((row.running_count, row.needs_input_count), (1, 0));
+
+        // 3) Entering approval waiting sets work_status='needs-input' -> needs_input_count = 1 + publishes needs-input notification.
+        card.state = waiting;
+        let approval_update = ConversationUpdate::Envelope(conversation::EventEnvelope {
+            meta: conversation::EventMeta {
+                provider: ProviderId::Claude,
+                card_id: card_id.clone(),
+                session_id: "claude-sess-1".into(),
+                generation: 1,
+                sequence: 2,
+            },
+            event: conversation::ConversationEvent::ApprovalRequested {
+                request_id: "req-1".into(),
+                tool_id: None,
+                tool: "Bash".into(),
+                input: json!({"command": "node test.js"}),
+                options: Vec::new(),
+                supports_updated_input: false,
+            },
+        });
+        events.clear();
+        fixture.owner.sync_conversation_activity_and_notifications(
+            &card_id,
+            &mut card,
+            running,
+            false,
+            &[approval_update],
+            &mut events,
+        );
+        let activity = fixture.owner.task_activity()?;
+        let row = activity
+            .iter()
+            .find(|a| a.task_id == task_id)
+            .expect("task activity");
+        assert_eq!((row.running_count, row.needs_input_count), (0, 1));
+        let notif = events
+            .iter()
+            .find_map(|e| match e {
+                OwnerEvent::Domain(c) if c.result["published"] == true => {
+                    Some(c.result["agentNotification"].clone())
+                }
+                _ => None,
+            })
+            .expect("approval notification");
+        assert_eq!(notif["eventType"], "needs-input");
+        assert_eq!(notif["operation"], "upsert");
+        assert_eq!(notif["body"], "等待审批：Bash");
+
+        // 4) Leaving waiting back to running dismisses waiting notification and moves task back to running_count = 1.
+        card.state = running;
+        events.clear();
+        fixture.owner.sync_conversation_activity_and_notifications(
+            &card_id,
+            &mut card,
+            waiting,
+            false,
+            &[],
+            &mut events,
+        );
+        let activity = fixture.owner.task_activity()?;
+        let row = activity
+            .iter()
+            .find(|a| a.task_id == task_id)
+            .expect("task activity");
+        assert_eq!((row.running_count, row.needs_input_count), (1, 0));
+        let dismiss = events
+            .iter()
+            .find_map(|e| match e {
+                OwnerEvent::Domain(c) if c.result["published"] == true => {
+                    Some(c.result["agentNotification"].clone())
+                }
+                _ => None,
+            })
+            .expect("dismiss notification");
+        assert_eq!(dismiss["operation"], "dismiss");
+
+        // 5) Completing turn sets work_status='idle' (0 running, 0 needs_input) and publishes completed notification.
+        card.state = idle;
+        let done_update = ConversationUpdate::Envelope(conversation::EventEnvelope {
+            meta: conversation::EventMeta {
+                provider: ProviderId::Claude,
+                card_id: card_id.clone(),
+                session_id: "claude-sess-1".into(),
+                generation: 1,
+                sequence: 3,
+            },
+            event: conversation::ConversationEvent::TurnEnded {
+                turn_id: "t-1".into(),
+                reason: conversation::TurnEndReason::Completed,
+                detail: None,
+            },
+        });
+        events.clear();
+        fixture.owner.sync_conversation_activity_and_notifications(
+            &card_id,
+            &mut card,
+            running,
+            false,
+            &[done_update],
+            &mut events,
+        );
+        let activity = fixture.owner.task_activity()?;
+        let row = activity
+            .iter()
+            .find(|a| a.task_id == task_id)
+            .expect("task activity");
+        assert_eq!((row.running_count, row.needs_input_count), (0, 0));
+        let done = events
+            .iter()
+            .find_map(|e| match e {
+                OwnerEvent::Domain(c) if c.result["published"] == true => {
+                    Some(c.result["agentNotification"].clone())
+                }
+                _ => None,
+            })
+            .expect("completed notification");
+        assert_eq!(done["eventType"], "completed");
+        assert_eq!(done["operation"], "upsert");
+        assert_eq!(done["body"], "回复已完成");
+
+        fixture.owner.conversation_cards.insert(card_id, card);
         fixture.owner.shutdown()?;
         Ok(())
     }
