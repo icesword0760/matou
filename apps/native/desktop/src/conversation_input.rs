@@ -774,6 +774,10 @@ fn resolve_draft_conflict(view: &mut ConversationView, keep: bool, cx: &mut Cont
 pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<ConversationView>) -> Div {
     let locale = view.strip_locale;
     let notice = view.input.notice.map(|msg| match msg {
+        "未发送：指令当前不可用，草稿已保留" => locale.text(msg, "Not sent: command unavailable. Draft kept."),
+        "未发送：草稿超出 64 KB 上限，草稿已保留" => locale.text(msg, "Not sent: draft exceeds 64 KB limit. Draft kept."),
+        "未发送：请检查行首斜杠指令或参数，草稿已保留" => locale.text(msg, "Not sent: check slash command or line-start /token. Draft kept."),
+        "未发送：请检查未解析的 @引用、$技能或未闭合注释，草稿已保留" => locale.text(msg, "Not sent: check unresolved @reference, $skill, or unclosed /* comment. Draft kept."),
         "未发送，请检查指令或引用，草稿已保留" => locale.text(msg,"Not sent. Check commands or references. Draft kept."),
         "送达未确认" => locale.text(msg, "Delivery unconfirmed"),
         "已排队到下一回合" => locale.text(msg, "Queued for the next turn"),

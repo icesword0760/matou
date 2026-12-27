@@ -1040,6 +1040,9 @@ fn render_card_brief(
     brief.included_turns=included.len();
     out.push_str(&format!("\n## {} · {}/{}\n",tr("已完成问答","Completed exchanges"),brief.included_turns,conversation.turn_count));
     for text in included.into_iter().rev() {out.push_str(&text);}
+    if out.ends_with('\n') && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
     brief.markdown=out;
 }
 

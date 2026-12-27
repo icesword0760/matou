@@ -111,6 +111,14 @@ fn command_shaped(word: &str) -> bool {
 
 const COMMENT_END: &str = "*/";
 
+fn has_closing_fence<'a>(mut remaining: impl Iterator<Item = &'a str>, marker: &str) -> bool {
+    remaining.any(|line| {
+        fence(line).is_some_and(|(mark, suffix)| {
+            mark.starts_with(marker) && suffix.trim_matches([' ', '\t']).is_empty()
+        })
+    })
+}
+
 /// Only leading comments consume a closing delimiter. Inside a path
 /// the same bytes belong to the word, when checking a submission.
 fn code_lines(text: &str) -> impl Iterator<Item = Result<&str, Reason>> {
@@ -118,7 +126,7 @@ fn code_lines(text: &str) -> impl Iterator<Item = Result<&str, Reason>> {
     let mut open: Option<&str> = None;
     std::iter::from_fn(move || {
         let mut in_comment = false;
-        'lines: for line in lines.by_ref() {
+        'lines: while let Some(line) = lines.next() {
             if let Some(marker) = open {
                 // A comment inside a fence cannot extend past its closing line.
                 if fence(line).is_some_and(|(mark, suffix)| {
@@ -132,6 +140,7 @@ fn code_lines(text: &str) -> impl Iterator<Item = Result<&str, Reason>> {
             } else if !in_comment
                 && let Some((mark, info)) = fence(line)
                 && !(mark.starts_with('`') && info.contains('`'))
+                && has_closing_fence(lines.clone(), mark)
             {
                 open = Some(mark);
                 continue;
@@ -849,6 +858,35 @@ mod tests {
                 0..input.text.len()
             )
         );
+    }
+
+    #[test]
+    fn unclosed_plain_prose_fence_sends_while_still_blocking_embedded_markers() {
+        // Typing directly after a handoff draft's closing `~~~` breaks the closing
+        // fence line, but ordinary prose with no commands/@/$ must still send cleanly.
+        let handoff_continuation = "只执行下文。\n~~~text\n来源 · 合规审计\n~~~\n~~~text\n第 33 轮 · 用户\n已复核 `docs/02-EXECUTION-LOG.md`。\n~~~本轮唯一新要求：整理报告，证据 /screenshots/s3-13-ok.png。";
+        for provider in [Claude, Codex, Antigravity, Dsh] {
+            let mut input = desktop(handoff_continuation);
+            input.provider = provider;
+            assert_eq!(
+                decide(&input, None),
+                Decision::Execute(Route::Text, 0..handoff_continuation.len()),
+                "{provider:?}"
+            );
+        }
+        // Unclosed fences that actually contain @reference, $skill, or /command remain rejected.
+        for bad in [
+            "~~~text\n请看 @file\n~~~正文",
+            "~~~text\n请跑 $review\n~~~正文",
+            "~~~text\n/compact\n~~~正文",
+        ] {
+            let mut input = desktop(bad);
+            input.provider = Codex;
+            assert!(
+                matches!(decide(&input, None), Decision::Reject(_)),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -2096,6 +2096,18 @@ impl ConversationCard {
             Decision::Reject(Reason::UnknownCommand | Reason::CrossCardConflict) => Err(
                 ConversationFault("COMPOSER_COMMAND_UNAVAILABLE", "Command unavailable. Nothing was sent."),
             ),
+            Decision::Reject(Reason::TooLarge) => Err(ConversationFault(
+                "COMPOSER_INPUT_REJECTED",
+                "Draft exceeds the 64 KB limit. Nothing was sent.",
+            )),
+            Decision::Reject(Reason::InvalidArguments) => Err(ConversationFault(
+                "COMPOSER_INPUT_REJECTED",
+                "Check slash command syntax or line-start /token. Nothing was sent.",
+            )),
+            Decision::Reject(Reason::AmbiguousIntent) => Err(ConversationFault(
+                "COMPOSER_INPUT_REJECTED",
+                "Check unresolved @reference, $skill, or unclosed /* comment. Nothing was sent.",
+            )),
             _ => Err(ConversationFault(
                 "COMPOSER_INPUT_REJECTED",
                 "Check the draft for commands or references. Nothing was sent.",

@@ -787,8 +787,20 @@ impl ConversationView {
                 };
                 if !self.finish_request(Some(message)) {
                     let notice = match &error {
-                        ControllerError::Adapter(error) if matches!(error.code.as_str(),"COMPOSER_COMMAND_UNAVAILABLE"|"COMPOSER_INPUT_REJECTED") =>
-                            Some("未发送，请检查指令或引用，草稿已保留"),
+                        ControllerError::Adapter(error) if error.code == "COMPOSER_COMMAND_UNAVAILABLE" => {
+                            Some("未发送：指令当前不可用，草稿已保留")
+                        }
+                        ControllerError::Adapter(error) if error.code == "COMPOSER_INPUT_REJECTED" => {
+                            if error.message.contains("64 KB") {
+                                Some("未发送：草稿超出 64 KB 上限，草稿已保留")
+                            } else if error.message.contains("slash command") {
+                                Some("未发送：请检查行首斜杠指令或参数，草稿已保留")
+                            } else if error.message.contains("@reference") {
+                                Some("未发送：请检查未解析的 @引用、$技能或未闭合注释，草稿已保留")
+                            } else {
+                                Some("未发送，请检查指令或引用，草稿已保留")
+                            }
+                        }
                         ControllerError::Adapter(error) if error.code == "WAITING_FOR_ANSWER" => {
                             Some("请先处理待答请求，草稿已保留")
                         }
