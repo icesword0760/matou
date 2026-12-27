@@ -858,6 +858,7 @@ enum LevelFocusRequest {
     OpenChildren,
     ReturnParent,
     Notification(u64),
+    HandoffTarget,
 }
 
 const CARD_RADIUS: Pixels = px(12.);
@@ -8464,6 +8465,17 @@ impl Workspace {
                     Some(LevelFocusRequest::Notification(id)) => Some(id),
                     _ => None,
                 };
+                if level_focus_request == Some(LevelFocusRequest::HandoffTarget) {
+                    self.card_focus_anchor = None;
+                    self.card_interaction_anchor = None;
+                    if let Some((scene_id, session_id)) = next_scene.zip(next_focus.as_deref()) {
+                        let parent =
+                            session_levels::node(session_levels::nodes(&graph), session_id)
+                                .and_then(session_levels::parent_id)
+                                .map(str::to_owned);
+                        self.level_parent_by_scene.insert(scene_id.clone(), parent);
+                    }
+                }
                 if let Some((id, session_id)) = notification_focus.zip(next_focus.as_deref()) {
                     if self.wiring.is_detached(session_id) {
                         self.open_detached_notification(id, session_id, cx);
@@ -10714,6 +10726,30 @@ impl Workspace {
         let sent = self.pending_focus.is_some();
         if sent {
             self.level_focus_request = Some(LevelFocusRequest::Card(None));
+        }
+        sent
+    }
+
+    pub(super) fn send_handoff_target_focus(
+        &mut self,
+        scene_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.send(
+            Command::FocusSession {
+                scene_id: scene_id.to_owned(),
+                session_id: session_id.to_owned(),
+            },
+            cx,
+        );
+        let sent = self.pending_focus.is_some();
+        if sent {
+            self.level_focus_request = Some(LevelFocusRequest::HandoffTarget);
+            self.card_focus_anchor = None;
+            self.card_interaction_anchor = None;
+            let at = self.motion_clock.elapsed().as_secs_f64() * 1000.;
+            self.focus_follow_until = Some(at + 440.);
         }
         sent
     }
@@ -32099,6 +32135,54 @@ mod conversation_workspace_tests {
             assert!(started.body.contains("影响 1 个会话"));
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn open_handoff_target_arms_focus_follow_to_scroll_offscreen_card_into_view() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "handoff-source-card";
+        let mut app = TestAppContext::single();
+        let (host, drain) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        let _ = drain();
+
+        host.update(&mut app, |v, window, cx| {
+            let scene = v.active_scene_id().unwrap().to_owned();
+            let mut target_node = v.graph["nodes"][0].clone();
+            target_node["sessionId"] = serde_json::json!("handoff-target-card");
+            target_node["title"] = serde_json::json!("Codex");
+            v.graph["nodes"].as_array_mut().unwrap().push(target_node);
+            v.refresh_level(cx);
+            v.card_focus_anchor = Some(CardFocusAnchor {
+                session_id: card.into(),
+                viewport_offset: 0.,
+                intent: CardFocusAnchorIntent::KeepFocusVisible,
+            });
+            v.focus_follow_until = None;
+
+            v.open_handoff_target(&(scene.clone(), "handoff-target-card".into()), window, cx);
+            assert!(
+                v.level_focus_request == Some(LevelFocusRequest::HandoffTarget),
+                "open_handoff_target must use LevelFocusRequest::HandoffTarget so confirmation arms focus_follow_until"
+            );
+            assert!(
+                v.card_focus_anchor.is_none(),
+                "stale source card_focus_anchor must be cleared when opening handoff target"
+            );
+            assert!(
+                v.focus_follow_until.is_some(),
+                "focus_follow_until must be armed so carousel scrolls offscreen handoff target into view"
+            );
+            assert_eq!(
+                v.pending_focus,
+                Some((scene, "handoff-target-card".into()))
+            );
+        })
+        .unwrap();
+        assert!(drain().iter().any(|cmd| matches!(
+            cmd,
+            Command::FocusSession { session_id, .. } if session_id == "handoff-target-card"
+        )));
     }
 
     #[::core::prelude::v1::test]

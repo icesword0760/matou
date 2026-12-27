@@ -3373,7 +3373,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.send_card_focus(scene, session, cx) {
+        if self.send_handoff_target_focus(scene, session, cx) {
             self.dismiss_footer_popover(window, cx);
             self.refresh_level(cx);
             self.sync_terminal_input(window, cx);
