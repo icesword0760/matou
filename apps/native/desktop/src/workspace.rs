@@ -15961,7 +15961,7 @@ impl Workspace {
                 RenameInputEvent::Cancel => {}
             },
         );
-        self.dialog_controls = (0..16).map(|_| cx.focus_handle().tab_stop(true)).collect();
+        self.dialog_controls = (0..18).map(|_| cx.focus_handle().tab_stop(true)).collect();
         let list_focus = cx.focus_handle().tab_stop(true);
         let focus_subscriptions = [
             (input.read(cx).focus.clone(), LoaderFocus::Filter),
@@ -16431,7 +16431,7 @@ impl Workspace {
             return;
         }
         state.search_query = query;
-        if state.history {
+        if state.history || !state.remote_catalog() {
             state.rebuild_history_matches(false);
             state.reveal_history_match();
             cx.notify();
@@ -16447,7 +16447,7 @@ impl Workspace {
 
     fn step_history_match(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(TabDialog::SessionLoader(state)) = &mut self.dialog
-            && state.history
+            && (state.history || !state.remote_catalog())
             && !state.history_matches.is_empty()
         {
             let len = state.history_matches.len() as isize;
@@ -16909,6 +16909,8 @@ impl Workspace {
                         state.total_events = state.events.len();
                     }
                 }
+            }
+            if state.history || !state.remote_catalog() {
                 let had_match = !state.history_matches.is_empty();
                 state.rebuild_history_matches(true);
                 if state.history_matches.is_empty() && request.start.is_none() {
@@ -18571,6 +18573,12 @@ impl Workspace {
                         controls.push(&self.dialog_controls[1]);
                     }
                     controls.push(&state.content_input.read(cx).focus);
+                    if !state.remote_catalog()
+                        && !state.history_matches.is_empty()
+                        && !state.loading_detail
+                    {
+                        controls.extend([16, 17].map(|index| &self.dialog_controls[index]));
+                    }
                     if state.importable() || state.selected_session().is_some_and(|s|state.in_batch(s)
                         || state.imports.batch && state.imports.selected.is_empty() && (s.loaded_by.is_some() ||s.imported.is_some())){
                         controls.push(&self.dialog_controls[11]);
@@ -20677,13 +20685,8 @@ impl Workspace {
                 .text_size(px(9.))
                 .text_color(tone(|s| s.history.muted, 0x8490a0, 0x748091))
                 .child(
-                    ui_text(if state.history && !state.loading_earlier {
-                        self.locale.text("载入更早内容", "Load earlier content")
-                    } else {
-                        self.locale
-                            .text(SESSION_LOADER_LOADING_EARLIER, "Loading earlier content…")
-                    })
-                    .normal_line_height(),
+                    ui_text(loader_earlier_label(state.loading_earlier, self.locale))
+                        .normal_line_height(),
                 );
             let pill = if state.loading_earlier {
                 pill.opacity(0.6)
@@ -21026,6 +21029,69 @@ impl Workspace {
                         .child(state.content_input.clone()),
                 ),
         );
+        let mut local_preview_match_nav = |prev_control: usize, next_control: usize| {
+            let count = state.history_matches.len();
+            let label = if count == 0 {
+                self.locale
+                    .text("没有找到匹配内容", "No matches")
+                    .to_owned()
+            } else {
+                format!("{}/{count}", state.active_history_match + 1)
+            };
+            let mut nav = div()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .id("session-history-match-nav")
+                .child(div().text_size(px(10.)).child(label));
+            if count != 0 {
+                for (id, label, tooltip, control, delta) in [
+                    (
+                        "session-history-previous",
+                        "↑",
+                        self.locale.text("上一处", "Previous match"),
+                        prev_control,
+                        -1,
+                    ),
+                    (
+                        "session-history-next",
+                        "↓",
+                        self.locale.text("下一处", "Next match"),
+                        next_control,
+                        1,
+                    ),
+                ] {
+                    nav = nav.child(
+                        self.button(
+                            div()
+                                .id(id)
+                                .size(px(25.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(move |style| {
+                                    style.bg(wash(
+                                        |s| s.popover.hover_bg,
+                                        0xffffff12,
+                                        0x30415712,
+                                    ))
+                                })
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| CardTooltip(tooltip.into())).into()
+                                })
+                                .child(label),
+                            &self.dialog_controls[control],
+                            move |this, _, cx| this.step_history_match(delta, cx),
+                            cx,
+                        ),
+                    );
+                }
+            }
+            nav
+        };
         let preview_search = if state.history {
             div()
                 .flex_none()
@@ -21052,69 +21118,18 @@ impl Workspace {
                 )
                 .when(
                     !state.search_query.is_empty() && !state.loading_detail,
-                    |search| {
-                        let count = state.history_matches.len();
-                        let label = if count == 0 {
-                            self.locale
-                                .text("没有找到匹配内容", "No matches")
-                                .to_owned()
-                        } else {
-                            format!("{}/{count}", state.active_history_match + 1)
-                        };
-                        let mut nav = div()
-                            .h(px(30.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .id("session-history-match-nav")
-                            .child(div().text_size(px(10.)).child(label));
-                        if count != 0 {
-                            for (id, label, tooltip, control, delta) in [
-                                (
-                                    "session-history-previous",
-                                    "↑",
-                                    self.locale.text("上一处", "Previous match"),
-                                    11,
-                                    -1,
-                                ),
-                                (
-                                    "session-history-next",
-                                    "↓",
-                                    self.locale.text("下一处", "Next match"),
-                                    12,
-                                    1,
-                                ),
-                            ] {
-                                nav = nav.child(
-                                    self.button(
-                                        div()
-                                            .id(id)
-                                            .size(px(25.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(5.))
-                                            .cursor_pointer()
-                                            .hover(move |style| {
-                                                style.bg(wash(
-                                                    |s| s.popover.hover_bg,
-                                                    0xffffff12,
-                                                    0x30415712,
-                                                ))
-                                            })
-                                            .tooltip(move |_, cx| {
-                                                cx.new(|_| CardTooltip(tooltip.into())).into()
-                                            })
-                                            .child(label),
-                                        &self.dialog_controls[control],
-                                        move |this, _, cx| this.step_history_match(delta, cx),
-                                        cx,
-                                    ),
-                                );
-                            }
-                        }
-                        search.child(nav)
-                    },
+                    |search| search.child(local_preview_match_nav(11, 12)),
+                )
+        } else if !remote_catalog {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(content_search)
+                .when(
+                    !state.search_query.is_empty() && !state.loading_detail,
+                    |search| search.child(local_preview_match_nav(16, 17)),
                 )
         } else {
             content_search
@@ -29017,6 +29032,14 @@ fn set_loader_input_colors(input: &mut RenameInput, dark: bool) {
     input.placeholder_color = (!dark).then(|| rgba(0x687587ff));
 }
 
+fn loader_earlier_label(loading_earlier: bool, locale: InterfaceLocale) -> &'static str {
+    if !loading_earlier {
+        locale.text("载入更早内容", "Load earlier content")
+    } else {
+        locale.text(SESSION_LOADER_LOADING_EARLIER, "Loading earlier content…")
+    }
+}
+
 fn loader_content_count(count: usize, locale: InterfaceLocale) -> String {
     match (locale, count) {
         (InterfaceLocale::Chinese, _) => format!("{count} 条内容"),
@@ -32354,6 +32377,132 @@ mod conversation_workspace_tests {
                 Some("Codex 会话不存在或不属于当前工作目录")
             );
             assert!(!state.unsent_empty_history);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn claude_session_loader_shows_clickable_load_earlier_and_supports_local_search() {
+        assert_eq!(
+            super::loader_earlier_label(false, InterfaceLocale::Chinese),
+            "载入更早内容"
+        );
+        assert_eq!(
+            super::loader_earlier_label(true, InterfaceLocale::Chinese),
+            super::SESSION_LOADER_LOADING_EARLIER
+        );
+        assert_eq!(
+            super::loader_earlier_label(false, InterfaceLocale::English),
+            "Load earlier content"
+        );
+        assert_eq!(
+            super::loader_earlier_label(true, InterfaceLocale::English),
+            "Loading earlier content…"
+        );
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "claude-loader-earlier";
+        let mut app = TestAppContext::single();
+        let (host, _drain) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        host.update(&mut app, |v, window, cx| {
+            v.locale = InterfaceLocale::Chinese;
+            if let Some(nodes) = v.graph["nodes"].as_array_mut() {
+                for node in nodes {
+                    if node["sessionId"].as_str() == Some(card) {
+                        node["currentMode"] = serde_json::json!("claude-code");
+                        node["cwd"] = serde_json::json!("/project");
+                        node["historyProviderSessionId"] =
+                            serde_json::json!("8c552200-8831-4f93-a203-998877665544");
+                    }
+                }
+            }
+            v.open_session_loader_mode(card, false, window, cx);
+            v.set_loader_selection(
+                Some("8c552200-8831-4f93-a203-998877665544".into()),
+                cx,
+            );
+            // Initial latest page (#176..#375, hasEarlier = true)
+            let page2 = serde_json::json!({
+                "cwd": "/project",
+                "providerSessionId": "8c552200-8831-4f93-a203-998877665544",
+                "events": [
+                    {"index": 176, "kind": "tool", "text": "check-22: ok"},
+                    {"index": 375, "kind": "assistant", "text": "最新结论"}
+                ],
+                "page": {
+                    "startEventIndex": 176,
+                    "endEventIndex": 376,
+                    "total": 375,
+                    "hasEarlier": true,
+                    "hasLater": false
+                }
+            });
+            v.loader_detail_result(&[page2], cx);
+            {
+                let Some(TabDialog::SessionLoader(state)) = &v.dialog else {
+                    panic!("expected session loader dialog");
+                };
+                assert!(!state.history);
+                assert!(state.has_earlier);
+                assert!(!state.loading_earlier);
+            }
+            // Searching before loading earlier finds 0 matches in the latest page
+            if let Some(TabDialog::SessionLoader(state)) = &v.dialog {
+                state.content_input.update(cx, |input, cx| {
+                    input.text = "废止".into();
+                    cx.notify();
+                });
+            }
+            v.loader_search_changed(cx);
+            {
+                let Some(TabDialog::SessionLoader(state)) = &v.dialog else {
+                    panic!("expected session loader dialog");
+                };
+                assert_eq!(state.search_query, "废止");
+                assert!(state.history_matches.is_empty());
+            }
+            // Clicking "载入更早内容" loads #1..#175 and immediately surfaces matches
+            v.load_earlier_session_events(cx);
+            {
+                let Some(TabDialog::SessionLoader(state)) = &v.dialog else {
+                    panic!("expected session loader dialog");
+                };
+                assert!(state.loading_earlier);
+            }
+            let page1 = serde_json::json!({
+                "cwd": "/project",
+                "providerSessionId": "8c552200-8831-4f93-a203-998877665544",
+                "events": [
+                    {"index": 1, "kind": "user", "text": "最早审批记录：旧阈值已废止"},
+                    {"index": 42, "kind": "assistant", "text": "第二次提及废止原因"}
+                ],
+                "page": {
+                    "startEventIndex": 1,
+                    "endEventIndex": 176,
+                    "total": 375,
+                    "hasEarlier": false,
+                    "hasLater": true
+                }
+            });
+            v.loader_detail_result(&[page1], cx);
+            {
+                let Some(TabDialog::SessionLoader(state)) = &v.dialog else {
+                    panic!("expected session loader dialog");
+                };
+                assert!(!state.loading_earlier);
+                assert!(!state.has_earlier);
+                assert_eq!(state.events.len(), 4);
+                assert_eq!(state.history_matches.len(), 2);
+                assert_eq!(state.active_history_match, 0);
+            }
+            v.step_history_match(1, cx);
+            {
+                let Some(TabDialog::SessionLoader(state)) = &v.dialog else {
+                    panic!("expected session loader dialog");
+                };
+                assert_eq!(state.active_history_match, 1);
+            }
         })
         .unwrap();
     }
