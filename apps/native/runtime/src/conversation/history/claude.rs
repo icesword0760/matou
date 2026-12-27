@@ -116,6 +116,12 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
     let mut skill_parent = None;
     let mut pending_answer = None;
     let mut pending_gap = false;
+    enum ChainState {
+        Unseeded,
+        Expecting(String),
+        ReachedRoot,
+    }
+    let mut chain = ChainState::Unseeded;
     let mut claimed_parents = std::collections::HashSet::<String>::new();
     'records: for record in recent_records(bytes, start) {
         let answer = pending_answer.take();
@@ -128,6 +134,59 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                 continue;
             }
         };
+        let boundary = record["type"] == "system" && record["subtype"] == "compact_boundary";
+        if record["type"] == "last-prompt" {
+            if matches!(chain, ChainState::Unseeded)
+                && record["sessionId"] == session
+                && let Some(leaf) = record["leafUuid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+            {
+                chain = ChainState::Expecting(leaf.to_owned());
+            }
+            continue;
+        }
+        let rec_uuid = record["uuid"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128);
+        let rec_parent = record["parentUuid"]
+            .as_str()
+            .or_else(|| record["logicalParentUuid"].as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 128);
+        match &chain {
+            ChainState::ReachedRoot => {
+                if rec_uuid.is_some() {
+                    continue;
+                }
+            }
+            ChainState::Expecting(exp) => {
+                if let Some(uid) = rec_uuid {
+                    if uid != exp.as_str() {
+                        // Record belongs to an abandoned sibling branch (including its
+                        // assistant replies and tool calls) not on the active ancestor chain.
+                        continue;
+                    }
+                    chain = match rec_parent {
+                        Some(parent) => ChainState::Expecting(parent.to_owned()),
+                        None => ChainState::ReachedRoot,
+                    };
+                }
+            }
+            ChainState::Unseeded => {
+                let mainline = boundary || matches!(record["type"].as_str(), Some("user" | "assistant"));
+                if mainline
+                    && record["isSidechain"] != true
+                    && record["sessionId"] == session
+                    && record["isMeta"] != true
+                    && record["isApiErrorMessage"] != true
+                    && record["isSynthetic"] != true
+                    && rec_uuid.is_some()
+                    && let Some(parent) = rec_parent
+                {
+                    chain = ChainState::Expecting(parent.to_owned());
+                }
+            }
+        }
         let paired = skill_parent.take().filter(|(id, _): &(String, bool)| record["uuid"] == *id);
         if record["type"] == "user" && record["isMeta"] == true
             && record["sessionId"] == session
@@ -139,7 +198,6 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
             skill_parent = record["parentUuid"].as_str().filter(|id| !id.is_empty() && id.len() <= 128)
                 .map(|id| (id.to_owned(), body.starts_with("Base directory for this skill: ")));
         }
-        let boundary = record["type"] == "system" && record["subtype"] == "compact_boundary";
         if !boundary && !matches!(record["type"].as_str(), Some("user" | "assistant")) {
             continue;
         }
@@ -176,9 +234,8 @@ fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projecti
                 .iter()
                 .take(128)
                 .any(|p| matches!(p["type"].as_str(), Some("tool_result" | "tool_use")));
-            if let Some(parent) = record["parentUuid"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 128)
+            if rec_uuid.is_none()
+                && let Some(parent) = rec_parent
             {
                 if user && !has_tool_part {
                     if !claimed_parents.insert(parent.to_owned()) {
@@ -864,5 +921,81 @@ mod tests {
         assert_eq!(view.images[0].row, view.rows[2].id);
         assert_eq!(view.images[0].offset, "先改本机配置，发现设置和切换模型名对不上".len());
         assert_eq!(view.rows[3].payload, json!("日志里的字面量 [Image #1] 要保留"));
+    }
+
+    #[test]
+    fn claude_resume_drops_entire_abandoned_sibling_branch_including_assistant_replies() {
+        let view = messages(vec![
+            json!({
+                "type": "user",
+                "uuid": "u3",
+                "parentUuid": null,
+                "message": {"content": "确认正式规则 4500/18000"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "parentUuid": "u3",
+                "message": {"content": "正式规则已确认：4500/18000", "stop_reason": "end_turn"}
+            }),
+            // Abandoned sibling branch with BOTH user prompt, tool call, AND assistant reply!
+            json!({
+                "type": "user",
+                "uuid": "dead-u4",
+                "parentUuid": "a3",
+                "message": {"content": "废弃草稿：临时改成 999999"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "dead-a4",
+                "parentUuid": "dead-u4",
+                "message": {"content": "废弃分支响应：999999（不应出现在当前主线）", "stop_reason": "end_turn"}
+            }),
+            // Active mainline branch continuing from a3, including a real-style
+            // compact_boundary with parentUuid: null and logicalParentUuid: "active-u4":
+            json!({
+                "type": "user",
+                "uuid": "active-u4",
+                "parentUuid": "a3",
+                "message": {"content": "继续按正式规则扫描"}
+            }),
+            json!({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "uuid": "cb-4",
+                "parentUuid": null,
+                "logicalParentUuid": "active-u4",
+                "content": "Conversation compacted"
+            }),
+            json!({
+                "type": "user",
+                "uuid": "cs-4",
+                "parentUuid": "cb-4",
+                "isCompactSummary": true,
+                "message": {"content": "隐藏压缩摘要"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "active-a4",
+                "parentUuid": "cs-4",
+                "message": {"content": "已按 4500/18000 扫描完成", "stop_reason": "end_turn"}
+            }),
+            json!({
+                "type": "last-prompt",
+                "leafUuid": "active-a4",
+                "lastPrompt": "继续按正式规则扫描"
+            }),
+        ]);
+        let serialized = serde_json::to_string(&view.rows).unwrap();
+        assert!(
+            !serialized.contains("999999"),
+            "abandoned sibling branch assistant reply leaked into mainline: {serialized}"
+        );
+        assert_eq!(view.rows.len(), 5);
+        assert_eq!(view.rows[0].payload, json!("确认正式规则 4500/18000"));
+        assert_eq!(view.rows[1].payload, json!("正式规则已确认：4500/18000"));
+        assert_eq!(view.rows[2].payload, json!("继续按正式规则扫描"));
+        assert_eq!(view.rows[3].kind, Kind::Compaction);
+        assert_eq!(view.rows[4].payload, json!("已按 4500/18000 扫描完成"));
     }
 }
