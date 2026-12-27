@@ -6,6 +6,7 @@ use gpui_component::{
     Sizable,
     button::{Button, ButtonVariants},
     highlighter::HighlightTheme,
+    scroll::{Scrollbar, ScrollbarShow},
     text::TextViewStyle,
     theme::{Theme, ThemeMode},
 };
@@ -152,6 +153,7 @@ struct MarkdownTable {
     header: Vec<SharedString>,
     rows: Vec<Vec<SharedString>>,
     column_shares: Vec<f32>,
+    min_width_px: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,11 +165,22 @@ struct MarkdownCodeBlock {
     diagram_code: Option<SharedString>,
 }
 
-#[derive(Default)]
 struct CodeBlockUiState {
     wrap_override: Option<bool>,
     copied: bool,
     copied_epoch: u64,
+    scroll: ScrollHandle,
+}
+
+impl Default for CodeBlockUiState {
+    fn default() -> Self {
+        Self {
+            wrap_override: None,
+            copied: false,
+            copied_epoch: 0,
+            scroll: ScrollHandle::new(),
+        }
+    }
 }
 
 struct MarkdownBlock {
@@ -586,6 +599,15 @@ fn table_column_weight(max_units: f32) -> f32 {
     10.0 + (clamped - 4.0).powf(0.58) * 1.35
 }
 
+fn table_column_min_px(max_units: f32, token_units: f32) -> f32 {
+    // Keep short code/identifier tokens (e.g. EX-CAP-A, CHK-7712) and compact
+    // CJK headers (e.g. 核定上限（元）) unbroken on narrow cards while still
+    // letting 2-3 column tables fit comfortably without horizontal scrolling.
+    let token_px = (token_units.clamp(5.0, 18.0) * 8.4 + 22.0).clamp(84.0, 174.0);
+    let prose_floor = if max_units >= 16.0 { 124.0 } else { 84.0 };
+    token_px.max(prose_floor)
+}
+
 // The non-scrollable TextView passes is_last=true to every root child.
 // Parse boundaries once per message revision and give TextView the rich text
 // inside each block. A fenced example or a nested list stays inside its parent.
@@ -658,6 +680,7 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             let mut header = Vec::<SharedString>::new();
             let mut rows = Vec::<Vec<SharedString>>::new();
             let mut col_weights = vec![4.0_f32; alignments.len()];
+            let mut col_token_units = vec![4.0_f32; alignments.len()];
             let mut in_head = false;
             let mut current_row = Vec::<SharedString>::new();
 
@@ -686,13 +709,31 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                         let col_ix = current_row.len();
                         let mut cell_inner = None::<std::ops::Range<usize>>;
                         let mut cell_units = 0.0_f32;
+                        let mut cell_token_units = 0.0_f32;
                         for (cell_ev, cell_sp) in events.by_ref() {
                             if cell_ev == Event::End(TagEnd::TableCell) && cell_sp == table_span {
                                 break;
                             }
                             match &cell_ev {
-                                Event::Text(t) => cell_units += visual_text_units(t),
-                                Event::Code(c) => cell_units += visual_text_units(c) + 1.5,
+                                Event::Text(t) => {
+                                    let units = visual_text_units(t);
+                                    cell_units += units;
+                                    if in_head {
+                                        cell_token_units = cell_token_units.max(units.min(14.0));
+                                    } else {
+                                        for part in t.split_whitespace() {
+                                            if part.is_ascii() {
+                                                cell_token_units = cell_token_units
+                                                    .max(visual_text_units(part).min(16.0));
+                                            }
+                                        }
+                                    }
+                                }
+                                Event::Code(c) => {
+                                    let units = visual_text_units(c) + 1.5;
+                                    cell_units += units;
+                                    cell_token_units = cell_token_units.max(units.min(18.0));
+                                }
                                 _ => {}
                             }
                             if let Some(inner) = &mut cell_inner {
@@ -704,9 +745,11 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                         }
                         if col_weights.len() <= col_ix {
                             col_weights.resize(col_ix + 1, 4.0);
+                            col_token_units.resize(col_ix + 1, 4.0);
                         }
                         col_weights[col_ix] =
                             col_weights[col_ix].max(cell_units.clamp(4.0, 72.0));
+                        col_token_units[col_ix] = col_token_units[col_ix].max(cell_token_units);
                         let raw_cell = cell_inner
                             .map_or("", |sp| source[sp].trim())
                             .replace("\\|", "|");
@@ -729,6 +772,12 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 .max(rows.iter().map(Vec::len).max().unwrap_or(0));
             if num_cols > 0 {
                 col_weights.resize(num_cols, 4.0);
+                col_token_units.resize(num_cols, 4.0);
+                let min_width_px: f32 = col_weights
+                    .iter()
+                    .zip(col_token_units.iter())
+                    .map(|(&u, &tok)| table_column_min_px(u, tok))
+                    .sum();
                 let weights: Vec<f32> = col_weights
                     .into_iter()
                     .map(table_column_weight)
@@ -746,6 +795,7 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                         header,
                         rows,
                         column_shares,
+                        min_width_px,
                     }),
                     code_block: None,
                 });
@@ -940,8 +990,36 @@ fn render_markdown_table(
         );
     }
 
+    let table_scroll = window
+        .use_keyed_state(
+            SharedString::from(format!("{key}:table-scroll:{offset}")),
+            cx,
+            |_, _| ScrollHandle::new(),
+        )
+        .read(cx)
+        .clone();
+
+    let inner_table = div()
+        .min_w_full()
+        .w(px(table.min_width_px))
+        .h_auto()
+        .flex()
+        .flex_col()
+        .children(rendered_rows);
+
+    let scroll_body = div()
+        .id(SharedString::from(format!("{key}:tablescroll:{offset}")))
+        .w_full()
+        .min_w_0()
+        .h_auto()
+        .overflow_x_scroll()
+        .track_scroll(&table_scroll)
+        .when(num_cols >= 4, |el| el.pb(px(10.)))
+        .child(inner_table);
+
     div()
         .debug_selector(move || format!("conversation-md-table-{offset}"))
+        .relative()
         .w_full()
         .min_w_0()
         .h_auto()
@@ -951,7 +1029,8 @@ fn render_markdown_table(
         .border_color(rgba(colors.border))
         .rounded(px(colors.radius_sm))
         .overflow_hidden()
-        .children(rendered_rows)
+        .child(scroll_body)
+        .child(Scrollbar::horizontal(&table_scroll).scrollbar_show(ScrollbarShow::Always))
 }
 
 fn longest_backtick_run(text: &str) -> usize {
@@ -1208,16 +1287,18 @@ fn render_markdown_code_block(
         .child(actions);
 
     let cell_width = measure_mono_cell_width(&mono_family, mono_size, style.text, window);
+    let code_scroll = ui_state.read(cx).scroll.clone();
 
     let body = if let Some(diagram_text) = &block.diagram_code {
-        div()
+        let scroller = div()
             .id(SharedString::from(format!("{key}:codediagram:{offset}")))
             .w_full()
             .min_w_0()
             .overflow_x_scroll()
+            .track_scroll(&code_scroll)
             .px(px(12.))
             .pt(px(4.))
-            .pb(px(12.))
+            .pb(px(14.))
             .child(render_diagram_grid(
                 offset,
                 diagram_text,
@@ -1226,7 +1307,13 @@ fn render_markdown_code_block(
                 line_height,
                 style.text,
                 cell_width,
-            ))
+            ));
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(scroller)
+            .child(Scrollbar::horizontal(&code_scroll).scrollbar_show(ScrollbarShow::Always))
     } else {
         let ticks = "`".repeat(longest_backtick_run(&block.code).max(2) + 1);
         let fenced_md: SharedString = match block.highlight_lang {
@@ -1257,7 +1344,6 @@ fn render_markdown_code_block(
 
         if wrapped {
             div()
-                .id(SharedString::from(format!("{key}:codewrapbody:{offset}")))
                 .w_full()
                 .min_w_0()
                 .px(px(12.))
@@ -1272,15 +1358,22 @@ fn render_markdown_code_block(
                 .max()
                 .unwrap_or(20);
             let unwrapped_width = cell_width * (max_cols as f32) + px(28.);
-            div()
+            let scroller = div()
                 .id(SharedString::from(format!("{key}:codescroll:{offset}")))
                 .w_full()
                 .min_w_0()
                 .overflow_x_scroll()
+                .track_scroll(&code_scroll)
                 .px(px(12.))
                 .pt(px(4.))
-                .pb(px(12.))
-                .child(div().min_w_full().w(unwrapped_width).flex_none().child(rich))
+                .pb(px(14.))
+                .child(div().min_w_full().w(unwrapped_width).flex_none().child(rich));
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .child(scroller)
+                .child(Scrollbar::horizontal(&code_scroll).scrollbar_show(ScrollbarShow::Always))
         }
     };
 
@@ -1675,5 +1768,70 @@ mod tests {
         assert!(clipped.starts_with("底栏\nDeepSeek-V4.1-Flash ▾"));
         assert!(clipped.ends_with("DeepSeek-V4-Pro ▾"));
         assert!(!clipped.contains("```"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn wide_five_column_table_preserves_unbroken_codes_and_horizontal_scroll_on_narrow_cards() {
+        use matou_native_runtime::conversation::{
+            ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+        };
+        let md = "| 规则编码 | 例外类型 | 适用客户范围 | 核定上限（元） | 终审放行要求 |\n|---|---|---|---|---|\n| `EX-CAP-A` | 常规单笔例外豁免 | 标准研发与运营租户 | `4500` | 运营主管单人复核 |\n| `EX-CAP-B` | 政企大额批量例外 | 政企多租户与集团客户 | `18000` | 必须经过 `复核闸门-R7`（`CHK-7712`） |\n| `EX-CAP-SLA` | 故障赔付联动抵扣 | 联动 `pulse-billing` 账单池 | `360` | 与计费月结快照对齐 |\n\n后续正文不得被表格遮挡。";
+        let blocks = markdown_blocks(md);
+        let table = blocks[0].table.as_ref().expect("5-col table");
+        assert!(
+            table.min_width_px >= 560.0,
+            "5-col table min_width_px too narrow for unbroken codes: {}",
+            table.min_width_px
+        );
+        let table_offset = blocks[0].offset;
+        let after_offset = blocks.last().expect("trailing paragraph").offset;
+
+        let mut cx = TestAppContext::single();
+        let light = resolve_builtin_skin(AppTheme::Light, 1);
+        let host = cx.add_window(|_, cx| {
+            let mut v = ConversationView::new(light.clone(), cx);
+            v.apply(
+                EventEnvelope {
+                    meta: EventMeta {
+                        provider: ProviderId::Claude,
+                        card_id: "card".into(),
+                        session_id: "session".into(),
+                        generation: 1,
+                        sequence: 1,
+                    },
+                    event: ConversationEvent::MessageDone {
+                        turn_id: "t1".into(),
+                        item_id: "m1".into(),
+                        role: matou_native_runtime::conversation::MessageRole::Assistant,
+                        text: md.into(),
+                    },
+                },
+                cx,
+            );
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(380.), px(900.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let tb_sel: &'static str =
+            Box::leak(format!("conversation-md-table-{table_offset}").into_boxed_str());
+        let r3_sel: &'static str =
+            Box::leak(format!("conversation-md-table-{table_offset}-r3").into_boxed_str());
+        let pb_sel: &'static str =
+            Box::leak(format!("conversation-md-block-{after_offset}").into_boxed_str());
+        let tb = visual.debug_bounds(tb_sel).expect("table bounds");
+        let r3 = visual.debug_bounds(r3_sel).expect("last row bounds");
+        let pb = visual.debug_bounds(pb_sel).expect("after paragraph bounds");
+        assert!(
+            r3.size.width > tb.size.width + px(120.0),
+            "5-col table rows ({:?}) should overflow narrow card viewport ({:?}) horizontally instead of splitting short codes",
+            r3.size.width,
+            tb.size.width
+        );
+        assert!(
+            tb.bottom() <= pb.top() + px(0.5),
+            "table ({tb:?}) must not overlap following paragraph ({pb:?})"
+        );
     }
 }
