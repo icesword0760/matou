@@ -1112,16 +1112,19 @@ impl ConversationView {
         Some(
             div()
                 .debug_selector(|| format!("conversation-pinned-{}", current.native_id))
+                .relative()
                 .px(px(crate::conversation_style::SCROLL_GUTTER))
                 .pt(px(if scroll_card { 4. } else { 8. }))
                 .pb(px(if scroll_card { 4. } else { 12. }))
                 // Reserve the request header, one line of its scrollable body and
                 // one action row before the multiline composer takes more space.
                 .min_h_0()
+                // Guarantee line-overlap wheel clamping on every pinned approval
+                // so a single mouse-wheel notch can never skip unread command text.
+                .child(nested_scroll_capture(self.request_scroll.clone(), Vec::new(), true))
                 // When the whole card scrolls, reserve the actual height of
                 // wrapped actions instead of clipping them to one row.
-                .when(scroll_card, |area| area.flex_none().relative()
-                    .child(nested_scroll_capture(self.request_scroll.clone(), Vec::new(), true)))
+                .when(scroll_card, |area| area.flex_none())
                 .when(current_pending && !scroll_card, |area| {
                     let header = if space.compact_header() {
                         18.

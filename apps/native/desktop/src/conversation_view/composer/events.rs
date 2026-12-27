@@ -1747,7 +1747,11 @@ impl ConversationView {
             self.composer.applying_setting = None;
         }
         if applied
-            && self.input.authority.as_ref().is_some_and(|d| d.generation == op.generation && d.version == op.version)
+            && self.input.authority.as_ref().is_some_and(|d| {
+                d.generation == op.generation
+                    && (d.version == op.version
+                        || op.consumes_draft() && d.version == op.version.saturating_add(1))
+            })
             && self
                 .composer
                 .selected

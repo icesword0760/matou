@@ -6980,3 +6980,51 @@ fn plan_pill_close_click_keeps_confirm_open_when_composer_unfocused() {
         "plan-exit confirmation menu must be visibly rendered"
     );
 }
+
+#[::core::prelude::v1::test]
+fn goal_pill_clears_after_applied_result_consumes_draft_and_increments_version() {
+    use matou_native_runtime::protocol::{
+        ComposerUpdate, ConversationDraft, GoalPhase, OperationOutcome,
+    };
+    let mut h = Harness::new("run goal task");
+    h.update(|v, _, cx| {
+        v.receive_composer(goal_menu(2, false, GoalPhase::None), cx);
+        v.select_goal_draft(cx);
+        assert!(matches!(
+            v.composer.mode_pill(),
+            Some(ModePill::Intent(DraftIntent::GoalDraft))
+        ));
+    });
+    h.visual.simulate_keystrokes("enter");
+    let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+        panic!("goal did not bind");
+    };
+    let receipt = op.receipt("");
+    let consumed_version = op.version + 1;
+    h.update(|v, _, cx| {
+        v.composer_bound(op.op_id, true, cx);
+        v.composer_submitted(Some(op.clone()));
+        v.input.authority = Some(ConversationDraft {
+            generation: op.generation.clone(),
+            version: consumed_version,
+            text: String::new(),
+            view: Default::default(),
+        });
+        v.receive_composer(
+            ComposerUpdate::Result {
+                receipt,
+                op_id: op.op_id,
+                outcome: OperationOutcome::Applied,
+            },
+            cx,
+        );
+        assert!(
+            v.composer.selected.is_none() && v.composer.mode_pill().is_none(),
+            "goal draft pill must clear once the submitted goal consumes the draft"
+        );
+        assert!(
+            v.composer_cost(cx).is_none(),
+            "pre-submit goal cost banner must clear after goal submission succeeds"
+        );
+    });
+}

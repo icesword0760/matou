@@ -981,10 +981,10 @@ pub(super) fn render_approval(
             .small()
             .max_w_full()
             .h_auto()
-            .min_h(px(if compact_buttons { 28. } else { 36. }))
-            .rounded(px(if compact_buttons { 8. } else { 12. }))
+            .min_h(px(if compact_buttons { 28. } else { 32. }))
+            .rounded(px(if compact_buttons { 8. } else { 10. }))
             .px(px(padding))
-            .py(px(if compact_actions { 3. } else { 5. }))
+            .py(px(if compact_actions { 3. } else { 4. }))
             .disabled(!available)
             .custom(palette);
         let label_id = format!("conversation-request-{suffix}-label");
@@ -1036,7 +1036,7 @@ pub(super) fn render_approval(
             .flex_col()
             .gap(px(6.))
             .when(pin_headline, |el| {
-                el.px(px(16.)).pt(px(space.body_top_padding())).pb(px(6.))
+                el.px(px(16.)).pt(px(8.)).pb(px(6.))
             })
             .child(
                 div()
@@ -1322,7 +1322,7 @@ pub(super) fn render_approval(
                 .flex_none()
                 .debug_selector(|| "conversation-request-actions".into())
                 .px(px(16.))
-                .py(px(if scroll_card { 4. } else if compact_actions && space != RequestSpace::Normal { 6. } else { 14. }))
+                .py(px(if scroll_card { 4. } else if compact_actions && space != RequestSpace::Normal { 6. } else { 10. }))
                 .child(actions),
         );
     let panel = panel.capture_key_down(cx.listener({
@@ -2555,5 +2555,107 @@ mod tests {
             headline_after, headline_before,
             "approval headline must stay pinned and never clip when scrolling command body"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn approval_wheel_notch_preserves_line_overlap_and_body_shows_multiple_lines() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.strip_locale = InterfaceLocale::Chinese;
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::ApprovalRequested {
+                        tool_id: None,
+                        request_id: "long-four-option".into(),
+                        tool: "Bash".into(),
+                        input: json!({
+                            "command": "cd \"D:/MatouTest/pm-blackbox/projects/pulse-audit\" && echo \"--- status ---\" && git status -s && echo \"--- diff engine ---\" && git diff HEAD -- src/engine.js && echo \"--- thresholds ---\" && cat src/thresholds.js && echo \"--- rules ---\" && cat src/rules.js | head -40"
+                        }),
+                        options: vec![
+                            ApprovalOption {
+                                id: "once".into(),
+                                label: "允许一次".into(),
+                                kind: ApprovalOptionKind::Allow,
+                            },
+                            ApprovalOption {
+                                id: "session".into(),
+                                label: "为此资源保存允许规则".into(),
+                                kind: ApprovalOptionKind::Allow,
+                            },
+                            ApprovalOption {
+                                id: "deny".into(),
+                                label: "拒绝".into(),
+                                kind: ApprovalOptionKind::Deny,
+                            },
+                            ApprovalOption {
+                                id: "cancel".into(),
+                                label: "取消".into(),
+                                kind: ApprovalOptionKind::Cancel,
+                            },
+                        ],
+                        supports_updated_input: false,
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        // Simulate standard 360x508 logical card viewport (matches 720x1016 physical 2x Windows card).
+        visual.simulate_resize(size(px(360.), px(508.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let body = visual.debug_bounds("conversation-request-body").expect("approval body");
+        assert!(
+            body.size.height >= px(80.),
+            "approval command body must comfortably show >= 4 lines: {body:?}"
+        );
+
+        // One standard Windows wheel detent (3 lines = 60px) must leave >= 24px overlap.
+        visual.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            let scrolled = -view.request_scroll.offset().y;
+            assert!(scrolled > px(0.), "wheel notch must advance scroll: {scrolled:?}");
+            assert!(
+                scrolled <= (body.size.height - px(24.)).max(px(8.)) + px(0.5),
+                "single wheel notch ({scrolled:?}) must leave >= 1 full line overlap in viewport ({:?})",
+                body.size.height
+            );
+        })
+        .unwrap();
+
+        // Even in a tighter 360x380 card, single wheel notch must still clamp below viewport - 24px.
+        visual.simulate_resize(size(px(360.), px(380.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.request_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let tight_body = visual.debug_bounds("conversation-request-body").expect("tight body");
+        visual.simulate_event(ScrollWheelEvent {
+            position: tight_body.center(),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            let scrolled = -view.request_scroll.offset().y;
+            assert!(scrolled > px(0.), "tight wheel notch must advance scroll");
+            assert!(
+                scrolled <= (tight_body.size.height - px(24.)).max(px(8.)) + px(0.5),
+                "tight single wheel notch ({scrolled:?}) skipped lines in viewport ({:?})",
+                tight_body.size.height
+            );
+        })
+        .unwrap();
     }
 }
