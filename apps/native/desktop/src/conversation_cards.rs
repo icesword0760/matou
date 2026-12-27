@@ -7,6 +7,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable, Icon, IconName,
     button::{Button, ButtonCustomVariant, ButtonVariants},
+    scroll::{Scrollbar, ScrollbarShow},
 };
 use matou_native_core::sessions::InterfaceLocale;
 use matou_native_runtime::conversation::{
@@ -1026,15 +1027,18 @@ pub(super) fn render_approval(
     };
     let mut actions = div().w_full().min_w_0().flex().flex_wrap()
         .justify_end().gap(px(if scroll_card { 4. } else { 8. }));
-    let mut body = div()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .px(px(16.))
-        .pt(px(space.body_top_padding()))
-        .when(show_status, |body| {
-            body.child(
+    let pin_headline = show_status && !scroll_card;
+    let headline_block = show_status.then(|| {
+        div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(pin_headline, |el| {
+                el.px(px(16.)).pt(px(space.body_top_padding())).pb(px(6.))
+            })
+            .child(
                 div()
                     .debug_selector(|| "approval-headline".into())
                     .text_size(px(15.))
@@ -1047,8 +1051,8 @@ pub(super) fn render_approval(
                         _ => locale.text("需要你的批准", "Approval required").to_owned(),
                     }),
             )
-            .when(show_description, |body| {
-                body.child(
+            .when(show_description, |el| {
+                el.child(
                     div()
                         .debug_selector(|| "approval-description".into())
                         .text_size(px(13.))
@@ -1057,7 +1061,24 @@ pub(super) fn render_approval(
                         .child(reason.to_owned()),
                 )
             })
-        });
+    });
+    let mut body = div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .pl(px(16.))
+        .pr(px(if pinned { 20. } else { 16. }))
+        .pt(px(if pin_headline { 0. } else { space.body_top_padding() }))
+        .pb(px(if pin_headline { 12. } else { 0. }));
+    let pinned_headline = if pin_headline {
+        headline_block
+    } else {
+        if let Some(el) = headline_block {
+            body = body.child(el);
+        }
+        None
+    };
 
     match &request.kind {
         RequestKind::Approval {
@@ -1163,6 +1184,41 @@ pub(super) fn render_approval(
         }
     }
 
+    let max_scroll_y = if pinned {
+        view.request_scroll.max_offset().height
+    } else {
+        px(0.)
+    };
+    let overflow_probe = window.use_keyed_state(
+        SharedString::from(format!("{item_key}:overflow-probe")),
+        cx,
+        |_, _| false,
+    );
+    if pinned && state == RequestState::Pending && !*overflow_probe.read(cx) {
+        overflow_probe.update(cx, |probed, _| *probed = true);
+        window.on_next_frame(|window, _| window.refresh());
+    }
+    let has_overflow = pinned && state == RequestState::Pending && max_scroll_y > px(1.);
+    let at_bottom = -view.request_scroll.offset().y + px(4.) >= max_scroll_y;
+    let overflow_cue = has_overflow.then(|| {
+        div()
+            .debug_selector(|| "approval-overflow-cue".into())
+            .flex_none()
+            .text_size(px(11.5))
+            .line_height(px(16.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgba(if at_bottom {
+                style.tertiary
+            } else {
+                style.warning
+            }))
+            .child(if at_bottom {
+                locale.text("✓ 已到底部", "✓ End of command")
+            } else {
+                locale.text("↓ 还有下文 · 滚动看全文", "↓ More below · scroll")
+            })
+    });
+
     let panel = div()
         .id(SharedString::from(format!("{item_key}:request")))
         .w_full()
@@ -1182,6 +1238,7 @@ pub(super) fn render_approval(
                 .flex_none()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(8.))
                 .px(px(16.))
                 .py(px(
@@ -1201,31 +1258,64 @@ pub(super) fn render_approval(
                 .text_color(rgba(style.warning))
                 .child(
                     div()
-                        .debug_selector(|| "approval-dot".into())
-                        .flex_none()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(rgba(style.warning)),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .debug_selector(|| "approval-dot".into())
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgba(style.warning)),
+                        )
+                        .child(if state == RequestState::Pending {
+                            locale.text("等待审批", "Waiting for approval")
+                        } else {
+                            request_status(state, locale)
+                        }),
                 )
-                .child(if state == RequestState::Pending {
-                    locale.text("等待审批", "Waiting for approval")
-                } else {
-                    request_status(state, locale)
-                }),
+                .children(overflow_cue),
         )
+        .children(pinned_headline)
         .child(
             div()
-                .id(("conversation-request-scroll", cx.entity_id()))
-                .debug_selector(|| "conversation-request-body".into())
-                .min_h(px(space.body_minimum()))
-                .max_h(px(if scroll_card && controls.editor.is_none() {
-                    space.body_minimum()
-                } else {
-                    crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT
-                }))
-                .when(pinned, |body| body.track_scroll(&view.request_scroll))
-                .overflow_y_scroll()
-                .child(body),
+                .relative()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(("conversation-request-scroll", cx.entity_id()))
+                        .debug_selector(|| "conversation-request-body".into())
+                        .min_h(px(space.body_minimum()))
+                        .max_h(px(if scroll_card && controls.editor.is_none() {
+                            space.body_minimum()
+                        } else {
+                            crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT
+                        }))
+                        .when(pinned, |body| body.track_scroll(&view.request_scroll))
+                        .overflow_y_scroll()
+                        .child(body),
+                )
+                .when(pinned, |wrap| {
+                    wrap.child(
+                        div()
+                            .debug_selector(|| "conversation-request-vbar".into())
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(14.))
+                            .child(
+                                Scrollbar::vertical(&view.request_scroll)
+                                    .id(SharedString::from(format!("{item_key}:vbar")))
+                                    .scrollbar_show(ScrollbarShow::Always),
+                            ),
+                    )
+                }),
         )
         .child(
             div()
@@ -1413,7 +1503,8 @@ mod tests {
         let (before, id) = host
             .update(&mut cx, |view, _, cx| {
                 let geometry = view.request_scroll.bounds();
-                assert!(geometry.size.width <= px(320.) && geometry.size.height > px(90.));
+                // Headline is pinned above request_scroll so scrolling long commands never clips it.
+                assert!(geometry.size.width <= px(320.) && geometry.size.height > px(56.), "geometry={geometry:?}");
                 let id = view.timeline().items()[0].id.clone();
                 view.apply(
                     event(
@@ -2402,5 +2493,67 @@ mod tests {
             visual.update(|window, cx| window.draw(cx).clear());
             assert_eq!(visual.debug_bounds("approval-description").unwrap().size.height, px(20.));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn approval_card_shows_overflow_cue_scrollbar_and_keeps_headline_pinned_when_scrolled() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.strip_locale = InterfaceLocale::Chinese;
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::ApprovalRequested {
+                        tool_id: None,
+                        request_id: "long-cmd".into(),
+                        tool: "Bash".into(),
+                        input: json!({
+                            "command": "cd \"D:/MatouTest/pm-blackbox/projects/pulse-audit\" && cat data/transactions-batch.json && echo && echo \"=== status ===\" && git status --porcelain=v1 && echo \"line 6\" && echo \"line 7\" && echo \"line 8\" && echo \"line 9\" && echo \"line 10\" && echo \"line 11\" && echo \"line 12\" && echo \"line 13\" && echo \"line 14\""
+                        }),
+                        options: vec![
+                            ApprovalOption {
+                                id: "once".into(),
+                                label: "允许一次".into(),
+                                kind: ApprovalOptionKind::Allow,
+                            },
+                            ApprovalOption {
+                                id: "deny".into(),
+                                label: "拒绝".into(),
+                                kind: ApprovalOptionKind::Deny,
+                            },
+                        ],
+                        supports_updated_input: false,
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(340.), px(540.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let strip = visual.debug_bounds("approval-strip").expect("approval-strip");
+        let headline_before = visual.debug_bounds("approval-headline").expect("approval-headline");
+        let vbar = visual.debug_bounds("conversation-request-vbar").expect("approval vertical scrollbar");
+        let cue = visual.debug_bounds("approval-overflow-cue").expect("overflow cue must be visible when command overflows");
+        assert!(vbar.size.height > px(40.), "scrollbar must span scrollable body: {vbar:?}");
+        assert!(cue.top() >= strip.top() && cue.bottom() <= strip.bottom(), "overflow cue sits inside strip: {cue:?} vs {strip:?}");
+
+        host.update(&mut cx, |view, _, cx| {
+            let max_y = view.request_scroll.max_offset().height;
+            assert!(max_y > px(10.), "command must overflow: {max_y:?}");
+            view.request_scroll.set_offset(point(px(0.), -max_y));
+            cx.notify();
+        }).unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let headline_after = visual.debug_bounds("approval-headline").expect("headline after scroll");
+        assert_eq!(
+            headline_after, headline_before,
+            "approval headline must stay pinned and never clip when scrolling command body"
+        );
     }
 }
