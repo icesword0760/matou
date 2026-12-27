@@ -152,8 +152,14 @@ impl RenderOnce for PermissionInfo {
                     .child(self.detail.clone()))
             })
             .when(!self.menu_open && !focused, |anchor| {
-                anchor.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(self.detail.clone())
-                    .max_w(px(self.width)).build(w, cx))
+                anchor.tooltip(move |w, cx| {
+                    crate::conversation_input::wrapped_tooltip(
+                        self.detail.clone(),
+                        px(self.width),
+                        w,
+                        cx,
+                    )
+                })
             })
     }
 }
@@ -791,7 +797,11 @@ impl ConversationView {
                 w.prevent_default();
                 cx.stop_propagation()
             })
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .on_scroll_wheel(cx.listener(|v, _, _, cx| {
+                v.composer.menu_scroll_epoch = v.composer.menu_scroll_epoch.wrapping_add(1);
+                cx.stop_propagation();
+                cx.notify();
+            }));
         // The scroll handle measures the content box, excluding the border.
         if let Menu::CommandPanel(key) = menu {
             return Some(self.agent_panel(key, position, frame, border, cx));
@@ -846,6 +856,10 @@ impl ConversationView {
         let commands = matches!(menu, Menu::Browse | Menu::Token(_));
         let border = border.when(commands, |outer| outer.rounded(px(16.)).p(px(4.)));
         let scroll = &self.composer.scroll;
+        let tip_epoch = self
+            .composer
+            .menu_scroll_epoch
+            .wrapping_add((f32::from(scroll.offset().y).round() as i32 as u32) as u64);
         let mut panel = div()
             .id("composer-menu")
             .flex()
@@ -1265,11 +1279,6 @@ impl ConversationView {
                     )
                 })
                 .when(disabled, |r| r.text_color(rgba(st.caption)))
-                .when(review_setup, |r| {
-                    let instruction = e.detail.clone();
-                    r.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(instruction.clone())
-                        .max_w(px(230.)).build(w, cx))
-                })
                 .when(setting, |r| {
                     r.child(div().flex_none().w(px(14.)).child(
                         if e.label.starts_with("✓ ") { "✓" } else { "" }
@@ -1340,8 +1349,26 @@ impl ConversationView {
                             .child(reason.to_owned()),
                     )
                 });
+            let row = row.when(review_setup, |r| {
+                let instruction = e.detail.clone();
+                let tip_id = SharedString::from(format!("composer-row-tip-{n}-{tip_epoch}"));
+                r.relative().child(
+                    div()
+                        .id(tip_id)
+                        .absolute()
+                        .inset_0()
+                        .tooltip(move |w, cx| {
+                            crate::conversation_input::wrapped_tooltip(
+                                instruction.clone(),
+                                px(230.),
+                                w,
+                                cx,
+                            )
+                        }),
+                )
+            });
             let row=row.when(e.kind==Kind::Skill && !disabled && e.source!="mcp" && e.version.contains(':'),|r| {
-                r.child(Button::new(("skill-body",n)).small().ghost()
+                r.child(Button::new(SharedString::from(format!("skill-body-{n}-{tip_epoch}"))).small().ghost()
                     .label(locale.text("预览","Preview"))
                     .tooltip(locale.text("查看正文，不调用技能","Read without invoking"))
                     .on_click(cx.listener(move |v,_,_,cx| {

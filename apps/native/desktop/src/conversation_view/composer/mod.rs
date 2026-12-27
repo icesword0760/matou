@@ -274,6 +274,7 @@ pub(crate) struct Composer {
     active: usize,
     navigated: bool,
     scroll: ScrollHandle,
+    menu_scroll_epoch: u64,
     reveal_active: std::cell::Cell<bool>,
     search: Option<Search>,
     folders: Vec<(String, String)>,

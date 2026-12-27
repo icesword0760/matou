@@ -1170,13 +1170,11 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                                 line.debug_selector(|| "conversation-input-notice".into())
                                     .text_color(rgba(style.secondary))
                                     .child(message.clone())
-                                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(message.clone())
-                                        .max_w(px(320.)).build(w, cx))
+                                    .tooltip(move |w, cx| wrapped_tooltip(message.clone(), px(320.), w, cx))
                             } else {
                                 line.when_some(busy_reason, |line, (_, reason)| {
                                     line.debug_selector(|| "conversation-active-input-reason".into())
-                                        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(reason)
-                                            .max_w(px(320.)).build(w, cx))
+                                        .tooltip(move |w, cx| wrapped_tooltip(reason, px(320.), w, cx))
                                 }).child(hint)
                             }
                         }),
@@ -1184,6 +1182,53 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                 .children(usage),
         );
     view.bind_material_drop(surface,cx)
+}
+
+struct WrappedTooltip {
+    text: SharedString,
+    max_width: Pixels,
+}
+
+impl Render for WrappedTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_component::ActiveTheme;
+        div().child(
+            div()
+                .debug_selector(|| "wrapped-tooltip-bubble".into())
+                .font_family(cx.theme().font_family.clone())
+                .m_3()
+                .max_w(self.max_width)
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_md()
+                .rounded(px(6.))
+                .py_1()
+                .px_2()
+                .text_sm()
+                .line_height(px(18.))
+                .whitespace_normal()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .debug_selector(|| "wrapped-tooltip-text".into())
+                        .w_full()
+                        .whitespace_normal()
+                        .child(self.text.clone()),
+                ),
+        )
+    }
+}
+
+pub(crate) fn wrapped_tooltip(
+    text: impl Into<SharedString>,
+    max_width: Pixels,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let text = text.into();
+    cx.new(|_| WrappedTooltip { text, max_width }).into()
 }
 
 #[cfg(test)]

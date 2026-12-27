@@ -7028,3 +7028,144 @@ fn goal_pill_clears_after_applied_result_consumes_draft_and_increments_version()
         );
     });
 }
+
+#[::core::prelude::v1::test]
+fn codex_review_sandbox_tooltip_wraps_within_bubble() {
+    use matou_native_runtime::protocol::{ComposerUpdate, ReviewAccess};
+    use std::time::Duration;
+
+    let mut h = Harness::new("");
+    let mut review_row_index = None;
+    h.update(|v, w, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        let mut menu = codex_menu(2, false, "a", "low");
+        if let ComposerUpdate::Catalog {
+            review_scope,
+            compact,
+            files,
+            references,
+            ..
+        } = &mut menu
+        {
+            *review_scope = Some(ReviewAccess::SandboxUnavailable);
+            *compact = true;
+            *files = true;
+            *references = true;
+        }
+        v.receive_composer(menu, cx);
+        v.browse(w, cx);
+        let rows = v.composer.rows("", cx);
+        review_row_index = rows
+            .iter()
+            .position(|&i| v.composer.entry(i).id == "codex-review");
+    });
+    let review_row_index =
+        review_row_index.expect("codex-review row must be present in browse menu");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    let row_selector: &'static str =
+        Box::leak(format!("composer-row-{review_row_index}").into_boxed_str());
+    let row_bounds = h
+        .visual
+        .debug_bounds(row_selector)
+        .expect("codex-review row bounds");
+    let center = row_bounds.center();
+
+    h.visual.simulate_mouse_move(center, None, Modifiers::none());
+    h.visual.executor().advance_clock(Duration::from_millis(700));
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    let bubble = h
+        .visual
+        .debug_bounds("wrapped-tooltip-bubble")
+        .expect("wrapped tooltip bubble should render on hover");
+    let text = h
+        .visual
+        .debug_bounds("wrapped-tooltip-text")
+        .expect("wrapped tooltip text should render inside bubble");
+    assert!(
+        bubble.size.width <= px(231.),
+        "tooltip bubble width {:?} should stay within max_w(230px)",
+        bubble.size.width
+    );
+    assert!(
+        text.right() <= bubble.right() + px(0.5),
+        "tooltip text right {:?} must not overflow bubble right {:?}",
+        text.right(),
+        bubble.right()
+    );
+    assert!(
+        text.size.height > px(24.),
+        "long Chinese sandbox hint should wrap to multiple lines, got height {:?}",
+        text.size.height
+    );
+}
+
+#[::core::prelude::v1::test]
+fn codex_review_sandbox_tooltip_cancels_on_menu_scroll() {
+    use matou_native_runtime::protocol::{ComposerUpdate, ReviewAccess};
+    use std::time::Duration;
+
+    let mut h = Harness::new("");
+    let mut review_row_index = None;
+    h.update(|v, w, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        let mut menu = codex_menu(2, false, "a", "low");
+        if let ComposerUpdate::Catalog {
+            review_scope,
+            compact,
+            files,
+            references,
+            ..
+        } = &mut menu
+        {
+            *review_scope = Some(ReviewAccess::SandboxUnavailable);
+            *compact = true;
+            *files = true;
+            *references = true;
+        }
+        v.receive_composer(menu, cx);
+        v.browse(w, cx);
+        let rows = v.composer.rows("", cx);
+        review_row_index = rows
+            .iter()
+            .position(|&i| v.composer.entry(i).id == "codex-review");
+    });
+    let review_row_index =
+        review_row_index.expect("codex-review row must be present in browse menu");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    let row_selector: &'static str =
+        Box::leak(format!("composer-row-{review_row_index}").into_boxed_str());
+    let center = h
+        .visual
+        .debug_bounds(row_selector)
+        .expect("codex-review row bounds")
+        .center();
+
+    // Hovering then scrolling before TOOLTIP_SHOW_DELAY elapses must cancel the pending
+    // tooltip so it never appears orphaned over whichever row scrolls under the cursor.
+    h.visual.simulate_mouse_move(center, None, Modifiers::none());
+    h.visual.simulate_event(ScrollWheelEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    h.visual.update(|w, cx| {
+        w.draw(cx).clear();
+        w.draw(cx).clear();
+    });
+    h.visual.executor().advance_clock(Duration::from_millis(700));
+    h.visual.update(|w, cx| {
+        w.draw(cx).clear();
+        w.draw(cx).clear();
+    });
+    h.update(|v, _, _| {
+        assert!(
+            v.composer.menu_scroll_epoch > 0,
+            "scrolling the + menu must advance menu_scroll_epoch"
+        );
+    });
+    assert!(
+        h.visual.debug_bounds("wrapped-tooltip-bubble").is_none(),
+        "scrolling the + menu must cancel pending disabled-row tooltip so it never orphans over another row"
+    );
+}

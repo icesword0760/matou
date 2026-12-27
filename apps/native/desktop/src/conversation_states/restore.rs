@@ -145,9 +145,12 @@ pub(super) fn render_confirm_diffs(
                     .child("→")
                     .child(cell(after))
                     .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(detail.clone())
-                            .max_w(px(260.))
-                            .build(w, cx)
+                        crate::conversation_input::wrapped_tooltip(
+                            detail.clone(),
+                            px(260.),
+                            w,
+                            cx,
+                        )
                     }),
             );
         }
@@ -359,9 +362,12 @@ pub(super) fn render(
                         .child("→")
                         .child(cell(after))
                         .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(detail.clone())
-                                .max_w(px(260.))
-                                .build(w, cx)
+                            crate::conversation_input::wrapped_tooltip(
+                                detail.clone(),
+                                px(260.),
+                                w,
+                                cx,
+                            )
                         }),
                 );
             }
