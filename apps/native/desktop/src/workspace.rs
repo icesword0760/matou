@@ -1443,6 +1443,7 @@ impl LoaderSession {
 
 struct LoaderEvent {
     index: usize,
+    display_index: usize,
     kind: String,
     text: SharedString,
     tool_name: Option<String>,
@@ -1484,8 +1485,19 @@ impl LoaderEvent {
                 }
             }
         } else { SharedString::new(raw) };
+        let index: usize = value["index"].as_u64()?.try_into().ok()?;
+        let display_index = if claude_history {
+            value["visibleIndex"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(index)
+        } else {
+            index
+        };
         Some(Self {
-            index: value["index"].as_u64()?.try_into().ok()?,
+            index,
+            display_index,
             kind: kind.into(),
             text,
             tool_name: value["toolName"].as_str().map(str::to_owned),
@@ -16781,9 +16793,16 @@ impl Workspace {
             let page = &result["page"];
             let previous_first = state.first_event;
             state.first_event = page["startEventIndex"].as_i64();
-            state.total_events = page["total"].as_u64().unwrap_or(0) as usize;
-            state.has_earlier = page["hasEarlier"] == true;
             let claude_history = state.history && state.provider == "claude-code";
+            state.total_events = if claude_history {
+                page["visibleTotal"]
+                    .as_u64()
+                    .or_else(|| page["total"].as_u64())
+                    .unwrap_or(0) as usize
+            } else {
+                page["total"].as_u64().unwrap_or(0) as usize
+            };
+            state.has_earlier = page["hasEarlier"] == true;
             let events = rows.iter().filter_map(|row| LoaderEvent::from_graph(row, claude_history));
             if request.start.is_some() && page["hasLater"] == true {
                 let first = previous_first.unwrap_or_default() as usize;
@@ -16810,10 +16829,21 @@ impl Workspace {
                 }
             }
             if state.history {
-                if claude_history && !state.has_earlier {
-                    // Source indices stay intact for paging. Locally hidden
-                    // wrappers should not count as unread dialogue.
-                    state.total_events = state.events.len();
+                if claude_history {
+                    if state.total_events > 0
+                        && (state
+                            .events
+                            .first()
+                            .is_some_and(|event| event.display_index <= 1)
+                            || state.events.len() >= state.total_events)
+                    {
+                        state.has_earlier = false;
+                    }
+                    if !state.has_earlier && page["visibleTotal"].is_null() {
+                        // Source indices stay intact for paging. Locally hidden
+                        // wrappers should not count as unread dialogue.
+                        state.total_events = state.events.len();
+                    }
                 }
                 let had_match = !state.history_matches.is_empty();
                 state.rebuild_history_matches(true);
@@ -20713,7 +20743,7 @@ impl Workspace {
                                         .flex_none()
                                         .text_size(px(9.))
                                         .text_color(tone(|s| s.history.muted, 0x8e98a5, 0x687587))
-                                        .child(format!("#{}", event.index)),
+                                        .child(format!("#{}", event.display_index)),
                                 ),
                         )
                         .child(
@@ -28979,6 +29009,11 @@ mod workspace_menu_tests {
         assert_eq!((parsed.kind.as_str(), parsed.text.as_ref()), ("command", "/compact 保留时间"));
         let synthetic = json!({"index":18,"kind":"user","text":"<local-command-caveat>private</local-command-caveat>"});
         assert!(LoaderEvent::from_graph(&synthetic, true).is_none());
+        let numbered = json!({"index":375,"visibleIndex":365,"kind":"assistant","text":"final"});
+        let parsed_history = LoaderEvent::from_graph(&numbered, true).unwrap();
+        assert_eq!((parsed_history.index, parsed_history.display_index), (375, 365));
+        let parsed_loader = LoaderEvent::from_graph(&numbered, false).unwrap();
+        assert_eq!((parsed_loader.index, parsed_loader.display_index), (375, 375));
     }
 
     #[test]

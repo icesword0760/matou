@@ -55,6 +55,8 @@ pub(crate) struct SessionDetail {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PreviewEvent {
     index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visible_index: Option<usize>,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<&'static str>,
@@ -91,6 +93,8 @@ pub(crate) struct EventPage {
     start_event_index: usize,
     end_event_index: usize,
     total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visible_total: Option<usize>,
     has_earlier: bool,
     has_later: bool,
 }
@@ -1089,6 +1093,7 @@ fn preview_page(
     let mut effective_origin = None;
     let mut line = Vec::new();
     let mut total = 0;
+    let mut visible_total = 0;
     let mut events = VecDeque::with_capacity(limit);
     let mut last_before_start = None;
     let mut compact_boundary = None;
@@ -1107,13 +1112,21 @@ fn preview_page(
             continue;
         }
         total += 1;
+        let is_compact_summary = row["isCompactSummary"] == true;
+        let visible_index = if is_visible_claude_history_message(&row["message"], is_compact_summary) {
+            visible_total += 1;
+            Some(visible_total)
+        } else {
+            None
+        };
         // Count all eligible events, but only format tool payloads once we know
         // the final page. Serializing the discarded payloads can dominate a read.
         let mut keep = || PageEvent {
             index: total,
+            visible_index,
             message: row["message"].take(),
             timestamp: row.get_mut("timestamp").map(Value::take),
-            is_compact_summary: row["isCompactSummary"] == true,
+            is_compact_summary,
         };
         if let Some(start) = start {
             if total < start {
@@ -1143,6 +1156,7 @@ fn preview_page(
         .filter_map(|row| {
             let mut event = preview_message(&row.message)?;
             event.index = row.index;
+            event.visible_index = row.visible_index.filter(|&v| v != row.index);
             event.timestamp = row
                 .timestamp
                 .and_then(|date| preview_timestamp(date, timestamp));
@@ -1160,6 +1174,7 @@ fn preview_page(
     {
         events.push(PreviewEvent {
             index: index.max(1),
+            visible_index: None,
             kind: "system",
             role: None,
             timestamp: Some(time),
@@ -1175,6 +1190,7 @@ fn preview_page(
             start_event_index,
             end_event_index,
             total,
+            visible_total: (visible_total != total).then_some(visible_total),
             has_earlier: start_event_index > 1,
             has_later: end_event_index > 0 && end_event_index <= total,
         },
@@ -1183,9 +1199,69 @@ fn preview_page(
 
 struct PageEvent {
     index: usize,
+    visible_index: Option<usize>,
     message: Value,
     timestamp: Option<Value>,
     is_compact_summary: bool,
+}
+
+fn is_visible_claude_history_message(message: &Value, is_compact_summary: bool) -> bool {
+    let role = match message["role"].as_str() {
+        Some("user") => Some("user"),
+        Some("assistant") => Some("assistant"),
+        _ => None,
+    };
+    let content = &message["content"];
+    let mut has_tool = false;
+    let mut single_text: Option<&str> = None;
+    let mut joined_text: Option<String> = None;
+    for fragment in preview_fragments(content) {
+        let part: &str = match fragment {
+            PreviewFragment::Text(text) => text,
+            PreviewFragment::ToolUse(..) => return true,
+            PreviewFragment::ToolResult(Some(Value::String(text))) => {
+                has_tool = true;
+                text.as_str()
+            }
+            PreviewFragment::ToolResult(Some(_)) => return true,
+            PreviewFragment::ToolResult(None) => continue,
+        };
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(buf) = &mut joined_text {
+            buf.push('\n');
+            buf.push_str(part);
+        } else if let Some(first) = single_text {
+            let mut buf = String::with_capacity(first.len() + 1 + part.len());
+            buf.push_str(first);
+            buf.push('\n');
+            buf.push_str(part);
+            joined_text = Some(buf);
+        } else {
+            single_text = Some(part);
+        }
+    }
+    let raw = match (&joined_text, single_text) {
+        (Some(buf), _) => trim_preview(buf),
+        (None, Some(first)) => trim_preview(first),
+        (None, None) => return false,
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    let kind = if has_tool {
+        "tool"
+    } else {
+        role.unwrap_or("system")
+    };
+    let source = match kind {
+        _ if is_compact_summary => HistoryTextSource::CompactSummary,
+        "user" => HistoryTextSource::User,
+        "assistant" => HistoryTextSource::Assistant,
+        _ => HistoryTextSource::Envelope,
+    };
+    !matches!(history_text(raw, source), HistoryText::Plain(s) if s.trim().is_empty())
 }
 
 enum PreviewFragment<'a> {
@@ -1285,6 +1361,7 @@ fn preview_message(message: &Value) -> Option<PreviewEvent> {
     };
     Some(PreviewEvent {
         index: 0,
+        visible_index: None,
         kind,
         role,
         timestamp: None,
@@ -3007,6 +3084,7 @@ mod tests {
                     start_event_index: first,
                     end_event_index: end,
                     total: 510,
+                    visible_total: None,
                     has_earlier: first > 1,
                     has_later: end <= 510,
                 }
@@ -3026,6 +3104,7 @@ mod tests {
                         start_event_index: 0,
                         end_event_index: 0,
                         total: 0,
+                        visible_total: None,
                         has_earlier: false,
                         has_later: false
                     },
@@ -3114,6 +3193,7 @@ mod tests {
                     start_event_index: first,
                     end_event_index: end,
                     total: 6,
+                    visible_total: None,
                     has_earlier: first > 1,
                     has_later: end <= 6,
                 }
@@ -3188,6 +3268,7 @@ mod tests {
                 start_event_index: 0,
                 end_event_index: 0,
                 total: 0,
+                visible_total: None,
                 has_earlier: false,
                 has_later: false,
             }
@@ -3438,6 +3519,57 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].provider_session_id, "via-real");
         assert_eq!(skipped.outside_root, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_page_tracks_consistent_visible_total_and_visible_index_across_pages()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path();
+        let projects = cwd.join("projects");
+        let bucket = projects.join(encode(cwd));
+        fs::create_dir_all(&bucket)?;
+        let rows = vec![
+            json!({"cwd": cwd, "type": "user", "timestamp": 100, "message": {"role": "user", "content": "<local-command-caveat>hidden 1</local-command-caveat>"}}),
+            json!({"cwd": cwd, "type": "user", "timestamp": 101, "message": {"role": "user", "content": "msg 1"}}),
+            json!({"cwd": cwd, "type": "assistant", "timestamp": 102, "message": {"role": "assistant", "content": "reply 1"}}),
+            json!({"cwd": cwd, "type": "user", "timestamp": 103, "message": {"role": "user", "content": "[SYSTEM NOTIFICATION - NOT USER INPUT]\nhidden 2"}}),
+            json!({"cwd": cwd, "type": "user", "timestamp": 104, "message": {"role": "user", "content": "msg 2"}}),
+            json!({"cwd": cwd, "type": "assistant", "timestamp": 105, "message": {"role": "assistant", "content": "reply 2"}}),
+            json!({"cwd": cwd, "type": "user", "timestamp": 106, "message": {"role": "user", "content": "<local-command-stdout></local-command-stdout>"}}),
+            json!({"cwd": cwd, "type": "assistant", "timestamp": 107, "message": {"role": "assistant", "content": "reply 3"}}),
+        ];
+        write_rows(&bucket.join("paged.jsonl"), &rows)?;
+
+        // Latest page (last 4 raw rows: #5..#8 -> 3 visible: visibleIndex 3, 4, 5 out of 5)
+        let latest = detail(Some(&projects), cwd.to_str().unwrap(), "paged", None, Some(4))
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(latest.page.total, 8);
+        assert_eq!(latest.page.visible_total, Some(5));
+        assert!(latest.page.has_earlier);
+        let latest_visible: Vec<_> = latest
+            .events
+            .iter()
+            .filter_map(|e| e.visible_index.map(|v| (e.index, v, e.text.as_str())))
+            .collect();
+        assert_eq!(
+            latest_visible,
+            vec![(5, 3, "msg 2"), (6, 4, "reply 2"), (8, 5, "reply 3")]
+        );
+
+        // Earlier page (raw rows #1..#4 -> 2 visible: visibleIndex 1, 2 out of 5)
+        let earlier = detail(Some(&projects), cwd.to_str().unwrap(), "paged", Some(1), Some(4))
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(earlier.page.total, 8);
+        assert_eq!(earlier.page.visible_total, Some(5));
+        assert!(!earlier.page.has_earlier);
+        let earlier_visible: Vec<_> = earlier
+            .events
+            .iter()
+            .filter_map(|e| e.visible_index.map(|v| (e.index, v, e.text.as_str())))
+            .collect();
+        assert_eq!(earlier_visible, vec![(2, 1, "msg 1"), (3, 2, "reply 1")]);
         Ok(())
     }
 }
