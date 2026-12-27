@@ -610,12 +610,17 @@ fn table_column_weight(max_units: f32) -> f32 {
     10.0 + (clamped - 4.0).powf(0.58) * 1.35
 }
 
+fn restrict_scroll_to_axis<E: Styled>(mut el: E) -> E {
+    el.style().restrict_scroll_to_axis = Some(true);
+    el
+}
+
 fn table_column_min_px(max_units: f32, token_units: f32) -> f32 {
     // Keep short code/identifier tokens (e.g. EX-CAP-A, CHK-7712) and compact
     // CJK headers (e.g. 核定上限（元）) unbroken on narrow cards while still
     // letting 2-3 column tables fit comfortably without horizontal scrolling.
-    let token_px = (token_units.clamp(5.0, 18.0) * 8.4 + 22.0).clamp(84.0, 174.0);
-    let prose_floor = if max_units >= 16.0 { 124.0 } else { 84.0 };
+    let token_px = (token_units.clamp(5.0, 18.0) * 9.4 + 26.0).clamp(88.0, 180.0);
+    let prose_floor = if max_units >= 16.0 { 128.0 } else { 88.0 };
     token_px.max(prose_floor)
 }
 
@@ -1018,15 +1023,17 @@ fn render_markdown_table(
         .flex_col()
         .children(rendered_rows);
 
-    let scroll_body = div()
-        .id(SharedString::from(format!("{key}:tablescroll:{offset}")))
-        .w_full()
-        .min_w_0()
-        .h_auto()
-        .overflow_x_scroll()
-        .track_scroll(&table_scroll)
-        .when(num_cols >= 4, |el| el.pb(px(14.)))
-        .child(inner_table);
+    let scroll_body = restrict_scroll_to_axis(
+        div()
+            .id(SharedString::from(format!("{key}:tablescroll:{offset}")))
+            .w_full()
+            .min_w_0()
+            .h_auto()
+            .overflow_x_scroll()
+            .track_scroll(&table_scroll)
+            .when(num_cols >= 4, |el| el.pb(px(14.)))
+            .child(inner_table),
+    );
 
     let table_hbar = div()
         .debug_selector(move || format!("conversation-md-tablehbar-{offset}"))
@@ -1330,24 +1337,26 @@ fn render_markdown_code_block(
             .max()
             .unwrap_or(1);
         let diagram_content_width = cell_width * (max_cols as f32) + px(24.);
-        let scroller = div()
-            .id(SharedString::from(format!("{key}:codediagram:{offset}")))
-            .w_full()
-            .min_w_0()
-            .overflow_x_scroll()
-            .track_scroll(&code_scroll)
-            .px(px(12.))
-            .pt(px(4.))
-            .pb(px(16.))
-            .child(render_diagram_grid(
-                offset,
-                diagram_text,
-                mono_family,
-                mono_size,
-                line_height,
-                style.text,
-                cell_width,
-            ));
+        let scroller = restrict_scroll_to_axis(
+            div()
+                .id(SharedString::from(format!("{key}:codediagram:{offset}")))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .track_scroll(&code_scroll)
+                .px(px(12.))
+                .pt(px(4.))
+                .pb(px(16.))
+                .child(render_diagram_grid(
+                    offset,
+                    diagram_text,
+                    mono_family,
+                    mono_size,
+                    line_height,
+                    style.text,
+                    cell_width,
+                )),
+        );
         let hbar = div()
             .debug_selector(move || format!("conversation-md-codehbar-{offset}"))
             .absolute()
@@ -1411,16 +1420,18 @@ fn render_markdown_code_block(
                 .max()
                 .unwrap_or(20);
             let unwrapped_width = cell_width * (max_cols as f32) + px(28.);
-            let scroller = div()
-                .id(SharedString::from(format!("{key}:codescroll:{offset}")))
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .track_scroll(&code_scroll)
-                .px(px(12.))
-                .pt(px(4.))
-                .pb(px(16.))
-                .child(div().min_w_full().w(unwrapped_width).flex_none().child(rich));
+            let scroller = restrict_scroll_to_axis(
+                div()
+                    .id(SharedString::from(format!("{key}:codescroll:{offset}")))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&code_scroll)
+                    .px(px(12.))
+                    .pt(px(4.))
+                    .pb(px(16.))
+                    .child(div().min_w_full().w(unwrapped_width).flex_none().child(rich)),
+            );
             let hbar = div()
                 .debug_selector(move || format!("conversation-md-codehbar-{offset}"))
                 .absolute()
@@ -1900,13 +1911,28 @@ mod tests {
             "table ({tb:?}) must not overlap following paragraph ({pb:?})"
         );
 
+        // Plain vertical mouse wheel over the wide table must NOT drift horizontally!
+        let before_left = r3.left();
+        visual.simulate_event(ScrollWheelEvent {
+            position: tb.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        visual.update(|window, cx| window.draw(cx).clear());
+        let r3_after_wheel = visual.debug_bounds(r3_sel).expect("table row after vertical wheel");
+        assert!(
+            (r3_after_wheel.left() - before_left).abs() <= px(0.5),
+            "plain vertical wheel over table must not scroll horizontally: before={before_left:?}, after={:?}",
+            r3_after_wheel.left()
+        );
+
         // Dragging the table's horizontal scrollbar thumb must actually scroll columns leftward!
         let hbar_sel: &'static str =
             Box::leak(format!("conversation-md-tablehbar-{table_offset}").into_boxed_str());
         let hbar = visual.debug_bounds(hbar_sel).expect("table horizontal scrollbar bounds");
         let start = point(hbar.left() + px(28.), hbar.center().y);
         let end = point(hbar.right() - px(24.), hbar.center().y);
-        let before_left = r3.left();
         std::thread::sleep(Duration::from_millis(20));
         visual.simulate_mouse_move(start, None, Modifiers::none());
         visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
