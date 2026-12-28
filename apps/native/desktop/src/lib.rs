@@ -20,6 +20,7 @@ pub mod dispatch_settings;
 pub mod instance_open;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod markdown_links;
 pub mod notification_sound;
 pub mod provider_brand;
 pub mod provider_context_editor;

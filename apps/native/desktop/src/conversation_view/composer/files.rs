@@ -24,6 +24,9 @@ pub(super) struct Panel {
     page: Option<Page>,
     notice: Option<&'static str>,
     return_snapshot: Option<FilesReturnSnapshot>,
+    pub(super) menu_open: bool,
+    menu_button_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    target_line: Option<usize>,
 }
 
 struct FilesReturnSnapshot {
@@ -208,13 +211,233 @@ impl ConversationView {
         self.browse_relative(PathBuf::new(), cx);
     }
 
+    pub(in crate::conversation_view) fn open_file_in_drawer(
+        &mut self,
+        root: PathBuf,
+        relative: PathBuf,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.close();
+        self.open_drawer(DrawerKind::Files, events::sequence(), String::new(), cx);
+        let card_root = self
+            .agent_directory
+            .as_deref()
+            .and_then(|d| Path::new(d).canonicalize().ok());
+        let target_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let local = card_root.as_deref() == Some(target_root.as_path());
+        self.composer.files = Panel {
+            local,
+            root: target_root,
+            target_line: line,
+            ..Default::default()
+        };
+        self.browse_relative_keeping_line(relative, cx);
+    }
+
+    pub(super) fn toggle_files_menu(&mut self, cx: &mut Context<Self>) {
+        self.composer.files.menu_open = !self.composer.files.menu_open;
+        self.composer.drawer.notify(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_files_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.composer.files.menu_open {
+            return false;
+        }
+        self.composer.files.menu_open = false;
+        self.composer.drawer.notify(cx);
+        cx.notify();
+        true
+    }
+
+    fn current_files_target(&self) -> Option<PathBuf> {
+        let p = &self.composer.files;
+        checked(&p.root, &p.path).or_else(|| {
+            let joined = p.root.join(&p.path);
+            joined.exists().then_some(joined)
+        })
+    }
+
+    pub(super) fn files_header_menu_button(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = &self.composer.files;
+        if matches!(p.page, Some(Page::Directories(_))) || self.current_files_target().is_none() {
+            return None;
+        }
+        let palette = DrawerPalette::for_skin(&self.skin);
+        let l = self.strip_locale;
+        let trigger_bounds = p.menu_button_bounds.clone();
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            trigger_bounds.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
+                    Button::new("drawer-files-menu")
+                        .debug_selector(|| "drawer-files-menu".into())
+                        .ghost()
+                        .flex_none()
+                        .size(px(28.))
+                        .p_0()
+                        .rounded(px(7.))
+                        .when(p.menu_open, |b| b.bg(rgba(palette.accent_soft)))
+                        .tooltip(l.text("更多操作", "More actions"))
+                        .child(
+                            svg()
+                                .path("icons/ellipsis.svg")
+                                .size(px(15.))
+                                .text_color(rgba(palette.secondary)),
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.toggle_files_menu(cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn files_header_menu_popover(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = &self.composer.files;
+        if !p.menu_open || matches!(p.page, Some(Page::Directories(_))) {
+            return None;
+        }
+        let target = self.current_files_target()?;
+        let palette = DrawerPalette::for_skin(&self.skin);
+        let st = crate::conversation_style::ConversationStyle::resolve(&self.skin);
+        let l = self.strip_locale;
+        let reveal_target = target.clone();
+        let open_target = target.clone();
+        let copy_str = target.to_string_lossy().into_owned();
+        let editor = available_editor();
+
+        let item = |id: &'static str, icon: &'static str, label: String| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .text_color(rgba(palette.text))
+                .hover(|d| d.bg(rgba(palette.accent_soft)))
+                .child(
+                    svg()
+                        .path(icon)
+                        .size(px(13.5))
+                        .flex_none()
+                        .text_color(rgba(palette.secondary)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(label))
+        };
+
+        let trigger_bounds = p.menu_button_bounds.clone();
+        let mut menu = div()
+            .id("drawer-files-menu-popover")
+            .debug_selector(|| "drawer-files-menu-popover".into())
+            .occlude()
+            .absolute()
+            .top(px(46.))
+            .right(px(12.))
+            .w(px(210.))
+            .p(px(5.))
+            .rounded(px(10.))
+            .bg(rgba(st.background))
+            .border_1()
+            .border_color(rgba(palette.border))
+            .shadow(st.soft_shadow())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                if trigger_bounds
+                    .get()
+                    .is_some_and(|bounds| bounds.contains(&e.position))
+                {
+                    return;
+                }
+                v.close_files_menu(cx);
+            }))
+            .child(
+                item(
+                    "drawer-files-reveal-path",
+                    "icons/folder.svg",
+                    l.text("打开文件所在路径", "Reveal in file manager").to_owned(),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.close_files_menu(cx);
+                    cx.reveal_path(&reveal_target);
+                })),
+            )
+            .child(
+                item(
+                    "drawer-files-open-system",
+                    "icons/panel-right-open.svg",
+                    l.text("用系统默认应用打开", "Open with default app").to_owned(),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.close_files_menu(cx);
+                    cx.open_with_system(&open_target);
+                })),
+            )
+            .child(
+                item(
+                    "drawer-files-copy-path",
+                    "icons/copy.svg",
+                    l.text("复制完整路径", "Copy full path").to_owned(),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_str.clone()));
+                    v.composer.files.notice =
+                        Some(v.strip_locale.text("已复制路径", "Path copied"));
+                    v.close_files_menu(cx);
+                })),
+            );
+
+        if let Some((name, editor_path)) = editor {
+            let label = match l {
+                InterfaceLocale::Chinese => format!("在 {name} 中打开"),
+                InterfaceLocale::English => format!("Open in {name}"),
+            };
+            menu = menu.child(
+                item("drawer-files-open-editor", "icons/pencil.svg", label).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        v.close_files_menu(cx);
+                        v.open_files_editor(&editor_path, cx);
+                    }),
+                ),
+            );
+        }
+
+        Some(menu.into_any_element())
+    }
+
     fn browse_relative(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.composer.files.target_line = None;
+        self.browse_relative_keeping_line(path, cx);
+    }
+
+    fn browse_relative_keeping_line(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let seq = events::sequence();
         self.drawer_next(seq, path.to_string_lossy().into_owned());
         let panel = &mut self.composer.files;
         panel.path = path.clone();
         panel.page = None;
         panel.notice = None;
+        panel.menu_open = false;
         panel.sequence = seq;
         let root = panel.root.clone();
         let task = cx
@@ -615,6 +838,22 @@ impl ConversationView {
                                 .border_color(rgba(palette.border))
                                 .text_size(px(12.))
                                 .child(name)
+                                .when_some(p.target_line, |d, line| {
+                                    let badge = match l {
+                                        InterfaceLocale::Chinese => format!("第 {line} 行"),
+                                        InterfaceLocale::English => format!("Line {line}"),
+                                    };
+                                    d.child(
+                                        div()
+                                            .rounded(px(5.))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .bg(rgba(palette.accent_soft))
+                                            .text_color(rgba(palette.accent))
+                                            .text_size(px(10.))
+                                            .child(badge),
+                                    )
+                                })
                                 .when(*partial, |d| {
                                     d.child(
                                         div()

@@ -145,6 +145,8 @@ pub enum AgentCardAction {
     New,
     SwitchToTerminal,
     Close,
+    OpenExternalUrl(String),
+    Toast(String),
 }
 
 pub struct ConversationView {
@@ -1773,6 +1775,7 @@ impl ConversationView {
                             text,
                             &self.skin,
                             Some(&self.markdown_hscroll),
+                            Some(self.markdown_link_handler(cx)),
                             window,
                             cx,
                         ))
@@ -1833,6 +1836,75 @@ impl ConversationView {
                 conversation_cards::render_approval(self, &item.id, window, cx),
             ),
         })
+    }
+
+    pub(super) fn markdown_link_handler(
+        &self,
+        cx: &Context<Self>,
+    ) -> conversation_skin::MarkdownLinkHandler {
+        let view = cx.weak_entity();
+        std::rc::Rc::new(move |target, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.open_markdown_link(&target, window, cx);
+            });
+        })
+    }
+
+    pub(crate) fn open_markdown_link(
+        &mut self,
+        raw_target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::markdown_links::{ResolvedMarkdownLink, resolve_markdown_link};
+        use std::path::Path;
+
+        let cwd = self.agent_directory.as_deref().map(Path::new);
+        match resolve_markdown_link(raw_target, cwd) {
+            ResolvedMarkdownLink::WebUrl(url) => {
+                if let Some(action) = self.agent_card_action.clone() {
+                    action(AgentCardAction::OpenExternalUrl(url), window, cx);
+                } else {
+                    cx.open_url(&url);
+                }
+            }
+            ResolvedMarkdownLink::DrawerFile {
+                root,
+                relative,
+                line,
+            } => {
+                self.open_file_in_drawer(root, relative, line, cx);
+            }
+            ResolvedMarkdownLink::SystemPath(path) => {
+                cx.open_with_system(&path);
+            }
+            ResolvedMarkdownLink::MissingPath(path) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                let msg = match self.strip_locale {
+                    matou_native_core::sessions::InterfaceLocale::Chinese => {
+                        format!("文件不存在或已移动：{name}")
+                    }
+                    matou_native_core::sessions::InterfaceLocale::English => {
+                        format!("File not found or moved: {name}")
+                    }
+                };
+                if let Some(action) = self.agent_card_action.clone() {
+                    action(AgentCardAction::Toast(msg), window, cx);
+                }
+            }
+            ResolvedMarkdownLink::Unsupported(_) => {
+                let msg = self
+                    .strip_locale
+                    .text("暂不支持打开此类链接。", "This link type is not supported.")
+                    .to_owned();
+                if let Some(action) = self.agent_card_action.clone() {
+                    action(AgentCardAction::Toast(msg), window, cx);
+                }
+            }
+        }
     }
 }
 

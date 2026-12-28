@@ -1915,7 +1915,9 @@ impl ConversationView {
     pub(super) fn step_back_drawer_transient(&mut self, cx: &mut Context<Self>) -> bool {
         match self.drawer_token().map(|t| t.kind) {
             Some(DrawerKind::GitDiff) if self.exit_diff_transient(cx) => {}
-            Some(DrawerKind::Files) => return self.exit_files_directories(cx),
+            Some(DrawerKind::Files) => {
+                return self.close_files_menu(cx) || self.exit_files_directories(cx);
+            }
             Some(DrawerKind::Aside) if self.cancel_aside_confirmation() => {}
             _ => return false,
         }
@@ -2028,6 +2030,7 @@ impl ConversationView {
                 )
                 .into_any_element()
         };
+        let is_files_drawer = lease.kind == DrawerKind::Files;
         Some(
             crate::right_drawer::frame(width, &st)
                 .text_color(rgba(palette.text))
@@ -2069,6 +2072,7 @@ impl ConversationView {
                         v.diff_key(e, w, cx);
                     }
                 }))
+                .relative()
                 .child(
                     div()
                         .flex_none()
@@ -2080,6 +2084,9 @@ impl ConversationView {
                         .border_b_1()
                         .border_color(rgba(palette.border))
                         .child(header)
+                        .when(is_files_drawer, |d| {
+                            d.children(self.files_header_menu_button(cx))
+                        })
                         .child(
                             Button::new("drawer-close")
                                 .debug_selector(|| "drawer-close".into())
@@ -2102,6 +2109,9 @@ impl ConversationView {
                         ),
                 )
                 .child(body)
+                .when(is_files_drawer, |d| {
+                    d.children(self.files_header_menu_popover(cx))
+                })
                 .into_any_element(),
         )
     }

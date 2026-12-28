@@ -996,6 +996,185 @@ fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
 pub(super) type MarkdownScrollMap =
     std::cell::RefCell<std::collections::HashMap<SharedString, ScrollHandle>>;
 
+pub(super) type MarkdownLinkHandler = std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+struct ParsedInlineMarkdownLinks {
+    text: String,
+    highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    links: Vec<(std::ops::Range<usize>, SharedString)>,
+}
+
+fn parse_inline_markdown_with_links(
+    source: &str,
+    skin: &ResolvedSkin,
+    cx: &App,
+) -> Option<ParsedInlineMarkdownLinks> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(source, options);
+
+    let conv_style = ConversationStyle::resolve(skin);
+    let link_color: Hsla = Theme::global(cx).link;
+
+    let mut text = String::new();
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
+
+    let mut bold = 0usize;
+    let mut italic = 0usize;
+    let mut strike = 0usize;
+    let mut active_link: Option<(usize, String)> = None;
+    let mut has_any_link = false;
+
+    let push_run = |text: &mut String,
+                    highlights: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>,
+                    slice: &str,
+                    is_code: bool,
+                    bold: usize,
+                    italic: usize,
+                    strike: usize,
+                    in_link: bool| {
+        if slice.is_empty() {
+            return;
+        }
+        let start = text.len();
+        text.push_str(slice);
+        let end = text.len();
+        if bold > 0 || italic > 0 || strike > 0 || is_code || in_link {
+            let mut hs = HighlightStyle::default();
+            if bold > 0 {
+                hs.font_weight = Some(FontWeight::BOLD);
+            }
+            if italic > 0 {
+                hs.font_style = Some(FontStyle::Italic);
+            }
+            if strike > 0 {
+                hs.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+            }
+            if is_code {
+                hs.background_color = Some(rgba(conv_style.code_bg).into());
+            }
+            if in_link {
+                hs.color = Some(link_color);
+                hs.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(link_color),
+                    wavy: false,
+                });
+            }
+            highlights.push((start..end, hs));
+        }
+    };
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::Strong) => bold += 1,
+            Event::End(TagEnd::Strong) => bold = bold.saturating_sub(1),
+            Event::Start(Tag::Emphasis) => italic += 1,
+            Event::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => strike += 1,
+            Event::End(TagEnd::Strikethrough) => strike = strike.saturating_sub(1),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                has_any_link = true;
+                active_link = Some((text.len(), dest_url.into_string()));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((start, dest)) = active_link.take() {
+                    if start < text.len() && !dest.is_empty() {
+                        links.push((start..text.len(), dest.into()));
+                    }
+                }
+            }
+            Event::Text(s) => {
+                push_run(
+                    &mut text,
+                    &mut highlights,
+                    &s,
+                    false,
+                    bold,
+                    italic,
+                    strike,
+                    active_link.is_some(),
+                );
+            }
+            Event::Code(s) => {
+                push_run(
+                    &mut text,
+                    &mut highlights,
+                    &s,
+                    true,
+                    bold,
+                    italic,
+                    strike,
+                    active_link.is_some(),
+                );
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                text.push('\n');
+            }
+            Event::End(TagEnd::Paragraph) => {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    if !has_any_link || links.is_empty() || text.is_empty() {
+        return None;
+    }
+    let len = text.len();
+    highlights.retain(|(r, _)| r.start < r.end && r.end <= len);
+    links.retain(|(r, _)| r.start < r.end && r.end <= len);
+    if links.is_empty() {
+        return None;
+    }
+    Some(ParsedInlineMarkdownLinks {
+        text,
+        highlights,
+        links,
+    })
+}
+
+fn render_inline_markdown_with_links(
+    element_id: SharedString,
+    source: &str,
+    skin: &ResolvedSkin,
+    on_link: &MarkdownLinkHandler,
+    cx: &App,
+) -> Option<AnyElement> {
+    let parsed = parse_inline_markdown_with_links(source, skin, cx)?;
+    let styled = StyledText::new(parsed.text).with_highlights(parsed.highlights);
+    let (ranges, targets): (Vec<_>, Vec<_>) = parsed.links.into_iter().unzip();
+    let handler = on_link.clone();
+    Some(
+        div()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .child(
+                InteractiveText::new(ElementId::from(element_id), styled).on_click(
+                    ranges,
+                    move |index, window, cx| {
+                        if let Some(target) = targets.get(index) {
+                            handler(target.to_string(), window, cx);
+                        }
+                    },
+                ),
+            )
+            .into_any_element(),
+    )
+}
+
 fn resolve_hscroll_handle(
     store: Option<&MarkdownScrollMap>,
     scroll_key: SharedString,
@@ -1026,6 +1205,7 @@ fn render_markdown_table(
     base_style: &TextViewStyle,
     skin: &ResolvedSkin,
     hscroll_store: Option<&MarkdownScrollMap>,
+    on_link: Option<&MarkdownLinkHandler>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -1070,6 +1250,18 @@ fn render_markdown_table(
 
             let cell_content = if cell_md.is_empty() {
                 div().min_w_0().w_full().h_auto()
+            } else if let Some(linked) = on_link.and_then(|handler| {
+                render_inline_markdown_with_links(
+                    SharedString::from(format!(
+                        "{key}:table:{offset}:r{row_key_ix}:c{col_ix}:links"
+                    )),
+                    &cell_md,
+                    skin,
+                    handler,
+                    cx,
+                )
+            }) {
+                div().min_w_0().w_full().h_auto().child(linked)
             } else {
                 div().min_w_0().w_full().h_auto().child(
                     TextView::markdown(
@@ -1602,6 +1794,7 @@ pub(super) fn assistant_markdown(
     source: &str,
     skin: &ResolvedSkin,
     hscroll_store: Option<&MarkdownScrollMap>,
+    on_link: Option<MarkdownLinkHandler>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -1634,6 +1827,7 @@ pub(super) fn assistant_markdown(
                         &style,
                         skin,
                         hscroll_store,
+                        on_link.as_ref(),
                         window,
                         cx,
                     ));
@@ -1652,17 +1846,30 @@ pub(super) fn assistant_markdown(
                         cx,
                     ));
             }
-            let rich = TextView::markdown(
-                SharedString::from(format!("{key}:block:{}", block.offset)),
-                block.text.clone(),
-                window,
-                cx,
-            )
-            .style(style.clone())
-            .selectable(true)
-            .min_w_0()
-            .w_full()
-            .h_auto();
+            let rich: AnyElement = if let Some(linked) = on_link.as_ref().and_then(|handler| {
+                render_inline_markdown_with_links(
+                    SharedString::from(format!("{key}:block:{}:links", block.offset)),
+                    &block.text,
+                    skin,
+                    handler,
+                    cx,
+                )
+            }) {
+                linked
+            } else {
+                TextView::markdown(
+                    SharedString::from(format!("{key}:block:{}", block.offset)),
+                    block.text.clone(),
+                    window,
+                    cx,
+                )
+                .style(style.clone())
+                .selectable(true)
+                .min_w_0()
+                .w_full()
+                .h_auto()
+                .into_any_element()
+            };
             if let Some(marker) = &block.marker {
                 let indent_px = f32::from(block.list_depth.min(4)) * 18.;
                 row.debug_selector(|| format!("conversation-md-item-{}", block.offset))
@@ -2306,5 +2513,31 @@ mod tests {
             (after_return_left - after_drag_left).abs() < px(2.),
             "table horizontal scroll reset across task switch: dragged={after_drag_left:?}, returned={after_return_left:?}"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn inline_markdown_link_parser_extracts_chinese_paths_and_leaves_plain_paragraphs_alone() {
+        let cx = gpui::TestAppContext::single();
+        let skin = resolve_builtin_skin(AppTheme::Light, 0);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            assert!(
+                parse_inline_markdown_with_links("这是一段没有链接的普通中文文本。", &skin, cx)
+                    .is_none()
+            );
+
+            let line = "[独立复审报告](</Users/demo/四端复验/复审.md>) · [验收录像](</Users/demo/四端复验/四端补测.html>)";
+            let parsed = parse_inline_markdown_with_links(line, &skin, cx)
+                .expect("paragraph with links must parse");
+            assert_eq!(parsed.text, "独立复审报告 · 验收录像");
+            assert_eq!(parsed.links.len(), 2);
+            assert_eq!(&parsed.text[parsed.links[0].0.clone()], "独立复审报告");
+            assert_eq!(parsed.links[0].1.as_ref(), "/Users/demo/四端复验/复审.md");
+            assert_eq!(&parsed.text[parsed.links[1].0.clone()], "验收录像");
+            assert_eq!(
+                parsed.links[1].1.as_ref(),
+                "/Users/demo/四端复验/四端补测.html"
+            );
+        });
     }
 }

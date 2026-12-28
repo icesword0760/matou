@@ -9914,6 +9914,12 @@ impl Workspace {
                 }
                 self.open_agent_sibling(id, None, Some(ticket), false, cx);
             }
+            AgentCardAction::OpenExternalUrl(url) => {
+                self.open_external_link(&url, LinkSource::External, window, cx);
+            }
+            AgentCardAction::Toast(message) => {
+                self.show_error_toast(message, cx);
+            }
         }
     }
 

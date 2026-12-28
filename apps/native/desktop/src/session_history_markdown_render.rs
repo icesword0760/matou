@@ -169,7 +169,8 @@ impl RenderState {
             InteractiveText::new(element_id, text)
                 .on_click(ranges, move |index, _window, cx: &mut App| {
                     if let Some(target) = targets.get(index) {
-                        cx.open_url(target.as_str());
+                        let encoded = crate::markdown_links::encode_web_url(target.as_str());
+                        cx.open_url(&encoded);
                     }
                 })
                 .into_any_element()

@@ -2147,6 +2147,7 @@ impl ConversationView {
                     text,
                     &self.skin,
                     Some(&self.markdown_hscroll),
+                    Some(self.markdown_link_handler(cx)),
                     window,
                     cx,
                 );

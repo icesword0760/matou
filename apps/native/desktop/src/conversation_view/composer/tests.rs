@@ -5783,6 +5783,118 @@ fn right_drawer_files_external_previews_cannot_attach_and_root_failure_can_recov
 }
 
 #[::core::prelude::v1::test]
+fn markdown_link_opens_file_in_drawer_and_exposes_reveal_path_menu() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let review_dir = outside.path().join("独立审查复验");
+    std::fs::create_dir_all(&review_dir).unwrap();
+    let md_path = review_dir.join("复审报告.md");
+    std::fs::write(&md_path, "# 复审结论\n全部通过\n").unwrap();
+    let project_doc = root.path().join("notes.md");
+    std::fs::write(&project_doc, "line 1\nline 2\n").unwrap();
+
+    let actions: Rc<RefCell<Vec<crate::conversation_view::AgentCardAction>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let actions_sink = actions.clone();
+
+    let mut h = Harness::new("links");
+    h.update(|v, _, cx| {
+        v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+        v.agent_card_action = Some(Rc::new(move |act, _, _| {
+            actions_sink.borrow_mut().push(act);
+        }));
+        cx.notify();
+    });
+
+    // 1. Clicking a bare Chinese markdown path opens directly in the right Files drawer.
+    let bare_md = format!("<{}>", md_path.display());
+    h.update(|v, w, cx| v.open_markdown_link(&bare_md, w, cx));
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(
+        h.visual.debug_bounds("project-preview").is_some(),
+        "local markdown file link must open preview directly in the right drawer"
+    );
+    assert!(
+        h.visual.debug_bounds("drawer-files-menu").is_some(),
+        "right drawer header must expose top-right menu button"
+    );
+
+    // 2. Clicking top-right menu exposes "打开文件所在路径", toggles cleanly, and Escape closes menu before drawer.
+    h.click("drawer-files-menu");
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("drawer-files-menu-popover").is_some());
+    assert!(h.visual.debug_bounds("drawer-files-reveal-path").is_some());
+    assert!(h.visual.debug_bounds("drawer-files-open-system").is_some());
+
+    // Clicking the menu button a second time closes it cleanly.
+    h.click("drawer-files-menu");
+    h.cx.run_until_parked();
+    h.update(|v, _, cx| {
+        assert!(
+            !v.composer.files.menu_open,
+            "second click on drawer-files-menu must set menu_open=false"
+        );
+        assert!(
+            v.files_header_menu_popover(cx).is_none(),
+            "popover element must not render once menu is closed"
+        );
+    });
+
+    // Re-open and confirm Escape (step_back_drawer_transient) closes only the menu, keeping the drawer open.
+    h.click("drawer-files-menu");
+    h.cx.run_until_parked();
+    h.update(|v, _, cx| {
+        assert!(v.composer.files.menu_open);
+        assert!(v.files_header_menu_popover(cx).is_some());
+    });
+
+    h.update(|v, _, cx| {
+        assert!(v.step_back_drawer_transient(cx));
+        assert!(!v.composer.files.menu_open);
+        assert!(v.files_header_menu_popover(cx).is_none());
+    });
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(
+        h.visual.debug_bounds("project-preview").is_some(),
+        "closing menu must keep the drawer open"
+    );
+
+    // 3. Relative project link with #L2 opens in drawer cleanly.
+    h.update(|v, w, cx| v.open_markdown_link("notes.md#L2", w, cx));
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("project-preview").is_some());
+
+    // 4. Missing local file emits an in-app Toast instead of triggering OS open.
+    let missing = root.path().join("不存在的录像.html").display().to_string();
+    h.update(|v, w, cx| v.open_markdown_link(&missing, w, cx));
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|a| matches!(a, crate::conversation_view::AgentCardAction::Toast(msg) if msg.contains("不存在的录像.html"))),
+        "missing local file must emit gentle toast"
+    );
+
+    // 5. Chinese https URL routes to OpenExternalUrl with percent-encoding.
+    h.update(|v, w, cx| v.open_markdown_link("https://example.com/报告?q=测试", w, cx));
+    assert!(
+        actions.borrow().iter().any(|a| matches!(
+            a,
+            crate::conversation_view::AgentCardAction::OpenExternalUrl(url)
+                if url == "https://example.com/%E6%8A%A5%E5%91%8A?q=%E6%B5%8B%E8%AF%95"
+        )),
+        "web URL with CJK must be percent-encoded and routed to OpenExternalUrl"
+    );
+}
+
+#[::core::prelude::v1::test]
 fn aside_closing_keeps_recovery_visible_and_selects_nearest_tab() {
     use matou_native_runtime::conversation::continuation::{AsidePhase, Update};
     let mut h = Harness::new("main");
