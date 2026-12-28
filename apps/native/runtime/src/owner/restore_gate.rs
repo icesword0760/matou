@@ -6,12 +6,26 @@ pub(super) const PERMISSION_PENDING: &str = "会话权限未确认，请重试�
 pub(super) struct PreflightBlocked(pub RestoreReason);
 impl std::fmt::Display for PreflightBlocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0 == RestoreReason::IdentityMismatch {
-            "原会话身份不符"
-        } else { UNVERIFIED_RESTORE_MESSAGE })
+        f.write_str(match self.0 {
+            RestoreReason::IdentityMismatch => "原会话身份不符",
+            RestoreReason::LegacyUnbound => "旧终端会话未保存可恢复的会话 ID",
+            RestoreReason::SessionMissing => "本机找不到原会话对应的对话记录文件",
+            _ => UNVERIFIED_RESTORE_MESSAGE,
+        })
     }
 }
 impl std::error::Error for PreflightBlocked {}
+
+fn is_missing_session_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("no conversation found")
+        || lower.contains("session not found")
+        || lower.contains("conversation not found")
+        || lower.contains("thread not found")
+        || lower.contains("does not exist")
+        || message.contains("找不到该会话")
+        || message.contains("找不到原会话")
+}
 
 pub(super) enum RestoredBaseline {
     Verified(restore::Baseline),
@@ -44,29 +58,39 @@ impl ShellOwner {
         record: &ConversationModeRecord,
         handoff: bool,
     ) -> Result<Option<RestoredBaseline>> {
-        if !handoff
-            && self.unified_agent_view()
-            && let Some(bound) = binding
-            && bound.metadata["restore_baseline"].is_null()
-        {
-            if !bound.resumable
-                || bound.provider_session_id.trim().is_empty()
-                || bound.metadata["provider"]
+        if !handoff && self.unified_agent_view() {
+            if binding.is_none()
+                && record.identity.is_none()
+                && !record.requires_verified_restore()
+            {
+                anyhow::bail!(PreflightBlocked(RestoreReason::LegacyUnbound));
+            }
+            if let Some(bound) = binding
+                && bound.metadata["restore_baseline"].is_null()
+            {
+                if !bound.resumable
+                    || bound.provider_session_id.trim().is_empty()
+                    || bound.provider_session_id.starts_with("pending-")
+                {
+                    anyhow::bail!(PreflightBlocked(RestoreReason::LegacyUnbound));
+                }
+                if bound.metadata["provider"]
                     .as_str()
                     .is_some_and(|v| v != provider_kind(provider))
-                || record
-                    .identity
-                    .as_ref()
-                    .is_some_and(|id| id != &bound.provider_session_id)
-                || bound.metadata["cwd"]
-                    .as_str()
-                    .is_some_and(|c| Path::new(c) != Path::new(&stored.cwd))
-            {
-                anyhow::bail!(PreflightBlocked(RestoreReason::IdentityMismatch));
+                    || record
+                        .identity
+                        .as_ref()
+                        .is_some_and(|id| id != &bound.provider_session_id)
+                    || bound.metadata["cwd"]
+                        .as_str()
+                        .is_some_and(|c| Path::new(c) != Path::new(&stored.cwd))
+                {
+                    anyhow::bail!(PreflightBlocked(RestoreReason::IdentityMismatch));
+                }
+                return Ok(Some(RestoredBaseline::LegacyAdopt {
+                    expected_id: bound.provider_session_id.clone(),
+                }));
             }
-            return Ok(Some(RestoredBaseline::LegacyAdopt {
-                expected_id: bound.provider_session_id.clone(),
-            }));
         }
         self.restore_baseline(stored, provider, binding, record, handoff)
             .map(|opt| opt.map(RestoredBaseline::Verified))
@@ -449,8 +473,14 @@ impl ConversationCard {
                     }
                 }
                 Event::Error(error) => {
-                    self.gate.worker_error = Some(error.to_string());
-                    self.stop_restore(RestoreReason::IdentityMismatch);
+                    let message = error.to_string();
+                    let reason = if is_missing_session_error(&message) {
+                        RestoreReason::SessionMissing
+                    } else {
+                        RestoreReason::IdentityMismatch
+                    };
+                    self.gate.worker_error = Some(message);
+                    self.stop_restore(reason);
                 }
                 Event::State(EngineState::Starting | EngineState::Recovering) => {}
                 other => self.gate.buffer.push_back(other),
@@ -1523,5 +1553,76 @@ mod tests {
         assert_eq!(updated.metadata["restore_baseline"]["version"], 1);
         assert_eq!(updated.metadata["restore_baseline"]["facts"]["id"], "thread-1");
         close(&mut owner)
+    }
+
+    #[test]
+    fn legacy_unbound_and_pending_cards_report_legacy_unbound_not_identity_mismatch() -> Result<()> {
+        let _guard = TEST_CARD.lock().unwrap();
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let root = root.as_path();
+        let mut owner = initial(root, "codex")?;
+        owner.shutdown()?;
+        drop(owner);
+
+        // Case 1: legacy terminal card with NO provider_bindings row and bare conversation mode file.
+        let matou_native_core::startup::BootstrapResult::Writable {
+            connection,
+            ownership,
+            ..
+        } = matou_native_core::startup::open(root, &Uuid::new_v4().to_string())?
+        else {
+            anyhow::bail!("db")
+        };
+        let mut owner = ShellOwner::new(connection, ownership, || Uuid::new_v4().to_string())?;
+        owner.composer_v1 = true;
+        owner.restore_verification_v1 = true;
+        owner.conversation_fixtures = false;
+        owner
+            .connection
+            .execute("UPDATE sessions SET kind = 'antigravity' WHERE id = ?1", [ID])?;
+        owner
+            .connection
+            .execute("DELETE FROM provider_bindings WHERE session_id = ?1", [ID])?;
+        owner.connection.execute(
+            "INSERT INTO session_runs (id, session_id, ordinal, runtime_generation, profile,
+             status, cols, rows, started_at, ended_at, exit_code)
+             VALUES ('legacy-run-1', ?1, 99, 'old', 'antigravity', 'exited', 80, 24, 1, 2, 0)",
+            [ID],
+        )?;
+        let bare = ConversationModeRecord {
+            conversation_mode: ConversationMode::Conversation,
+            ..Default::default()
+        };
+        bare.save(root, ID)?;
+        let updates = owner.apply_conversation_action(root, ID, ConversationAction::Inspect)?;
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                ConversationUpdate::Restore(Blocked(RestoreReason::LegacyUnbound))
+            )),
+            "no-binding legacy card must emit LegacyUnbound, got {updates:?}"
+        );
+
+        // Case 2: legacy card stuck on pending-* / unknown binding.
+        owner.connection.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+             resume_state, metadata_json, created_at, updated_at)
+             VALUES (?1, ?2, 'antigravity', ?3, 'unknown', '{\"permissionMode\":\"turbo\"}', 1, 1)",
+            rusqlite::params![format!("pending:{ID}"), ID, format!("pending-{ID}")],
+        )?;
+        let updates = owner.apply_conversation_action(root, ID, ConversationAction::Inspect)?;
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                ConversationUpdate::Restore(Blocked(RestoreReason::LegacyUnbound))
+            )),
+            "pending/unknown legacy binding must emit LegacyUnbound, got {updates:?}"
+        );
+        assert!(is_missing_session_error(
+            "No conversation found with session ID: 20be8754-fda9-4a26-b613-e9ec8c1f32b6"
+        ));
+        assert!(!is_missing_session_error("network timeout"));
+        Ok(())
     }
 }

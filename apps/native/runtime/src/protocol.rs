@@ -1658,8 +1658,25 @@ fn edits_round_trip_through_legacy_shapes() -> anyhow::Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestoreReason {
-    BaselineMissing, IdentityMismatch, RouteChanged, PermissionUnreadable,
-    PermissionWider, UserDeclined, ModelUnreadable,
+    BaselineMissing,
+    IdentityMismatch,
+    RouteChanged,
+    PermissionUnreadable,
+    PermissionWider,
+    UserDeclined,
+    ModelUnreadable,
+    /// Legacy terminal card has no saved resumable provider session ID (unbound or pending/expired).
+    LegacyUnbound,
+    /// Saved provider session ID exists, but the local transcript/session record is gone.
+    SessionMissing,
+}
+
+impl RestoreReason {
+    /// Returns true when retrying the exact same restore cannot succeed because
+    /// the underlying session ID or local transcript record is permanently absent.
+    pub fn is_unrecoverable(self) -> bool {
+        matches!(self, Self::LegacyUnbound | Self::SessionMissing)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

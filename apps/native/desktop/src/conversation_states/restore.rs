@@ -58,6 +58,20 @@ pub(super) fn blocked_copy(
                 "The session model is unknown. Your draft is saved.",
             ),
         ),
+        LegacyUnbound => (
+            t("旧会话无法续接", "Previous session can't be resumed"),
+            t(
+                "这张旧终端卡片未保存可恢复的会话记录，草稿已保留。可查看历史记录或在原目录新开会话。",
+                "This legacy terminal card has no resumable session ID saved. Your draft is saved. View history or start a new session here.",
+            ),
+        ),
+        SessionMissing => (
+            t("原会话记录已不存在", "Original session record not found"),
+            t(
+                "本机已找不到对应的对话记录文件，无法继续原会话，草稿已保留。可查看历史记录或在原目录新开会话。",
+                "The local transcript file for this session is missing, so it can't be resumed. Your draft is saved. View history or start a new session here.",
+            ),
+        ),
     }
 }
 
@@ -474,8 +488,8 @@ pub(super) fn render(
             }
         }
     }
-    if matches!(status, Blocked(_)) {
-        if available(Next::RetryRecovery, view) {
+    if let Blocked(reason) = status {
+        if !reason.is_unrecoverable() && available(Next::RetryRecovery, view) {
             actions = actions.child(button("restore-retry", t("重试", "Retry")).on_click(
                 cx.listener(|v, _, w, c| {
                     act(Next::RetryRecovery, v, w, c);
@@ -598,6 +612,56 @@ mod tests {
                 assert!(v.restore_status.is_none() && v.state_surface.is_none());
             })
             .unwrap();
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn unrecoverable_restore_reasons_hide_retry_and_preserve_blocked_on_detail_error() {
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            view.retry = Some(Arc::new(|| true));
+            view.launchpad_action = Some(std::rc::Rc::new(|_, _| {}));
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(360.), px(440.)));
+
+        for reason in [RestoreReason::LegacyUnbound, RestoreReason::SessionMissing] {
+            host.update(&mut app, |v, _, cx| {
+                v.strip_locale = InterfaceLocale::Chinese;
+                v.handle_runtime_update(
+                    ConversationUpdate::Restore(RestoreStatus::Blocked(reason)),
+                    cx,
+                );
+                // Follow-up CONVERSATION_RESTORE_FAILED must store detail without clearing Blocked(reason).
+                v.handle_runtime_update(
+                    ConversationUpdate::Error {
+                        code: "CONVERSATION_RESTORE_FAILED".into(),
+                        message: "No conversation found with session ID: 20be8754".into(),
+                    },
+                    cx,
+                );
+                assert_eq!(v.restore_status, Some(RestoreStatus::Blocked(reason)));
+                assert_eq!(
+                    v.last_error_detail.as_deref(),
+                    Some("No conversation found with session ID: 20be8754")
+                );
+            })
+            .unwrap();
+            visual.update(|w, c| w.draw(c).clear());
+            assert!(
+                visual.debug_bounds("restore-retry").is_none(),
+                "unrecoverable reason {reason:?} must never show a doomed Retry button"
+            );
+            assert!(
+                visual.debug_bounds("restore-history").is_some(),
+                "unrecoverable reason {reason:?} must promote View History"
+            );
+            assert!(
+                visual.debug_bounds("card-status-fresh-same-dir").is_some(),
+                "unrecoverable reason {reason:?} must expose New Session Here"
+            );
         }
     }
 }

@@ -95,6 +95,11 @@ fn tone_for(state: ConversationStateView, view: &ConversationView) -> Tone {
         return match status {
             matou_native_runtime::protocol::RestoreStatus::Checking => Tone::Loading,
             matou_native_runtime::protocol::RestoreStatus::Confirm { .. } => Tone::Warning,
+            matou_native_runtime::protocol::RestoreStatus::Blocked(reason)
+                if reason.is_unrecoverable() =>
+            {
+                Tone::Warning
+            }
             matou_native_runtime::protocol::RestoreStatus::Blocked(_) => Tone::Error,
             matou_native_runtime::protocol::RestoreStatus::Restored => Tone::Loading,
         };
@@ -157,9 +162,20 @@ fn resolve_copy_and_detail(
             .last_error_detail
             .clone()
             .unwrap_or_else(|| desc.to_owned());
-        let actions = match status {
+        let actions: Vec<Next> = match status {
+            matou_native_runtime::protocol::RestoreStatus::Blocked(reason)
+                if reason.is_unrecoverable() =>
+            {
+                [Next::History]
+                    .into_iter()
+                    .filter(|a| available(*a, view))
+                    .collect()
+            }
             matou_native_runtime::protocol::RestoreStatus::Blocked(_) => {
-                vec![Next::RetryRecovery, Next::History]
+                [Next::RetryRecovery, Next::History]
+                    .into_iter()
+                    .filter(|a| available(*a, view))
+                    .collect()
             }
             _ => Vec::new(),
         };
@@ -483,6 +499,8 @@ pub(super) fn render_centered(
             if idx == 0 {
                 let sel = if is_restore_panel && action == Next::RetryRecovery {
                     "restore-retry"
+                } else if is_restore_panel && action == Next::History {
+                    "restore-history"
                 } else {
                     "card-status-primary"
                 };
@@ -533,8 +551,18 @@ pub(super) fn render_centered(
             }
         }
         if can_start_fresh_in_same_dir(state, view) {
+            let fresh_as_primary = !has_any_action;
             has_any_action = true;
-            action_row = action_row.child(
+            let fresh_btn = if fresh_as_primary {
+                primary_action_btn(
+                    "card-status-fresh-same-dir",
+                    "card-status-fresh-same-dir",
+                    locale.text("原目录新开会话", "New session here").to_owned(),
+                    primary_bg,
+                    primary_fg,
+                    false,
+                )
+            } else {
                 secondary_action_btn(
                     "card-status-fresh-same-dir",
                     Some("card-status-fresh-same-dir"),
@@ -544,15 +572,15 @@ pub(super) fn render_centered(
                     colors.text,
                     false,
                 )
-                .on_click(cx.listener(|v, _, _, cx| {
-                    if let Some(cb) = v.launchpad_action.clone() {
-                        cb(
-                            crate::conversation_view::launchpad::LaunchpadAction::StartFreshInSameDir,
-                            cx,
-                        );
-                    }
-                })),
-            );
+            };
+            action_row = action_row.child(fresh_btn.on_click(cx.listener(|v, _, _, cx| {
+                if let Some(cb) = v.launchpad_action.clone() {
+                    cb(
+                        crate::conversation_view::launchpad::LaunchpadAction::StartFreshInSameDir,
+                        cx,
+                    );
+                }
+            })));
         }
     }
     if has_any_action {
@@ -695,6 +723,8 @@ pub(super) fn render_inline(
         if let Some(&primary) = actions.first() {
             let sel = if is_restore_panel && primary == Next::RetryRecovery {
                 "restore-retry"
+            } else if is_restore_panel && primary == Next::History {
+                "restore-history"
             } else {
                 "card-status-primary"
             };
@@ -717,7 +747,16 @@ pub(super) fn render_inline(
             );
         }
         if can_start_fresh_in_same_dir(state, view) {
-            right_actions = right_actions.child(
+            let fresh_btn = if actions.is_empty() {
+                primary_action_btn(
+                    "card-status-fresh-same-dir",
+                    "card-status-fresh-same-dir",
+                    locale.text("原目录新开", "New here").to_owned(),
+                    primary_bg,
+                    primary_fg,
+                    true,
+                )
+            } else {
                 secondary_action_btn(
                     "card-status-fresh-same-dir",
                     Some("card-status-fresh-same-dir"),
@@ -727,15 +766,15 @@ pub(super) fn render_inline(
                     colors.text,
                     true,
                 )
-                .on_click(cx.listener(|v, _, _, cx| {
-                    if let Some(cb) = v.launchpad_action.clone() {
-                        cb(
-                            crate::conversation_view::launchpad::LaunchpadAction::StartFreshInSameDir,
-                            cx,
-                        );
-                    }
-                })),
-            );
+            };
+            right_actions = right_actions.child(fresh_btn.on_click(cx.listener(|v, _, _, cx| {
+                if let Some(cb) = v.launchpad_action.clone() {
+                    cb(
+                        crate::conversation_view::launchpad::LaunchpadAction::StartFreshInSameDir,
+                        cx,
+                    );
+                }
+            })));
         } else if let Some(&secondary) = actions.get(1) {
             let sel = if is_restore_panel && secondary == Next::History {
                 Some("restore-history")

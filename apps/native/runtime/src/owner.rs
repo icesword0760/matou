@@ -4144,6 +4144,31 @@ impl ShellOwner {
                             && !binding.provider_session_id.trim().is_empty()
                     })
                     .map(|binding| binding.provider_session_id.as_str());
+                // Fast preflight for Claude restores: if the local Claude projects
+                // store exists on disk and the target transcript file is gone, report
+                // SessionMissing immediately instead of spawning a doomed CLI resume.
+                if needs_restore
+                    && !unused
+                    && !reserve_claude
+                    && !self.conversation_fixtures
+                    && self.unified_agent_view()
+                    && provider == ProviderId::Claude
+                    && baseline.as_ref().is_none_or(|b| b.transcript != Some(false))
+                    && let Some(resume_id) = binding_identity
+                    && let Some(projects) =
+                        claude_projects_for(Path::new(&stored.cwd), &self.launch_environment())
+                    && projects.is_dir()
+                    && provider_catalog::resume_transcript(
+                        &projects,
+                        Path::new(&stored.cwd),
+                        resume_id,
+                    )
+                    .is_none()
+                {
+                    anyhow::bail!(restore_gate::PreflightBlocked(
+                        RestoreReason::SessionMissing
+                    ));
+                }
                 if !needs_restore && provider == ProviderId::Dsh
                     && let Some(saved_id) = binding_identity.or(record.identity.as_deref())
                     && let Some(session_root) = self.resolved_dsh_session_root()

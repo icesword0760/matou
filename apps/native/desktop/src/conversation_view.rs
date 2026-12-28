@@ -957,11 +957,16 @@ impl ConversationView {
                     || (self.retrying && code == "CONVERSATION_REQUEST_FAILED") =>
             {
                 self.retrying = false;
-                self.restore_status = None;
                 if !message.trim().is_empty() {
                     self.last_error_detail = Some(message);
                 }
-                self.state_surface = Some(ConversationStateView::RecoveryFailed);
+                if !matches!(
+                    self.restore_status,
+                    Some(matou_native_runtime::protocol::RestoreStatus::Blocked(_))
+                ) {
+                    self.restore_status = None;
+                    self.state_surface = Some(ConversationStateView::RecoveryFailed);
+                }
             }
             ConversationUpdate::Error { code, message } => {
                 if !matches!(code.as_str(), "DRAFT_VERSION_MISMATCH" | "STALE_GENERATION" | "STALE_WORKER") {
