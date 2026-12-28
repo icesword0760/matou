@@ -290,7 +290,7 @@ impl ConversationView {
                         .p_0()
                         .rounded(px(7.))
                         .when(p.menu_open, |b| b.bg(rgba(palette.accent_soft)))
-                        .tooltip(l.text("更多操作", "More actions"))
+                        .when(!p.menu_open, |b| b.tooltip(l.text("更多操作", "More actions")))
                         .child(
                             svg()
                                 .path("icons/ellipsis.svg")
@@ -317,7 +317,6 @@ impl ConversationView {
         let reveal_target = target.clone();
         let open_target = target.clone();
         let copy_str = target.to_string_lossy().into_owned();
-        let editor = available_editor();
 
         let item = |id: &'static str, icon: &'static str, label: String| {
             div()
@@ -344,7 +343,7 @@ impl ConversationView {
         };
 
         let trigger_bounds = p.menu_button_bounds.clone();
-        let mut menu = div()
+        let menu = div()
             .id("drawer-files-menu-popover")
             .debug_selector(|| "drawer-files-menu-popover".into())
             .occlude()
@@ -406,21 +405,6 @@ impl ConversationView {
                     v.close_files_menu(cx);
                 })),
             );
-
-        if let Some((name, editor_path)) = editor {
-            let label = match l {
-                InterfaceLocale::Chinese => format!("在 {name} 中打开"),
-                InterfaceLocale::English => format!("Open in {name}"),
-            };
-            menu = menu.child(
-                item("drawer-files-open-editor", "icons/pencil.svg", label).on_click(
-                    cx.listener(move |v, _, _, cx| {
-                        v.close_files_menu(cx);
-                        v.open_files_editor(&editor_path, cx);
-                    }),
-                ),
-            );
-        }
 
         Some(menu.into_any_element())
     }
@@ -551,16 +535,6 @@ impl ConversationView {
         let palette = DrawerPalette::for_skin(&self.skin);
         let path = p.root.join(&p.path);
         let selecting = matches!(p.page, Some(Page::Directories(_)));
-        let tool = |id: &'static str, icon: &'static str, label: &'static str| {
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .small()
-                .w(px(26.))
-                .h(px(26.))
-                .icon(gpui_component::Icon::default().path(icon).size(px(13.5)))
-                .tooltip(label)
-        };
         let mut crumbs = div()
             .id("files-breadcrumbs")
             .flex_1()
@@ -616,44 +590,6 @@ impl ConversationView {
                         ),
                 );
         }
-        let mut tools = div().flex_none().flex().items_center().gap(px(2.));
-        if !selecting {
-            if let Some(parent) = p.path.parent().map(Path::to_owned) {
-                tools = tools.child(
-                    tool("browse-up", "icons/arrow-up.svg", l.text("上一级", "Up")).on_click(
-                        cx.listener(move |v, _, _, cx| v.browse_relative(parent.clone(), cx)),
-                    ),
-                );
-            }
-            tools = tools.child(
-                tool(
-                    "browse-roots",
-                    "icons/folder-input.svg",
-                    l.text("选择目录", "Folders"),
-                )
-                .on_click(cx.listener(|v, _, _, cx| v.enter_files_directories(cx))),
-            );
-            let copy = path.to_string_lossy().into_owned();
-            tools = tools.child(
-                tool(
-                    "file-copy-path",
-                    "icons/copy.svg",
-                    l.text("复制路径", "Copy path"),
-                )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    v.composer.files.notice =
-                        Some(v.strip_locale.text("已复制路径", "Path copied"));
-                    cx.notify();
-                })),
-            );
-            if let Some((name, editor)) = available_editor() {
-                tools = tools.child(
-                    tool("file-editor", "icons/panel-right-open.svg", name)
-                        .on_click(cx.listener(move |v, _, _, cx| v.open_files_editor(&editor, cx))),
-                );
-            }
-        }
         let toolbar = div()
             .h(px(38.))
             .flex_none()
@@ -675,8 +611,7 @@ impl ConversationView {
                         })),
                 )
             })
-            .when(!selecting, |d| d.child(crumbs))
-            .child(tools);
+            .when(!selecting, |d| d.child(crumbs));
         let mut inner = div()
             .id("project-list")
             .flex_1()

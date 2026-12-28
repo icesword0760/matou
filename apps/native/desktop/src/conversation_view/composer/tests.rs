@@ -5705,7 +5705,8 @@ fn right_drawer_files_selector_preserves_preview_and_escape_returns_before_closi
     h.cx.run_until_parked();
     h.click("project-file-0");
     h.cx.run_until_parked();
-    h.click("browse-roots");
+    h.update(|v, _, cx| v.enter_files_directories(cx));
+    h.cx.run_until_parked();
     h.update(|v, _, cx| {
         let picker = v.drawer_token().unwrap();
         // A repeated entry cannot replace the saved preview with the selector itself.
@@ -5830,6 +5831,12 @@ fn markdown_link_opens_file_in_drawer_and_exposes_reveal_path_menu() {
     assert!(h.visual.debug_bounds("drawer-files-menu-popover").is_some());
     assert!(h.visual.debug_bounds("drawer-files-reveal-path").is_some());
     assert!(h.visual.debug_bounds("drawer-files-open-system").is_some());
+    assert!(h.visual.debug_bounds("drawer-files-copy-path").is_some());
+    assert!(h.visual.debug_bounds("drawer-files-open-editor").is_none());
+    assert!(h.visual.debug_bounds("browse-up").is_none());
+    assert!(h.visual.debug_bounds("browse-roots").is_none());
+    assert!(h.visual.debug_bounds("file-copy-path").is_none());
+    assert!(h.visual.debug_bounds("file-editor").is_none());
 
     // Clicking the menu button a second time closes it cleanly.
     h.click("drawer-files-menu");
