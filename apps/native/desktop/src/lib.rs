@@ -4,6 +4,7 @@ extern crate self as matou_native_desktop;
 pub mod assets;
 pub mod card_context_menu;
 pub mod carousel_motion;
+pub(crate) mod clipboard_materials;
 mod conversation_cards;
 mod conversation_input;
 pub mod conversation_preferences;

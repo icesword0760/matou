@@ -7288,3 +7288,175 @@ fn codex_review_sandbox_tooltip_cancels_on_menu_scroll() {
         "scrolling the + menu must cancel pending disabled-row tooltip so it never orphans over another row"
     );
 }
+
+#[::core::prelude::v1::test]
+fn scheme_c_attachment_file_tile_opens_in_right_drawer_and_mixed_batch_flushes_refs() {
+    use matou_native_runtime::protocol::{ComposerUpdate, MaterialEdit, MaterialRow, MaterialView};
+
+    let root = tempfile::tempdir().unwrap();
+    let md_path = root.path().join("设计说明.md");
+    std::fs::write(&md_path, "# 方案 C 附件\n\n点击文件块打开右侧抽屉。\n").unwrap();
+    let img_path = root.path().join("sample.png");
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut png, ::image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&img_path, png.into_inner()).unwrap();
+
+    let mut h = Harness::new("draft");
+    h.update(|v, _, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        v.agent_directory = Some(root.path().to_string_lossy().into_owned());
+        v.composer.material_pending = Some(42);
+        v.receive_composer(
+            ComposerUpdate::Materials(MaterialView {
+                request_id: 42,
+                scope: 7,
+                version: 1,
+                generation: "g".into(),
+                older: false,
+                newer: false,
+                choices: vec![],
+                rows: vec![MaterialRow {
+                    id: "ref-1".into(),
+                    name: md_path.display().to_string(),
+                    kind: "文件路径".into(),
+                    count: 1,
+                    bytes: 42,
+                    text: Some(format!("仅引用路径：\"{}\"", md_path.display())),
+                    image_id: None,
+                }],
+                preview: false,
+                blocked: false,
+                destination: "Codex · 工作账号".into(),
+            }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(
+        h.visual.debug_bounds("material-tile-0").is_some(),
+        "Scheme C file attachment tile must render"
+    );
+    assert!(
+        h.visual.debug_bounds("material-0-移除").is_some(),
+        "Scheme C tile must expose floating remove badge"
+    );
+
+    // Clicking the non-image file tile opens it directly in the right Files drawer.
+    h.click("material-tile-0");
+    h.cx.run_until_parked();
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(
+        h.visual.debug_bounds("project-preview").is_some(),
+        "clicking a non-image attachment tile must open the file in the right Files drawer"
+    );
+
+    // Mixed batch (image + markdown file) prepares images first, then flushes queued references once confirmed.
+    h.update(|v, _, cx| {
+        let catalog = v.composer.catalog.as_mut().unwrap();
+        catalog.references = true;
+        catalog.entries.push(entry("file", "local", Kind::File));
+        catalog
+            .entries
+            .push(entry("project-file", "local", Kind::File));
+        let intent = crate::conversation_materials::MaterialTray::drop_files(&[
+            img_path.clone(),
+            md_path.clone(),
+        ])
+        .expect("mixed drop produces Intent::Mixed");
+        assert!(matches!(
+            intent,
+            crate::conversation_materials::Intent::Mixed { .. }
+        ));
+        v.prepare_material_intent(intent, cx);
+    });
+    h.cx.run_until_parked();
+    let img_req_id = {
+        let mut reqs = h.requests.lock().unwrap();
+        let req = match reqs.pop() {
+            Some(ComposerRequest::EditMaterial(r)) => r,
+            other => panic!("expected image Preview request, got {other:?}"),
+        };
+        assert!(matches!(req.edit, MaterialEdit::Preview(_)));
+        req.request_id
+    };
+
+    // Confirming the image batch triggers the queued ReferenceFiles request automatically.
+    h.update(|v, _, cx| {
+        v.receive_composer(
+            ComposerUpdate::Materials(MaterialView {
+                request_id: img_req_id,
+                scope: 7,
+                version: 1,
+                generation: "g".into(),
+                older: false,
+                newer: false,
+                choices: vec![],
+                rows: vec![MaterialRow {
+                    id: "img-1".into(),
+                    name: "sample.png".into(),
+                    kind: "image/png".into(),
+                    count: 1,
+                    bytes: 64,
+                    text: None,
+                    image_id: Some("img-1".into()),
+                }],
+                preview: false,
+                blocked: false,
+                destination: "Codex".into(),
+            }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+    let ref_req = h.requests.lock().unwrap().pop();
+    assert!(
+        matches!(
+            ref_req,
+            Some(ComposerRequest::EditMaterial(r))
+                if matches!(&r.edit, MaterialEdit::ReferenceFiles { paths, .. } if paths == &[md_path.clone()])
+        ),
+        "queued non-image references must automatically flush after image batch settles"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn pasting_image_on_non_image_card_consumes_shortcut_and_surfaces_feedback() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, ::image::ImageFormat::Png)
+        .unwrap();
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png.into_inner());
+
+    let mut h = Harness::new("draft");
+    h.cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+    h.update(|v, w, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        // Remove the image-upload file entry so images_enabled() == false.
+        v.composer
+            .catalog
+            .as_mut()
+            .unwrap()
+            .entries
+            .retain(|e| e.kind != crate::conversation_view::composer::Kind::File);
+        let event = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::secondary_key(),
+                key: "v".into(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        let handled = v.paste_material_image(&event, w, cx);
+        assert!(handled, "Cmd+V with clipboard image must be consumed");
+        assert!(
+            v.composer
+                .feedback
+                .as_deref()
+                .is_some_and(|msg| msg.contains("不支持发送图片")),
+            "non-image card must surface clear feedback instead of failing silently"
+        );
+    });
+}

@@ -273,6 +273,7 @@ pub(crate) struct Composer {
     material_pending: Option<u64>,
     auto_confirm_material: Option<String>,
     preparing_files: Option<materials::FilePreparation>,
+    queued_material_refs: Option<Vec<std::path::PathBuf>>,
     file_retry: Option<u64>,
     // Current material request and whether it discloses only workspace paths.
     file_preview: Option<(u64, bool)>,
@@ -422,6 +423,7 @@ impl Composer {
         self.reply = None;
         self.late_material = None;
         self.preparing_files = None;
+        self.queued_material_refs = None;
         self.file_retry = None;
         self.file_preview = None;
         self.thumbnails = Default::default();

@@ -458,7 +458,7 @@ impl ConversationView {
         }
         let mut row = div().w_full().min_w_0().px(px(12.)).pt(px(2.)).flex().flex_wrap().items_center().gap(px(6.))
             .when(pill.is_some() || self.composer.restored.is_some(), |r| r.child(row.debug_selector(||"composer-mode".into())))
-            .when_some(tray, |r, tray| r.child(div().min_w_0().max_w_full().flex().text_color(rgba(style.secondary)).child(tray)));
+            .when_some(tray, |r, tray| r.child(div().w_full().min_w_0().flex().text_color(rgba(style.secondary)).child(tray)));
         if let Some(id) = self.composer.file_retry {
             row = row.child(
                 Button::new("composer-discard-selection")

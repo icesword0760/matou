@@ -189,7 +189,13 @@ impl ConversationView {
                     .map(|c| (c.connection, c.scope))
                     != scope
                     || view.composer.material_view != material_view
-                    || matches!(&intent, Intent::Files(_) | Intent::Images(_) | Intent::References(_))
+                    || matches!(
+                        &intent,
+                        Intent::Files(_)
+                            | Intent::Images(_)
+                            | Intent::References(_)
+                            | Intent::Mixed { .. }
+                    )
                         && (view.composer.catalog.as_ref().map(|c| c.revision) != revision
                             || view
                                 .input
@@ -205,12 +211,15 @@ impl ConversationView {
                         view.inspect_image(image, window, cx);
                         return;
                     }
-                    Intent::Files(paths) if !view.composer.images_enabled() => {
-                        view.prepare_files(Intent::References(paths), cx);
+                    Intent::OpenFile(path) => {
+                        view.open_markdown_link(&path.to_string_lossy(), window, cx);
                         return;
                     }
-                    intent @ (Intent::Files(_) | Intent::Images(_) | Intent::References(_)) => {
-                        view.prepare_files(intent, cx);
+                    intent @ (Intent::Files(_)
+                    | Intent::Images(_)
+                    | Intent::References(_)
+                    | Intent::Mixed { .. }) => {
+                        view.prepare_material_intent(intent, cx);
                         return;
                     }
                     Intent::Cancel(id) => MaterialEdit::Cancel(id),
@@ -222,18 +231,80 @@ impl ConversationView {
             });
         })
     }
+    pub(super) fn prepare_material_intent(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        match intent {
+            Intent::Mixed { images, references } => {
+                if !self.composer.images_enabled() {
+                    let mut all = images;
+                    all.extend(references);
+                    self.prepare_files(Intent::References(all), cx);
+                } else {
+                    if self.composer.allows_files(true) && !references.is_empty() {
+                        self.composer.queued_material_refs = Some(references);
+                    }
+                    self.prepare_files(Intent::Files(images), cx);
+                }
+            }
+            Intent::Files(paths) if !self.composer.images_enabled() => {
+                self.prepare_files(Intent::References(paths), cx);
+            }
+            other => self.prepare_files(other, cx),
+        }
+    }
     pub(crate) fn paste_material_image(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let m = &event.keystroke.modifiers;
         let shortcut = if cfg!(target_os = "macos") { m.platform } else { m.control };
-        if event.keystroke.key != "v" || !shortcut || self.input.composing(cx)
-            || !self.composer.images_enabled() { return false; }
-        let Some(intent) = cx.read_from_clipboard().as_ref().and_then(MaterialTray::paste) else {
+        if event.keystroke.key != "v" || !shortcut || self.input.composing(cx) {
+            return false;
+        }
+        let Some(material) = crate::clipboard_materials::read_os_clipboard_materials(cx) else {
             return false;
         };
-        window.prevent_default();
-        cx.stop_propagation();
-        if !event.is_held { self.prepare_files(intent, cx); }
-        true
+        match material {
+            crate::clipboard_materials::ClipboardMaterial::Files(paths) => {
+                let Some(intent) = MaterialTray::drop_files(&paths) else {
+                    return false;
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                if !event.is_held {
+                    if !self.composer.files_enabled() {
+                        self.composer.feedback = Some(
+                            self.strip_locale
+                                .text(
+                                    "当前卡片不支持添加文件或图片，草稿已保留",
+                                    "This card does not support files or images. Draft kept.",
+                                )
+                                .into(),
+                        );
+                        cx.notify();
+                    } else {
+                        self.prepare_material_intent(intent, cx);
+                    }
+                }
+                true
+            }
+            crate::clipboard_materials::ClipboardMaterial::Images(images) => {
+                window.prevent_default();
+                cx.stop_propagation();
+                if !event.is_held {
+                    if !self.composer.images_enabled() {
+                        self.composer.feedback = Some(
+                            self.strip_locale
+                                .text(
+                                    "当前卡片不支持发送图片，草稿已保留",
+                                    "This card does not support images. Draft kept.",
+                                )
+                                .into(),
+                        );
+                        cx.notify();
+                    } else {
+                        self.prepare_files(Intent::Images(images), cx);
+                    }
+                }
+                true
+            }
+        }
     }
     pub(super) fn prepare_files(&mut self, intent: Intent, cx: &mut Context<Self>) {
         let references = matches!(intent, Intent::References(_));
@@ -282,6 +353,7 @@ impl ConversationView {
                     view.composer.preparing_files = Some(job);
                     view.resume_file_preview(cx);
                 } else {
+                    view.composer.queued_material_refs = None;
                     view.composer.file_retry = Some(id);
                     view.composer.feedback = Some(if references {
                         view.strip_locale.text("一次最多引用 16 个项目文件", "Reference up to 16 project files at once.")
@@ -419,6 +491,7 @@ impl ConversationView {
     }
     pub(super) fn material_recovery(&mut self, cx: &mut Context<Self>) {
         self.composer.viewer = None;
+        self.composer.queued_material_refs = None;
         self.composer.material_missing = false;
         self.composer.thumbnails = Default::default();
         self.composer.material_view = events::sequence();
@@ -485,6 +558,7 @@ impl ConversationView {
         self.composer.material_view = events::sequence();
         if v.blocked {
             self.composer.viewer = None;
+            self.composer.queued_material_refs = None;
         }
         self.composer.thumbnails.reconcile(&v);
         if v.preview && !v.blocked
@@ -585,6 +659,11 @@ impl ConversationView {
                 },
                 cx,
             );
+        }
+        if !v.preview && !v.blocked && self.composer.preparing_files.is_none() {
+            if let Some(refs) = self.composer.queued_material_refs.take() {
+                self.prepare_files(Intent::References(refs), cx);
+            }
         }
         cx.notify();
     }

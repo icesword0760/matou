@@ -12,8 +12,13 @@ mod tests;
 pub(crate) enum Intent {
     Files(Vec<PathBuf>),
     References(Vec<PathBuf>),
+    Mixed {
+        images: Vec<PathBuf>,
+        references: Vec<PathBuf>,
+    },
     Images(Vec<Image>),
     Inspect(PreviewImage),
+    OpenFile(PathBuf),
     Remove(String),
     Retry(String),
     Confirm(String),
@@ -125,6 +130,7 @@ impl Row {
 }
 pub(crate) struct MaterialTray {
     /// Include provider, account and destination card in this authorized label.
+    #[allow(dead_code)]
     pub destination: String,
     pub rows: Vec<Row>,
 }
@@ -175,15 +181,15 @@ impl MaterialTray {
         (!paths.is_empty()).then_some(Intent::Files(paths))
     }
     pub fn drop_files(paths: &[PathBuf]) -> Option<Intent> {
-        if paths.is_empty() { return None; }
-        // Never reinterpret a failed image decode as consent to send a path.
-        let image = |path: &PathBuf| path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-            ["png", "jpg", "jpeg", "webp"].iter().any(|ext| s.eq_ignore_ascii_case(ext))
-        });
-        if paths.iter().any(image) {
-            Some(Intent::Files(paths.to_vec()))
-        } else {
-            Some(Intent::References(paths.to_vec()))
+        if paths.is_empty() {
+            return None;
+        }
+        let (images, references) = crate::clipboard_materials::split_mixed_paths(paths);
+        match (images.is_empty(), references.is_empty()) {
+            (false, true) => Some(Intent::Files(images)),
+            (true, false) => Some(Intent::References(references)),
+            (false, false) => Some(Intent::Mixed { images, references }),
+            (true, true) => None,
         }
     }
     /// Only invoke when an in-memory image channel is negotiated. None leaves
@@ -211,23 +217,17 @@ impl MaterialTray {
         locale: InterfaceLocale,
     ) -> Div {
         let mut tray = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .min_w_0()
-            .gap_1()
+            .gap(px(6.))
             .text_size(px(12.))
             .text_color(rgba(style.text));
         if self.rows.is_empty() {
             return tray;
         }
-        if !self.destination.is_empty() {
-            tray = tray.child(if locale == InterfaceLocale::English {
-                let unit = if self.rows.len() == 1 { "item" } else { "items" };
-                format!("To {} · {} {unit}", self.destination, self.rows.len())
-            } else {
-                format!("发送给 {} · 共 {} 项", self.destination, self.rows.len())
-            });
-        }
+
         // Put the pending batch action above existing material on a short card.
         let mut indices: Vec<_> = (0..self.rows.len()).collect();
         if self
@@ -237,98 +237,271 @@ impl MaterialTray {
         {
             indices.rotate_right(1);
         }
+
+        let is_dark = ((style.background >> 24) & 0xff) < 0x60;
+        let close_bg = if is_dark { 0x2c2c30ff } else { 0xffffffff };
+        let close_border = if is_dark { 0xffffff28 } else { 0x0000001e };
+        let close_shadow = vec![BoxShadow {
+            color: rgba(0x00000022).into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(4.),
+            spread_radius: px(0.),
+        }];
+        let tile_bg = if is_dark {
+            style.code_bg
+        } else {
+            style.background
+        };
+
+        let mut strip = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .pt(px(6.))
+            .pr(px(6.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(rgba(style.border_l2));
+
+        let mut notice_rows: Vec<(usize, &Row)> = Vec::new();
+
         for index in indices {
             let row = &self.rows[index];
-            let mut line = div().flex().items_center().gap_1();
-            if !row.status.restricted()
-                && let Detail::Original { thumbnail: Some(pixels), .. } = &row.detail
+            let abnormal = matches!(
+                row.status,
+                Status::Preview
+                    | Status::Expired
+                    | Status::Failed
+                    | Status::Changed
+                    | Status::Reattach
+                    | Status::Denied
+                    | Status::Unresolved
+            );
+            if abnormal {
+                notice_rows.push((index, row));
+            }
+
+            let border_color = if abnormal && !matches!(row.status, Status::Preview) {
+                0xd97706ff
+            } else {
+                style.border_l2
+            };
+
+            let short_name = row
+                .name
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| match &row.detail {
+                    Detail::Original { mime, .. } => mime.strip_prefix("image/").unwrap_or(mime),
+                    Detail::Path { .. } => locale.text("文件", "File"),
+                    Detail::FileExcerpt { .. } => locale.text("摘录", "Excerpt"),
+                })
+                .to_owned();
+
+            let tooltip_text = if row.status.restricted() {
+                row.status.label(locale).to_owned()
+            } else if !row.name.is_empty() {
+                row.name.clone()
+            } else {
+                short_name.clone()
+            };
+
+            let can_remove = !matches!(row.status, Status::Delivered | Status::Transferring);
+            let remove_badge = can_remove.then(|| {
+                let id = row.id.clone();
+                let handler = handler.clone();
+                let (label, make): (&'static str, fn(String) -> Intent) =
+                    if matches!(row.status, Status::Preview | Status::Expired) {
+                        (locale.text("取消", "Cancel"), Intent::Cancel)
+                    } else {
+                        (locale.text("移除", "Remove"), Intent::Remove)
+                    };
+                let hover = style.hover;
+                div()
+                    .id(SharedString::from(format!("material-x-{id}")))
+                    .debug_selector(move || format!("material-{index}-{label}"))
+                    .cursor_pointer()
+                    .occlude()
+                    .absolute()
+                    .top(px(-6.))
+                    .right(px(-6.))
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(rgba(close_bg))
+                    .border_1()
+                    .border_color(rgba(close_border))
+                    .shadow(close_shadow.clone())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(move |s| s.bg(rgba(hover)))
+                    .child(
+                        svg()
+                            .path("icons/x.svg")
+                            .size(px(11.))
+                            .text_color(rgba(style.text)),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        handler(make(id.clone()), window, cx);
+                    })
+            });
+
+            // Scheme C: unified 56x56 square rounded tiles for both images and files.
+            let body: AnyElement = if !row.status.restricted()
+                && let Detail::Original {
+                    thumbnail: Some(pixels),
+                    ..
+                } = &row.detail
             {
                 let preview = pixels.clone();
                 let handler = handler.clone();
-                line = line.child(div().id(("preview-material", index))
-                    .cursor_pointer().flex_none().size(px(40.))
-                    .child(img(preview.thumb.clone()).size_full().object_fit(ObjectFit::Contain).rounded_md())
+                let tip = tooltip_text.clone();
+                div()
+                    .id(("preview-material", index))
+                    .cursor_pointer()
+                    .size(px(56.))
+                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgba(border_color))
+                    .bg(rgba(style.code_bg))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    })
+                    .child(img(preview.thumb.clone()).size_full().object_fit(ObjectFit::Cover))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        handler(Intent::Inspect(preview.clone()), window, cx)
-                    }));
-            }
-            let caption = div().flex_1().min_w_0();
-            line = line.child(if let Detail::Original { bytes, mime, .. } = &row.detail
-                && !row.status.restricted()
-            {
-                let format = mime.strip_prefix("image/").unwrap_or(mime).to_ascii_uppercase();
-                let label = if row.name.is_empty() { format.clone() } else { row.name.clone() };
-                caption.flex().flex_col()
-                    .child(div().truncate().child(label))
-                    .child(div().truncate().text_size(px(11.)).text_color(rgba(style.secondary))
-                        .child(format!("{} · {format} · {bytes} {}", row.status.label(locale), locale.text("字节", "bytes"))))
-            } else if matches!(row.status, Status::Reattach | Status::Changed) {
-                caption.whitespace_normal().child(row.caption(locale))
+                        handler(Intent::Inspect(preview.clone()), window, cx);
+                    })
+                    .into_any_element()
             } else {
-                caption.truncate().child(row.caption(locale))
-            });
+                let icon_path = match &row.detail {
+                    Detail::Path { directory: true, .. } => "icons/folder.svg",
+                    Detail::Original { .. } => "icons/photo.svg",
+                    _ => "icons/document.svg",
+                };
+                let open_path = (!row.status.restricted()
+                    && matches!(row.detail, Detail::Path { .. })
+                    && !row.name.is_empty())
+                .then(|| PathBuf::from(&row.name));
+                let handler = handler.clone();
+                let hover = style.hover;
+                let tip = tooltip_text.clone();
+                let icon_color = if abnormal && !matches!(row.status, Status::Preview) {
+                    0xd97706ff
+                } else {
+                    style.send_bg
+                };
+                div()
+                    .id(("material-tile", index))
+                    .debug_selector(move || format!("material-tile-{index}"))
+                    .when(open_path.is_some(), |d| d.cursor_pointer())
+                    .size(px(56.))
+                    .px(px(5.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .bg(rgba(tile_bg))
+                    .border_1()
+                    .border_color(rgba(border_color))
+                    .hover(move |d| d.bg(rgba(hover)))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    })
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(
+                        svg()
+                            .path(icon_path)
+                            .size(px(18.))
+                            .flex_none()
+                            .text_color(rgba(icon_color)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_center()
+                            .text_size(px(10.))
+                            .text_color(rgba(style.text))
+                            .child(short_name),
+                    )
+                    .when_some(open_path, |d, path| {
+                        d.on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            handler(Intent::OpenFile(path.clone()), window, cx);
+                        })
+                    })
+                    .into_any_element()
+            };
+
+            strip = strip.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(body)
+                    .children(remove_badge),
+            );
+        }
+
+        tray = tray.child(strip);
+
+        // Surface concise inline action rows ONLY for abnormal or unconfirmed items.
+        for (index, row) in notice_rows {
             let button = |label: &'static str, make: fn(String) -> Intent| {
                 let id = row.id.clone();
                 let handler = handler.clone();
                 let hover = style.hover;
                 div()
-                    .id(SharedString::from(format!("material-{id}-{label}")))
-                    .debug_selector(move || format!("material-{index}-{label}"))
+                    .id(SharedString::from(format!("material-bar-{id}-{label}")))
+                    .debug_selector(move || format!("material-action-{index}-{label}"))
                     .flex_none()
                     .cursor_pointer()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .text_size(px(11.))
                     .hover(move |s| s.bg(rgba(hover)))
                     .child(label)
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        handler(make(id.clone()), window, cx)
+                        handler(make(id.clone()), window, cx);
                     })
             };
-            if matches!(row.status, Status::Preview | Status::Expired)
-                && index + 1 == self.rows.len()
-            {
-                line = line.child(button(locale.text("取消", "Cancel"), Intent::Cancel));
-            }
+            let mut banner = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(rgba(style.code_bg))
+                .text_size(px(11.5))
+                .text_color(rgba(style.secondary))
+                .child(div().flex_1().min_w_0().truncate().child(row.caption(locale)));
             if let Some((label, make)) = row.status.action(locale)
                 && (!matches!(row.status, Status::Preview) || index + 1 == self.rows.len())
             {
-                line = line.child(button(label, make))
+                banner = banner.child(button(label, make));
             }
-            if !matches!(
-                row.status,
-                Status::Delivered | Status::Transferring | Status::Preview | Status::Expired
-            ) {
-                line = line.child(button(locale.text("移除", "Remove"), Intent::Remove))
+            if matches!(row.status, Status::Preview | Status::Expired)
+                && index + 1 == self.rows.len()
+            {
+                banner = banner.child(button(locale.text("取消", "Cancel"), Intent::Cancel));
             }
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .p_2()
-                .rounded_md()
-                .bg(rgba(style.code_bg))
-                .child(line);
-            if let Some(excerpt) = row.excerpt() {
-                // Prefer the actual filesystem spelling. The path passed to the
-                // model is JSON-quoted, so a Windows separator would show twice.
-                let text = if matches!(row.detail, Detail::Path { .. }) && !row.name.is_empty() {
-                    &row.name
-                } else {
-                    excerpt
-                };
-                card = card.child(
-                    div()
-                        .min_w_0()
-                        .w_full()
-                        .whitespace_normal()
-                        .text_color(rgba(style.secondary))
-                        .child(text.to_owned()),
-                )
-            }
-            tray = tray.child(card);
+            tray = tray.child(banner);
         }
+
         tray
     }
     /// Attach to the whole composer, including when the tray is empty.
