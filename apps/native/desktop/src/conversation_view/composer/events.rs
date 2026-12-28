@@ -1428,8 +1428,7 @@ impl ConversationView {
             ).into());
         } else {
             self.composer.feedback = None;
-            self.composer.activate(0);
-            self.composer.menu = Some(Menu::Confirm(op));
+            self.bind(op);
         }
         cx.notify();
     }
@@ -1606,15 +1605,6 @@ impl ConversationView {
                     && d.text == self.input.draft.read(cx).text
             })
         {
-            if op.binding.key.id == "codex-review" {
-                if i == 1 && self.permission_idle() && !self.composer.rich
-                    && op.binding.review_target(&self.input.draft.read(cx).text).is_some()
-                {
-                    self.bind(op);
-                }
-                cx.notify();
-                return;
-            }
             if op.binding.key.source == "mcp" {
                 if i == 1 && self.permission_idle() && !self.composer.rich
                     && self.composer.lookup(&op.binding.key).is_some_and(|e|
@@ -1877,7 +1867,7 @@ impl ConversationView {
         } else if let Some(Menu::Confirm(op)) = &self.composer.menu && op.binding.key.is_goal() {
             self.goal_panel(op, &text).buttons.len()
         } else if matches!(&self.composer.menu, Some(Menu::Confirm(op)) if op.changes_policy()
-            || matches!(op.binding.key.id.as_str(), "acp-plan" | "codex-review")) {
+            || op.binding.key.id == "acp-plan") {
             2
         } else if confirm {
             3

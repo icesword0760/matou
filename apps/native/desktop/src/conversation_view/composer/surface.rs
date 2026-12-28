@@ -895,7 +895,6 @@ impl ConversationView {
             let (prompt, choices) = self.tail_confirmation();
             let permission = op.changes_policy();
             let goal_panel;
-            let review_scope;
             let mcp_detail;
             let (prompt, tail, choices) = if self.composer.lookup(&op.binding.key).is_none() {
                 (locale.text("操作已失效", "Action expired").into(),
@@ -934,22 +933,6 @@ impl ConversationView {
             } else if op.binding.key.is_goal() {
                 goal_panel = self.goal_panel(op, text);
                 (goal_panel.title, goal_panel.detail.as_str(), goal_panel.buttons.iter().map(|b| b.0).collect())
-            } else if op.binding.key.id == "codex-review" {
-                use matou_native_runtime::protocol::ReviewTarget::*;
-                let title = match op.binding.review_target(text)? {
-                    UncommittedChanges => locale.text("审查已暂存、未暂存和未跟踪的改动", "Review staged, unstaged and untracked changes").to_owned(),
-                    BaseBranch { branch } => format!("{} {branch}", locale.text("对比基准分支", "Compare with base branch")),
-                    Commit { sha } => format!("{} {sha}", locale.text("审查提交", "Review commit")),
-                    Custom { instructions } => format!("{} · {instructions}", locale.text("按要求审查", "Custom review")),
-                };
-                review_scope = if op.binding.token.is_none() && !text.is_empty() {
-                    locale.text("将在当前会话调用模型，可能产生费用。草稿不会发送。",
-                        "Uses the model in this session and may incur charges. Your draft stays here.")
-                } else {
-                    locale.text("将在当前会话调用模型，可能产生费用。结果会显示在这里。",
-                        "Uses the model in this session and may incur charges. Results appear here.")
-                };
-                (title, review_scope, vec![locale.text("取消", "Cancel"), locale.text("开始审查", "Start review")])
             } else if op.binding.sends_plan_task() || op.binding.key.id == "acp-plan" {
                 let mut task = text.get(op.binding.args.clone())?.trim().chars();
                 let mut preview = task.by_ref().take(60).collect::<String>();

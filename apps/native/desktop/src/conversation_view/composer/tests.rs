@@ -2308,16 +2308,45 @@ fn native_review_confirms_the_exact_range_and_never_sends_a_canceled_or_malforme
     });
     assert!(disabled.requests.lock().unwrap().is_empty() && disabled.actions.lock().unwrap().is_empty());
     let mut h = review(draft);
-    h.visual.simulate_keystrokes("enter enter");
-    h.update(|v, _, cx| {
-        assert_eq!(v.input.draft.read(cx).text, draft);
-        assert!(v.composer.menu.is_none());
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, _, _| {
+        assert!(
+            v.composer.menu.is_none(),
+            "codex-review must start directly without a confirmation dialog"
+        );
     });
-    assert!(h.requests.lock().unwrap().is_empty());
-    h.visual.simulate_keystrokes("enter down enter");
     let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("review") };
     assert_eq!(op.binding.review_target(draft), Some(ReviewTarget::BaseBranch { branch: "release/next".into() }));
     assert!(h.actions.lock().unwrap().is_empty());
+
+    // Clicking codex-review from the + menu also starts directly without confirmation, preserving draft text.
+    let mut from_menu = review("keep draft");
+    let mut review_idx = None;
+    from_menu.update(|v, w, cx| {
+        v.browse(w, cx);
+        let rows = v.composer.rows("", cx);
+        review_idx = rows
+            .iter()
+            .position(|&i| v.composer.entry(i).id == "codex-review");
+    });
+    let review_idx = review_idx.expect("codex-review in + menu");
+    from_menu.visual.update(|w, cx| w.draw(cx).clear());
+    let selector: &'static str = Box::leak(format!("composer-row-{review_idx}").into_boxed_str());
+    from_menu.click(selector);
+    from_menu.update(|v, _, cx| {
+        assert!(
+            v.composer.menu.is_none(),
+            "+ menu codex-review must not open Menu::Confirm"
+        );
+        assert_eq!(v.input.draft.read(cx).text, "keep draft");
+    });
+    let Some(ComposerRequest::Submit(menu_op)) = from_menu.requests.lock().unwrap().pop() else {
+        panic!("+ menu review must submit directly")
+    };
+    assert_eq!(
+        menu_op.binding.review_target("keep draft"),
+        Some(ReviewTarget::UncommittedChanges)
+    );
     for invalid in ["/review --base", "/review --commit HEAD", "/review --base main --commit 0123456", "/review\nordinary message"] {
         let mut h = review(invalid);
         h.visual.simulate_keystrokes("enter");
