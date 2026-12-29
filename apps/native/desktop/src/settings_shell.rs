@@ -2185,6 +2185,7 @@ impl ModelPreselection {
 struct SubscriptionFlow {
     provider: String,
     existing: bool,
+    adding_account: bool,
     /// Saved identity kept while re-authenticating. The runtime preserves the
     /// effective models and name too; keeping these lets a late or partial
     /// draft still update the same row.
@@ -3011,6 +3012,8 @@ pub enum SettingsShellEvent {
     AnswerAgentFolder { token: String, approve: bool },
     OpenProviderKeyPage(&'static str),
     ManageClaudeAccounts,
+    ClaudeAccountAction(matou_native_runtime::claude_accounts::ClaudeAccountCommand),
+    SubscriptionAlertChanged(bool),
     AgentReadinessChanged(Vec<AgentStatus>),
 }
 
@@ -3027,6 +3030,9 @@ struct RuntimeDiagnostic {
 
 #[path = "project_memory_ui.rs"]
 mod project_memory_ui;
+#[path = "inline_accounts.rs"]
+mod inline_accounts;
+pub(crate) use inline_accounts::claude_state_has_alert;
 
 pub struct SettingsShell {
     commands: RuntimeCommands,
@@ -3042,6 +3048,7 @@ pub struct SettingsShell {
     language_zone_focus: LanguageZoneFocus,
     providers: ProviderSettings,
     agents: agent_settings::Panel,
+    inline_accounts: inline_accounts::InlineAccountsState,
     compaction: CompactionUi,
     subscription_settings_open: bool,
     assignments: ClaudeAssignments,
@@ -3131,6 +3138,7 @@ impl SettingsShell {
             language_zone_focus: LanguageZoneFocus::new(cx),
             providers,
             agents: Default::default(),
+            inline_accounts: Default::default(),
             compaction: CompactionUi::new(window, cx),
             subscription_settings_open: false,
             assignments: ClaudeAssignments::new(commands),
@@ -3358,6 +3366,7 @@ impl SettingsShell {
                     .map(|provider| SubscriptionFlow {
                         provider,
                         existing: draft.id.is_some(),
+                        adding_account: false,
                         existing_id: draft.id.clone(),
                         existing_name: Some(draft.name.clone())
                             .filter(|name| !name.trim().is_empty()),
@@ -3412,13 +3421,25 @@ impl SettingsShell {
             .iter()
             .find(|provider| subscription_kind(provider) == Some(kind))
             .cloned();
-        self.begin_subscription_flow(kind, existing.as_ref(), window, cx);
+        let adding = existing.is_some();
+        self.begin_subscription_flow_with_mode(kind, existing.as_ref(), adding, window, cx);
     }
 
     fn begin_subscription_flow(
         &mut self,
         kind: &str,
         existing: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_subscription_flow_with_mode(kind, existing, false, window, cx);
+    }
+
+    fn begin_subscription_flow_with_mode(
+        &mut self,
+        kind: &str,
+        existing: Option<&Value>,
+        adding_account: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3435,6 +3456,7 @@ impl SettingsShell {
         editor.subscription = Some(SubscriptionFlow {
             provider: kind.to_owned(),
             existing: existing.is_some(),
+            adding_account,
             existing_id: existing
                 .and_then(|provider| provider["id"].as_str())
                 .map(str::to_owned),
@@ -3488,6 +3510,33 @@ impl SettingsShell {
             cx,
         ));
         self.begin_subscription_flow(&kind, Some(&provider), window, cx);
+    }
+
+    pub(super) fn open_subscription_add_account(
+        &mut self,
+        provider: Value,
+        opener: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.is_some() || self.providers.saving() || !self.subscription_connected() {
+            return;
+        }
+        let Some(kind) = subscription_kind(&provider).map(str::to_owned) else {
+            return;
+        };
+        self.editor = Some(Editor::new(
+            self.locale,
+            Some(provider.clone()),
+            EditorStep::Subscription,
+            None,
+            String::new(),
+            None,
+            opener,
+            window,
+            cx,
+        ));
+        self.begin_subscription_flow_with_mode(&kind, Some(&provider), true, window, cx);
     }
 
     fn toggle_subscription_risk(&mut self, cx: &mut Context<Self>) {
@@ -5416,6 +5465,9 @@ impl SettingsShell {
         self.close_agent_picker(cx);
         let update = self.providers.receive(reply);
         self.apply_update(update, window, cx);
+        cx.emit(SettingsShellEvent::SubscriptionAlertChanged(
+            self.providers.has_subscription_alert(),
+        ));
         if let Some(editor) = &mut self.editor {
             editor.sync_provider_metadata(if editor.draft.is_codex() {
                 &self.providers.shared
@@ -6345,13 +6397,24 @@ impl SettingsShell {
 
 /// Bottom-bar entry. The parent supplies the focus handle and mouse/keyboard
 /// wiring. Both footer controls use the active sidebar skin.
-pub fn settings_button(pressed: bool, locale: InterfaceLocale, skin: &ResolvedSkin) -> Stateful<Div> {
+pub fn settings_button(
+    pressed: bool,
+    alert: bool,
+    locale: InterfaceLocale,
+    skin: &ResolvedSkin,
+) -> Stateful<Div> {
     let footer = skin.sidebar_ext;
     let hover = skin.palette.sidebar.control_hover;
     let color = if pressed {
         footer.footer_active_text
     } else {
         footer.footer_text
+    };
+    let dot_color = if skin.is_custom {
+        skin.surface(matou_native_desktop::skin_engine::SurfaceRole::Bar)
+            .danger
+    } else {
+        0xe04f48ff
     };
     div()
         .id("settings-shell-toggle")
@@ -6371,6 +6434,14 @@ pub fn settings_button(pressed: bool, locale: InterfaceLocale, skin: &ResolvedSk
         .hover(move |button| button.bg(rgba(hover)))
         .child(icon("settings-2", 14., color >> 8))
         .child(locale.text("设置", "Settings"))
+        .children(alert.then(|| {
+            div()
+                .debug_selector(|| "settings-account-alert-dot".into())
+                .flex_none()
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgba(dot_color))
+        }))
 }
 
 pub(crate) fn wire_button_with_ring<E: StatefulInteractiveElement + ParentElement + Styled>(
@@ -6699,10 +6770,24 @@ impl SettingsShell {
             } else {
                 row = row.opacity(0.55);
             }
+            let agent_alert = page == SettingsPage::ClaudeCode && self.has_agent_account_alert();
+            let alert_dot_color = if self.skin.is_custom {
+                self.skin.popover.danger_text
+            } else {
+                0xd9433bff
+            };
             let row = match page {
                 SettingsPage::ClaudeCode => row
                     .child(icon("settings-2", 15., icon_color))
-                    .child("Agent"),
+                    .child(div().flex_1().child("Agent"))
+                    .children(agent_alert.then(|| {
+                        div()
+                            .debug_selector(|| "settings-nav-agent-alert-dot".into())
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgba(alert_dot_color))
+                    })),
                 SettingsPage::Dispatch => row
                     .child(icon("task", 15., icon_color))
                     .child(page.title(self.locale)),
@@ -8996,10 +9081,20 @@ impl SettingsShell {
     ) -> Stateful<Div> {
         let palette = self.skin.palette;
         let dark = self.skin.settings_is_dark();
-        let id = provider["id"].as_str().unwrap_or_default();
+        let raw_id = provider["id"].as_str().unwrap_or_default().to_owned();
         let subscription = &provider["subscription"];
         let is_subscription = provider["kind"] == "subscription" && subscription.is_object();
-        let details = self.providers.subscription_details(id);
+        let cli = provider["cli"].as_str().unwrap_or("claude-code");
+        let native = provider["builtIn"] == true;
+        let claude = self.agents.tab == 0;
+        let is_claude_official = native && claude && raw_id == "anthropic-official";
+        let (claude_id_line, claude_quota_line, claude_needs_login, claude_count) =
+            if is_claude_official {
+                self.claude_official_summary()
+            } else {
+                (String::new(), String::new(), false, 0)
+            };
+        let details = self.providers.subscription_details(&raw_id);
         let account = if subscription["account"].is_object() {
             &subscription["account"]
         } else {
@@ -9007,20 +9102,21 @@ impl SettingsShell {
                 .and_then(|details| details.get("account"))
                 .unwrap_or(&Value::Null)
         };
-        let status = account["status"].as_str().unwrap_or("ready");
-        let status_label = match status {
-            "needs-sign-in" => self.locale.text("需要重新登录", "Sign-in required"),
-            "account-unavailable" => self.locale.text("账号不可用", "Account unavailable"),
-            "router-not-running" => self
-                .locale
-                .text("模型路由未运行", "Model router is not running"),
-            _ => "",
+        let status = account["status"].as_str().unwrap_or("ready").to_owned();
+        let status_label = if is_claude_official && claude_needs_login {
+            self.locale.text("需要重新登录", "Sign-in required")
+        } else {
+            match status.as_str() {
+                "needs-sign-in" => self.locale.text("需要重新登录", "Sign-in required"),
+                "account-unavailable" => self.locale.text("账号不可用", "Account unavailable"),
+                "router-not-running" => self
+                    .locale
+                    .text("模型路由未运行", "Model router is not running"),
+                _ => "",
+            }
         };
-        let cli = provider["cli"].as_str().unwrap_or("claude-code");
-        let reference = matou_native_core::provider_config::claude_reference(cli, id);
+        let reference = matou_native_core::provider_config::claude_reference(cli, &raw_id);
         let id = reference.as_str();
-        let native = provider["builtIn"] == true;
-        let claude = self.agents.tab == 0;
         let used = if claude {
             self.assignments.used_tiers(id, &self.providers)
         } else {
@@ -9028,12 +9124,12 @@ impl SettingsShell {
         };
         let action_width = if native && !claude {
             98.
+        } else if is_claude_official {
+            148.
         } else if !is_subscription {
             56.
-        } else if status == "needs-sign-in" {
-            253.
         } else {
-            157.
+            248.
         };
         let stacked = provider_actions_below(container_width, action_width);
         let wrap_name = stacked || !status_label.is_empty();
@@ -9136,6 +9232,8 @@ impl SettingsShell {
         }
         let metadata = if native && !claude {
             self.local_identity(agent_settings::TABS[self.agents.tab].0)
+        } else if is_claude_official && !claude_id_line.is_empty() {
+            claude_id_line
         } else if is_subscription {
             [account["email"].as_str(), account["plan"].as_str()]
                 .into_iter()
@@ -9171,6 +9269,9 @@ impl SettingsShell {
             .when(!metadata.is_empty(), |description| {
                 description.child(meta_line(metadata))
             });
+        if is_claude_official && !claude_quota_line.is_empty() {
+            description = description.child(meta_line(claude_quota_line));
+        }
         if is_subscription {
             let quota = quota_text(
                 subscription["provider"].as_str().unwrap_or("codex"),
@@ -9221,13 +9322,66 @@ impl SettingsShell {
                     true,
                 )
             });
+        let sub_alert = is_subscription
+            && (matches!(status.as_str(), "needs-sign-in" | "account-unavailable")
+                || details.is_some_and(|d| {
+                    d["quota"]
+                        .as_array()
+                        .is_some_and(|q| q.iter().any(|w| w["usedPercent"].as_f64().is_some_and(|u| u >= 99.5)))
+                }));
         let buttons = if native && !claude {
             div().flex().child(self.account_button(cx))
         } else {
-            self.provider_actions(provider, is_subscription, status, controls, cx)
+            let mut actions = div()
+                .flex()
+                .flex_none()
+                .gap(px(PROVIDER_ACTIONS_GAP))
+                .justify_end();
+            if is_claude_official {
+                let alert = claude_state_has_alert(&self.inline_accounts.claude_state);
+                let toggle = self.accounts_dropdown_button(
+                    raw_id.clone(),
+                    claude_count,
+                    alert,
+                    self.busy(),
+                    cx,
+                );
+                actions = actions.child(toggle);
+            } else if is_subscription {
+                let count = self.subscription_account_count(provider);
+                let toggle = self.accounts_dropdown_button(
+                    raw_id.clone(),
+                    count,
+                    sub_alert,
+                    self.busy(),
+                    cx,
+                );
+                actions = actions.child(toggle);
+            }
+            actions.child(self.provider_actions(provider, is_subscription, &status, controls, cx))
         };
         let actions = mark_provider(buttons, format!("provider-actions-{id}"), "", true);
         let mut row = div()
+            .flex()
+            .w_full()
+            .min_h(px(62.))
+            .gap(px(PROVIDER_ROW_GAP))
+            .px(px(PROVIDER_ROW_PAD_X))
+            .py(px(10.))
+            .when(stacked, |row| row.flex_col())
+            .when(!stacked, |row| row.items_center())
+            .child(content);
+        if let Some(note) = risk_note {
+            row = row.child(note);
+        }
+        let tray = self.render_inline_accounts_tray(
+            provider,
+            &raw_id,
+            is_claude_official,
+            is_subscription,
+            cx,
+        );
+        let card = div()
             .debug_selector(|| {
                 if native {
                     "agent-official-card".into()
@@ -9237,26 +9391,14 @@ impl SettingsShell {
             })
             .id(SharedString::from(format!("provider-card-{id}")))
             .flex()
+            .flex_col()
             .w_full()
-            .min_h(px(62.))
-            .gap(px(PROVIDER_ROW_GAP))
-            .px(px(PROVIDER_ROW_PAD_X))
-            .py(px(10.))
-            .when(!is_last, |row| {
-                row.border_b_1().border_color(rgba(palette.workspace.line))
+            .when(!is_last, |card| {
+                card.border_b_1().border_color(rgba(palette.workspace.line))
             })
-            .when(stacked, |row| row.flex_col())
-            .when(!stacked, |row| row.items_center())
-            .child(content);
-        if let Some(note) = risk_note {
-            row = row.child(note);
-        }
-        mark_provider(
-            row.child(actions.when(stacked, |actions| actions.w_full().flex_wrap())),
-            format!("provider-row-{id}"),
-            "",
-            true,
-        )
+            .child(row.child(actions.when(stacked, |actions| actions.w_full().flex_wrap())))
+            .children(tray);
+        mark_provider(card, format!("provider-row-{id}"), "", true)
     }
 
     fn provider_actions(
@@ -9336,7 +9478,7 @@ impl SettingsShell {
                 )
             });
         }
-        if is_subscription {
+        if is_subscription && status != "needs-sign-in" {
             let refreshing = self.providers.refreshing_subscription(id);
             let enabled = !busy && !refreshing && status == "ready";
             let label = if refreshing {
@@ -9542,9 +9684,6 @@ impl SettingsShell {
                 .into_iter()
                 .enumerate()
                 {
-                    if self.agents.tab != 0 {
-                        continue;
-                    }
                     if query_lower.is_empty()
                         || format!("{title} {description} {kind}")
                             .to_lowercase()
@@ -9714,6 +9853,12 @@ impl SettingsShell {
                         "Using an Antigravity account may get it suspended",
                     )
                     .to_owned()
+            } else if editor
+                .subscription
+                .as_ref()
+                .is_some_and(|flow| flow.adding_account)
+            {
+                self.locale.text("添加订阅账号", "Add subscription account").to_owned()
             } else if editor
                 .subscription
                 .as_ref()
@@ -10670,10 +10815,15 @@ impl SettingsShell {
                 ProviderBrand::Antigravity,
             ),
         ] {
-            if self.agents.tab != 0 || !matches(title, description, kind) {
+            if !matches(title, description, kind) {
                 continue;
             }
             any_subscription = true;
+            let already_connected = self
+                .providers
+                .providers()
+                .iter()
+                .any(|row| subscription_kind(row) == Some(kind));
             let selected = editor.selection == Some(PickChoice::Subscription(kind));
             let mut card = div()
                 .id(SharedString::from(format!("provider-subscription-{kind}")))
@@ -10713,11 +10863,36 @@ impl SettingsShell {
                         .flex_col()
                         .child(
                             div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight(650.))
-                                .text_color(rgba(colors.label))
-                                .whitespace_normal()
-                                .child(title),
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight(650.))
+                                        .text_color(rgba(colors.label))
+                                        .whitespace_normal()
+                                        .child(title),
+                                )
+                                .children(already_connected.then(|| {
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .text_size(px(10.))
+                                        .bg(rgba(if self.skin.is_custom {
+                                            self.skin.settings_ext.badge_cool_bg
+                                        } else {
+                                            0x22965a1f
+                                        }))
+                                        .text_color(rgba(if self.skin.is_custom {
+                                            self.skin.settings_ext.badge_cool_text
+                                        } else {
+                                            0x16794bff
+                                        }))
+                                        .child(self.locale.text("已接入 · 添加新号", "Connected · add another"))
+                                })),
                         )
                         .child(
                             div()

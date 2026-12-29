@@ -1,5 +1,8 @@
 use super::{account_details, *};
-use crate::protocol::{SubscriptionDetails, SubscriptionModelsView, SubscriptionSettingsView};
+use crate::protocol::{
+    SubscriptionAccountDetails, SubscriptionDetails, SubscriptionModelsView,
+    SubscriptionSettingsView,
+};
 
 pub(super) const DETAILS_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -32,6 +35,24 @@ impl SubscriptionService {
     }
 
     pub fn read_settings(&self, id: u64) -> Result<SubscriptionSettingsView> {
+        self.read_settings_inner(id, None)
+    }
+
+    pub fn refresh_accounts(&self, owner: u64, provider_id: &str) -> Result<SubscriptionSettingsView> {
+        if let Ok(pool) = self.store.subscription_accounts(provider_id) {
+            let mut cache = self.account_details.lock().unwrap();
+            for entry in pool {
+                cache.remove(&entry.identity.credential_name);
+            }
+        }
+        self.read_settings_inner(owner, Some(provider_id))
+    }
+
+    fn read_settings_inner(
+        &self,
+        id: u64,
+        force_provider: Option<&str>,
+    ) -> Result<SubscriptionSettingsView> {
         let round = self
             .settings_rounds
             .lock()
@@ -65,85 +86,124 @@ impl SubscriptionService {
             let Some(row) = self.store.subscription(provider_id)? else {
                 continue;
             };
-            let mut details = SubscriptionDetails {
+            let kind = provider(&row).ok();
+            let pool = self.store.subscription_accounts(provider_id)?;
+            let force = force_provider == Some(provider_id);
+            let mut pool_views = Vec::with_capacity(pool.len());
+            let mut active_details = SubscriptionDetails {
                 account: row.account.clone(),
                 models: row.model_metadata.clone(),
                 quota: Vec::new(),
+                accounts: Vec::new(),
             };
-            if details.account["status"] != "needs-sign-in" && supported {
-                let kind = provider(&row)?;
-                let file = files
-                    .as_ref()
-                    .and_then(|files| credential_entry(files, kind, &row.identity));
-                if let Some(file) = file.filter(|file| {
-                    credential_identity_matches(
-                        file,
-                        &row.identity,
-                        row.identity.auth_index.as_deref(),
-                    ) && !needs_sign_in(file)
-                        && model_router::credential_path(&self.root, &row.identity.credential_name)
-                            .is_ok()
-                }) {
-                    let identity = fingerprint(file);
-                    let cached = self
-                        .account_details
-                        .lock()
-                        .unwrap()
-                        .get(&row.identity.credential_name)
-                        .filter(|cached| {
-                            cached.identity == identity && cached.checked.elapsed() < DETAILS_TTL
-                        })
-                        .map(|cached| cached.details.clone());
-                    if let Some(cached) = cached {
-                        details = cached;
-                    } else {
-                        let connection = connection
-                            .as_ref()
-                            .expect("credential list requires a connection");
-                        details = account_details::read_details(
-                            &ManagementClient::new(connection),
-                            kind,
-                            file,
-                            Some(&row.model_metadata),
-                        );
-                        // Caching is private, but must not replace fields read from a newer account.
-                        let _serial = self.serial.lock().unwrap();
-                        if self
-                            .store
-                            .subscription(provider_id)?
-                            .is_some_and(|current| current.identity == row.identity)
-                        {
-                            self.remember_details(
-                                &row.identity.credential_name,
-                                identity,
-                                details.clone(),
-                            );
-                        }
-                    }
-                } else if files.is_some()
-                    || model_router::credential_path(&self.root, &row.identity.credential_name)
-                        .is_err()
+            for entry in pool {
+                ensure!(
+                    !round.lease.lock().unwrap().closed,
+                    "Subscription settings are closed"
+                );
+                let mut entry_details = SubscriptionDetails {
+                    account: entry.account.clone(),
+                    models: row.model_metadata.clone(),
+                    quota: Vec::new(),
+                    accounts: Vec::new(),
+                };
+                if entry_details.account["status"] != "needs-sign-in"
+                    && supported
+                    && let Some(kind) = kind
                 {
-                    details.account["status"] = json!("needs-sign-in");
-                } else {
-                    details.account["status"] = json!("router-not-running");
+                    let file = files
+                        .as_ref()
+                        .and_then(|files| credential_entry(files, kind, &entry.identity));
+                    if let Some(file) = file.filter(|file| {
+                        credential_identity_matches(
+                            file,
+                            &entry.identity,
+                            entry.identity.auth_index.as_deref(),
+                        ) && !needs_sign_in(file)
+                            && model_router::credential_path(
+                                &self.root,
+                                &entry.identity.credential_name,
+                            )
+                            .is_ok()
+                    }) {
+                        let identity = fingerprint(file);
+                        let cached = (!force)
+                            .then(|| {
+                                self.account_details
+                                    .lock()
+                                    .unwrap()
+                                    .get(&entry.identity.credential_name)
+                                    .filter(|cached| {
+                                        cached.identity == identity
+                                            && cached.checked.elapsed() < DETAILS_TTL
+                                    })
+                                    .map(|cached| cached.details.clone())
+                            })
+                            .flatten();
+                        if let Some(cached) = cached {
+                            entry_details = cached;
+                        } else if let Some(connection) = connection.as_ref() {
+                            entry_details = account_details::read_details(
+                                &ManagementClient::new(connection),
+                                kind,
+                                file,
+                                Some(&row.model_metadata),
+                            );
+                            let _serial = self.serial.lock().unwrap();
+                            if self
+                                .store
+                                .subscription_accounts(provider_id)?
+                                .iter()
+                                .any(|cur| cur.identity == entry.identity)
+                            {
+                                self.remember_details(
+                                    &entry.identity.credential_name,
+                                    identity,
+                                    entry_details.clone(),
+                                );
+                            }
+                        }
+                    } else if files.is_some()
+                        || model_router::credential_path(
+                            &self.root,
+                            &entry.identity.credential_name,
+                        )
+                        .is_err()
+                    {
+                        entry_details.account["status"] = json!("needs-sign-in");
+                    } else {
+                        entry_details.account["status"] = json!("router-not-running");
+                    }
                 }
-            }
-            if details.account["status"] == "needs-sign-in" {
-                self.store
-                    .mark_subscription_needs_sign_in(provider_id, &row.identity)?;
-                details.quota.clear();
+                if entry_details.account["status"] == "needs-sign-in" {
+                    if entry.active {
+                        self.store
+                            .mark_subscription_needs_sign_in(provider_id, &entry.identity)?;
+                    }
+                    entry_details.quota.clear();
+                }
+                if entry.active {
+                    active_details.account = entry_details.account.clone();
+                    active_details.quota = entry_details.quota.clone();
+                }
+                pool_views.push(SubscriptionAccountDetails {
+                    id: entry.id,
+                    active: entry.active,
+                    account: entry_details.account,
+                    quota: entry_details.quota,
+                });
             }
             let Some(current) = self.store.subscription(provider_id)? else {
                 continue;
             };
             if current.identity == row.identity {
                 if current.account["status"] == "needs-sign-in" {
-                    details.account["status"] = json!("needs-sign-in");
-                    details.quota.clear();
+                    active_details.account["status"] = json!("needs-sign-in");
+                    active_details.quota.clear();
                 }
-                details.models = current.model_metadata;
-                accounts.insert(provider_id.to_owned(), details);
+                active_details.models = current.model_metadata;
+                active_details.accounts = pool_views;
+                accounts.insert(provider_id.to_owned(), active_details);
             }
         }
         ensure!(
@@ -267,6 +327,7 @@ impl SubscriptionService {
             account: current.account,
             models,
             quota: Vec::new(),
+            accounts: Vec::new(),
         };
         if let Some(cache) = self.account_details.lock().unwrap().get_mut(name) {
             cache.details.models = details.models.clone();

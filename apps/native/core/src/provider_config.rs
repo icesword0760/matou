@@ -115,11 +115,19 @@ pub fn claude_effective_role<'a>(
 }
 
 /// Private account authority used by the runtime, never a settings view.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionAccountIdentity {
     pub credential_name: String,
     pub auth_index: Option<String>,
     pub email: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredSubscriptionAccount {
+    pub id: String,
+    pub active: bool,
+    pub identity: SubscriptionAccountIdentity,
+    pub account: Value,
 }
 
 pub struct StoredSubscription {
@@ -132,22 +140,82 @@ pub struct StoredSubscription {
     pub context_window: Option<u64>,
 }
 
+const DEFAULT_SUBSCRIPTION_ACCOUNT_ID: &str = "default";
+
+fn copy_non_empty(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn identity_from_parts(credential_ref: &Value, account: &Value) -> Option<SubscriptionAccountIdentity> {
+    Some(SubscriptionAccountIdentity {
+        credential_name: copy_non_empty(&credential_ref["name"])?,
+        auth_index: copy_non_empty(&credential_ref["authIndex"]),
+        email: copy_non_empty(&account["email"]),
+    })
+}
+
 fn subscription_identity(row: &Value) -> Option<SubscriptionAccountIdentity> {
     if row["kind"] != "subscription" {
         return None;
     }
     let subscription = &row["subscription"];
-    let copy = |value: &Value| {
-        value
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    Some(SubscriptionAccountIdentity {
-        credential_name: copy(&subscription["credentialRef"]["name"])?,
-        auth_index: copy(&subscription["credentialRef"]["authIndex"]),
-        email: copy(&subscription["account"]["email"]),
-    })
+    identity_from_parts(&subscription["credentialRef"], &subscription["account"])
+}
+
+fn normalized_subscription_accounts(row: &Value) -> Vec<StoredSubscriptionAccount> {
+    if row["kind"] != "subscription" {
+        return Vec::new();
+    }
+    let subscription = &row["subscription"];
+    let active_identity = subscription_identity(row);
+    let active_id = copy_non_empty(&subscription["activeAccountId"]);
+    let mut entries = Vec::new();
+    if let Some(items) = subscription["accounts"].as_array() {
+        for (index, item) in items.iter().enumerate() {
+            let Some(identity) = identity_from_parts(&item["credentialRef"], &item["account"])
+            else {
+                continue;
+            };
+            let id = copy_non_empty(&item["id"])
+                .unwrap_or_else(|| format!("account-{}", index + 1));
+            let active = active_id
+                .as_deref()
+                .map_or_else(
+                    || active_identity.as_ref().is_some_and(|a| a.credential_name == identity.credential_name),
+                    |active_id| active_id == id,
+                );
+            entries.push(StoredSubscriptionAccount {
+                id,
+                active,
+                identity,
+                account: item["account"].clone(),
+            });
+        }
+    }
+    if entries.is_empty()
+        && let Some(identity) = active_identity
+    {
+        entries.push(StoredSubscriptionAccount {
+            id: active_id.unwrap_or_else(|| DEFAULT_SUBSCRIPTION_ACCOUNT_ID.to_owned()),
+            active: true,
+            identity,
+            account: subscription["account"].clone(),
+        });
+    } else if !entries.is_empty() && !entries.iter().any(|entry| entry.active) {
+        if let Some(active) = active_identity.as_ref()
+            && let Some(matched) = entries
+                .iter_mut()
+                .find(|entry| entry.identity.credential_name == active.credential_name)
+        {
+            matched.active = true;
+        } else {
+            entries[0].active = true;
+        }
+    }
+    entries
 }
 
 /// Keeps transactions sequential for one store. Each mutation reloads the file
@@ -201,10 +269,25 @@ impl ProviderConfigStore {
     fn apply_account_status(&self, state: &mut Value) {
         let statuses = self.subscription_status.lock().unwrap();
         for row in list_mut(state, CLIS[0]) {
+            let Some(row_id) = row["id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(failed) = statuses.get(&row_id) else {
+                continue;
+            };
             if let Some(identity) = subscription_identity(row)
-                && row["id"].as_str().and_then(|id| statuses.get(id)) == Some(&identity)
+                && failed == &identity
             {
                 row["subscription"]["account"]["status"] = json!("needs-sign-in");
+            }
+            if let Some(accounts) = row["subscription"]["accounts"].as_array_mut() {
+                for entry in accounts {
+                    if identity_from_parts(&entry["credentialRef"], &entry["account"]).as_ref()
+                        == Some(failed)
+                    {
+                        entry["account"]["status"] = json!("needs-sign-in");
+                    }
+                }
             }
         }
     }
@@ -217,6 +300,152 @@ impl ProviderConfigStore {
                     row["kind"] == "subscription" && row["subscription"]["provider"] == provider
                 })
             }))
+    }
+
+    pub fn subscription_accounts(&self, id: &str) -> Result<Vec<StoredSubscriptionAccount>> {
+        let state = self.read()?;
+        let Some(row) = state["providers"][CLIS[0]].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| row["id"] == id && row["kind"] == "subscription")
+        }) else {
+            return Ok(Vec::new());
+        };
+        let failed = self.subscription_status.lock().unwrap().get(id).cloned();
+        let mut accounts = normalized_subscription_accounts(row);
+        if let Some(failed) = failed {
+            for entry in &mut accounts {
+                if entry.identity == failed {
+                    entry.account["status"] = json!("needs-sign-in");
+                }
+            }
+        }
+        Ok(accounts)
+    }
+
+    pub fn switch_subscription_account(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        updated_account: Option<&Value>,
+        updated_models: Option<&[Value]>,
+    ) -> Result<Value> {
+        let switched = self.mutate(|state| {
+            let row = list_mut(state, CLIS[0])
+                .iter_mut()
+                .find(|row| row["id"] == provider_id && row["kind"] == "subscription")
+                .context(self.locale.text(NOT_FOUND))?;
+            let entries = normalized_subscription_accounts(row);
+            let target = entries
+                .iter()
+                .find(|entry| entry.id == account_id)
+                .context("Subscription account does not exist")?;
+            let mut accounts = ensure_accounts_array(row);
+            let mut active_credential = Value::Null;
+            let mut active_account = Value::Null;
+            for entry in &mut accounts {
+                if entry["id"] == target.id {
+                    if let Some(updated) = updated_account {
+                        let mut merged = Map::new();
+                        copy_present(&mut merged, updated, &["status"]);
+                        copy_truthy(&mut merged, updated, &["email", "plan", "reason"]);
+                        if !merged.is_empty() {
+                            entry["account"] = Value::Object(merged);
+                        }
+                    }
+                    active_credential = entry["credentialRef"].clone();
+                    active_account = entry["account"].clone();
+                }
+            }
+            ensure!(
+                active_credential.is_object() && active_account.is_object(),
+                "Subscription account does not exist"
+            );
+            let subscription = row["subscription"]
+                .as_object_mut()
+                .context("Invalid subscription row")?;
+            subscription.insert("credentialRef".into(), active_credential);
+            subscription.insert("account".into(), active_account);
+            subscription.insert("activeAccountId".into(), json!(target.id));
+            subscription.insert("accounts".into(), Value::Array(accounts));
+            if let Some(models) = updated_models.filter(|models| !models.is_empty()) {
+                subscription.insert(
+                    "modelMetadata".into(),
+                    Value::Array(
+                        models
+                            .iter()
+                            .filter(|m| is_chat_model(m))
+                            .map(subscription_model)
+                            .collect(),
+                    ),
+                );
+            }
+            agents::validate_references(state, CLIS[0], provider_id, true)?;
+            bump_revision(state);
+            snapshot(state)
+        })?;
+        self.subscription_status.lock().unwrap().remove(provider_id);
+        Ok(switched)
+    }
+
+    pub fn remove_subscription_account(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        replacement_account_id: Option<&str>,
+    ) -> Result<(Value, SubscriptionAccountIdentity)> {
+        let removed_out = self.mutate(|state| {
+            let row = list_mut(state, CLIS[0])
+                .iter_mut()
+                .find(|row| row["id"] == provider_id && row["kind"] == "subscription")
+                .context(self.locale.text(NOT_FOUND))?;
+            let entries = normalized_subscription_accounts(row);
+            ensure!(
+                entries.len() > 1,
+                self.locale.text([
+                    "最后一个账号不能直接移除，请在编辑中删除整条通道",
+                    "Cannot remove the last account here; delete the provider channel instead",
+                ])
+            );
+            let target = entries
+                .iter()
+                .find(|entry| entry.id == account_id)
+                .context("Subscription account does not exist")?
+                .clone();
+            let mut accounts = ensure_accounts_array(row);
+            accounts.retain(|entry| entry["id"] != target.id);
+            ensure!(!accounts.is_empty(), "Cannot remove the last account");
+            let subscription = row["subscription"]
+                .as_object_mut()
+                .context("Invalid subscription row")?;
+            if target.active {
+                let next = replacement_account_id
+                    .and_then(|next_id| accounts.iter().find(|entry| entry["id"] == next_id))
+                    .or_else(|| accounts.first())
+                    .context("Missing replacement subscription account")?
+                    .clone();
+                subscription.insert("credentialRef".into(), next["credentialRef"].clone());
+                subscription.insert("account".into(), next["account"].clone());
+                subscription.insert("activeAccountId".into(), next["id"].clone());
+            }
+            if accounts.len() > 1 {
+                subscription.insert("accounts".into(), Value::Array(accounts));
+            } else {
+                subscription.shift_remove("activeAccountId");
+                subscription.shift_remove("accounts");
+            }
+            bump_revision(state);
+            Ok((snapshot(state)?, target.identity))
+        })?;
+        if self
+            .subscription_status
+            .lock()
+            .unwrap()
+            .get(provider_id)
+            .is_some_and(|failed| failed == &removed_out.1)
+        {
+            self.subscription_status.lock().unwrap().remove(provider_id);
+        }
+        Ok(removed_out)
     }
 
     pub fn subscription(&self, id: &str) -> Result<Option<StoredSubscription>> {
@@ -907,9 +1136,59 @@ impl ProviderConfigStore {
         let mut account = Map::new();
         copy_present(&mut account, &incoming["account"], &["status"]);
         copy_truthy(&mut account, &incoming["account"], &["email", "plan"]);
+        let incoming_cred = Value::Object(credential_ref);
+        let incoming_acct = Value::Object(account);
+        let mut accounts = existing
+            .map(ensure_accounts_array)
+            .unwrap_or_default();
+        let incoming_name = incoming_cred["name"].as_str().unwrap_or_default();
+        let incoming_email = incoming_acct["email"]
+            .as_str()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty());
+        let matched = accounts.iter_mut().find(|entry| {
+            entry["credentialRef"]["name"].as_str() == Some(incoming_name)
+                || incoming_email.as_deref().is_some_and(|email| {
+                    entry["account"]["email"]
+                        .as_str()
+                        .is_some_and(|saved| saved.trim().eq_ignore_ascii_case(email))
+                })
+        });
+        let active_account_id = if let Some(entry) = matched {
+            entry["credentialRef"] = incoming_cred.clone();
+            entry["account"] = incoming_acct.clone();
+            entry["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let id = DEFAULT_SUBSCRIPTION_ACCOUNT_ID.to_owned();
+                    entry["id"] = json!(id);
+                    id
+                })
+        } else {
+            let id = if accounts.is_empty() {
+                DEFAULT_SUBSCRIPTION_ACCOUNT_ID.to_owned()
+            } else {
+                Uuid::new_v4().to_string()
+            };
+            accounts.push(json!({
+                "id": id,
+                "credentialRef": incoming_cred,
+                "account": incoming_acct,
+            }));
+            id
+        };
         subscription.insert("provider".into(), json!(provider));
-        subscription.insert("credentialRef".into(), Value::Object(credential_ref));
-        subscription.insert("account".into(), Value::Object(account));
+        subscription.insert("credentialRef".into(), incoming_cred);
+        subscription.insert("account".into(), incoming_acct);
+        if accounts.len() > 1 {
+            subscription.insert("activeAccountId".into(), json!(active_account_id));
+            subscription.insert("accounts".into(), Value::Array(accounts));
+        } else {
+            subscription.shift_remove("activeAccountId");
+            subscription.shift_remove("accounts");
+        }
         subscription.insert(
             "modelMetadata".into(),
             Value::Array(models.iter().filter(|m| is_chat_model(m)).map(subscription_model).collect()),
@@ -1408,6 +1687,21 @@ fn view(row: &Value) -> Result<Value> {
             &["status", "email", "plan", "reason"],
         );
         public_subscription.insert("account".into(), Value::Object(account));
+        let public_accounts = normalized_subscription_accounts(row)
+            .into_iter()
+            .map(|entry| {
+                let mut item = Map::new();
+                item.insert("id".into(), json!(entry.id));
+                item.insert("active".into(), json!(entry.active));
+                copy_strings(
+                    &mut item,
+                    &entry.account,
+                    &["status", "email", "plan", "reason"],
+                );
+                Value::Object(item)
+            })
+            .collect::<Vec<_>>();
+        public_subscription.insert("accounts".into(), Value::Array(public_accounts));
         public_subscription.insert(
             "modelMetadata".into(),
             Value::Array(
@@ -1421,6 +1715,37 @@ fn view(row: &Value) -> Result<Value> {
         public.insert("subscription".into(), Value::Object(public_subscription));
     }
     Ok(Value::Object(public))
+}
+
+fn ensure_accounts_array(row: &Value) -> Vec<Value> {
+    let subscription = &row["subscription"];
+    if let Some(items) = subscription["accounts"].as_array()
+        && !items.is_empty()
+    {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut entry = item.clone();
+                if entry["id"].as_str().is_none_or(str::is_empty) {
+                    entry["id"] = json!(format!("account-{}", index + 1));
+                }
+                entry
+            })
+            .collect();
+    }
+    if subscription["credentialRef"].is_object() {
+        let id = subscription["activeAccountId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(DEFAULT_SUBSCRIPTION_ACCOUNT_ID);
+        return vec![json!({
+            "id": id,
+            "credentialRef": subscription["credentialRef"],
+            "account": subscription["account"],
+        })];
+    }
+    Vec::new()
 }
 
 pub(crate) fn custom_context_window(value: &Value) -> Option<u64> {
@@ -1503,6 +1828,107 @@ pub fn iso_time(time: SystemTime) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_multi_account_pool_add_switch_remove_and_redact() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::ZhCn);
+        let draft = |id: Option<&str>, cred: &str, idx: &str, email: &str, plan: &str| {
+            let mut value = json!({
+                "cli": "claude-code",
+                "kind": "subscription",
+                "name": "ChatGPT",
+                "modelMapping": {
+                    "opus": "gpt-6-astra",
+                    "fable": "gpt-6-astra",
+                    "sonnet": "gpt-6.1-sol",
+                    "haiku": "gpt-6-luna"
+                },
+                "subscription": {
+                    "provider": "codex",
+                    "credentialRef": { "name": cred, "authIndex": idx },
+                    "account": { "status": "ready", "email": email, "plan": plan },
+                    "modelMetadata": [
+                        { "id": "gpt-6-astra", "displayName": "GPT-6 Astra" },
+                        { "id": "gpt-6.1-sol", "displayName": "GPT-6.1 Sol" },
+                        { "id": "gpt-6-luna", "displayName": "GPT-6 Luna" }
+                    ]
+                }
+            });
+            if let Some(id) = id {
+                value["id"] = json!(id);
+            }
+            value
+        };
+
+        let first = store.adopt_subscription(&draft(
+            None,
+            "codex-a.json",
+            "1",
+            "a@example.com",
+            "Pro 500",
+        ))?;
+        let provider_id = first["id"].as_str().unwrap().to_owned();
+        assert_eq!(first["subscription"]["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(first["subscription"]["account"]["email"], "a@example.com");
+
+        // Adding a second account appends into the same provider row and makes it active.
+        let second = store.adopt_subscription(&draft(
+            Some(&provider_id),
+            "codex-b.json",
+            "2",
+            "b@example.com",
+            "Plus",
+        ))?;
+        assert_eq!(second["id"], provider_id);
+        let accounts = second["subscription"]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert!(second.to_string().find("credentialRef").is_none());
+        assert!(second.to_string().find("codex-a.json").is_none());
+        assert_eq!(second["subscription"]["account"]["email"], "b@example.com");
+
+        let pool = store.subscription_accounts(&provider_id)?;
+        assert_eq!(pool.len(), 2);
+        let first_acct_id = pool.iter().find(|a| a.identity.email.as_deref() == Some("a@example.com")).unwrap().id.clone();
+        let second_acct_id = pool.iter().find(|a| a.identity.email.as_deref() == Some("b@example.com")).unwrap().id.clone();
+        assert!(pool.iter().find(|a| a.id == second_acct_id).unwrap().active);
+
+        // Switching back to the first account updates top-level active account & credentialRef.
+        let switched = store.switch_subscription_account(&provider_id, &first_acct_id, None, None)?;
+        let row = switched["providers"]["claude-code"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == provider_id)
+            .unwrap();
+        assert_eq!(row["subscription"]["account"]["email"], "a@example.com");
+        assert_eq!(
+            store.subscription(&provider_id)?.unwrap().identity.credential_name,
+            "codex-a.json"
+        );
+
+        // Removing the active account promotes the remaining account.
+        let (after_remove, removed_identity) = store.remove_subscription_account(
+            &provider_id,
+            &first_acct_id,
+            Some(&second_acct_id),
+        )?;
+        assert_eq!(removed_identity.credential_name, "codex-a.json");
+        let row = after_remove["providers"]["claude-code"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == provider_id)
+            .unwrap();
+        assert_eq!(row["subscription"]["account"]["email"], "b@example.com");
+        assert_eq!(row["subscription"]["accounts"].as_array().unwrap().len(), 1);
+
+        // Removing the last remaining account is rejected.
+        assert!(store
+            .remove_subscription_account(&provider_id, DEFAULT_SUBSCRIPTION_ACCOUNT_ID, None)
+            .is_err());
+        Ok(())
+    }
 
     #[test]
     fn failed_rename_removes_the_scratch_file() -> Result<()> {

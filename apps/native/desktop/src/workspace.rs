@@ -4389,6 +4389,7 @@ pub struct Workspace {
     data_root: Option<PathBuf>,
     primary_agent_kind: String,
     agent_readiness: Option<Vec<matou_native_runtime::agent_readiness::AgentStatus>>,
+    subscription_account_alert: bool,
     terminal_font_size: u8,
     shortcut_alt_down: bool,
     last_shortcut_alt: Option<Instant>,
@@ -5698,6 +5699,7 @@ impl Workspace {
                 .to_owned(),
             data_root,
             agent_readiness: None,
+            subscription_account_alert: false,
             terminal_font_size,
             shortcut_alt_down: false,
             last_shortcut_alt: None,
@@ -6028,6 +6030,8 @@ impl Workspace {
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.set_claude_account_label(self.settings_account_name());
+            let (claude_state, claude_busy) = self.claude_accounts_state();
+            settings.sync_claude_accounts_state(claude_state.clone(), claude_busy, cx);
             settings.conversation_prefs.store=self.conversation_prefs.clone();
             settings.conversation_prefs.project=self.hierarchy.as_ref()
                 .and_then(|h|h.workspace.as_ref())
@@ -6221,12 +6225,17 @@ impl Workspace {
                     );
                 }
                 SettingsShellEvent::ManageClaudeAccounts => {
-                    if this.account_footer_visible(window) && this.close_settings_for_navigation(window, cx) {
-                        this.toggle_accounts(window, cx);
-                    } else {
-                        settings.update(cx, |shell, cx| {
-                            shell.agents_account_unavailable(cx);
-                        });
+                    settings.update(cx, |shell, cx| {
+                        shell.agents_account_unavailable(cx);
+                    });
+                }
+                SettingsShellEvent::ClaudeAccountAction(action) => {
+                    this.dispatch_claude_account_action(action.clone(), cx);
+                }
+                SettingsShellEvent::SubscriptionAlertChanged(alert) => {
+                    if this.subscription_account_alert != *alert {
+                        this.subscription_account_alert = *alert;
+                        cx.notify();
                     }
                 }
                 SettingsShellEvent::AgentReadinessChanged(readings) => {
@@ -6236,8 +6245,15 @@ impl Workspace {
             },
         );
         self.settings = Some((settings, subscription));
+        self.ensure_claude_accounts_loaded(cx);
         self.sync_terminal_input(window, cx);
         cx.notify();
+    }
+
+    fn has_account_alert(&self) -> bool {
+        let (claude_state, _) = self.claude_accounts_state();
+        crate::settings_shell::claude_state_has_alert(claude_state)
+            || self.subscription_account_alert
     }
 
     fn skin(&self) -> &Arc<ResolvedSkin> {
@@ -13740,7 +13756,12 @@ impl Workspace {
                         ),
                     )
                     .child(self.button(
-                        settings_button(self.settings.is_some(), self.locale, self.skin()),
+                        settings_button(
+                            self.settings.is_some(),
+                            self.has_account_alert(),
+                            self.locale,
+                            self.skin(),
+                        ),
                         &self.control_focus["settings"],
                         Self::toggle_settings,
                         cx,
@@ -19294,7 +19315,6 @@ impl Workspace {
                 .gap(px(4.))
                 .mr(px(6.))
                 .child(self.egress_trigger_for(self.level_focus(), false, window, cx))
-                .child(self.footer_account_trigger(false, false, window, cx))
                 .child(
                     div()
                         .flex_none()
@@ -33477,21 +33497,22 @@ mod sidebar_tests {
         let bounds = workspace_wiring::capture_wiring_bounds(|| {
             visual.update(|w, cx| w.draw(cx).clear());
         });
-        let topbar = bounds.get("scene-bar").copied().expect("topbar must render");
-        let account = bounds
-            .get("footer-account")
-            .copied()
-            .expect("Claude account trigger must render in topbar");
+        let _topbar = bounds.get("scene-bar").copied().expect("topbar must render");
         assert!(
-            account.top() >= topbar.top() && account.bottom() <= topbar.bottom(),
-            "Claude account trigger must sit inside the top bar: account={account:?} topbar={topbar:?}"
+            !bounds.contains_key("footer-account"),
+            "Claude account trigger must no longer render in the main window topbar"
         );
-        host.update(&mut app, |v, w, _| {
-            assert!(
-                v.account_footer_visible(w),
-                "Claude accounts must be globally accessible from the main window topbar"
-            );
+        host.update(&mut app, |v, _, cx| {
+            assert!(!v.has_account_alert());
+            v.subscription_account_alert = true;
+            assert!(v.has_account_alert());
+            cx.notify();
         })
         .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(
+            visual.debug_bounds("settings-account-alert-dot").is_some(),
+            "Sidebar Settings button must render alert dot when an active account has an issue"
+        );
     }
 }

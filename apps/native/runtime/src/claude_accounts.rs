@@ -22,7 +22,7 @@ use std::{
     sync::OnceLock,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "kebab-case",

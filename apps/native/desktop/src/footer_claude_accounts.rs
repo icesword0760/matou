@@ -310,6 +310,32 @@ impl Workspace {
             .map(|a| a.name.clone())
     }
 
+    pub(in crate::workspace) fn claude_accounts_state(&self) -> (&ClaudeAccountsState, bool) {
+        (
+            &self.wiring.accounts.state,
+            self.wiring.accounts.request.is_some(),
+        )
+    }
+
+    pub(in crate::workspace) fn ensure_claude_accounts_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.wiring.accounts.requested {
+            self.load_claude_accounts(cx);
+        }
+    }
+
+    pub(in crate::workspace) fn dispatch_claude_account_action(
+        &mut self,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_claude_account(action, cx);
+        if let Some((settings, _)) = &self.settings {
+            let state = self.wiring.accounts.state.clone();
+            let busy = self.wiring.accounts.request.is_some();
+            settings.update(cx, |s, cx| s.sync_claude_accounts_state(state, busy, cx));
+        }
+    }
+
     pub(in crate::workspace) fn account_footer_visible(&self, window: &Window) -> bool {
         if self
             .detached_session_for_window(window.window_handle())
@@ -484,9 +510,11 @@ impl Workspace {
         if ui.state.error.is_some() {
             ui.show_error(request);
         }
-        if changed && let Some((settings,_))=&self.settings {
-            let name=self.settings_account_name();
-            settings.update(cx,|s,cx|s.claude_account_changed(name,cx));
+        let _ = changed;
+        if let Some((settings, _)) = &self.settings {
+            let next_state = self.wiring.accounts.state.clone();
+            let busy = self.wiring.accounts.request.is_some();
+            settings.update(cx, |s, cx| s.sync_claude_accounts_state(next_state, busy, cx));
         }
         cx.notify();
     }

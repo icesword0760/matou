@@ -754,9 +754,9 @@ impl SettingsShell {
             let l = self.locale;
             let p = self.skin.palette.workspace;
             let help=match agent{
-                "claude-code"=>l.text("在 Claude Code 会话底栏管理本机账号。切换会改变本机默认账号。","Manage accounts in the Claude Code session footer. Switching changes the device default."),
-                "antigravity"=>l.text("使用 Antigravity 管理 Google 登录。沿用本机设置也可能使用网关。","Manage Google sign-in in Antigravity. Local settings may use a gateway."),
-                "codex"=>l.text("在 Claude Code 的已接入通道中管理 ChatGPT 订阅，再在这里添加订阅型号。选择本机配置则由 Codex 自行登录。","Manage ChatGPT under Claude Code connections, then add its models here. Local mode uses Codex sign-in."),
+                "claude-code"=>l.text("直接在上方「Anthropic 官方」行内展开账号列表即可切换、添加和查看额度。切换会改变本机默认账号。","Expand \"Anthropic (official)\" above to switch, add, or inspect Claude accounts. Switching changes the device default."),
+                "antigravity"=>l.text("使用 Antigravity 管理 Google 登录，或在「已接入通道」中管理共享订阅账号。沿用本机设置也可能使用网关。","Manage Google sign-in in Antigravity or shared subscription accounts in Connected providers. Local settings may use a gateway."),
+                "codex"=>l.text("可在「已接入通道」中直接新增或展开切换 ChatGPT / Antigravity 订阅账号，再在这里选用模型。选择本机配置则由 Codex 自行登录。","Add or switch shared ChatGPT / Antigravity accounts directly in Connected providers. Local mode uses Codex sign-in."),
                 _=>l.text("选择新会话使用的配置。已有会话沿用原配置，不修改 DSH 文件。","Choose a profile for new sessions. Existing sessions keep their profile. DSH files stay unchanged.")};
             let focus = self
                 .agents
@@ -831,20 +831,12 @@ impl SettingsShell {
                     l.text("打开账号管理", "Manage accounts").into(),
                     false,
                     |this, cx| {
-                        if this.editor.as_ref().is_some_and(|e| e.is_dirty(cx))
-                            || this.assignments.dirty()
-                            || this.compaction_dirty()
-                            || !this.agents.pending_summary.is_empty()
-                            || !this.agents.sources.0.is_empty()
-                            || !this.agents.windows.is_empty()
-                        {
-                            this.agents.error = Some(this.locale.text(
-                                "打开账号管理会离开设置，请先保存或放弃未完成的修改。",
-                                "Save or discard pending edits before leaving settings.",
-                            ));
-                        } else {
-                            cx.emit(SettingsShellEvent::ManageClaudeAccounts)
-                        }
+                        this.agents.account_open = false;
+                        this.inline_accounts.expanded = Some("anthropic-official".into());
+                        cx.emit(SettingsShellEvent::ClaudeAccountAction(
+                            matou_native_runtime::claude_accounts::ClaudeAccountCommand::List,
+                        ));
+                        cx.notify();
                     },
                     cx,
                 ));

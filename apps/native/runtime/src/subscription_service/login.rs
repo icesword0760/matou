@@ -445,21 +445,30 @@ impl SubscriptionService {
         // disable a newly issued account after a partial failure.
         attempt.credential = Some(credential_reference(&file));
         let previous = self.existing_subscription(attempt.provider)?;
-        let referenced = previous
+        let saved_pool = previous
             .as_ref()
-            .is_some_and(|(_, row)| row.identity.credential_name == name);
-        if referenced {
-            let (id, row) = previous.as_ref().expect("saved subscription");
-            if !credential_identity_matches(
-                &file,
-                &row.identity,
-                row.identity.auth_index.as_deref(),
-            ) {
-                self.revoke_provider_targets(id);
-                client.set_disabled(name, true)?;
+            .map(|(id, _)| self.store.subscription_accounts(id))
+            .transpose()?
+            .unwrap_or_default();
+        let matched_saved = saved_pool
+            .iter()
+            .find(|entry| entry.identity.credential_name == name);
+        if let (Some((id, _)), Some(saved)) = (&previous, matched_saved) {
+            if saved.active {
+                if !credential_identity_matches(
+                    &file,
+                    &saved.identity,
+                    saved.identity.auth_index.as_deref(),
+                ) {
+                    self.revoke_provider_targets(id);
+                    client.set_disabled(name, true)?;
+                } else {
+                    client.set_prefix(name, attempt.provider.prefix())?;
+                    client.set_disabled(name, false)?;
+                }
             } else {
-                client.set_prefix(name, attempt.provider.prefix())?;
-                client.set_disabled(name, false)?;
+                client.set_disabled(name, true)?;
+                client.set_prefix(name, "")?;
             }
         } else {
             client.set_disabled(name, true)?;
@@ -588,16 +597,29 @@ impl SubscriptionService {
             .as_str()
             .context("Missing subscription credential")?;
         let client = ManagementClient::new(&attempt.connection);
-        if let Some((id, row)) = self.existing_subscription(attempt.provider)?
-            && row.identity.credential_name == name
-        {
-            if credential_identity_matches(file, &row.identity, row.identity.auth_index.as_deref())
-            {
-                client.set_prefix(name, attempt.provider.prefix())?;
-                client.set_disabled(name, false)?;
+        let existing = self.existing_subscription(attempt.provider)?;
+        let saved_entry = existing
+            .as_ref()
+            .and_then(|(id, _)| self.store.subscription_accounts(id).ok())
+            .and_then(|pool| {
+                pool.into_iter()
+                    .find(|entry| entry.identity.credential_name == name)
+            });
+        if let (Some((id, _)), Some(entry)) = (existing, saved_entry) {
+            if entry.active {
+                if credential_identity_matches(
+                    file,
+                    &entry.identity,
+                    entry.identity.auth_index.as_deref(),
+                ) {
+                    client.set_prefix(name, attempt.provider.prefix())?;
+                    client.set_disabled(name, false)?;
+                } else {
+                    self.store
+                        .mark_subscription_needs_sign_in(&id, &entry.identity)?;
+                    client.set_disabled(name, true)?;
+                }
             } else {
-                self.store
-                    .mark_subscription_needs_sign_in(&id, &row.identity)?;
                 client.set_disabled(name, true)?;
             }
         } else {

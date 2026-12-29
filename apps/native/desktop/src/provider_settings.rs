@@ -497,6 +497,13 @@ enum SubscriptionOperation {
     Commit { use_for_all: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubscriptionAccountOp {
+    Refresh,
+    Switch,
+    Remove,
+}
+
 struct Pending {
     request_id: u64,
     generation: u64,
@@ -523,6 +530,7 @@ pub(crate) struct ProviderSettings {
     subscription_request: Option<(u64, SubscriptionOperation)>,
     subscription_accounts: HashMap<String, Value>,
     subscription_refreshes: HashMap<u64, (String, InterfaceLocale)>,
+    subscription_account_ops: HashMap<u64, (String, SubscriptionAccountOp, InterfaceLocale)>,
     compaction: Option<Value>,
     compaction_request: Option<(u64, u64, bool)>,
     compaction_error: Option<String>,
@@ -550,6 +558,7 @@ impl ProviderSettings {
             subscription_request: None,
             subscription_accounts: HashMap::new(),
             subscription_refreshes: HashMap::new(),
+            subscription_account_ops: HashMap::new(),
             compaction: None,
             compaction_request: None,
             compaction_error: None,
@@ -612,6 +621,7 @@ impl ProviderSettings {
         self.subscription_request = None;
         self.subscription_accounts.clear();
         self.subscription_refreshes.clear();
+        self.subscription_account_ops.clear();
     }
 
     pub(crate) fn begin_subscription(&mut self, provider: &str) {
@@ -797,6 +807,131 @@ impl ProviderSettings {
             .any(|(provider_id, _)| provider_id == id)
     }
 
+    pub(crate) fn subscription_account_busy(&self, id: &str) -> bool {
+        self.subscription_account_ops
+            .values()
+            .any(|(provider_id, _, _)| provider_id == id)
+    }
+
+    pub(crate) fn refresh_subscription_accounts(
+        &mut self,
+        provider_id: &str,
+        locale: InterfaceLocale,
+    ) {
+        if self.subscription_account_busy(provider_id) {
+            return;
+        }
+        self.dismiss_notice();
+        if let Some(request_id) = self.dispatch_subscription(|request_id, settings_id| {
+            Command::RefreshSubscriptionAccounts {
+                request_id,
+                settings_id,
+                provider_id: provider_id.into(),
+            }
+        }) {
+            self.subscription_account_ops.insert(
+                request_id,
+                (provider_id.into(), SubscriptionAccountOp::Refresh, locale),
+            );
+        } else {
+            self.notice = Some((
+                locale.text("刷新失败", "Refresh failed").into(),
+                CONNECTING.into(),
+                true,
+            ));
+        }
+    }
+
+    pub(crate) fn switch_subscription_account(
+        &mut self,
+        provider_id: &str,
+        account_id: &str,
+        locale: InterfaceLocale,
+    ) {
+        if self.subscription_account_busy(provider_id) {
+            return;
+        }
+        self.dismiss_notice();
+        let pid = provider_id.to_owned();
+        let aid = account_id.to_owned();
+        if let Some(request_id) = self.dispatch_subscription(move |request_id, settings_id| {
+            Command::SwitchSubscriptionAccount {
+                request_id,
+                settings_id,
+                provider_id: pid,
+                account_id: aid,
+            }
+        }) {
+            self.subscription_account_ops.insert(
+                request_id,
+                (provider_id.into(), SubscriptionAccountOp::Switch, locale),
+            );
+        } else {
+            self.notice = Some((
+                locale.text("切换失败", "Switch failed").into(),
+                CONNECTING.into(),
+                true,
+            ));
+        }
+    }
+
+    pub(crate) fn remove_subscription_account(
+        &mut self,
+        provider_id: &str,
+        account_id: &str,
+        locale: InterfaceLocale,
+    ) {
+        if self.subscription_account_busy(provider_id) {
+            return;
+        }
+        self.dismiss_notice();
+        let pid = provider_id.to_owned();
+        let aid = account_id.to_owned();
+        if let Some(request_id) = self.dispatch_subscription(move |request_id, settings_id| {
+            Command::RemoveSubscriptionAccount {
+                request_id,
+                settings_id,
+                provider_id: pid,
+                account_id: aid,
+            }
+        }) {
+            self.subscription_account_ops.insert(
+                request_id,
+                (provider_id.into(), SubscriptionAccountOp::Remove, locale),
+            );
+        } else {
+            self.notice = Some((
+                locale.text("移除失败", "Remove failed").into(),
+                CONNECTING.into(),
+                true,
+            ));
+        }
+    }
+
+    pub(crate) fn has_subscription_alert(&self) -> bool {
+        self.providers.iter().any(|row| {
+            if row["kind"] != "subscription" {
+                return false;
+            }
+            let status = row["subscription"]["account"]["status"]
+                .as_str()
+                .unwrap_or("ready");
+            if matches!(status, "needs-sign-in" | "account-unavailable") {
+                return true;
+            }
+            if let Some(id) = row["id"].as_str()
+                && let Some(details) = self.subscription_accounts.get(id)
+                && let Some(quota) = details["quota"].as_array()
+                && quota
+                    .iter()
+                    .any(|w| w["usedPercent"].as_f64().is_some_and(|u| u >= 99.5))
+            {
+                return true;
+            }
+            false
+        })
+    }
+
     fn send_subscription(
         &mut self,
         operation: SubscriptionOperation,
@@ -879,6 +1014,7 @@ impl ProviderSettings {
                 if !use_for_all {
                     self.notice = Some(("配置已保存".into(), "供应商配置已保存".into(), false));
                 }
+                self.refresh_subscription_accounts(&id, InterfaceLocale::Chinese);
                 ProviderUpdate::Saved(use_for_all.then_some(id))
             }
             (_, ProviderSettingsResult::SubscriptionLogin(view)) => self.apply_login_view(view),
@@ -1208,6 +1344,68 @@ impl ProviderSettings {
         {
             self.subscription_request = None;
             return self.receive_subscription(operation, reply.result);
+        }
+        if let Some((provider_id, op, locale)) =
+            self.subscription_account_ops.remove(&reply.request_id)
+        {
+            match reply.result {
+                ProviderSettingsResult::SubscriptionSettings(view) => {
+                    self.subscription_risk_accepted |= view.antigravity_risk_accepted;
+                    if self.accept_subscription_snapshot(view.snapshot) {
+                        for (id, details) in view.accounts {
+                            self.accept_subscription_details(id, details);
+                        }
+                    }
+                    let title = match op {
+                        SubscriptionAccountOp::Refresh => {
+                            locale.text("账号额度已刷新", "Account usage refreshed")
+                        }
+                        SubscriptionAccountOp::Switch => {
+                            locale.text("已切换默认账号", "Active account switched")
+                        }
+                        SubscriptionAccountOp::Remove => {
+                            locale.text("已移除账号", "Account removed")
+                        }
+                    };
+                    if op != SubscriptionAccountOp::Refresh || self.notice.is_none() {
+                        self.notice = Some((title.into(), String::new(), false));
+                    }
+                }
+                result => {
+                    let raw = match result {
+                        ProviderSettingsResult::Error(error) => error,
+                        _ => CONNECTING.into(),
+                    };
+                    let body = if raw == "Subscription sign-in is required" {
+                        locale
+                            .text("该账号登录已失效，请重新登录。", "This account needs sign-in.")
+                            .into()
+                    } else if raw.contains("last account") {
+                        locale
+                            .text(
+                                "最后一个账号不能直接移除，请在「编辑」中删除整条通道。",
+                                "Cannot remove the last account here; delete the channel in Edit.",
+                            )
+                            .into()
+                    } else {
+                        raw
+                    };
+                    let title = match op {
+                        SubscriptionAccountOp::Refresh => {
+                            locale.text("额度刷新失败", "Refresh failed")
+                        }
+                        SubscriptionAccountOp::Switch => {
+                            locale.text("切换账号失败", "Account switch failed")
+                        }
+                        SubscriptionAccountOp::Remove => {
+                            locale.text("移除账号失败", "Account removal failed")
+                        }
+                    };
+                    let _ = provider_id;
+                    self.notice = Some((title.into(), body, true));
+                }
+            }
+            return ProviderUpdate::None;
         }
         if let Some((id, locale)) = self.subscription_refreshes.remove(&reply.request_id) {
             match reply.result {

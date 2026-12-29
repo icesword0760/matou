@@ -28,6 +28,7 @@ pub(super) fn read_details(
         ),
         models: known_models.unwrap_or_default().to_vec(),
         quota: Vec::new(),
+        accounts: Vec::new(),
     };
     if needs_sign_in(file) {
         return details;

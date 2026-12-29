@@ -776,6 +776,23 @@ pub enum Command {
         settings_id: u64,
         provider_id: String,
     },
+    RefreshSubscriptionAccounts {
+        request_id: u64,
+        settings_id: u64,
+        provider_id: String,
+    },
+    SwitchSubscriptionAccount {
+        request_id: u64,
+        settings_id: u64,
+        provider_id: String,
+        account_id: String,
+    },
+    RemoveSubscriptionAccount {
+        request_id: u64,
+        settings_id: u64,
+        provider_id: String,
+        account_id: String,
+    },
     Search {
         session_id: String,
         request: SearchRequest,
@@ -3891,6 +3908,9 @@ enum ProviderSettingsRequest {
     OpenSubscriptionSettings(u64, u64),
     CloseSubscriptionSettings(u64, u64),
     RefreshSubscriptionModels(u64, u64, String),
+    RefreshSubscriptionAccounts(u64, u64, String),
+    SwitchSubscriptionAccount(u64, u64, String, String),
+    RemoveSubscriptionAccount(u64, u64, String, String),
 }
 
 struct ProviderSettingsWorker {
@@ -4231,6 +4251,62 @@ impl ProviderSettingsWorker {
                             }
                             (id, result.map(|()| Accepted(true)))
                         }
+                        ProviderSettingsRequest::RefreshSubscriptionAccounts(
+                            id,
+                            owner,
+                            provider_id,
+                        ) => {
+                            let result = subscriptions
+                                .as_ref()
+                                .context("Subscription service is unavailable")
+                                .and_then(|service| {
+                                    let service = Arc::clone(service);
+                                    let data_root = data_root.clone();
+                                    spawn_provider_read(id, &outgoing, &mut reads, move || {
+                                        let mut view =
+                                            service.refresh_accounts(owner, &provider_id)?;
+                                        view.snapshot =
+                                            project_provider_windows(&data_root, view.snapshot);
+                                        Ok(SubscriptionSettings(view))
+                                    })
+                                });
+                            if result.is_ok() {
+                                continue;
+                            }
+                            (id, result.map(|()| Accepted(true)))
+                        }
+                        ProviderSettingsRequest::SwitchSubscriptionAccount(
+                            id,
+                            owner,
+                            provider_id,
+                            account_id,
+                        ) => (
+                            id,
+                            service()
+                                .and_then(|service| {
+                                    let mut view =
+                                        service.switch_account(owner, &provider_id, &account_id)?;
+                                    view.snapshot =
+                                        project_provider_windows(&data_root, view.snapshot);
+                                    Ok(SubscriptionSettings(view))
+                                }),
+                        ),
+                        ProviderSettingsRequest::RemoveSubscriptionAccount(
+                            id,
+                            owner,
+                            provider_id,
+                            account_id,
+                        ) => (
+                            id,
+                            service()
+                                .and_then(|service| {
+                                    let mut view =
+                                        service.remove_account(owner, &provider_id, &account_id)?;
+                                    view.snapshot =
+                                        project_provider_windows(&data_root, view.snapshot);
+                                    Ok(SubscriptionSettings(view))
+                                }),
+                        ),
                     };
                     let result = result.unwrap_or_else(|error| Error(error.to_string()));
                     if outgoing
@@ -4485,6 +4561,9 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         | Command::OpenSubscriptionSettings { request_id, .. }
         | Command::CloseSubscriptionSettings { request_id, .. }
         | Command::RefreshSubscriptionModels { request_id, .. }
+        | Command::RefreshSubscriptionAccounts { request_id, .. }
+        | Command::SwitchSubscriptionAccount { request_id, .. }
+        | Command::RemoveSubscriptionAccount { request_id, .. }
         | Command::CopySelection { request_id, .. }
         | Command::ScrollTo { request_id, .. } => Some(*request_id),
         Command::PutGeometry { sequence, .. } | Command::Applied { sequence, .. } => {
@@ -7646,6 +7725,46 @@ fn run_writable_domain(
                         request_id,
                         settings_id,
                         provider_id,
+                    ))?;
+                    continue;
+                }
+                Command::RefreshSubscriptionAccounts {
+                    request_id,
+                    settings_id,
+                    provider_id,
+                } => {
+                    provider_settings.send(ProviderSettingsRequest::RefreshSubscriptionAccounts(
+                        request_id,
+                        settings_id,
+                        provider_id,
+                    ))?;
+                    continue;
+                }
+                Command::SwitchSubscriptionAccount {
+                    request_id,
+                    settings_id,
+                    provider_id,
+                    account_id,
+                } => {
+                    provider_settings.send(ProviderSettingsRequest::SwitchSubscriptionAccount(
+                        request_id,
+                        settings_id,
+                        provider_id,
+                        account_id,
+                    ))?;
+                    continue;
+                }
+                Command::RemoveSubscriptionAccount {
+                    request_id,
+                    settings_id,
+                    provider_id,
+                    account_id,
+                } => {
+                    provider_settings.send(ProviderSettingsRequest::RemoveSubscriptionAccount(
+                        request_id,
+                        settings_id,
+                        provider_id,
+                        account_id,
                     ))?;
                     continue;
                 }

@@ -533,6 +533,235 @@ impl SubscriptionService {
         }
     }
 
+    pub fn switch_account(
+        &self,
+        owner: u64,
+        provider_id: &str,
+        account_id: &str,
+    ) -> Result<crate::protocol::SubscriptionSettingsView> {
+        self.require_supported()?;
+        ensure!(
+            self.settings_rounds.lock().unwrap().contains_key(&owner),
+            "Subscription settings are closed"
+        );
+        {
+            let _serial = self.serial.lock().unwrap();
+            let row = self
+                .store
+                .subscription(provider_id)?
+                .context("Subscription account is unavailable")?;
+            let pool = self.store.subscription_accounts(provider_id)?;
+            let target = pool
+                .iter()
+                .find(|entry| entry.id == account_id)
+                .context("Subscription account does not exist")?
+                .clone();
+            if target.active {
+                drop(_serial);
+                return self.read_settings(owner);
+            }
+            let kind = provider(&row)?;
+            let name = &target.identity.credential_name;
+            ensure!(
+                model_router::credential_path(&self.root, name).is_ok(),
+                account_details::SignInRequired
+            );
+            let (connection, lease) = self.manager.acquire()?;
+            let client = ManagementClient::new(&connection);
+            let files = client.credentials()?;
+            let current = credential_entry(&files, kind, &target.identity)
+                .filter(|file| {
+                    credential_identity_matches(
+                        file,
+                        &target.identity,
+                        target.identity.auth_index.as_deref(),
+                    ) && !needs_sign_in(file)
+                })
+                .context(account_details::SignInRequired)?
+                .clone();
+            let expected_index = current["auth_index"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .context(account_details::SignInRequired)?
+                .to_owned();
+            login::pin_client_headers(&client, kind, &current)?;
+            let details = account_details::read_details(
+                &client,
+                kind,
+                &current,
+                Some(&row.model_metadata),
+            );
+            ensure!(
+                details.account["status"] != "needs-sign-in",
+                account_details::SignInRequired
+            );
+            let old_aliases = client.aliases(kind)?;
+            let other_enabled = files
+                .iter()
+                .filter(|file| {
+                    file["provider"] == kind.router_provider()
+                        && file["disabled"] != true
+                        && file["name"] != *name
+                })
+                .filter_map(|file| file["name"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            self.revoke_provider_targets(provider_id);
+            let next_row = StoredSubscription {
+                name: row.name.clone(),
+                provider: row.provider.clone(),
+                identity: SubscriptionAccountIdentity {
+                    credential_name: name.clone(),
+                    auth_index: Some(expected_index.clone()),
+                    email: details.account["email"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| target.identity.email.clone()),
+                },
+                account: details.account.clone(),
+                model_metadata: if details.models.is_empty() {
+                    row.model_metadata.clone()
+                } else {
+                    details.models.clone()
+                },
+                model_mapping: row.model_mapping.clone(),
+                context_window: row.context_window,
+            };
+            let switch_result = (|| {
+                for other in &other_enabled {
+                    client.set_disabled(other, true)?;
+                }
+                client.set_extra_models(name, kind.prefix(), extra_models(&next_row))?;
+                client.set_disabled(name, false)?;
+                let deadline = Instant::now() + READY_TIMEOUT;
+                loop {
+                    let files = client.credentials()?;
+                    if credential_entry(&files, kind, &next_row.identity).is_some_and(|file| {
+                        file["auth_index"] == expected_index
+                            && credential_active(file)
+                            && credential_identity_matches(
+                                file,
+                                &next_row.identity,
+                                Some(&expected_index),
+                            )
+                    }) {
+                        break;
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Subscription credential is not active"
+                    );
+                    thread::sleep(POLL);
+                }
+                let prepared = PreparedAccount {
+                    row: next_row,
+                    provider: kind,
+                    connection: connection.clone(),
+                    lease,
+                    auth_index: expected_index,
+                };
+                self.prepare_launch(&prepared, ModelRole::Opus, None, &[])?;
+                self.store.switch_subscription_account(
+                    provider_id,
+                    account_id,
+                    Some(&details.account),
+                    (!details.models.is_empty()).then_some(details.models.as_slice()),
+                )
+            })();
+            match switch_result {
+                Ok(_) => {
+                    self.remember_details(name, settings::fingerprint(&current), details);
+                }
+                Err(error) => {
+                    let mut rollback = client.set_aliases(kind, &old_aliases);
+                    self.manager
+                        .remember_aliases(kind.router_provider(), old_aliases);
+                    rollback = rollback.and(client.set_disabled(name, true));
+                    rollback = rollback.and(client.set_prefix(name, ""));
+                    for other in &other_enabled {
+                        rollback = rollback.and(client.set_disabled(other, false));
+                    }
+                    let _ = rollback;
+                    return Err(error);
+                }
+            }
+        }
+        self.read_settings(owner)
+    }
+
+    pub fn remove_account(
+        &self,
+        owner: u64,
+        provider_id: &str,
+        account_id: &str,
+    ) -> Result<crate::protocol::SubscriptionSettingsView> {
+        ensure!(
+            self.settings_rounds.lock().unwrap().contains_key(&owner),
+            "Subscription settings are closed"
+        );
+        {
+            let _serial = self.serial.lock().unwrap();
+            let row = self
+                .store
+                .subscription(provider_id)?
+                .context("Subscription account is unavailable")?;
+            let pool = self.store.subscription_accounts(provider_id)?;
+            ensure!(
+                pool.len() > 1,
+                "Cannot remove the last account here; delete the provider channel instead"
+            );
+            let target = pool
+                .iter()
+                .find(|entry| entry.id == account_id)
+                .context("Subscription account does not exist")?
+                .clone();
+            let kind = provider(&row)?;
+            let replacement = if target.active {
+                pool.iter()
+                    .find(|entry| {
+                        entry.id != target.id
+                            && entry.account["status"].as_str() != Some("needs-sign-in")
+                    })
+                    .or_else(|| pool.iter().find(|entry| entry.id != target.id))
+                    .cloned()
+            } else {
+                None
+            };
+            if let Ok((connection, _lease)) = self.manager.acquire() {
+                let client = ManagementClient::new(&connection);
+                if let Some(next) = &replacement {
+                    if let Ok(files) = client.credentials()
+                        && let Some(file) = credential_entry(&files, kind, &next.identity)
+                        && !needs_sign_in(file)
+                    {
+                        let _ = client.set_disabled(&target.identity.credential_name, true);
+                        let _ = client.set_prefix(&target.identity.credential_name, "");
+                        let _ = client.set_extra_models(
+                            &next.identity.credential_name,
+                            kind.prefix(),
+                            extra_models(&row),
+                        );
+                        let _ = client.set_disabled(&next.identity.credential_name, false);
+                    }
+                }
+                let _ = client.set_disabled(&target.identity.credential_name, true);
+                let _ = client.delete_credential(&target.identity.credential_name);
+            }
+            if target.active {
+                self.revoke_provider_targets(provider_id);
+            }
+            let (_, removed_identity) = self.store.remove_subscription_account(
+                provider_id,
+                account_id,
+                replacement.as_ref().map(|entry| entry.id.as_str()),
+            )?;
+            self.account_details
+                .lock()
+                .unwrap()
+                .remove(&removed_identity.credential_name);
+        }
+        self.read_settings(owner)
+    }
+
     /// Called within the account mutation boundary before another identity binds.
     pub fn revoke_provider_targets(&self, id: &str) {
         self.target_caches.lock().unwrap().retain(|cache| {

@@ -1420,10 +1420,21 @@ pub struct SubscriptionLoginView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SubscriptionAccountDetails {
+    pub id: String,
+    pub active: bool,
+    pub account: Value,
+    pub quota: Vec<SubscriptionQuota>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubscriptionDetails {
     pub account: Value,
     pub models: Vec<Value>,
     pub quota: Vec<SubscriptionQuota>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<SubscriptionAccountDetails>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
