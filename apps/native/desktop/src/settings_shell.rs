@@ -6885,20 +6885,22 @@ impl SettingsShell {
                 cx,
             );
         }
-        if page == SettingsPage::Memory
+        if (page == SettingsPage::Memory
             && self.appearance.root.is_some()
-            && !self.memory_projects.is_empty()
+            && !self.memory_projects.is_empty())
+            || (page == SettingsPage::Dispatch && matches!(self.dispatch_panel, Some(Ok(_))))
         {
-            // The memory page puts the project selector alongside its own title.
+            // Memory and Dispatch render their own top-right header controls
+            // and only reserve space for the close button, so skip the decal.
             return div().absolute().top_0().right_0().child(close);
         }
         let heading_reserve = match page {
             SettingsPage::Appearance => 210.,
-            SettingsPage::Dispatch => 345.,
             _ => 205.,
         };
         let decal_width = (width - heading_reserve - 40.).clamp(0., 360.);
-        let decal = settings_header_decal(&self.skin, decal_width, 28.);
+        let decal = settings_header_decal(&self.skin, decal_width, 28.)
+            .map(|el| el.debug_selector(|| "settings-header-decal".into()));
         let controls = div()
             .flex_none()
             .flex()
@@ -6906,9 +6908,6 @@ impl SettingsShell {
             .gap(px(7.))
             .children(decal)
             .child(close);
-        if page == SettingsPage::Dispatch && matches!(self.dispatch_panel, Some(Ok(_))) {
-            return div().absolute().top_0().right_0().child(controls);
-        }
         let title = if page == SettingsPage::ClaudeCode {
             agent_settings::TABS[self.agents.tab].1
         } else {
@@ -15795,4 +15794,79 @@ fn settings_switch_position(
                 .ml(px(position * 18.))
                 .bg(rgba(thumb_color)),
         )
+}
+
+#[cfg(test)]
+mod header_decal_tests {
+    use super::*;
+
+    fn skin_with_settings_header_decal() -> Arc<ResolvedSkin> {
+        use std::io::{Cursor, Write};
+
+        let manifest = serde_json::json!({
+            "schema": "matou-skin/v2",
+            "name": "Header decal test",
+            "decorations": {
+                "settings_header": [{"src": "mark.svg", "height": 20, "min_free_width": 120}]
+            }
+        });
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("skin.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("mark.svg", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="20"><rect width="120" height="20" fill="red"/></svg>"#)
+            .unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let pack =
+            matou_native_core::skin_pack::parse_and_validate_skin_pack("decal-test", &bytes)
+                .unwrap();
+        matou_native_desktop::skin_engine::resolve_custom_skin(pack, 1, 2.).unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn dispatch_header_omits_skin_decal_to_avoid_overlapping_top_controls() {
+        let mut app = gpui::TestAppContext::single();
+        let (commands, _) = RuntimeCommands::recording_for_test();
+        commands.set_test_connection(1, ConnectionPhase::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let handle = app.add_window(|window, cx| SettingsShell::new(commands, window, cx));
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
+        visual.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+
+        let skin = skin_with_settings_header_decal();
+
+        // Check Dispatch FIRST so GPUI's retained debug_bounds map cannot carry a
+        // stale entry from an earlier standard-page frame.
+        handle
+            .update(&mut app, |shell, window, cx| {
+                shell.set_skin(skin.clone(), cx);
+                shell.configure_data_root(Some(dir.path().to_path_buf()));
+                shell.select_page(SettingsPage::Dispatch, window, cx);
+                assert!(
+                    matches!(shell.dispatch_panel, Some(Ok(_))),
+                    "DispatchRolesPanel should initialize when data_root is configured"
+                );
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(
+            visual.debug_bounds("settings-header-decal").is_none(),
+            "Dispatch page must omit the floating skin decal so it never overlaps top-right tabs/lookup controls"
+        );
+
+        handle
+            .update(&mut app, |shell, window, cx| {
+                shell.select_page(SettingsPage::ClaudeCode, window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(
+            visual.debug_bounds("settings-header-decal").is_some(),
+            "Standard settings pages should still render the custom skin header decal"
+        );
+    }
 }
