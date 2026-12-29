@@ -59,6 +59,7 @@ struct Agent {
 enum Check {
     CodexAuth,
     ClaudeAuth,
+    AgyAuth,
     Installed,
 }
 
@@ -84,8 +85,8 @@ const AGENTS: [Agent; 4] = [
     Agent {
         id: "antigravity",
         cli: matou_native_core::agent_cli::AgentCli::Agy,
-        args: &["--help"],
-        check: Check::Installed,
+        args: &["login", "--status"],
+        check: Check::AgyAuth,
     },
 ];
 
@@ -226,7 +227,7 @@ fn run_check(
         let (reader, writer) = io::pipe()?;
         #[cfg(unix)]
         make_nonblocking(&reader)?;
-        if matches!(agent.check, Check::CodexAuth) {
+        if matches!(agent.check, Check::CodexAuth | Check::AgyAuth) {
             command.stderr(writer.try_clone()?);
         }
         command.stdout(writer);
@@ -321,6 +322,22 @@ fn classify(check: Check, code: Option<i32>, output: &[u8]) -> AgentReadiness {
             match (code, auth.map(|status| status.logged_in)) {
                 (Some(0), Ok(true)) => Ready,
                 (Some(1), Ok(false)) => NotLoggedIn,
+                _ => StartFailed,
+            }
+        }
+        Check::AgyAuth => {
+            let text = String::from_utf8_lossy(output).to_ascii_lowercase();
+            match code {
+                Some(0) => Ready,
+                Some(1)
+                    if text.contains("not signed in")
+                        || text.contains("not logged in")
+                        || text.contains("signed out")
+                        || text.contains("logged out")
+                        || text.contains("unauthenticated") =>
+                {
+                    NotLoggedIn
+                }
                 _ => StartFailed,
             }
         }
@@ -546,8 +563,8 @@ mod tests {
         cli(
             &visible,
             "agy",
-            "test \"$*\" = '--help'",
-            "if not \"%*\"==\"--help\" exit /b 9\nexit /b 0",
+            r#"[ "$*" = "login --status" ] || exit 9; echo 'Not signed in' >&2; exit 1"#,
+            "if not \"%*\"==\"login --status\" exit /b 9\necho Not signed in 1>&2\nexit /b 1",
         );
         let mut env = environment(cwd, &visible);
         env.insert("MATOU_CLAUDE_COMMAND".into(), claude.into_os_string());
@@ -558,7 +575,7 @@ mod tests {
                 ("codex", StartFailed),
                 ("claude-code", NotLoggedIn),
                 ("dsh", Installed),
-                ("antigravity", Installed),
+                ("antigravity", NotLoggedIn),
             ]),
         );
     }
@@ -591,6 +608,22 @@ mod tests {
         );
         assert_eq!(
             classify(Check::ClaudeAuth, Some(2), br#"{"loggedIn":false}"#),
+            StartFailed
+        );
+        assert_eq!(
+            classify(
+                Check::AgyAuth,
+                Some(0),
+                b"Signed in as user@example.com (Google OAuth).\n"
+            ),
+            Ready
+        );
+        assert_eq!(
+            classify(Check::AgyAuth, Some(1), b"Not signed in.\n"),
+            NotLoggedIn
+        );
+        assert_eq!(
+            classify(Check::AgyAuth, Some(1), b"Error: failed to read keychain\n"),
             StartFailed
         );
     }

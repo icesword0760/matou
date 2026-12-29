@@ -896,6 +896,65 @@ impl ShellOwner {
         Ok(vec![update(Update::Opening)])
     }
 
+    /// Silently recycle an idle native Codex or Antigravity card after an
+    /// account switch so the underlying CLI subprocess picks up the new login
+    /// without closing the card or losing conversation history.
+    pub(super) fn trigger_native_account_reconnect(
+        &mut self,
+        root: &Path,
+        id: &str,
+        card: &mut ConversationCard,
+    ) -> bool {
+        if !matches!(
+            card.state,
+            EngineState::Ready {
+                idle: true,
+                root_running: false,
+                waiting: false,
+                ..
+            }
+        ) || card.outbox.active()
+            || card.materials.occupied()
+            || card.continuation.blocks_switch()
+            || card.continuation.replacing.is_some()
+            || self.asides.contains_key(id)
+            || card.quit_draft.unknown
+        {
+            return false;
+        }
+        let Ok(mut record) = ConversationModeRecord::load(root, id) else {
+            return true;
+        };
+        let Ok(Some(stored)) = self.session(id) else {
+            return true;
+        };
+        if card.submitted {
+            let Ok(saved) = self.environment_provider_binding(id, &stored.kind) else {
+                return true;
+            };
+            let Some(binding) = saved.filter(|b| b.resumable && !b.provider_session_id.is_empty())
+            else {
+                return true;
+            };
+            record.identity = Some(binding.provider_session_id);
+        }
+        record.unused = None;
+        record.draft = Some(card.draft.clone());
+        if record.save(root, id).is_err() {
+            return true;
+        }
+        card.continuation.replacing = Some(Replace {
+            plan: None,
+            pending_run_id: None,
+            control_guard: None,
+            root: root.into(),
+            record,
+            deadline: Instant::now() + Duration::from_secs(15),
+        });
+        card.worker.request_shutdown();
+        true
+    }
+
     pub(super) fn replace_on_submit(
         &mut self,
         root: &Path,

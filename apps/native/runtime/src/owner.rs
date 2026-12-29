@@ -3070,6 +3070,7 @@ pub struct ShellOwner {
     pending_conversation_starts: HashSet<String>,
     fresh_conversation_starts: HashSet<String>,
     conversation_cards: HashMap<String, ConversationCard>,
+    pending_account_reconnects: HashMap<String, PathBuf>,
     retired_workers: Vec<(String, conversation::WorkerJoin)>,
     /// Live events survive a conversation-to-terminal handoff so the history
     /// surface can still show the messages that have not reached a provider
@@ -3572,6 +3573,7 @@ impl ShellOwner {
             pending_conversation_starts: HashSet::new(),
             fresh_conversation_starts: HashSet::new(),
             conversation_cards: HashMap::new(),
+            pending_account_reconnects: HashMap::new(),
             retired_workers: Vec::new(),
             asides: HashMap::new(),
             conversation_timelines: HashMap::new(),
@@ -5328,6 +5330,19 @@ impl ShellOwner {
         Ok(())
     }
 
+    pub(crate) fn schedule_native_account_reconnect(
+        &mut self,
+        root: &Path,
+        provider: ProviderId,
+    ) {
+        for (card_id, card) in &self.conversation_cards {
+            if card.spec.provider == provider {
+                self.pending_account_reconnects
+                    .insert(card_id.clone(), root.to_owned());
+            }
+        }
+    }
+
     fn poll_conversations(&mut self) -> Vec<OwnerEvent> {
         let mut events = self.poll_asides();
         let ids: Vec<String> = self.conversation_cards.keys().cloned().collect();
@@ -5467,6 +5482,18 @@ impl ShellOwner {
                     &updates,
                     &mut events,
                 );
+            }
+            if let Some(root) = self.pending_account_reconnects.get(&card_id).cloned() {
+                if card.worker_failed
+                    || matches!(
+                        card.state,
+                        EngineState::Stopped | EngineState::RecoveryFailed
+                    )
+                {
+                    self.pending_account_reconnects.remove(&card_id);
+                } else if self.trigger_native_account_reconnect(&root, &card_id, &mut card) {
+                    self.pending_account_reconnects.remove(&card_id);
+                }
             }
             if self
                 .mode_switches

@@ -1,9 +1,13 @@
-//! Inline multi-account dropdown tray rendered directly beneath subscription
-//! provider rows (`Anthropic 官方`, `ChatGPT`, `Antigravity`) in
+//! Inline multi-account dropdown tray rendered directly beneath official and
+//! subscription provider rows (`Anthropic 官方`, `Google 官方订阅`,
+//! `ChatGPT 官方`, `DSH 原生配置`, `ChatGPT`, `Antigravity`) in
 //! `设置 → Agent → 已接入通道`.
 use super::*;
 use matou_native_runtime::claude_accounts::{
     ClaudeAccount, ClaudeAccountCommand, ClaudeAccountsState,
+};
+use matou_native_runtime::native_accounts::{
+    AgyAccountCommand, AgyAccountState, CodexAccount, CodexAccountCommand, CodexAccountsState,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +23,12 @@ pub(super) enum ClaudeInlineFlow {
     Renewed { id: String, name: String, current: bool },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CodexInlineFlow {
+    Rename { id: String },
+    ConfirmRemove { id: String, name: String },
+}
+
 #[derive(Default)]
 pub(super) struct InlineAccountsState {
     pub(super) expanded: Option<String>,
@@ -27,6 +37,16 @@ pub(super) struct InlineAccountsState {
     pub(super) claude_notice: Option<String>,
     pub(super) claude_flow: Option<ClaudeInlineFlow>,
     pub(super) claude_input: Option<Entity<RenameInput>>,
+    pub(super) codex_state: CodexAccountsState,
+    pub(super) codex_loaded: bool,
+    pub(super) codex_busy: bool,
+    pub(super) codex_notice: Option<String>,
+    pub(super) codex_flow: Option<CodexInlineFlow>,
+    pub(super) codex_input: Option<Entity<RenameInput>>,
+    pub(super) agy_state: AgyAccountState,
+    pub(super) agy_loaded: bool,
+    pub(super) agy_busy: bool,
+    pub(super) agy_notice: Option<String>,
     /// `(provider_id, account_id, display_label, auto_switch_fallback_label)`
     pub(super) pending_sub_remove: Option<(String, String, String, Option<String>)>,
     pub(super) buttons: HashMap<String, FocusHandle>,
@@ -52,6 +72,85 @@ pub(crate) fn claude_state_has_alert(state: &ClaudeAccountsState) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn codex_state_has_alert(state: &CodexAccountsState) -> bool {
+    if let Some(current_id) = state.current_id.as_deref()
+        && let Some(current) = state.accounts.iter().find(|a| a.id == current_id)
+        && current.needs_login
+    {
+        return true;
+    }
+    state.cli_available && !state.signed_in && !state.accounts.is_empty()
+}
+
+pub(crate) fn agy_state_has_alert(state: &AgyAccountState) -> bool {
+    state.signed_in
+        && state
+            .quota
+            .iter()
+            .any(|b| b.used_percent.is_finite() && b.used_percent >= 99.5)
+}
+
+fn native_account_error_text(locale: InterfaceLocale, code: &str) -> String {
+    match code {
+        "codex-cli-missing" => locale
+            .text(
+                "未找到 Codex CLI，请先安装 codex 命令行工具。",
+                "Codex CLI not found. Install the codex CLI first.",
+            )
+            .into(),
+        "agy-cli-missing" => locale
+            .text(
+                "未找到 Antigravity CLI（agy），请先安装或确保在 PATH 中。",
+                "Antigravity CLI (agy) not found. Install it or add it to PATH.",
+            )
+            .into(),
+        "login-cancelled" => locale
+            .text("已取消登录，当前原账号保持不变。", "Sign-in cancelled. Previous account preserved.")
+            .into(),
+        "empty-name" => locale
+            .text("请填写账户名称。", "Enter an account name.")
+            .into(),
+        "account-not-found" => locale
+            .text("未找到对应账号，请刷新列表后重试。", "Account not found. Refresh and try again.")
+            .into(),
+        "runtime" => locale
+            .text("暂时无法连接账户服务，请稍后重试。", "Unable to reach the account service. Try again shortly.")
+            .into(),
+        other => other.to_owned(),
+    }
+}
+
+fn format_codex_account_identity(account: &CodexAccount) -> String {
+    let email = account.email.trim();
+    let plan = account.plan.as_deref().unwrap_or("").trim();
+    let core = match (email.is_empty(), plan.is_empty()) {
+        (false, false) => format!("{email} · {plan}"),
+        (false, true) => email.to_owned(),
+        (true, false) => plan.to_owned(),
+        (true, true) => String::new(),
+    };
+    let name = account.name.trim();
+    let email_local = email.split('@').next().unwrap_or("");
+    let custom_alias = !name.is_empty() && name != email && name != email_local;
+    if custom_alias && !core.is_empty() {
+        format!("{name} · {core}")
+    } else if !core.is_empty() {
+        core
+    } else {
+        name.to_owned()
+    }
+}
+
+fn agy_bucket_short_label(id: &str, fallback: &str, locale: InterfaceLocale) -> String {
+    match id {
+        "gemini-5h" => "Gemini 5h".into(),
+        "gemini-weekly" => locale.text("Gemini 周", "Gemini wk").into(),
+        "3p-5h" => "Claude 5h".into(),
+        "3p-weekly" => locale.text("Claude 周", "Claude wk").into(),
+        _ => fallback.to_owned(),
+    }
 }
 
 fn claude_quota_summary(account: &ClaudeAccount, locale: InterfaceLocale) -> String {
@@ -180,7 +279,315 @@ fn claude_error_text(locale: InterfaceLocale, code: &str) -> String {
 impl SettingsShell {
     pub(crate) fn has_agent_account_alert(&self) -> bool {
         claude_state_has_alert(&self.inline_accounts.claude_state)
+            || codex_state_has_alert(&self.inline_accounts.codex_state)
+            || agy_state_has_alert(&self.inline_accounts.agy_state)
             || self.providers.has_subscription_alert()
+    }
+
+    pub(crate) fn sync_codex_accounts_state(
+        &mut self,
+        state: CodexAccountsState,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let switched = state.switched;
+        let has_error = state.error.is_some();
+        if !has_error && !busy && !state.login_in_progress {
+            self.inline_accounts.codex_flow = None;
+            self.inline_accounts.codex_input = None;
+        }
+        if switched {
+            self.inline_accounts.codex_notice = Some(
+                self.locale
+                    .text(
+                        "✓ 已切换本机 Codex 账号，空闲会话正在无感切过去，忙碌会话会在本轮结束后自动重连。",
+                        "✓ Switched local Codex account. Idle sessions reconnect seamlessly; busy ones switch once idle.",
+                    )
+                    .into(),
+            );
+        }
+        self.inline_accounts.codex_loaded = self.inline_accounts.codex_loaded
+            || !busy
+            || state.cli_available
+            || state.signed_in
+            || !state.accounts.is_empty()
+            || state.error.is_some();
+        self.inline_accounts.codex_state = state;
+        self.inline_accounts.codex_busy = busy;
+        cx.notify();
+    }
+
+    pub(crate) fn sync_agy_account_state(
+        &mut self,
+        state: AgyAccountState,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if state.switched {
+            self.inline_accounts.agy_notice = Some(
+                self.locale
+                    .text(
+                        "✓ 已切换 Google 官方账号，空闲会话正在无感切过去（不同 Google 账号的云端历史由官方隔离）。",
+                        "✓ Switched Google account. Idle sessions reconnect seamlessly (cloud history is isolated per Google account).",
+                    )
+                    .into(),
+            );
+        }
+        self.inline_accounts.agy_loaded = self.inline_accounts.agy_loaded
+            || !busy
+            || state.cli_available
+            || state.signed_in
+            || state.error.is_some();
+        self.inline_accounts.agy_state = state;
+        self.inline_accounts.agy_busy = busy;
+        cx.notify();
+    }
+
+    pub(super) fn codex_official_identity_line(&self) -> Option<String> {
+        let l = self.locale;
+        let state = &self.inline_accounts.codex_state;
+        if !self.inline_accounts.codex_loaded {
+            return self.inline_accounts.codex_busy.then(|| {
+                l.text("正在检测本机 Codex 账号…", "Checking local Codex account…")
+                    .to_owned()
+            });
+        }
+        if let Some(id) = state.current_id.as_deref()
+            && let Some(acct) = state.accounts.iter().find(|a| a.id == id)
+        {
+            let formatted = format_codex_account_identity(acct);
+            if !formatted.is_empty() {
+                return Some(formatted);
+            }
+        }
+        if state.cli_available && !state.signed_in {
+            return Some(
+                l.text(
+                    "尚未登录 · 点右侧「账号」登录 ChatGPT",
+                    "Not signed in · open Accounts to sign in",
+                )
+                .to_owned(),
+            );
+        }
+        if !state.cli_available {
+            return Some(l.text("未找到 Codex CLI", "Codex CLI not found").to_owned());
+        }
+        None
+    }
+
+    pub(super) fn agy_official_identity_line(&self) -> Option<String> {
+        let l = self.locale;
+        let state = &self.inline_accounts.agy_state;
+        if !self.inline_accounts.agy_loaded {
+            return self.inline_accounts.agy_busy.then(|| {
+                l.text("正在检测本机 Google 账号…", "Checking local Google account…")
+                    .to_owned()
+            });
+        }
+        if state.signed_in {
+            if let Some(email) = state.email.as_deref().filter(|e| !e.is_empty()) {
+                return Some(email.to_owned());
+            }
+            return Some(
+                l.text("已登录 Google 官方账号", "Signed in to Google account")
+                    .to_owned(),
+            );
+        }
+        if state.cli_available {
+            return Some(
+                l.text(
+                    "尚未登录 · 点右侧「账号」登录 Google",
+                    "Not signed in · open Accounts to sign in",
+                )
+                .to_owned(),
+            );
+        }
+        Some(
+            l.text("未找到 Antigravity CLI", "Antigravity CLI not found")
+                .to_owned(),
+        )
+    }
+
+    pub(super) fn agy_official_quota_line(&self) -> String {
+        let l = self.locale;
+        let state = &self.inline_accounts.agy_state;
+        if !state.signed_in {
+            return String::new();
+        }
+        if !state.quota.is_empty() {
+            return state
+                .quota
+                .iter()
+                .filter(|b| b.used_percent.is_finite())
+                .map(|b| {
+                    let left = crate::ui_text::remaining_percent(100.0 - b.used_percent);
+                    let short = agy_bucket_short_label(&b.id, &b.label, l);
+                    match l {
+                        InterfaceLocale::Chinese => format!("{short} 剩 {left}"),
+                        InterfaceLocale::English => format!("{short} {left} left"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+        if state.quota_loading {
+            return l.text("正在获取实时额度…", "Fetching live quota…").to_owned();
+        }
+        String::new()
+    }
+
+    pub(super) fn native_official_status_label(&self, agent: &str) -> &'static str {
+        let l = self.locale;
+        match agent {
+            "codex" if codex_state_has_alert(&self.inline_accounts.codex_state) => {
+                l.text("需要重新登录", "Sign-in required")
+            }
+            "antigravity" if agy_state_has_alert(&self.inline_accounts.agy_state) => {
+                l.text("额度已用尽", "Quota exhausted")
+            }
+            _ => "",
+        }
+    }
+
+    pub(super) fn native_official_dropdown_button(
+        &mut self,
+        agent: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = self.skin.palette;
+        let row_key = agent.to_owned();
+        let expanded = self.inline_accounts.expanded.as_deref() == Some(row_key.as_str());
+        let caret = if expanded { "▴" } else { "▾" };
+        let (label, alert) = match agent {
+            "codex" => {
+                let count = self.inline_accounts.codex_state.accounts.len();
+                let label = if count > 0 {
+                    match self.locale {
+                        InterfaceLocale::Chinese => format!("账号 ({count}) {caret}"),
+                        InterfaceLocale::English => format!("Accounts ({count}) {caret}"),
+                    }
+                } else {
+                    match self.locale {
+                        InterfaceLocale::Chinese => format!("账号 {caret}"),
+                        InterfaceLocale::English => format!("Accounts {caret}"),
+                    }
+                };
+                (label, codex_state_has_alert(&self.inline_accounts.codex_state))
+            }
+            "antigravity" => {
+                let label = match self.locale {
+                    InterfaceLocale::Chinese => format!("账号 {caret}"),
+                    InterfaceLocale::English => format!("Account {caret}"),
+                };
+                (label, agy_state_has_alert(&self.inline_accounts.agy_state))
+            }
+            _ => {
+                let count = self.agents.dsh_profiles.len();
+                let label = if count > 0 {
+                    match self.locale {
+                        InterfaceLocale::Chinese => format!("配置 ({count}) {caret}"),
+                        InterfaceLocale::English => format!("Profiles ({count}) {caret}"),
+                    }
+                } else {
+                    match self.locale {
+                        InterfaceLocale::Chinese => format!("配置 {caret}"),
+                        InterfaceLocale::English => format!("Profile {caret}"),
+                    }
+                };
+                (label, false)
+            }
+        };
+        let btn_id = format!("provider-accounts-toggle-{row_key}");
+        let focus = self
+            .inline_accounts
+            .buttons
+            .entry(btn_id.clone())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let border = if expanded {
+            palette.workspace.accent
+        } else {
+            palette.workspace.line_strong
+        };
+        let bg = if expanded {
+            if self.skin.is_custom {
+                self.skin.settings_ext.card_muted_bg
+            } else {
+                palette.workspace.panel
+            }
+        } else {
+            palette.settings.provider_action_background
+        };
+        let text = if expanded {
+            palette.workspace.accent
+        } else {
+            palette.settings.provider_action_text
+        };
+        let danger_dot = if self.skin.is_custom {
+            self.skin.popover.danger_text
+        } else {
+            0xc83e37ff
+        };
+        let button = div()
+            .id(SharedString::from(btn_id.clone()))
+            .debug_selector(move || btn_id.clone())
+            .h(px(32.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgba(border))
+            .bg(rgba(bg))
+            .text_size(px(11.))
+            .font_weight(FontWeight(600.))
+            .text_color(rgba(text))
+            .whitespace_nowrap()
+            .children(alert.then(|| div().size(px(6.)).rounded_full().bg(rgba(danger_dot))))
+            .child(label);
+        let toggle_key = row_key.clone();
+        let hover_bg = palette.workspace.panel;
+        wire_button(
+            button
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgba(hover_bg))),
+            &focus,
+            6.,
+            self.keyboard_focus,
+            move |this, _, cx| {
+                this.inline_accounts.pending_sub_remove = None;
+                if this.inline_accounts.expanded.as_deref() == Some(toggle_key.as_str()) {
+                    this.inline_accounts.expanded = None;
+                } else {
+                    this.inline_accounts.expanded = Some(toggle_key.clone());
+                    match toggle_key.as_str() {
+                        "codex" => {
+                            if !this.inline_accounts.codex_state.login_in_progress {
+                                cx.emit(SettingsShellEvent::CodexAccountAction(
+                                    CodexAccountCommand::List,
+                                ));
+                            }
+                        }
+                        "antigravity" => {
+                            if !this.inline_accounts.agy_state.login_in_progress {
+                                cx.emit(SettingsShellEvent::AgyAccountAction(
+                                    AgyAccountCommand::Status,
+                                ));
+                            }
+                        }
+                        "dsh" => {
+                            this.dsh_profiles(None, cx);
+                        }
+                        _ => {}
+                    }
+                }
+                cx.notify();
+            },
+            cx,
+        )
     }
 
     pub(crate) fn sync_claude_accounts_state(
@@ -526,6 +933,7 @@ impl SettingsShell {
         provider: &Value,
         row_key: &str,
         is_claude_official: bool,
+        is_native_official: bool,
         is_subscription: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
@@ -534,6 +942,13 @@ impl SettingsShell {
         }
         if is_claude_official {
             Some(self.render_claude_inline_tray(cx))
+        } else if is_native_official {
+            match row_key {
+                "codex" => Some(self.render_codex_inline_tray(cx)),
+                "antigravity" => Some(self.render_agy_inline_tray(cx)),
+                "dsh" => Some(self.render_dsh_inline_tray(cx)),
+                _ => None,
+            }
         } else if is_subscription {
             Some(self.render_subscription_inline_tray(provider, cx))
         } else {
@@ -1873,6 +2288,1066 @@ impl SettingsShell {
 
         tray
     }
+
+    fn render_codex_inline_tray(&mut self, cx: &mut Context<Self>) -> Div {
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let colors = EditorColors::new(&self.skin);
+        let locale = self.locale;
+        let state = self.inline_accounts.codex_state.clone();
+        let busy = self.inline_accounts.codex_busy;
+        let logging_in = state.login_in_progress;
+        let flow = self.inline_accounts.codex_flow.clone();
+
+        let refresh_btn = self.inline_button(
+            "inline-codex-refresh".into(),
+            if busy && !logging_in {
+                locale.text("刷新中…", "Refreshing…")
+            } else {
+                locale.text("刷新", "Refresh")
+            },
+            false,
+            false,
+            busy || logging_in,
+            |this, _, cx| {
+                this.inline_accounts.codex_notice = None;
+                cx.emit(SettingsShellEvent::CodexAccountAction(
+                    CodexAccountCommand::Refresh,
+                ));
+            },
+            cx,
+        );
+        let primary_btn = if logging_in {
+            self.inline_button(
+                "inline-codex-cancel-login".into(),
+                locale.text("取消登录", "Cancel sign-in"),
+                false,
+                true,
+                false,
+                |this, _, cx| {
+                    this.inline_accounts.codex_notice = None;
+                    cx.emit(SettingsShellEvent::CodexAccountAction(
+                        CodexAccountCommand::CancelLogin,
+                    ));
+                },
+                cx,
+            )
+        } else {
+            self.inline_button(
+                "inline-codex-add".into(),
+                locale.text("＋ 添加账号", "+ Add account"),
+                true,
+                false,
+                busy || !state.cli_available,
+                |this, _, cx| {
+                    this.inline_accounts.codex_notice = None;
+                    this.inline_accounts.codex_flow = None;
+                    this.inline_accounts.codex_input = None;
+                    cx.emit(SettingsShellEvent::CodexAccountAction(
+                        CodexAccountCommand::AddLogin,
+                    ));
+                },
+                cx,
+            )
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text(
+                        "本机 Codex 账号 · 切换后空闲会话无感切过去，不关卡片、不丢历史",
+                        "Local Codex accounts · Idle sessions reconnect seamlessly without losing history",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(refresh_btn)
+                    .child(primary_btn),
+            );
+
+        let mut tray = self.tray_shell()
+            .debug_selector(|| "inline-tray-codex".into())
+            .child(header);
+
+        if let Some(error) = state.error.as_deref() {
+            tray = tray.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgba(colors.error_line))
+                    .bg(rgba(colors.error_bg))
+                    .text_size(px(11.))
+                    .text_color(rgba(colors.error_text))
+                    .child(native_account_error_text(locale, error)),
+            );
+        }
+
+        if let Some(notice) = self.inline_accounts.codex_notice.clone() {
+            tray = tray.child(
+                div()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .bg(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_bg
+                    } else if dark {
+                        0x35b87925
+                    } else {
+                        0x22965a1f
+                    }))
+                    .text_size(px(11.))
+                    .text_color(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_text
+                    } else if dark {
+                        0x8ce3b3ff
+                    } else {
+                        0x16794bff
+                    }))
+                    .child(notice),
+            );
+        }
+
+        if logging_in {
+            tray = tray.child(
+                div()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(palette.workspace.accent))
+                    .bg(rgba(palette.workspace.panel))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(rgba(palette.workspace.text))
+                            .child(locale.text(
+                                "正在浏览器中完成 ChatGPT 登录…",
+                                "Completing ChatGPT sign-in in your browser…",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(palette.workspace.muted))
+                            .child(locale.text(
+                                "登录成功后会自动保存为新号并切过去；如果中途取消或失败，原账号会自动恢复不受影响。",
+                                "Once completed, the new account is saved and activated. Cancelling restores your previous account.",
+                            )),
+                    ),
+            );
+        }
+
+        if let Some(active_flow) = flow {
+            tray = tray.child(self.render_codex_inline_flow(active_flow, &state, busy, cx));
+        }
+
+        if state.accounts.is_empty() {
+            tray = tray.child(
+                div()
+                    .py(px(12.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(if !state.cli_available {
+                        locale.text(
+                            "本机未检测到 Codex CLI。安装后即可在此登录并管理多个 ChatGPT 账号。",
+                            "Codex CLI not detected on this device.",
+                        )
+                    } else if busy {
+                        locale.text("正在读取本机 Codex 账号…", "Reading local Codex accounts…")
+                    } else {
+                        locale.text(
+                            "当前尚未登录 Codex。点右上角「＋ 添加账号」通过官方浏览器登录，支持保存多个号随时无感切换。",
+                            "Not signed in to Codex yet. Click \"+ Add account\" to sign in and manage multiple accounts.",
+                        )
+                    }),
+            );
+            return tray;
+        }
+
+        for account in &state.accounts {
+            let current = state.current_id.as_deref() == Some(account.id.as_str());
+            let card_bg = if current {
+                if self.skin.is_custom {
+                    self.skin.popover_card_active_bg()
+                } else if dark {
+                    0x293549ff
+                } else {
+                    0xf4f8feff
+                }
+            } else {
+                palette.workspace.panel
+            };
+            let card_border = if current {
+                if self.skin.is_custom {
+                    self.skin.popover_card_active_border()
+                } else {
+                    palette.workspace.accent
+                }
+            } else {
+                palette.workspace.line
+            };
+
+            let mut badges = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight(650.))
+                        .text_color(rgba(palette.workspace.text))
+                        .child(account.name.clone()),
+                );
+            if current {
+                badges = badges.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .bg(rgba(if self.skin.is_custom {
+                            self.skin.settings_ext.badge_cool_bg
+                        } else if dark {
+                            0x35b87925
+                        } else {
+                            0x22965a1f
+                        }))
+                        .text_color(rgba(if self.skin.is_custom {
+                            self.skin.settings_ext.badge_cool_text
+                        } else if dark {
+                            0x8ce3b3ff
+                        } else {
+                            0x16794bff
+                        }))
+                        .child(locale.text("当前使用", "Active")),
+                );
+            }
+            if let Some(plan) = account.plan.as_deref().filter(|p| !p.is_empty()) {
+                badges = badges.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .bg(rgba(if self.skin.is_custom {
+                            self.skin.settings_ext.card_muted_bg
+                        } else if dark {
+                            0xffffff14
+                        } else {
+                            0x0000000a
+                        }))
+                        .text_color(rgba(palette.workspace.muted))
+                        .child(plan.to_owned()),
+                );
+            }
+            if account.needs_login {
+                badges = badges.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .bg(rgba(colors.error_bg))
+                        .text_color(rgba(colors.error_text))
+                        .child(locale.text("需重新登录", "Sign-in required")),
+                );
+            }
+
+            let mut actions = div().flex().items_center().flex_wrap().gap(px(6.));
+            if !current {
+                let switch_id = account.id.clone();
+                actions = actions.child(self.inline_button(
+                    format!("inline-codex-switch-{}", account.id),
+                    locale.text("切换到此号", "Switch to this"),
+                    true,
+                    false,
+                    busy || logging_in,
+                    move |this, _, cx| {
+                        this.inline_accounts.codex_notice = None;
+                        this.inline_accounts.codex_flow = None;
+                        cx.emit(SettingsShellEvent::CodexAccountAction(
+                            CodexAccountCommand::Switch {
+                                id: switch_id.clone(),
+                            },
+                        ));
+                    },
+                    cx,
+                ));
+            }
+            let rename_id = account.id.clone();
+            let rename_name = account.name.clone();
+            actions = actions.child(self.inline_button(
+                format!("inline-codex-rename-{}", account.id),
+                locale.text("重命名", "Rename"),
+                false,
+                false,
+                busy || logging_in,
+                move |this, _, cx| {
+                    this.inline_accounts.codex_notice = None;
+                    this.inline_accounts.codex_flow = Some(CodexInlineFlow::Rename {
+                        id: rename_id.clone(),
+                    });
+                    this.inline_accounts.codex_input =
+                        Some(this.make_inline_input(&rename_name, "", cx));
+                    cx.notify();
+                },
+                cx,
+            ));
+            let rm_id = account.id.clone();
+            let rm_name = account.name.clone();
+            actions = actions.child(self.inline_button(
+                format!("inline-codex-remove-{}", account.id),
+                locale.text("移除", "Remove"),
+                false,
+                true,
+                busy || logging_in,
+                move |this, _, cx| {
+                    this.inline_accounts.codex_notice = None;
+                    this.inline_accounts.codex_flow = Some(CodexInlineFlow::ConfirmRemove {
+                        id: rm_id.clone(),
+                        name: rm_name.clone(),
+                    });
+                    this.inline_accounts.codex_input = None;
+                    cx.notify();
+                },
+                cx,
+            ));
+
+            let card = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(card_border))
+                .bg(rgba(card_bg))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(badges)
+                        .when(!account.email.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(palette.workspace.muted))
+                                    .child(account.email.clone()),
+                            )
+                        }),
+                )
+                .child(actions);
+
+            tray = tray.child(card);
+        }
+
+        tray
+    }
+
+    fn render_codex_inline_flow(
+        &mut self,
+        flow: CodexInlineFlow,
+        state: &CodexAccountsState,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = self.skin.palette;
+        let locale = self.locale;
+        let mut box_div = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgba(palette.workspace.accent))
+            .bg(rgba(palette.workspace.panel));
+
+        let input_box = self.inline_accounts.codex_input.clone().map(|input| {
+            div()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba(if self.skin.is_custom {
+                    self.skin.settings_ext.input_border
+                } else {
+                    palette.workspace.line_strong
+                }))
+                .bg(rgba(palette.settings.input_background))
+                .px(px(10.))
+                .child(input)
+        });
+
+        let cancel_btn = self.inline_button(
+            "inline-codex-flow-cancel".into(),
+            locale.text("取消", "Cancel"),
+            false,
+            false,
+            false,
+            |this, _, cx| {
+                this.inline_accounts.codex_flow = None;
+                this.inline_accounts.codex_input = None;
+                cx.notify();
+            },
+            cx,
+        );
+
+        match flow {
+            CodexInlineFlow::Rename { id } => {
+                let save_btn = self.inline_button(
+                    "inline-codex-rename-save".into(),
+                    locale.text("保存名称", "Save name"),
+                    true,
+                    false,
+                    busy,
+                    move |this, _, cx| {
+                        let name = this
+                            .inline_accounts
+                            .codex_input
+                            .as_ref()
+                            .map(|i| i.read(cx).text.trim().to_owned())
+                            .unwrap_or_default();
+                        cx.emit(SettingsShellEvent::CodexAccountAction(
+                            CodexAccountCommand::Rename {
+                                id: id.clone(),
+                                name,
+                            },
+                        ));
+                    },
+                    cx,
+                );
+                box_div = box_div
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(rgba(palette.workspace.text))
+                            .child(locale.text("重命名 Codex 账号", "Rename Codex account")),
+                    )
+                    .children(input_box)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(cancel_btn)
+                            .child(save_btn),
+                    );
+            }
+            CodexInlineFlow::ConfirmRemove { id, name } => {
+                let is_current = state.current_id.as_deref() == Some(id.as_str());
+                let has_fallback = is_current && state.accounts.len() > 1;
+                let detail = if has_fallback {
+                    locale.text(
+                        "这是当前正在使用的号。移除后会自动切到另一个已保存账号，并无感重连空闲会话。",
+                        "This is the active account. Removing it switches automatically to another saved account.",
+                    )
+                } else if is_current {
+                    locale.text(
+                        "移除后仅从码头快照列表删除，不会注销你本机 ~/.codex 中的登录态。",
+                        "Removes the saved snapshot from Matou without signing out ~/.codex.",
+                    )
+                } else {
+                    locale.text(
+                        "移除后此账号的本地快照将被清理，随时可以通过「＋ 添加账号」重新登录。",
+                        "Removes this saved snapshot. You can add it again later.",
+                    )
+                };
+                let confirm_btn = self.inline_button(
+                    "inline-codex-remove-confirm".into(),
+                    locale.text("确认移除", "Remove"),
+                    false,
+                    true,
+                    busy,
+                    move |this, _, cx| {
+                        this.inline_accounts.codex_flow = None;
+                        cx.emit(SettingsShellEvent::CodexAccountAction(
+                            CodexAccountCommand::Remove { id: id.clone() },
+                        ));
+                    },
+                    cx,
+                );
+                box_div = box_div
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(rgba(palette.workspace.text))
+                            .child(format!("{}「{name}」？", locale.text("移除", "Remove"))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(palette.workspace.muted))
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(cancel_btn)
+                            .child(confirm_btn),
+                    );
+            }
+        }
+        box_div
+    }
+
+    fn render_agy_inline_tray(&mut self, cx: &mut Context<Self>) -> Div {
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let colors = EditorColors::new(&self.skin);
+        let locale = self.locale;
+        let state = self.inline_accounts.agy_state.clone();
+        let busy = self.inline_accounts.agy_busy;
+        let logging_in = state.login_in_progress;
+
+        let refresh_btn = self.inline_button(
+            "inline-agy-refresh".into(),
+            if state.quota_loading || (busy && !logging_in) {
+                locale.text("刷新中…", "Refreshing…")
+            } else {
+                locale.text("刷新额度", "Refresh quota")
+            },
+            false,
+            false,
+            state.quota_loading || busy || logging_in || !state.cli_available,
+            |this, _, cx| {
+                this.inline_accounts.agy_notice = None;
+                cx.emit(SettingsShellEvent::AgyAccountAction(
+                    AgyAccountCommand::RefreshUsage,
+                ));
+            },
+            cx,
+        );
+        let primary_btn = if logging_in {
+            self.inline_button(
+                "inline-agy-cancel-login".into(),
+                locale.text("取消登录", "Cancel sign-in"),
+                false,
+                true,
+                false,
+                |this, _, cx| {
+                    this.inline_accounts.agy_notice = None;
+                    cx.emit(SettingsShellEvent::AgyAccountAction(
+                        AgyAccountCommand::CancelLogin,
+                    ));
+                },
+                cx,
+            )
+        } else {
+            self.inline_button(
+                "inline-agy-switch".into(),
+                if state.signed_in {
+                    locale.text("切换账号", "Switch account")
+                } else {
+                    locale.text("登录 Google", "Sign in with Google")
+                },
+                true,
+                false,
+                busy || !state.cli_available,
+                |this, _, cx| {
+                    this.inline_accounts.agy_notice = None;
+                    cx.emit(SettingsShellEvent::AgyAccountAction(
+                        AgyAccountCommand::SwitchAccount,
+                    ));
+                },
+                cx,
+            )
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text(
+                        "Google 官方订阅（走官方 CLI 直连）· 切换后空闲会话无感切过去",
+                        "Official Google subscription via agy CLI · Idle sessions reconnect seamlessly",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(refresh_btn)
+                    .child(primary_btn),
+            );
+
+        let mut tray = self.tray_shell()
+            .debug_selector(|| "inline-tray-antigravity".into())
+            .child(header);
+
+        if let Some(error) = state.error.as_deref() {
+            tray = tray.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgba(colors.error_line))
+                    .bg(rgba(colors.error_bg))
+                    .text_size(px(11.))
+                    .text_color(rgba(colors.error_text))
+                    .child(native_account_error_text(locale, error)),
+            );
+        }
+
+        if let Some(notice) = self.inline_accounts.agy_notice.clone() {
+            tray = tray.child(
+                div()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .bg(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_bg
+                    } else if dark {
+                        0x35b87925
+                    } else {
+                        0x22965a1f
+                    }))
+                    .text_size(px(11.))
+                    .text_color(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_text
+                    } else if dark {
+                        0x8ce3b3ff
+                    } else {
+                        0x16794bff
+                    }))
+                    .child(notice),
+            );
+        }
+
+        if logging_in {
+            tray = tray.child(
+                div()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(palette.workspace.accent))
+                    .bg(rgba(palette.workspace.panel))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(rgba(palette.workspace.text))
+                            .child(locale.text(
+                                "正在浏览器中完成 Google 官方授权…",
+                                "Completing Google sign-in in your browser…",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(palette.workspace.muted))
+                            .child(locale.text(
+                                "授权完成后会自动刷新账号与 4 项额度，并无感重连空闲的 Antigravity 会话。",
+                                "Once completed, your account and 4 quota windows refresh and idle sessions reconnect.",
+                            )),
+                    ),
+            );
+        }
+
+        if !state.cli_available {
+            tray = tray.child(
+                div()
+                    .py(px(10.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text(
+                        "本机未检测到 Antigravity CLI（agy）。安装并登录后，此处会自动显示账号邮箱与 4 项实时额度。",
+                        "Antigravity CLI (agy) not found. Install and sign in to see your account and live quotas.",
+                    )),
+            );
+            return tray;
+        }
+
+        if !state.signed_in {
+            tray = tray.child(
+                div()
+                    .py(px(10.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(if busy {
+                        locale.text("正在检测本机 Google 登录状态…", "Checking local Google sign-in…")
+                    } else {
+                        locale.text(
+                            "当前尚未登录 Google 官方账号。点右上角「登录 Google」通过官方浏览器授权即可使用。",
+                            "Not signed in to a Google account yet. Click \"Sign in with Google\" to authorize.",
+                        )
+                    }),
+            );
+            return tray;
+        }
+
+        let card_bg = if self.skin.is_custom {
+            self.skin.popover_card_active_bg()
+        } else if dark {
+            0x293549ff
+        } else {
+            0xf4f8feff
+        };
+        let card_border = if self.skin.is_custom {
+            self.skin.popover_card_active_border()
+        } else {
+            palette.workspace.accent
+        };
+        let email = state
+            .email
+            .clone()
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| locale.text("Google 官方账号", "Google account").to_owned());
+
+        let title_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight(650.))
+                    .text_color(rgba(palette.workspace.text))
+                    .child(email),
+            )
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .text_size(px(10.))
+                    .line_height(px(12.))
+                    .bg(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_bg
+                    } else if dark {
+                        0x35b87925
+                    } else {
+                        0x22965a1f
+                    }))
+                    .text_color(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_text
+                    } else if dark {
+                        0x8ce3b3ff
+                    } else {
+                        0x16794bff
+                    }))
+                    .child(locale.text("当前使用", "Active")),
+            )
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .text_size(px(10.))
+                    .line_height(px(12.))
+                    .bg(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.card_muted_bg
+                    } else if dark {
+                        0xffffff14
+                    } else {
+                        0x0000000a
+                    }))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text("官方直连", "Official CLI")),
+            );
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgba(card_border))
+            .bg(rgba(card_bg))
+            .child(title_row);
+
+        if !state.quota.is_empty() {
+            let mut bars = div().flex().items_center().flex_wrap().gap(px(14.));
+            for bucket in &state.quota {
+                if !bucket.used_percent.is_finite() {
+                    continue;
+                }
+                let label = agy_bucket_short_label(&bucket.id, &bucket.label, locale);
+                bars = bars.child(render_quota_bar(
+                    &label,
+                    bucket.used_percent,
+                    &self.skin,
+                    dark,
+                    locale,
+                ));
+            }
+            card = card.child(bars);
+        } else if state.quota_loading {
+            card = card.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text(
+                        "正在从官方 CLI 获取 Gemini / Claude 实时额度…",
+                        "Fetching live Gemini / Claude quotas from official CLI…",
+                    )),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text(
+                        "点右上角「刷新额度」查看 Gemini 与 Claude 的 5 小时 / 每周额度。",
+                        "Click \"Refresh quota\" to view 5h and weekly quotas.",
+                    )),
+            );
+        }
+
+        card = card.child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgba(palette.workspace.muted))
+                .child(locale.text(
+                    "Antigravity 官方 CLI 仅保留单号系统登录态；切换 Google 账号后，空闲会话会自动无感重连，但不同 Google 账号的云端历史由官方隔离。",
+                    "Antigravity CLI stores one active Google sign-in. Idle sessions reconnect after switching; cloud history is isolated per Google account.",
+                )),
+        );
+
+        tray.child(card)
+    }
+
+    fn render_dsh_inline_tray(&mut self, cx: &mut Context<Self>) -> Div {
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let colors = EditorColors::new(&self.skin);
+        let locale = self.locale;
+        let busy = self.agents.dsh_busy;
+        let profiles = self.agents.dsh_profiles.clone();
+        let selected = self.agents.dsh_selected.clone();
+
+        let refresh_btn = self.inline_button(
+            "inline-dsh-refresh".into(),
+            if busy {
+                locale.text("刷新中…", "Refreshing…")
+            } else {
+                locale.text("刷新配置", "Refresh profiles")
+            },
+            false,
+            false,
+            busy,
+            |this, _, cx| {
+                this.dsh_profiles(None, cx);
+            },
+            cx,
+        );
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text(
+                        "选择新会话使用的 DSH 原生配置 · 已有会话沿用原配置，不修改 DSH 原文件",
+                        "Choose the DSH profile for new sessions · Existing sessions keep theirs and DSH files stay untouched",
+                    )),
+            )
+            .child(refresh_btn);
+
+        let mut tray = self.tray_shell()
+            .debug_selector(|| "inline-tray-dsh".into())
+            .child(header);
+
+        if let Some(error) = self.agents.dsh_error {
+            tray = tray.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgba(colors.error_line))
+                    .bg(rgba(colors.error_bg))
+                    .text_size(px(11.))
+                    .text_color(rgba(colors.error_text))
+                    .child(error),
+            );
+        }
+
+        if busy && profiles.is_empty() {
+            return tray.child(
+                div()
+                    .py(px(10.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text("正在读取本机 DSH 配置…", "Reading local DSH profiles…")),
+            );
+        }
+
+        if profiles.is_empty() {
+            return tray.child(
+                div()
+                    .py(px(10.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text(
+                        "未找到本机 DSH 配置。请先在 DSH 终端中完成初始化配置后再刷新。",
+                        "No local DSH profiles found. Initialize DSH first and refresh.",
+                    )),
+            );
+        }
+
+        if let Some(current_name) = selected.as_ref()
+            && !profiles.contains(current_name)
+        {
+            tray = tray.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgba(colors.error_line))
+                    .bg(rgba(colors.error_bg))
+                    .text_size(px(11.))
+                    .text_color(rgba(colors.error_text))
+                    .child(format!(
+                        "{} · {current_name}",
+                        locale.text("当前选中的配置不可用", "Selected profile unavailable")
+                    )),
+            );
+        }
+
+        for (index, name) in profiles.into_iter().enumerate() {
+            let active = selected.as_deref() == Some(name.as_str());
+            let card_bg = if active {
+                if self.skin.is_custom {
+                    self.skin.popover_card_active_bg()
+                } else if dark {
+                    0x293549ff
+                } else {
+                    0xf4f8feff
+                }
+            } else {
+                palette.workspace.panel
+            };
+            let card_border = if active {
+                if self.skin.is_custom {
+                    self.skin.popover_card_active_border()
+                } else {
+                    palette.workspace.accent
+                }
+            } else {
+                palette.workspace.line
+            };
+            let mut title = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight(650.))
+                        .text_color(rgba(palette.workspace.text))
+                        .child(name.clone()),
+                );
+            if active {
+                title = title.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .bg(rgba(if self.skin.is_custom {
+                            self.skin.settings_ext.badge_cool_bg
+                        } else if dark {
+                            0x35b87925
+                        } else {
+                            0x22965a1f
+                        }))
+                        .text_color(rgba(if self.skin.is_custom {
+                            self.skin.settings_ext.badge_cool_text
+                        } else if dark {
+                            0x8ce3b3ff
+                        } else {
+                            0x16794bff
+                        }))
+                        .child(locale.text("当前使用", "Active")),
+                );
+            }
+            let choose_name = name.clone();
+            let action = (!active).then(|| {
+                self.inline_button(
+                    format!("inline-dsh-profile-{index}"),
+                    locale.text("使用此配置", "Use profile"),
+                    true,
+                    false,
+                    busy,
+                    move |this, _, cx| {
+                        this.dsh_profiles(Some(choose_name.clone()), cx);
+                    },
+                    cx,
+                )
+            });
+            tray = tray.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(card_border))
+                    .bg(rgba(card_bg))
+                    .child(title)
+                    .children(action),
+            );
+        }
+
+        tray
+    }
 }
 
 #[cfg(test)]
@@ -2060,5 +3535,157 @@ mod tests {
                 .is_some(),
             "ChatGPT subscription row must render inline account dropdown button"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn codex_and_agy_alerts_and_summaries_reflect_native_account_state() {
+        use matou_native_runtime::native_accounts::AgyQuotaBucket;
+
+        let mut codex = CodexAccountsState {
+            cli_available: true,
+            signed_in: true,
+            current_id: Some("c1".into()),
+            accounts: vec![CodexAccount {
+                id: "c1".into(),
+                name: "icesword689".into(),
+                email: "icesword689@gmail.com".into(),
+                plan: Some("Pro 500".into()),
+                account_id: Some("acct-1".into()),
+                needs_login: false,
+            }],
+            ..Default::default()
+        };
+        assert!(!codex_state_has_alert(&codex));
+        assert_eq!(
+            format_codex_account_identity(&codex.accounts[0]),
+            "icesword689@gmail.com · Pro 500"
+        );
+        codex.accounts[0].name = "工作号".into();
+        assert_eq!(
+            format_codex_account_identity(&codex.accounts[0]),
+            "工作号 · icesword689@gmail.com · Pro 500"
+        );
+        codex.accounts[0].needs_login = true;
+        assert!(codex_state_has_alert(&codex));
+
+        let mut agy = AgyAccountState {
+            cli_available: true,
+            signed_in: true,
+            email: Some("icesword986@gmail.com".into()),
+            quota: vec![
+                AgyQuotaBucket {
+                    id: "gemini-5h".into(),
+                    label: "Gemini 5h".into(),
+                    used_percent: 20.0,
+                    resets_at: None,
+                },
+                AgyQuotaBucket {
+                    id: "3p-5h".into(),
+                    label: "Claude 5h".into(),
+                    used_percent: 100.0,
+                    resets_at: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(agy_state_has_alert(&agy));
+        agy.quota[1].used_percent = 40.0;
+        assert!(!agy_state_has_alert(&agy));
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_shell_renders_inline_trays_for_codex_and_antigravity_official_rows() {
+        use matou_native_runtime::native_accounts::AgyQuotaBucket;
+
+        let mut app = gpui::TestAppContext::single();
+        let (commands, _) = RuntimeCommands::recording_for_test();
+        commands.set_test_connection(1, ConnectionPhase::Ready);
+        let handle = app.add_window(|window, cx| SettingsShell::new(commands, window, cx));
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
+        visual.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(820.)));
+
+        handle
+            .update(&mut app, |shell, _, cx| {
+                shell.sync_codex_accounts_state(
+                    CodexAccountsState {
+                        cli_available: true,
+                        signed_in: true,
+                        current_id: Some("c1".into()),
+                        accounts: vec![
+                            CodexAccount {
+                                id: "c1".into(),
+                                name: "主号".into(),
+                                email: "a@example.com".into(),
+                                plan: Some("Pro 500".into()),
+                                account_id: Some("acc-1".into()),
+                                needs_login: false,
+                            },
+                            CodexAccount {
+                                id: "c2".into(),
+                                name: "备号".into(),
+                                email: "b@example.com".into(),
+                                plan: Some("Plus".into()),
+                                account_id: Some("acc-2".into()),
+                                needs_login: false,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
+                shell.sync_agy_account_state(
+                    AgyAccountState {
+                        cli_available: true,
+                        signed_in: true,
+                        email: Some("google@example.com".into()),
+                        quota: vec![
+                            AgyQuotaBucket {
+                                id: "gemini-5h".into(),
+                                label: "Gemini 5h".into(),
+                                used_percent: 10.0,
+                                resets_at: None,
+                            },
+                            AgyQuotaBucket {
+                                id: "gemini-weekly".into(),
+                                label: "Gemini 每周".into(),
+                                used_percent: 25.0,
+                                resets_at: None,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
+                // Switch to Antigravity tab and expand official tray.
+                shell.agents.tab = 1;
+                shell.inline_accounts.expanded = Some("antigravity".into());
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(
+            visual
+                .debug_bounds("provider-accounts-toggle-antigravity")
+                .is_some()
+        );
+        assert!(visual.debug_bounds("inline-tray-antigravity").is_some());
+
+        // Switch to Codex tab and expand official tray.
+        handle
+            .update(&mut app, |shell, _, cx| {
+                shell.agents.tab = 2;
+                shell.inline_accounts.expanded = Some("codex".into());
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(
+            visual
+                .debug_bounds("provider-accounts-toggle-codex")
+                .is_some()
+        );
+        assert!(visual.debug_bounds("inline-tray-codex").is_some());
     }
 }

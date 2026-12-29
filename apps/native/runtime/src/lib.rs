@@ -10,6 +10,7 @@ pub mod browser_integration;
 mod chat_adapter;
 mod checkpoint_sync;
 pub mod claude_accounts;
+pub mod native_accounts;
 mod claude_background;
 mod claude_model_catalog;
 mod claude_request_gateway;

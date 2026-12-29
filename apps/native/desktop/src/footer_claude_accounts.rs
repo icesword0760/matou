@@ -336,6 +336,137 @@ impl Workspace {
         }
     }
 
+    pub(in crate::workspace) fn native_accounts_state(
+        &self,
+    ) -> (
+        &matou_native_runtime::native_accounts::CodexAccountsState,
+        bool,
+        &matou_native_runtime::native_accounts::AgyAccountState,
+        bool,
+    ) {
+        (
+            &self.wiring.codex_accounts,
+            self.wiring.codex_accounts_busy,
+            &self.wiring.agy_account,
+            self.wiring.agy_account_busy,
+        )
+    }
+
+    pub(in crate::workspace) fn ensure_native_accounts_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.wiring.codex_accounts_requested {
+            self.wiring.codex_accounts_requested = true;
+            self.dispatch_codex_account_action(
+                matou_native_runtime::native_accounts::CodexAccountCommand::List,
+                cx,
+            );
+        }
+        if !self.wiring.agy_account_requested {
+            self.wiring.agy_account_requested = true;
+            self.dispatch_agy_account_action(
+                matou_native_runtime::native_accounts::AgyAccountCommand::Status,
+                cx,
+            );
+        }
+    }
+
+    pub(in crate::workspace) fn dispatch_codex_account_action(
+        &mut self,
+        action: matou_native_runtime::native_accounts::CodexAccountCommand,
+        cx: &mut Context<Self>,
+    ) {
+        use matou_native_runtime::native_accounts::CodexAccountCommand;
+        let request_id = self.next_wiring_request();
+        let command = if matches!(action, CodexAccountCommand::List) {
+            Command::GetCodexAccounts { request_id }
+        } else {
+            Command::CodexAccountCommand { request_id, action }
+        };
+        let sent = self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_ok();
+        self.wiring.codex_accounts_requested = true;
+        self.wiring.codex_accounts_busy = sent;
+        if !sent {
+            self.wiring.codex_accounts.error = Some("runtime".into());
+        }
+        if let Some((settings, _)) = &self.settings {
+            let state = self.wiring.codex_accounts.clone();
+            let busy = self.wiring.codex_accounts_busy;
+            settings.update(cx, |s, cx| s.sync_codex_accounts_state(state, busy, cx));
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn dispatch_agy_account_action(
+        &mut self,
+        action: matou_native_runtime::native_accounts::AgyAccountCommand,
+        cx: &mut Context<Self>,
+    ) {
+        use matou_native_runtime::native_accounts::AgyAccountCommand;
+        let request_id = self.next_wiring_request();
+        let command = if matches!(action, AgyAccountCommand::Status) {
+            Command::GetAgyAccount { request_id }
+        } else {
+            Command::AgyAccountCommand { request_id, action }
+        };
+        let sent = self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_ok();
+        self.wiring.agy_account_requested = true;
+        self.wiring.agy_account_busy = sent;
+        if !sent {
+            self.wiring.agy_account.error = Some("runtime".into());
+        }
+        if let Some((settings, _)) = &self.settings {
+            let state = self.wiring.agy_account.clone();
+            let busy = self.wiring.agy_account_busy;
+            settings.update(cx, |s, cx| s.sync_agy_account_state(state, busy, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn receive_codex_accounts(&mut self, reply: &Value, cx: &mut Context<Self>) {
+        self.wiring.codex_accounts_busy = false;
+        match serde_json::from_value::<matou_native_runtime::native_accounts::CodexAccountsState>(
+            reply["result"].clone(),
+        ) {
+            Ok(state) => {
+                self.wiring.codex_accounts = state;
+            }
+            Err(_) => {
+                self.wiring.codex_accounts.error = Some("runtime".into());
+            }
+        }
+        if let Some((settings, _)) = &self.settings {
+            let state = self.wiring.codex_accounts.clone();
+            let busy = self.wiring.codex_accounts_busy;
+            settings.update(cx, |s, cx| s.sync_codex_accounts_state(state, busy, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn receive_agy_account(&mut self, reply: &Value, cx: &mut Context<Self>) {
+        self.wiring.agy_account_busy = false;
+        match serde_json::from_value::<matou_native_runtime::native_accounts::AgyAccountState>(
+            reply["result"].clone(),
+        ) {
+            Ok(state) => {
+                self.wiring.agy_account = state;
+            }
+            Err(_) => {
+                self.wiring.agy_account.error = Some("runtime".into());
+            }
+        }
+        if let Some((settings, _)) = &self.settings {
+            let state = self.wiring.agy_account.clone();
+            let busy = self.wiring.agy_account_busy;
+            settings.update(cx, |s, cx| s.sync_agy_account_state(state, busy, cx));
+        }
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn account_footer_visible(&self, window: &Window) -> bool {
         if self
             .detached_session_for_window(window.window_handle())

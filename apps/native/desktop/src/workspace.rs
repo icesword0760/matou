@@ -6032,6 +6032,9 @@ impl Workspace {
             settings.set_claude_account_label(self.settings_account_name());
             let (claude_state, claude_busy) = self.claude_accounts_state();
             settings.sync_claude_accounts_state(claude_state.clone(), claude_busy, cx);
+            let (codex_state, codex_busy, agy_state, agy_busy) = self.native_accounts_state();
+            settings.sync_codex_accounts_state(codex_state.clone(), codex_busy, cx);
+            settings.sync_agy_account_state(agy_state.clone(), agy_busy, cx);
             settings.conversation_prefs.store=self.conversation_prefs.clone();
             settings.conversation_prefs.project=self.hierarchy.as_ref()
                 .and_then(|h|h.workspace.as_ref())
@@ -6232,6 +6235,12 @@ impl Workspace {
                 SettingsShellEvent::ClaudeAccountAction(action) => {
                     this.dispatch_claude_account_action(action.clone(), cx);
                 }
+                SettingsShellEvent::CodexAccountAction(action) => {
+                    this.dispatch_codex_account_action(action.clone(), cx);
+                }
+                SettingsShellEvent::AgyAccountAction(action) => {
+                    this.dispatch_agy_account_action(action.clone(), cx);
+                }
                 SettingsShellEvent::SubscriptionAlertChanged(alert) => {
                     if this.subscription_account_alert != *alert {
                         this.subscription_account_alert = *alert;
@@ -6246,13 +6255,17 @@ impl Workspace {
         );
         self.settings = Some((settings, subscription));
         self.ensure_claude_accounts_loaded(cx);
+        self.ensure_native_accounts_loaded(cx);
         self.sync_terminal_input(window, cx);
         cx.notify();
     }
 
     fn has_account_alert(&self) -> bool {
         let (claude_state, _) = self.claude_accounts_state();
+        let (codex_state, _, agy_state, _) = self.native_accounts_state();
         crate::settings_shell::claude_state_has_alert(claude_state)
+            || crate::settings_shell::codex_state_has_alert(codex_state)
+            || crate::settings_shell::agy_state_has_alert(agy_state)
             || self.subscription_account_alert
     }
 

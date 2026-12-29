@@ -36,10 +36,10 @@ pub(super) struct Panel {
     pub(super) tab: usize,
     pub(super) toast: Option<(String, gpui::Task<()>)>,
     pub(super) account_open: bool,
-    dsh_profiles: Vec<String>,
-    dsh_selected: Option<String>,
-    dsh_busy: bool,
-    dsh_error: Option<&'static str>,
+    pub(super) dsh_profiles: Vec<String>,
+    pub(super) dsh_selected: Option<String>,
+    pub(super) dsh_busy: bool,
+    pub(super) dsh_error: Option<&'static str>,
     sources: SourceDrafts,
     pending_summary: HashSet<&'static str>,
     picker: Option<(Field, usize, usize)>,
@@ -594,6 +594,29 @@ impl SettingsShell {
         {
             return format!("{} · {label}", l.text("当前配置", "Current profile"));
         }
+        if agent == "codex"
+            && let Some(line) = self.codex_official_identity_line()
+        {
+            return line;
+        }
+        if agent == "antigravity"
+            && let Some(line) = self.agy_official_identity_line()
+        {
+            return line;
+        }
+        if agent == "dsh" {
+            if let Some(name) = self
+                .agents
+                .dsh_selected
+                .as_deref()
+                .filter(|n| !n.is_empty())
+            {
+                return format!("{} · {name}", l.text("当前配置", "Current profile"));
+            }
+            if self.agents.dsh_busy {
+                return l.text("正在读取本机配置…", "Reading local profiles…").to_owned();
+            }
+        }
         match readiness {
             Some(AgentReadiness::NotLoggedIn) => l.text("尚未登录", "Not signed in"),
             Some(AgentReadiness::CliNotFound) => l.text("未找到客户端", "Client not found"),
@@ -628,7 +651,7 @@ impl SettingsShell {
         )
     }
 
-    fn dsh_profiles(&mut self, choice: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn dsh_profiles(&mut self, choice: Option<String>, cx: &mut Context<Self>) {
         use matou_native_runtime::dsh_launch;
         if self.agents.dsh_busy {
             return;
@@ -1266,12 +1289,16 @@ impl SettingsShell {
                 format!("agent-tab-{agent}"),
                 name.into(),
                 i == self.agents.tab,
-                move |this, _| {
+                move |this, cx| {
                     this.agents.tab = i;
                     this.agents.picker = None;
                     this.agents.account_open = false;
                     this.agents.toast = None;
                     this.compaction.open = None;
+                    this.inline_accounts.expanded = None;
+                    if i == 3 && this.agents.dsh_selected.is_none() && this.agents.dsh_profiles.is_empty() {
+                        this.dsh_profiles(None, cx);
+                    }
                 },
                 cx,
             );
@@ -4360,7 +4387,7 @@ mod tests {
         let modes = inspect(cx);
         assert!(modes.enabled["compaction-mode-follow"]);
         assert!(!modes.enabled["compaction-mode-custom"]);
-        assert!(cx.debug_bounds("agent-account").is_some());
+        assert!(cx.debug_bounds("provider-accounts-toggle-dsh").is_some());
         let official = cx.debug_bounds("agent-official-card").unwrap();
         let api = cx.debug_bounds("agent-shared-card").unwrap();
         assert_eq!(official.size.width, api.size.width);
@@ -4386,14 +4413,14 @@ mod tests {
             window.refresh();
             window.draw(app).clear();
         });
-        click!("agent-account");
-        assert!(cx.debug_bounds("account-details").is_some());
+        click!("provider-accounts-toggle-dsh");
+        assert!(cx.debug_bounds("inline-tray-dsh").is_some());
         let expanded_top = cx.debug_bounds("agent-allocation").unwrap().top();
-        click!("account-close");
-        cx.update(|_, app| assert!(!view.read(app).agents.account_open));
-        assert_eq!(
-            cx.debug_bounds("agent-allocation").unwrap().top(),
-            expanded_top
+        click!("provider-accounts-toggle-dsh");
+        cx.update(|_, app| assert!(view.read(app).inline_accounts.expanded.is_none()));
+        assert!(
+            cx.debug_bounds("agent-allocation").unwrap().top() < expanded_top,
+            "collapsing inline DSH tray should pull allocation back up"
         );
         click!("agent-tab-codex");
         // GPUI retains debug bounds across recycled frames. Verify both state and layout.
@@ -4401,6 +4428,7 @@ mod tests {
             let panel = &view.read(app).agents;
             assert_eq!(panel.tab, 2);
             assert!(!panel.account_open);
+            assert!(view.read(app).inline_accounts.expanded.is_none());
         });
 
         let bar = cx.debug_bounds("agent-actions").unwrap();

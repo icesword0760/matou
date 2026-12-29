@@ -172,6 +172,12 @@ pub(super) struct WorkspaceWiring {
     egress_refresh_scheduled: bool,
     egress_error: Option<String>,
     accounts: AccountUi,
+    codex_accounts: matou_native_runtime::native_accounts::CodexAccountsState,
+    codex_accounts_requested: bool,
+    codex_accounts_busy: bool,
+    agy_account: matou_native_runtime::native_accounts::AgyAccountState,
+    agy_account_requested: bool,
+    agy_account_busy: bool,
     #[cfg(debug_assertions)]
     egress_probe_bounds: TriggerBounds,
     hud: HashMap<String, LiveHud>,
@@ -345,6 +351,12 @@ impl WorkspaceWiring {
             egress_refresh_scheduled: false,
             egress_error: None,
             accounts: AccountUi::default(),
+            codex_accounts: Default::default(),
+            codex_accounts_requested: false,
+            codex_accounts_busy: false,
+            agy_account: Default::default(),
+            agy_account_requested: false,
+            agy_account_busy: false,
             #[cfg(debug_assertions)]
             egress_probe_bounds: TriggerBounds::default(),
             hud: HashMap::new(),
@@ -3045,6 +3057,7 @@ impl Workspace {
         {
             self.load_claude_accounts(cx);
         }
+        self.ensure_native_accounts_loaded(cx);
         let now = self.motion_clock.elapsed();
         for session_id in targets {
             let mode = self.hud_node(&session_id).and_then(agent_hud_mode);
@@ -3734,6 +3747,12 @@ impl Workspace {
         }
         if kind == "claudeAccountsResult" {
             self.receive_claude_accounts(request_id, reply, cx);
+        }
+        if kind == "codexAccountsResult" {
+            self.receive_codex_accounts(reply, cx);
+        }
+        if kind == "agyAccountResult" {
+            self.receive_agy_account(reply, cx);
         }
         self.receive_footer_diagnostics(kind, request_id, reply, cx);
         if kind == "rescueSessionCreated" {

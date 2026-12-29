@@ -1166,6 +1166,20 @@ pub enum Command {
         request_id: u64,
         action: crate::claude_accounts::ClaudeAccountCommand,
     },
+    GetCodexAccounts {
+        request_id: u64,
+    },
+    CodexAccountCommand {
+        request_id: u64,
+        action: crate::native_accounts::CodexAccountCommand,
+    },
+    GetAgyAccount {
+        request_id: u64,
+    },
+    AgyAccountCommand {
+        request_id: u64,
+        action: crate::native_accounts::AgyAccountCommand,
+    },
     GetAccountSummary {
         request_id: u64,
     },
@@ -1933,6 +1947,7 @@ struct RuntimeWiring {
     next_egress_attempt: u64,
     live_egress: Option<LiveEgress>,
     claude_accounts: Option<crate::claude_accounts::AccountWorker>,
+    native_accounts: Option<crate::native_accounts::NativeAccountWorker>,
     subscriptions: Option<Arc<SubscriptionService>>,
 }
 
@@ -2503,6 +2518,7 @@ impl RuntimeWiring {
             next_egress_attempt: 0,
             live_egress: None,
             claude_accounts: None,
+            native_accounts: None,
             subscriptions: None,
         })
     }
@@ -4469,6 +4485,14 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         | Command::ClaudeAccountCommand { request_id, .. } => {
             Some(("claudeAccountsResult", *request_id))
         }
+        Command::GetCodexAccounts { request_id }
+        | Command::CodexAccountCommand { request_id, .. } => {
+            Some(("codexAccountsResult", *request_id))
+        }
+        Command::GetAgyAccount { request_id }
+        | Command::AgyAccountCommand { request_id, .. } => {
+            Some(("agyAccountResult", *request_id))
+        }
         Command::SetTaskStatus { request_id, .. } => Some(("taskStatusResult", *request_id)),
         Command::RescueSessionWithHandoff { request_id, .. }
         | Command::SubmitHandoffPreview { request_id, .. } => {
@@ -5309,6 +5333,11 @@ fn run_writable(
         &data_root,
         live_services,
         wiring.fixtures.claude_accounts_engine.take(),
+    )
+    .ok();
+    wiring.native_accounts = crate::native_accounts::NativeAccountWorker::start(
+        data_root.clone(),
+        std::env::vars_os().collect(),
     )
     .ok();
     let history = HistoryWorker::new(data_root.clone())?;
@@ -6692,6 +6721,31 @@ fn run_writable_domain(
                 send.send_blocking(with_graph_projection(reply, projection))?;
             }
         }
+        if let Some(native) = &wiring.native_accounts {
+            for reply_item in native.replies.try_iter() {
+                let (kind, request_id, payload, switched_provider) = match reply_item {
+                    crate::native_accounts::NativeAccountReply::Codex(request_id, state) => {
+                        let switched = state
+                            .switched
+                            .then_some(crate::conversation::ProviderId::Codex);
+                        ("codexAccountsResult", request_id, json!(state), switched)
+                    }
+                    crate::native_accounts::NativeAccountReply::Agy(request_id, state) => {
+                        let switched = state
+                            .switched
+                            .then_some(crate::conversation::ProviderId::Antigravity);
+                        ("agyAccountResult", request_id, json!(state), switched)
+                    }
+                };
+                if let Some(provider) = switched_provider {
+                    owner.schedule_native_account_reconnect(&data_root, provider);
+                }
+                let reply = wiring_result(kind, request_id, Ok(payload));
+                let projection =
+                    active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                send.send_blocking(with_graph_projection(reply, projection))?;
+            }
+        }
         let mut quota_replies = Vec::new();
         quota_reads.retain_mut(|(request, session, apply, receiver)| {
             let result = match receiver.try_recv() {
@@ -6769,6 +6823,94 @@ fn run_writable_domain(
                     wiring.send_claude_account(request_id, action, send, || {
                         active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)
                     })?;
+                    continue;
+                }
+                Command::GetCodexAccounts { request_id } => {
+                    let ok = wiring.native_accounts.as_ref().is_some_and(|w| {
+                        w.send_codex(
+                            request_id,
+                            crate::native_accounts::CodexAccountCommand::List,
+                        )
+                    });
+                    if !ok {
+                        let reply = wiring_result(
+                            "codexAccountsResult",
+                            request_id,
+                            Err(anyhow!("Codex account service is unavailable")),
+                        );
+                        let projection = active_graph(
+                            owner,
+                            scene_id.as_deref(),
+                            window_id,
+                            &startup_deferred,
+                        )?;
+                        send.send_blocking(with_graph_projection(reply, projection))?;
+                    }
+                    continue;
+                }
+                Command::CodexAccountCommand { request_id, action } => {
+                    let ok = wiring
+                        .native_accounts
+                        .as_ref()
+                        .is_some_and(|w| w.send_codex(request_id, action));
+                    if !ok {
+                        let reply = wiring_result(
+                            "codexAccountsResult",
+                            request_id,
+                            Err(anyhow!("Codex account service is unavailable")),
+                        );
+                        let projection = active_graph(
+                            owner,
+                            scene_id.as_deref(),
+                            window_id,
+                            &startup_deferred,
+                        )?;
+                        send.send_blocking(with_graph_projection(reply, projection))?;
+                    }
+                    continue;
+                }
+                Command::GetAgyAccount { request_id } => {
+                    let ok = wiring.native_accounts.as_ref().is_some_and(|w| {
+                        w.send_agy(
+                            request_id,
+                            crate::native_accounts::AgyAccountCommand::Status,
+                        )
+                    });
+                    if !ok {
+                        let reply = wiring_result(
+                            "agyAccountResult",
+                            request_id,
+                            Err(anyhow!("Antigravity account service is unavailable")),
+                        );
+                        let projection = active_graph(
+                            owner,
+                            scene_id.as_deref(),
+                            window_id,
+                            &startup_deferred,
+                        )?;
+                        send.send_blocking(with_graph_projection(reply, projection))?;
+                    }
+                    continue;
+                }
+                Command::AgyAccountCommand { request_id, action } => {
+                    let ok = wiring
+                        .native_accounts
+                        .as_ref()
+                        .is_some_and(|w| w.send_agy(request_id, action));
+                    if !ok {
+                        let reply = wiring_result(
+                            "agyAccountResult",
+                            request_id,
+                            Err(anyhow!("Antigravity account service is unavailable")),
+                        );
+                        let projection = active_graph(
+                            owner,
+                            scene_id.as_deref(),
+                            window_id,
+                            &startup_deferred,
+                        )?;
+                        send.send_blocking(with_graph_projection(reply, projection))?;
+                    }
                     continue;
                 }
                 command => command,
@@ -9579,6 +9721,10 @@ fn run_writable_domain(
                 | Command::GetAccountSummary { .. }
                 | Command::GetClaudeAccounts { .. }
                 | Command::ClaudeAccountCommand { .. }
+                | Command::GetCodexAccounts { .. }
+                | Command::CodexAccountCommand { .. }
+                | Command::GetAgyAccount { .. }
+                | Command::AgyAccountCommand { .. }
                 | Command::GetAgentHud { .. }
                 | Command::GetSessionHandoffBrief { .. }
                 | Command::GetSessionHandoffPreview { .. }

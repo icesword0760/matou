@@ -3013,6 +3013,8 @@ pub enum SettingsShellEvent {
     OpenProviderKeyPage(&'static str),
     ManageClaudeAccounts,
     ClaudeAccountAction(matou_native_runtime::claude_accounts::ClaudeAccountCommand),
+    CodexAccountAction(matou_native_runtime::native_accounts::CodexAccountCommand),
+    AgyAccountAction(matou_native_runtime::native_accounts::AgyAccountCommand),
     SubscriptionAlertChanged(bool),
     AgentReadinessChanged(Vec<AgentStatus>),
 }
@@ -3032,7 +3034,9 @@ struct RuntimeDiagnostic {
 mod project_memory_ui;
 #[path = "inline_accounts.rs"]
 mod inline_accounts;
-pub(crate) use inline_accounts::claude_state_has_alert;
+pub(crate) use inline_accounts::{
+    agy_state_has_alert, claude_state_has_alert, codex_state_has_alert,
+};
 
 pub struct SettingsShell {
     commands: RuntimeCommands,
@@ -9103,8 +9107,11 @@ impl SettingsShell {
                 .unwrap_or(&Value::Null)
         };
         let status = account["status"].as_str().unwrap_or("ready").to_owned();
+        let current_agent = agent_settings::TABS[self.agents.tab].0;
         let status_label = if is_claude_official && claude_needs_login {
             self.locale.text("需要重新登录", "Sign-in required")
+        } else if native && !claude {
+            self.native_official_status_label(current_agent)
         } else {
             match status.as_str() {
                 "needs-sign-in" => self.locale.text("需要重新登录", "Sign-in required"),
@@ -9272,6 +9279,12 @@ impl SettingsShell {
         if is_claude_official && !claude_quota_line.is_empty() {
             description = description.child(meta_line(claude_quota_line));
         }
+        if native && !claude && current_agent == "antigravity" {
+            let agy_quota = self.agy_official_quota_line();
+            if !agy_quota.is_empty() {
+                description = description.child(meta_line(agy_quota));
+            }
+        }
         if is_subscription {
             let quota = quota_text(
                 subscription["provider"].as_str().unwrap_or("codex"),
@@ -9330,7 +9343,9 @@ impl SettingsShell {
                         .is_some_and(|q| q.iter().any(|w| w["usedPercent"].as_f64().is_some_and(|u| u >= 99.5)))
                 }));
         let buttons = if native && !claude {
-            div().flex().child(self.account_button(cx))
+            div()
+                .flex()
+                .child(self.native_official_dropdown_button(current_agent, cx))
         } else {
             let mut actions = div()
                 .flex()
@@ -9378,6 +9393,7 @@ impl SettingsShell {
             provider,
             &raw_id,
             is_claude_official,
+            native && !claude,
             is_subscription,
             cx,
         );
