@@ -311,10 +311,29 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn account_footer_visible(&self, window: &Window) -> bool {
+        if self
+            .detached_session_for_window(window.window_handle())
+            .is_none()
+        {
+            return true;
+        }
         self.footer_session(window)
             .and_then(|id| self.hud_node(id))
             .and_then(|node| node["currentMode"].as_str())
             .is_some_and(footer_shows_account)
+    }
+
+    fn account_anchor(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> workspace_wiring::TriggerBounds {
+        window
+            .use_keyed_state("topbar-account-anchor", cx, |_, _| {
+                workspace_wiring::TriggerBounds::default()
+            })
+            .read(cx)
+            .clone()
     }
 
     pub(super) fn dismiss_ineligible_account_overlay(
@@ -605,7 +624,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let skin = self.skin();
+        let topbar = self
+            .detached_session_for_window(window.window_handle())
+            .is_none();
         let palette = skin.palette.footer;
+        let bounds = self.account_anchor(window, cx);
         let state = &self.wiring.accounts.state;
         let current = state
             .accounts
@@ -617,34 +640,60 @@ impl Workspace {
             .unwrap_or_else(|| locale.text(FOOTER_ACCOUNT_LABEL, "Claude accounts").into());
         let open = self.wiring.overlay == Some(Overlay::Accounts)
             && self.wiring.overlay_window == Some(window.window_handle());
-        let (active_color, active_bg, hover_color, hover_bg) = if skin.is_custom {
+        let (base_color, active_color, active_bg, hover_color, hover_bg) = if topbar {
+            if skin.is_custom {
+                (
+                    skin.topbar_ext.icon,
+                    skin.popover.selected_text,
+                    skin.topbar_ext.tab_hover_bg,
+                    skin.topbar_ext.icon,
+                    skin.topbar_ext.tab_hover_bg,
+                )
+            } else if skin.topbar_is_dark() {
+                (0x8b949eff, 0x58a6ffff, 0x518ef024, 0xe6edf3ff, 0xffffff14)
+            } else {
+                (0x505a68ff, 0x2563ebff, 0x518ef020, 0x1f2937ff, 0x0000000f)
+            }
+        } else if skin.is_custom {
             (
+                palette.account,
                 skin.popover.selected_text,
                 skin.popover.selected_bg,
                 palette.breadcrumb_hover_text,
                 palette.breadcrumb_hover,
             )
         } else {
-            (0x317bdbff, 0x518ef020, 0x317bdbff, 0x518ef019)
+            (
+                palette.account,
+                0x317bdbff,
+                0x518ef020,
+                0x317bdbff,
+                0x518ef019,
+            )
         };
         let login_dot = account_login_dot(skin);
-        let color = rgba(if open { active_color } else { palette.account });
+        let color = rgba(if open { active_color } else { base_color });
         self.button(
             div()
                 .id("footer-account")
                 .relative()
                 .flex_none()
+                .h(px(if topbar { 26. } else { 22. }))
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .px(px(4.))
-                .py(px(5.))
-                .rounded(px(5.))
+                .gap(px(5.))
+                .px(px(if topbar { 7. } else { 4. }))
+                .py(px(if topbar { 2. } else { 5. }))
+                .rounded(px(6.))
+                .text_size(px(if topbar { 11.5 } else { 10.5 }))
                 .text_color(color)
                 .whitespace_nowrap()
                 .cursor_pointer()
+                .when(topbar, |trigger| {
+                    trigger.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                })
                 .when(compact || compact_spacing, |trigger| {
-                    trigger.gap(px(3.)).px(px(3.))
+                    trigger.gap(px(3.)).px(px(4.))
                 })
                 .when(open, |trigger| trigger.bg(rgba(active_bg)))
                 .hover(move |style| style.bg(rgba(hover_bg)).text_color(rgba(hover_color)))
@@ -664,7 +713,7 @@ impl Workspace {
                 .child(footer_user_icon(14., color))
                 .children((!compact).then(|| {
                     div()
-                        .max_w(px(92.))
+                        .max_w(px(108.))
                         .overflow_hidden()
                         .text_ellipsis()
                         .child(footer_text("account", label))
@@ -676,6 +725,7 @@ impl Workspace {
                         .rounded_full()
                         .bg(rgba(login_dot))
                 }))
+                .child(workspace_wiring::measure_trigger(bounds))
                 .children(footer_bounds_probe("account"))
                 .children(wiring_probe_bounds("footer-account".into())),
             &self.control_focus["accounts"],
@@ -854,6 +904,11 @@ impl Workspace {
                     )
                 },
             );
+        let bounds = self.account_anchor(window, cx).get();
+        let position = bounds.map_or(
+            point(viewport.width - px(12.), px(54.)),
+            |bounds| bounds.bottom_right() + point(px(0.), px(6.)),
+        );
         div()
             .absolute()
             .inset_0()
@@ -864,8 +919,8 @@ impl Workspace {
             }))
             .child(
                 anchored()
-                    .anchor(Corner::BottomRight)
-                    .position(point(viewport.width - px(12.), viewport.height - px(46.)))
+                    .anchor(Corner::TopRight)
+                    .position(position)
                     .snap_to_window()
                     .child(
                         div()

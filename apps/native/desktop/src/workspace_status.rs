@@ -318,6 +318,30 @@ impl Workspace {
             self.conversation.switch_status.get(id),
             Some(SwitchStatus::BackfillFailed)
         );
+        let live = self.live_agent_hud(id);
+        let node = self.hud_node(id);
+        let hud_source = live.or_else(|| node.map(|n| &n["codexHud"]));
+        let used_tokens = hud_source
+            .and_then(|v| v["contextUsedTokens"].as_u64())
+            .or_else(|| node.and_then(|n| n["codexHud"]["contextUsedTokens"].as_u64()));
+        let window_size = hud_source
+            .and_then(|v| v["contextWindowSize"].as_u64())
+            .or_else(|| node.and_then(|n| n["codexHud"]["contextWindowSize"].as_u64()));
+        let percent = hud_source
+            .and_then(|v| v["contextPercent"].as_f64())
+            .or_else(|| node.and_then(|n| n["codexHud"]["contextPercent"].as_f64()))
+            .or_else(|| {
+                used_tokens.zip(window_size).and_then(|(u, w)| {
+                    (w > 0).then(|| (u as f64 / w as f64) * 100.0)
+                })
+            });
+        let project_instructions_name = self.project_instructions_filename_for(id, window);
+        let card_hud = matou_native_desktop::conversation_view::CardContextHud {
+            percent,
+            used_tokens,
+            window_size,
+            project_instructions_name,
+        };
         view.update(cx, |view, cx| {
             view.configure_status_strip(
                 self.locale,
@@ -327,8 +351,10 @@ impl Workspace {
                 status,
                 cx,
             );
+            view.set_card_hud(card_hud, cx);
             if covered {
                 view.dismiss_status_menu(window, cx);
+                view.dismiss_context_popover(cx);
             }
         });
     }

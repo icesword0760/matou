@@ -7489,3 +7489,124 @@ fn pasting_image_on_non_image_card_consumes_shortcut_and_surfaces_feedback() {
         );
     });
 }
+
+#[::core::prelude::v1::test]
+fn hud_scheme_b_context_ring_and_popover_dispatch_handoff() {
+    use crate::conversation_view::AgentCardAction;
+    use std::{cell::RefCell, rc::Rc};
+    let mut h = Harness::new("draft");
+    let emitted = Rc::new(RefCell::new(Vec::<AgentCardAction>::new()));
+    let sink = emitted.clone();
+    h.update(|v, _, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        v.composer.card = Some("card-1".into());
+        v.agent_card_action = Some(Rc::new(move |action, _, _| {
+            sink.borrow_mut().push(action);
+        }));
+        v.set_card_hud(
+            crate::conversation_view::CardContextHud {
+                percent: Some(72.0),
+                used_tokens: Some(144_000),
+                window_size: Some(200_000),
+                project_instructions_name: Some("AGENTS.md".into()),
+            },
+            cx,
+        );
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(
+        h.visual.debug_bounds("composer-context-ring").is_some(),
+        "context ring must render in composer bottom bar"
+    );
+    assert!(
+        h.visual.debug_bounds("composer-context-popover").is_none(),
+        "context popover must stay closed before click"
+    );
+    h.click("composer-context-ring");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(
+        h.visual.debug_bounds("composer-context-popover").is_some(),
+        "clicking context ring must open compact popover"
+    );
+    assert!(
+        h.visual.debug_bounds("composer-context-handoff").is_some(),
+        "context popover must include handoff quick action"
+    );
+    h.click("composer-context-handoff");
+    h.cx.run_until_parked();
+    h.update(|v, _, cx| {
+        assert!(
+            !v.context_popover_open,
+            "clicking handoff must close context popover"
+        );
+        assert!(
+            v.composer_context_popover(cx).is_none(),
+            "closed context popover must not render"
+        );
+    });
+    assert_eq!(
+        *emitted.borrow(),
+        vec![AgentCardAction::Handoff],
+        "context popover handoff must dispatch AgentCardAction::Handoff"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn hud_scheme_b_plus_menu_exposes_handoff_and_conditional_instructions() {
+    use crate::conversation_view::AgentCardAction;
+    use std::{cell::RefCell, rc::Rc};
+    let mut h = Harness::new("");
+    let emitted = Rc::new(RefCell::new(Vec::<AgentCardAction>::new()));
+    let sink = emitted.clone();
+    h.update(|v, w, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        v.composer.card = Some("card-1".into());
+        if let Some(catalog) = v.composer.catalog.as_mut() {
+            continuation::add_card_actions(&mut catalog.entries, v.strip_locale);
+        }
+        v.agent_card_action = Some(Rc::new(move |action, _, _| {
+            sink.borrow_mut().push(action);
+        }));
+        v.browse(w, cx);
+        let rows = v.composer.rows("", cx);
+        let natives: Vec<String> = rows
+            .iter()
+            .map(|&i| v.composer.entry(i).native.clone())
+            .collect();
+        assert!(
+            natives.iter().any(|n| n == "handoff"),
+            "plus menu must include handoff for agent cards: {natives:?}"
+        );
+        assert!(
+            !natives.iter().any(|n| n == "instructions"),
+            "plus menu must hide instructions when none discovered: {natives:?}"
+        );
+        v.set_card_hud(
+            crate::conversation_view::CardContextHud {
+                percent: Some(45.0),
+                used_tokens: None,
+                window_size: None,
+                project_instructions_name: Some("AGENTS.md".into()),
+            },
+            cx,
+        );
+        let rows_with_inst = v.composer.rows("", cx);
+        let natives_with_inst: Vec<String> = rows_with_inst
+            .iter()
+            .map(|&i| v.composer.entry(i).native.clone())
+            .collect();
+        assert!(
+            natives_with_inst.iter().any(|n| n == "instructions"),
+            "plus menu must show instructions once filename is available: {natives_with_inst:?}"
+        );
+        v.open_card_action("instructions", w, cx);
+        v.open_card_action("handoff", w, cx);
+    });
+    assert_eq!(
+        *emitted.borrow(),
+        vec![
+            AgentCardAction::ProjectInstructions,
+            AgentCardAction::Handoff
+        ]
+    );
+}

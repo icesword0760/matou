@@ -365,6 +365,7 @@ fn claude_quota_reset(
 pub(super) struct FooterPopover {
     pub(super) session: String,
     pub(super) menu: FooterMenu,
+    anchor: Option<Bounds<Pixels>>,
     model_choice: Option<Value>,
     model_refresh_due: bool,
     cwd: Option<PathBuf>,
@@ -801,18 +802,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let handle = window.window_handle();
-        if self
-            .footer_popovers
-            .get(&handle)
-            .is_some_and(|popup| popup.menu == menu && self.footer_popover_current(popup, window))
-        {
-            self.dismiss_footer_popover(window, cx);
-            return;
-        }
         let Some(session) = self.footer_session(window).map(str::to_owned) else {
             return;
         };
+        self.toggle_footer_popover_for(session, menu, None, window, cx);
+    }
+
+    pub(super) fn toggle_footer_popover_for(
+        &mut self,
+        session: String,
+        menu: FooterMenu,
+        anchor: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = window.window_handle();
+        if self.footer_popovers.get(&handle).is_some_and(|popup| {
+            popup.menu == menu
+                && popup.session == session
+                && self.footer_popover_current(popup, window)
+        }) {
+            self.dismiss_footer_popover(window, cx);
+            return;
+        }
         if self
             .footer_popovers
             .get(&handle)
@@ -897,6 +909,7 @@ impl Workspace {
             FooterPopover {
                 session,
                 menu,
+                anchor,
                 model_choice: None,
                 model_refresh_due: false,
                 cwd,
@@ -1180,7 +1193,12 @@ impl Workspace {
                 .detached_session_for_window(window.window_handle())
                 .is_none();
         }
-        self.footer_session(window) == Some(popup.session.as_str())
+        let session_valid = if popup.anchor.is_some() {
+            self.hud_node(&popup.session).is_some()
+        } else {
+            self.footer_session(window) == Some(popup.session.as_str())
+        };
+        session_valid
             && (popup.menu != FooterMenu::Git || self.footer_git_cwd(&popup.session) == popup.cwd)
     }
 
@@ -2213,6 +2231,24 @@ impl Workspace {
         !matches!(stroke.key.as_str(), "enter" | "space") && stroke.key != "tab"
     }
 
+    pub(super) fn active_footer_popover_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let handle = window.window_handle();
+        if self
+            .footer_popovers
+            .get(&handle)
+            .is_some_and(|popup| !self.footer_popover_current(popup, window))
+        {
+            self.dismiss_footer_popover(window, cx);
+        }
+        self.footer_popovers
+            .contains_key(&handle)
+            .then(|| self.footer_popover_overlay(window, cx).into_any_element())
+    }
+
     pub(super) fn footer_popover_overlay(
         &self,
         window: &mut Window,
@@ -2233,24 +2269,128 @@ impl Workspace {
                         cx.stop_propagation();
                     })),
             );
-        let handoff = self
+        let popup = self
             .footer_popovers
             .get(&window.window_handle())
-            .filter(|popup| {
-                popup.menu == FooterMenu::Handoff
-                    && self.handoff_uses_fallback_anchor(popup, window)
-            });
-        if let Some(popup) = handoff {
+            .filter(|popup| self.footer_popover_current(popup, window));
+        if let Some(popup) = popup {
+            let dark = self.wiring_dark();
+            let (id, panel) = match popup.menu {
+                FooterMenu::Model => ("footer-model-menu", self.model_panel(popup, window, cx)),
+                FooterMenu::Environment => (
+                    "footer-environment-menu",
+                    self.environment_panel(popup, window, cx, dark),
+                ),
+                FooterMenu::Git => ("footer-git-menu", self.git_panel(popup, window, cx, dark)),
+                FooterMenu::Handoff => (
+                    "footer-handoff-menu",
+                    self.handoff_panel(popup, window, cx),
+                ),
+                FooterMenu::Stats => {
+                    let node = self.hud_node(&popup.session).unwrap_or(&Value::Null);
+                    let live = self
+                        .live_agent_hud(&popup.session)
+                        .unwrap_or(&node["codexHud"]);
+                    let stats = codex_hud::stats_summary(live, node, self.locale);
+                    let focuses = window
+                        .use_keyed_state("footer-stats-section-focus", cx, |_, cx| {
+                            std::array::from_fn::<_, 4, _>(|_| cx.focus_handle().tab_stop(true))
+                        })
+                        .read(cx)
+                        .clone();
+                    let view = codex_hud::stats_panel(
+                        &stats,
+                        live,
+                        node,
+                        popup.stats_section,
+                        self.locale,
+                        self.skin(),
+                        |section, row| {
+                            self.button(
+                                row,
+                                &focuses[section as usize],
+                                move |this, window, cx| {
+                                    if let Some(popup) = this
+                                        .footer_popovers
+                                        .get_mut(&window.window_handle())
+                                        .filter(|popup| popup.menu == FooterMenu::Stats)
+                                    {
+                                        popup.stats_section = (popup.stats_section
+                                            != Some(section))
+                                        .then_some(section);
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            )
+                        },
+                    );
+                    ("footer-stats-menu", view)
+                }
+                FooterMenu::Quota => {
+                    let node = self.hud_node(&popup.session).unwrap_or(&Value::Null);
+                    let live = self
+                        .live_agent_hud(&popup.session)
+                        .unwrap_or(&node["codexHud"]);
+                    let mut usage = codex_hud::usage_windows(live, "allUsageWindows");
+                    if usage.is_empty() {
+                        usage = codex_hud::usage_windows(live, "usageWindows");
+                    }
+                    let palette = self.popover_workspace_palette();
+                    (
+                        "footer-quota-menu",
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(200.))
+                            .max_w(px(335.))
+                            .p(px(6.))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .rounded(px(8.))
+                            .bg(rgba(palette.panel))
+                            .text_color(rgba(palette.text))
+                            .text_size(px(12.))
+                            .shadow(vec![shadow(0x000000, 0.24, 8., 24.)])
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(ui_text(
+                                        self.locale.text("剩余额度明细", "Remaining quota"),
+                                    )),
+                            )
+                            .children(usage.iter().map(|usage| {
+                                div()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .child(codex_hud::quota_row(usage, dark))
+                            })),
+                    )
+                }
+            };
+            let panel = div()
+                .debug_selector(move || id.to_owned())
+                .relative()
+                .occlude()
+                .child(panel)
+                .children(footer_bounds_probe(id));
+            let anchor = if let Some(bounds) = popup.anchor {
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(bounds.bottom_left() + point(px(0.), px(6.)))
+            } else {
+                anchored().anchor(Corner::BottomRight).position(point(
+                    viewport.width - px(16.),
+                    viewport.height - px(16.),
+                ))
+            };
             return div()
                 .absolute()
                 .size_full()
                 .child(backdrop)
-                .child(
-                    anchored()
-                        .anchor(Corner::BottomRight)
-                        .position(point(viewport.width - px(8.), viewport.height - px(42.)))
-                        .child(deferred(self.handoff_panel(popup, window, cx).occlude()).with_priority(2)),
-                )
+                .child(deferred(anchor.snap_to_window().child(panel)).with_priority(2))
                 .into_any_element();
         }
         backdrop.into_any_element()

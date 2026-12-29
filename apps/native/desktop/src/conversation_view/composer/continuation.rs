@@ -107,6 +107,16 @@ pub(super) fn add_card_actions(entries: &mut Vec<Entry>, l: InterfaceLocale) {
         ("files", l.text("浏览项目文件","Browse project files"), ""),
         ("details", l.text("会话详情","Session details"), ""),
         (
+            "handoff",
+            l.text("交接当前现场", "Handoff session"),
+            l.text("带走摘要开新卡", "Carry summary to a new card"),
+        ),
+        (
+            "instructions",
+            l.text("项目指令", "Project instructions"),
+            l.text("查看或编辑指令文件", "View or edit instructions"),
+        ),
+        (
             "clear",
             l.text("清空上下文", "Clear context"),
             l.text("留在本卡", "Stay on this card"),
@@ -729,6 +739,18 @@ impl ConversationView {
         }
         if name=="details" {
             if let Some(open)=self.agent_card_action.clone(){open(AgentCardAction::Details,w,cx);}
+            return;
+        }
+        if name == "handoff" {
+            if let Some(open) = self.agent_card_action.clone() {
+                open(AgentCardAction::Handoff, w, cx);
+            }
+            return;
+        }
+        if name == "instructions" {
+            if let Some(open) = self.agent_card_action.clone() {
+                open(AgentCardAction::ProjectInstructions, w, cx);
+            }
             return;
         }
         if name == "new" {

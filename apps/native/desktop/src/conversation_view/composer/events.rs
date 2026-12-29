@@ -98,7 +98,9 @@ impl Composer {
                     || matches!(self.menu,Some(Menu::Browse)) && (
                         matches!(e.kind,Kind::Model | Kind::Permission | Kind::CopyReply)
                         || e.id == "card-action" && (e.native == "save-draft" && text.trim().is_empty() && self.tray.is_none()
-                            || e.native == "files" && !c.references))
+                            || e.native == "files" && !c.references
+                            || e.native == "handoff" && self.card.is_none()
+                            || e.native == "instructions" && self.project_instructions_name.is_none()))
                 {
                     return false;
                 }
@@ -153,6 +155,8 @@ impl Composer {
                     "project-file" | "dsh-goal" | "codex-goal" | "native-goal" => 1,
                     "compact" | "compact-task" => 2,
                     "card-action" if e.native=="dictate" => 0,
+                    "card-action" if e.native=="handoff" => 4,
+                    "card-action" if e.native=="instructions" => 5,
                     "card-action" if e.native=="clear" => 6,
                     "dsh-feedback" | "codex-feedback" => 7,
                     _ => 3,
@@ -731,6 +735,7 @@ impl ConversationView {
         self.strip_locale.text("先处理上方请求", "Respond to the request above first.")
     }
     pub(super) fn browse(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.context_popover_open = false;
         let open = self.composer.menu != Some(Menu::Browse);
         self.composer.close();
         if self.locked() {

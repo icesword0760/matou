@@ -99,7 +99,7 @@ struct DetachedCard {
     node: Value,
 }
 
-type TriggerBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+pub(super) type TriggerBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinkOpenTarget {
@@ -1773,11 +1773,8 @@ impl Workspace {
             Overlay::Egress => {
                 let bounds = self.egress_anchor(window, cx).get();
                 let position = bounds.map_or(
-                    point(
-                        window.viewport_size().width - px(8.),
-                        window.viewport_size().height - px(32.),
-                    ),
-                    |bounds| bounds.top_right() - point(px(0.), px(6.)),
+                    point(window.viewport_size().width - px(12.), px(54.)),
+                    |bounds| bounds.bottom_right() + point(px(0.), px(6.)),
                 );
                 let mut view = self.wiring.egress.view(
                     Some(&self.wiring.egress_status),
@@ -1798,7 +1795,7 @@ impl Workspace {
                 }
                 Some(
                     anchored()
-                        .anchor(Corner::BottomRight)
+                        .anchor(Corner::TopRight)
                         .position(position)
                         .snap_to_window()
                         .child(render_egress_panel(
@@ -2607,7 +2604,7 @@ impl Workspace {
             .relative()
             .capture_any_mouse_down(preserve_overlay_mouse_focus)
             .children(footer_bounds_probe("egress"))
-            .child(render_egress_chip_with_label(
+            .child(matou_native_desktop::egress_panel::render_egress_chip_topbar(
                 view.as_ref(),
                 self.skin(),
                 label,
@@ -4541,7 +4538,7 @@ fn agent_hud_mode(node: &Value) -> Option<&'static str> {
     }
 }
 
-fn measure_trigger(bounds: TriggerBounds) -> Canvas<()> {
+pub(super) fn measure_trigger(bounds: TriggerBounds) -> Canvas<()> {
     canvas(
         move |position, _, _| bounds.set(Some(position)),
         |_, _, _, _| {},
@@ -4622,7 +4619,11 @@ impl Render for DetachedCardView {
                     .update(cx, |owner, cx| {
                         owner.refresh_project_instructions(window, cx);
                         owner.dismiss_ineligible_account_overlay(window, cx);
-                        let hud = owner.terminal_hud(Some(&self.session_id), true, window, cx);
+                        let popovers = owner
+                            .footer_popovers
+                            .get(&window.window_handle())
+                            .is_some_and(|popup| owner.footer_popover_current(popup, window))
+                            .then(|| owner.footer_popover_overlay(window, cx).into_any_element());
                         let permissions = owner.detached_permission_overlay(window, cx);
                         let instructions = owner.project_instructions_overlay(window, cx);
                         let wiring = owner.render_wiring_overlay(window, cx);
@@ -4647,7 +4648,7 @@ impl Render for DetachedCardView {
                         let header = owner.status_header(id, strip.clone(), self.conversation.clone(), window, cx);
                         let egress = owner.render_card_egress(id, cx);
                         (
-                            hud,
+                            popovers,
                             permissions,
                             instructions,
                             wiring,
@@ -4662,8 +4663,8 @@ impl Render for DetachedCardView {
             })
             .flatten();
         let (hud, fault, environment, strip, header, egress) = match hud {
-            Some((hud, permissions, instructions, wiring, fault, environment, strip, header, egress)) => (
-                Some((hud, permissions, instructions, wiring)),
+            Some((popovers, permissions, instructions, wiring, fault, environment, strip, header, egress)) => (
+                Some((popovers, permissions, instructions, wiring)),
                 fault,
                 environment,
                 strip,
@@ -4768,37 +4769,12 @@ impl Render for DetachedCardView {
                 })
             })
             .children(strip);
-        if let Some((hud, permissions, instructions, wiring)) = hud {
+        if let Some((popovers, permissions, instructions, wiring)) = hud {
             root = root
-                .child(hud)
+                .children(popovers)
                 .children(permissions)
                 .children(instructions)
                 .children(wiring);
-        } else {
-            root = root.child(
-                div()
-                    .flex_none()
-                    .h(px(PERMISSION_FOOTER_HEIGHT))
-                    .border_t_1()
-                    .border_color(rgba(presentation.skin.palette.footer.top_line))
-                    .relative()
-                    .when(!presentation.skin.is_custom, |footer| {
-                        footer.bg(rgba(presentation.skin.palette.footer.background))
-                    })
-                    .when(presentation.skin.is_custom, |footer| {
-                        footer
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .child(paint_skin_fill(&presentation.skin.fills.footer_bg, 0.)),
-                            )
-                            .child(render_decoration_layers(
-                                &presentation.skin.decorations.footer,
-                                true,
-                            ))
-                    }),
-            );
         }
         root.when(unread, |root| {
             if presentation.skin.is_custom {

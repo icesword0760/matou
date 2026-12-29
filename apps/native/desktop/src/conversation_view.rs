@@ -137,6 +137,7 @@ pub enum AgentCardAction {
     Appearance,
     Language,
     Handoff,
+    ProjectInstructions,
     Branch(String, bool),
     Rename,
     Resume,
@@ -147,6 +148,14 @@ pub enum AgentCardAction {
     Close,
     OpenExternalUrl(String),
     Toast(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardContextHud {
+    pub percent: Option<f64>,
+    pub used_tokens: Option<u64>,
+    pub window_size: Option<u64>,
+    pub project_instructions_name: Option<String>,
 }
 
 pub struct ConversationView {
@@ -184,6 +193,9 @@ pub struct ConversationView {
     pub(super) request_scroll: ScrollHandle,
     pub(super) request_focus: Option<TimelineItemId>,
     pub(super) usage: Option<conversation_input::Usage>,
+    pub(crate) hud_context: CardContextHud,
+    pub(crate) context_popover_open: bool,
+    pub(crate) context_ring_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub(super) input: ConversationInput,
     pub(super) engine: EngineState,
     pub history_open: bool,
@@ -296,7 +308,47 @@ impl ConversationView {
             request_scroll: ScrollHandle::new(),
             request_focus: None,
             usage: None,
+            hud_context: CardContextHud::default(),
+            context_popover_open: false,
+            context_ring_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
+    }
+
+    pub fn set_card_hud(&mut self, hud: CardContextHud, cx: &mut Context<Self>) {
+        if self.hud_context != hud {
+            self.composer.project_instructions_name = hud.project_instructions_name.clone();
+            self.hud_context = hud;
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_context_popover(&mut self, cx: &mut Context<Self>) {
+        if self.context_popover_open {
+            self.context_popover_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn resolved_context_hud(&self) -> Option<(f64, Option<(u64, u64)>)> {
+        if let Some(percent) = self.hud_context.percent {
+            let tokens = self
+                .hud_context
+                .used_tokens
+                .zip(self.hud_context.window_size)
+                .or_else(|| match self.usage {
+                    Some(conversation_input::Usage::Context(used, size)) if size > 0 => {
+                        Some((used, size))
+                    }
+                    _ => None,
+                });
+            return Some((percent, tokens));
+        }
+        if let Some(conversation_input::Usage::Context(used, size)) = self.usage
+            && size > 0
+        {
+            return Some(((used as f64 / size as f64) * 100., Some((used, size))));
+        }
+        None
     }
 
     pub fn configure_status_strip(

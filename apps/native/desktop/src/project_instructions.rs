@@ -677,6 +677,74 @@ impl Workspace {
         );
     }
 
+    pub(super) fn project_instructions_filename_for(
+        &self,
+        id: &str,
+        window: &Window,
+    ) -> Option<String> {
+        self.project_instructions
+            .get(&window.window_handle())
+            .and_then(|state| state.filename_for(Some(id)))
+    }
+
+    pub(super) fn open_project_instructions_for(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = window.window_handle();
+        let already_matches = self
+            .project_instructions
+            .get(&handle)
+            .is_some_and(|state| state.target.session == id && state.path.is_some());
+        if !already_matches {
+            let Some(node) = self.hud_node(id) else {
+                return;
+            };
+            let Some(mode) = node["currentMode"].as_str() else {
+                return;
+            };
+            if filenames(mode).is_empty() || self.is_stopped_session(id) {
+                return;
+            }
+            let Some(cwd) = ["environment", "worktree"]
+                .into_iter()
+                .find_map(|key| trimmed_graph_text(&node[key]["path"]))
+                .or_else(|| {
+                    self.detached_session_for_window(handle)
+                        .is_none()
+                        .then_some(())
+                        .and(self.hierarchy.as_ref())
+                        .and_then(|hierarchy| hierarchy.execution_context.as_ref())
+                        .map(|context| context.cwd.as_str())
+                })
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| self.footer_cwd(id))
+            else {
+                return;
+            };
+            let Some(path) = discover(&cwd, mode) else {
+                return;
+            };
+            self.project_instructions.insert(
+                handle,
+                Instructions {
+                    target: Target {
+                        session: id.into(),
+                        cwd,
+                        mode: mode.into(),
+                    },
+                    path: Some(path),
+                    task: None,
+                    preview: None,
+                },
+            );
+        }
+        self.open_project_instructions(window, cx);
+    }
+
     pub(super) fn open_project_instructions(
         &mut self,
         window: &mut Window,

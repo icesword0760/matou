@@ -9864,11 +9864,10 @@ impl Workspace {
                 }
             }
             AgentCardAction::Handoff=>{
-                if self.footer_session(window)==Some(id) {
-                    self.toggle_footer_popover(FooterMenu::Handoff,window,cx);
-                } else {
-                    self.show_error_toast(self.locale.text("请在原卡的底栏打开交接。","Use Handoff in the original card."),cx);
-                }
+                self.toggle_footer_popover_for(id.to_owned(), FooterMenu::Handoff, None, window, cx);
+            }
+            AgentCardAction::ProjectInstructions=>{
+                self.open_project_instructions_for(id, window, cx);
             }
             AgentCardAction::AgentSettings | AgentCardAction::Preferences | AgentCardAction::Language
                 | AgentCardAction::Appearance | AgentCardAction::Diagnostics | AgentCardAction::MatouFeedback=>{
@@ -19265,6 +19264,7 @@ impl Workspace {
         #[cfg(target_os = "windows")]
         let bar = bar.pr(px(WINDOWS_CAPTION_CONTROLS_WIDTH + 8.));
         let bar = bar
+            .children(self.topbar_return_parent(&skin, &palette, window, cx))
             .child(tabs)
             .when(self.tab_overflow, |bar| bar.child(overflow_actions));
         #[cfg(target_os = "windows")]
@@ -19279,7 +19279,32 @@ impl Workspace {
                     .occlude(),
             )
         });
+        let topbar_divider = if skin.is_custom {
+            rgba(skin.palette.workspace.line)
+        } else if skin.topbar_is_dark() {
+            rgba(0xffffff22)
+        } else {
+            rgba(0x0000001a)
+        };
         bar.child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .mr(px(6.))
+                .child(self.egress_trigger_for(self.level_focus(), false, window, cx))
+                .child(self.footer_account_trigger(false, false, window, cx))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .ml(px(4.))
+                        .bg(topbar_divider),
+                ),
+        )
+        .child(
             self.button(
                 div()
                     .id("graph")
@@ -19966,44 +19991,349 @@ impl Workspace {
             .child(actions)
     }
 
+    fn topbar_return_parent(
+        &self,
+        skin: &ResolvedSkin,
+        palette: &matou_native_desktop::theme_tokens::ThemePalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        self.level_parent()?;
+        let locale = self.locale;
+        let (label, count) = self.breadcrumb_labels();
+        let label: SharedString = label.replace(['\r', '\n', '\t'], " ").into();
+        let count: SharedString = count.into();
+        let return_tip: SharedString = format!(
+            "{}{}",
+            locale.text("返回父会话：", "Back to the parent session: "),
+            label
+        )
+        .into();
+        let (fg, count_fg, bg, hover_bg) = if skin.is_custom {
+            (
+                rgba(skin.topbar_ext.icon),
+                rgba(skin.palette.workspace.muted),
+                rgba(skin.topbar_ext.tab_hover_bg),
+                rgba(skin.topbar_ext.add_hover_bg),
+            )
+        } else if skin.topbar_is_dark() {
+            (
+                rgba(palette.tabs.active_text),
+                rgba(0x8b949eff),
+                rgba(0xffffff12),
+                rgba(0xffffff20),
+            )
+        } else {
+            (
+                rgba(palette.tabs.active_text),
+                rgba(0x6b7280ff),
+                rgba(0x0000000d),
+                rgba(0x00000018),
+            )
+        };
+        Some(
+            self.button(
+                div()
+                    .children(footer_bounds_probe("return"))
+                    .id("session-return-parent")
+                    .flex_none()
+                    .h(px(28.))
+                    .max_w(px(210.))
+                    .mr(px(8.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .bg(bg)
+                    .text_size(px(11.5))
+                    .text_color(fg)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .hover(move |style| style.bg(hover_bg))
+                    .child(div().flex_none().mr(px(5.)).text_size(px(13.)).child("←"))
+                    .child(
+                        div()
+                            .children(footer_bounds_probe("label"))
+                            .id("footer-breadcrumb-label")
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(footer_text("label", label)),
+                    )
+                    .child(
+                        div()
+                            .children(footer_bounds_probe("count"))
+                            .id("footer-breadcrumb-count")
+                            .flex_none()
+                            .ml(px(4.))
+                            .whitespace_nowrap()
+                            .text_color(count_fg)
+                            .child(footer_text("count", count)),
+                    ),
+                &self.control_focus["session-return-parent"],
+                |this, window, cx| this.return_to_parent(window, cx),
+                cx,
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "left" | "up") {
+                    cx.stop_propagation();
+                    this.return_to_parent(window, cx);
+                }
+            }))
+            .tooltip(move |_, cx| cx.new(|_| CardTooltip(return_tip.clone())).into()),
+        )
+    }
+
     fn card_environment_badges(
         &self,
         id: &str,
         node: &Value,
         width: f32,
         skin: &ResolvedSkin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Div> {
-        // Match the reference card-width breakpoints before allocating header space.
-        let git = (width > 500.)
-            .then(|| FooterGit::projected(node, None, self.locale))
-            .flatten()
-            .filter(|git| git.available);
-        let shared = width > 420. && node["sharedWorkingDirectory"] == true;
-        if git.is_none() && !shared {
+        let live = self.live_agent_hud(id);
+        let git = FooterGit::projected(node, live, self.locale).filter(|git| git.available);
+        let fields = self.footer_fields_for(id);
+        let shared = node["sharedWorkingDirectory"] == true;
+        let env = fields.as_ref().and_then(|f| f.environment.as_ref());
+        if git.is_none() && !shared && env.is_none() {
             return None;
         }
         let dark = skin.card_header_is_dark();
-        let badge = |kind, label: String, title: String, text, background| {
-            let id = format!("card-{kind}-{id}");
+        let active_popup = self
+            .footer_popovers
+            .get(&window.window_handle())
+            .filter(|popup| popup.session == id && self.footer_popover_current(popup, window))
+            .map(|popup| popup.menu);
+        let git_max_w = if width > 500. {
+            132.
+        } else if width > 380. {
+            96.
+        } else {
+            68.
+        };
+        let env_max_w = if width > 440. { 112. } else { 72. };
+        let git_badge = git.map(|git| {
+            let open = active_popup == Some(FooterMenu::Git);
+            let bounds_key = SharedString::from(format!("card-git-bounds-{id}"));
+            let bounds = window
+                .use_keyed_state(bounds_key, cx, |_, _| {
+                    workspace_wiring::TriggerBounds::default()
+                })
+                .read(cx)
+                .clone();
+            let click_bounds = bounds.clone();
+            let session_id = id.to_owned();
+            let badge_id = format!("card-git-{id}");
+            let title = git.title;
+            let text = if skin.is_custom {
+                skin.card_states.env_pill_text
+            } else if dark {
+                0xd2deefd8
+            } else {
+                0x4a5568ff
+            };
+            let background = if open {
+                if skin.is_custom {
+                    skin.popover.selected_bg
+                } else if dark {
+                    0x58a6ff33
+                } else {
+                    0x2563eb22
+                }
+            } else if skin.is_custom {
+                skin.card_states.env_pill_bg
+            } else if dark {
+                0xffffff12
+            } else {
+                0xedf0f4ff
+            };
+            let hover_bg = if skin.is_custom {
+                skin.popover.hover_bg
+            } else if dark {
+                0xffffff20
+            } else {
+                0xe2e7eeff
+            };
             div()
-                .id(SharedString::from(id.clone()))
+                .id(SharedString::from(badge_id.clone()))
                 .relative()
                 .flex_shrink()
                 .min_w_0()
-                .max_w(px(120.))
-                .px(px(5.))
+                .max_w(px(git_max_w))
+                .px(px(6.))
                 .py(px(2.))
                 .rounded(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(3.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(8.))
+                .text_size(px(9.5))
                 .line_height(relative(1.2))
                 .text_color(rgba(text))
                 .bg(rgba(background))
-                .child(ui_text(label))
-                .children(workspace_wiring::wiring_probe_bounds(id))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgba(hover_bg)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_footer_popover_for(
+                        session_id.clone(),
+                        FooterMenu::Git,
+                        click_bounds.get(),
+                        window,
+                        cx,
+                    );
+                }))
+                .child(
+                    svg()
+                        .path("icons/git-branch.svg")
+                        .size(px(10.))
+                        .flex_none()
+                        .text_color(rgba(text)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(ui_text(git.label)),
+                )
+                .child(workspace_wiring::measure_trigger(bounds))
+                .children(workspace_wiring::wiring_probe_bounds(badge_id))
                 .tooltip(move |_, cx| cx.new(|_| CardTooltip(title.clone().into())).into())
+        });
+        let env_badge = if shared || env.is_some() {
+            let open = active_popup == Some(FooterMenu::Environment);
+            let bounds_key = SharedString::from(format!("card-env-bounds-{id}"));
+            let bounds = window
+                .use_keyed_state(bounds_key, cx, |_, _| {
+                    workspace_wiring::TriggerBounds::default()
+                })
+                .read(cx)
+                .clone();
+            let click_bounds = bounds.clone();
+            let session_id = id.to_owned();
+            let (badge_id, label, tip, text, background) = if shared {
+                let full = self.locale.text("共享工作目录", "Shared directory");
+                let short = if width < 380. {
+                    self.locale.text("共享", "Shared")
+                } else {
+                    full
+                };
+                (
+                    format!("card-shared-{id}"),
+                    short.to_owned(),
+                    full.to_owned(),
+                    if skin.is_custom {
+                        skin.card_states.env_pill_text
+                    } else if dark {
+                        0xe0ad55ff
+                    } else {
+                        0x936410ff
+                    },
+                    if open {
+                        if skin.is_custom {
+                            skin.popover.selected_bg
+                        } else if dark {
+                            0xe0ad5538
+                        } else {
+                            0xfde68aff
+                        }
+                    } else if skin.is_custom {
+                        skin.card_states.env_pill_bg
+                    } else if dark {
+                        0xe0ad551c
+                    } else {
+                        0xfff4d9ff
+                    },
+                )
+            } else if let Some(environment) = env {
+                let label = if environment.local_icon {
+                    self.locale.text("本地目录", "Local").to_owned()
+                } else {
+                    environment.label.to_owned()
+                };
+                let tip = format!(
+                    "{}: {}",
+                    self.locale.text("运行环境", "Environment"),
+                    label
+                );
+                let text = if skin.is_custom {
+                    skin.card_states.env_pill_text
+                } else if environment.local_icon {
+                    if dark { 0xd2deefd8 } else { 0x4a5568ff }
+                } else {
+                    (environment.color << 8) | 0xff
+                };
+                let background = if open {
+                    if skin.is_custom {
+                        skin.popover.selected_bg
+                    } else if dark {
+                        0x58a6ff33
+                    } else {
+                        0x2563eb22
+                    }
+                } else if skin.is_custom {
+                    skin.card_states.env_pill_bg
+                } else if dark {
+                    0xffffff12
+                } else {
+                    0xedf0f4ff
+                };
+                (format!("card-env-{id}"), label, tip, text, background)
+            } else {
+                unreachable!()
+            };
+            let hover_bg = if skin.is_custom {
+                skin.popover.hover_bg
+            } else if dark {
+                0xffffff20
+            } else {
+                0xe2e7eeff
+            };
+            Some(
+                div()
+                    .id(SharedString::from(badge_id.clone()))
+                    .relative()
+                    .flex_shrink()
+                    .min_w_0()
+                    .max_w(px(env_max_w))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(9.5))
+                    .line_height(relative(1.2))
+                    .text_color(rgba(text))
+                    .bg(rgba(background))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgba(hover_bg)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_footer_popover_for(
+                            session_id.clone(),
+                            FooterMenu::Environment,
+                            click_bounds.get(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(ui_text(label))
+                    .child(workspace_wiring::measure_trigger(bounds))
+                    .children(workspace_wiring::wiring_probe_bounds(badge_id))
+                    .tooltip(move |_, cx| cx.new(|_| CardTooltip(tip.clone().into())).into()),
+            )
+        } else {
+            None
         };
         Some(
             div()
@@ -20013,42 +20343,9 @@ impl Workspace {
                 .overflow_hidden()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .children(git.map(|git| {
-                    badge(
-                        "git",
-                        git.label,
-                        git.title,
-                        if skin.is_custom {
-                            skin.card_states.env_pill_text
-                        } else {
-                            if dark { 0xd2deefb8 } else { 0x596577ff }
-                        },
-                        if skin.is_custom {
-                            skin.card_states.env_pill_bg
-                        } else {
-                            if dark { 0xffffff0e } else { 0xedf0f4ff }
-                        },
-                    )
-                }))
-                .children(shared.then(|| {
-                    let label = self.locale.text("共享工作目录", "Shared directory");
-                    badge(
-                        "shared",
-                        label.into(),
-                        label.into(),
-                        if skin.is_custom {
-                            skin.card_states.env_pill_text
-                        } else {
-                            if dark { 0xe0ad55ff } else { 0x936410ff }
-                        },
-                        if skin.is_custom {
-                            skin.card_states.env_pill_bg
-                        } else {
-                            if dark { 0xe0ad551c } else { 0xfff4d9ff }
-                        },
-                    )
-                })),
+                .gap(px(6.))
+                .children(git_badge)
+                .children(env_badge),
         )
     }
 
@@ -26034,8 +26331,9 @@ impl Render for Workspace {
                         unread,
                         display_mark,
                         display_loading,
-                        node.filter(|_| !in_split)
-                            .and_then(|node| self.card_environment_badges(id, node, width, &skin)),
+                        node.and_then(|node| {
+                            self.card_environment_badges(id, node, width, &skin, window, cx)
+                        }),
                         notification_badge(),
                     )
                     .id(SharedString::from(format!("session-header-{id}")))
@@ -26480,7 +26778,7 @@ impl Render for Workspace {
                 div()
                     .absolute()
                     .left(px(16.))
-                    .bottom(px(52.))
+                    .bottom(px(16.))
                     .max_w(window.viewport_size().width - px(32.))
                     .flex()
                     .flex_col()
@@ -26532,7 +26830,7 @@ impl Render for Workspace {
                     )
                     )
                     .when(self.memory_hint_details, |v| v.child(div().text_color(rgba(colors.muted))
-                        .child(self.locale.text("首次跨 Agent 开新卡时静默显示一行，不打断工作流。底栏「交接 ↗」负责这一次工作现场，「设置 → 记忆」负责长期项目知识。","Handoff carries the current task. Settings → Memory manages long-term project knowledge."))))
+                        .child(self.locale.text("首次跨 Agent 开新卡时静默显示一行，不打断工作流。输入框「+」里的「交接当前现场」负责这一次工作现场，「设置 → 记忆」负责长期项目知识。","Handoff carries the current task. Settings → Memory manages long-term project knowledge."))))
             });
         let toast = self.task_toast.as_ref().map(|text| {
             let (border, background, color) = if self.task_toast_error {
@@ -26657,9 +26955,7 @@ impl Render for Workspace {
                                 owner.update(cx, |view, cx| view.render_right_drawer(name, window, cx))
                             })))
                             .when(!showing_board, |stage| {
-                                stage
-                                    .children(self.search_bar(cx))
-                                    .child(self.footer(window, cx))
+                                stage.children(self.search_bar(cx))
                             })
                             .children(connection_status.map(|status| {
                                 div()
@@ -26742,6 +27038,7 @@ impl Render for Workspace {
                     .map(|message| fork_readiness_toast(message, self.skin().as_ref())),
             )
             .children(window_overlay)
+            .children(self.active_footer_popover_overlay(window, cx))
             .children(self.project_instructions_overlay(window, cx))
             .children(self.render_wiring_overlay(window, cx))
             .children(permission_toast);
@@ -33156,6 +33453,34 @@ mod sidebar_tests {
         host.update(&mut app, |v, _, _| {
             assert!(matches!(v.dialog, Some(TabDialog::RenameTask { .. })));
             assert!(!v.sidebar_search_open);
+        })
+        .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn hud_scheme_b_removes_bottom_hud_and_mounts_topbar_globals() {
+        let mut app = TestAppContext::single();
+        let host = open(&mut app);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(1280.), px(720.)));
+        let bounds = workspace_wiring::capture_wiring_bounds(|| {
+            visual.update(|w, cx| w.draw(cx).clear());
+        });
+        let topbar = bounds.get("scene-bar").copied().expect("topbar must render");
+        let account = bounds
+            .get("footer-account")
+            .copied()
+            .expect("Claude account trigger must render in topbar");
+        assert!(
+            account.top() >= topbar.top() && account.bottom() <= topbar.bottom(),
+            "Claude account trigger must sit inside the top bar: account={account:?} topbar={topbar:?}"
+        );
+        host.update(&mut app, |v, w, _| {
+            assert!(
+                v.account_footer_visible(w),
+                "Claude accounts must be globally accessible from the main window topbar"
+            );
         })
         .unwrap();
     }

@@ -61,6 +61,8 @@ fn command_icon(entry: &Entry, color: u32) -> AnyElement {
                 "clear" => "icons/history.svg",
                 "files" | "open" | "projects" | "workspace" | "artifact" | "ide" => "icons/folder.svg",
                 "details" => "icons/graph-ring.svg",
+                "handoff" => "icons/copy-plus.svg",
+                "instructions" => "icons/book-open.svg",
                 "save-draft" => "icons/document.svg",
                 "side" | "btw" => "icons/layers.svg",
                 "rename" => "icons/pencil.svg",
@@ -670,8 +672,413 @@ impl ConversationView {
         let (name, effort) = self.model_caption(value);
         let model = (12. + measure(name, FontWeight::NORMAL) + 4. + 12.
             + effort.map_or(0., |v| 4. + measure(v, FontWeight::NORMAL).min(85.))).min(360.);
-        let needed = left + 12. + model + actions as f32 * (gap + 34.);
+        let ring = if self.preferences.context && self.resolved_context_hud().is_some() {
+            58.
+        } else {
+            0.
+        };
+        let needed = left + 12. + model + ring + actions as f32 * (gap + 34.);
         self.setting(Kind::Model, value, needed > self.composer_width() - 16., cx)
+    }
+
+    pub(crate) fn composer_context_ring(
+        &self,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.preferences.context {
+            return None;
+        }
+        let (percent, tokens) = self.resolved_context_hud()?;
+        let clamped = percent.clamp(0., 100.);
+        let label = format!("{}%", clamped.round() as u64);
+        let style = ConversationStyle::resolve(&self.skin);
+        let dark = self.skin.popover_is_dark();
+        let (ring_color, text_color, track_color) = if clamped >= 85. {
+            let danger = if self.skin.is_custom {
+                rgba(self.skin.popover.danger_text)
+            } else if dark {
+                rgb(0xf47067)
+            } else {
+                rgb(0xdc2626)
+            };
+            (danger, danger, rgba(style.border_l2))
+        } else if clamped >= 68. {
+            let warn = if dark { rgb(0xe0ad55) } else { rgb(0xc27803) };
+            (warn, warn, rgba(style.border_l2))
+        } else {
+            let accent = if self.skin.is_custom {
+                rgba(self.skin.palette.footer.usage_accent)
+            } else {
+                rgba(style.send_bg)
+            };
+            (accent, rgba(style.secondary), rgba(style.border_l2))
+        };
+        let format_tokens = |n: u64| -> String {
+            if n >= 1_000_000 {
+                format!("{:.1}M", n as f64 / 1_000_000.)
+            } else if n >= 1_000 {
+                format!("{}K", (n + 500) / 1_000)
+            } else {
+                n.to_string()
+            }
+        };
+        let token_line = tokens.map(|(used, size)| {
+            format!("{} / {} tokens", format_tokens(used), format_tokens(size))
+        });
+        let tooltip: SharedString = match &token_line {
+            Some(line) => format!("{} {label} · {line}", self.strip_locale.text("上下文", "Context")).into(),
+            None => format!("{} {label}", self.strip_locale.text("上下文", "Context")).into(),
+        };
+        let ring = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let center = bounds.center();
+                let radius = px(4.75);
+                let paint = |window: &mut Window, start: f32, sweep: f32, color: Rgba| {
+                    if !(sweep > 0.) {
+                        return;
+                    }
+                    let at = |angle: f32| center + point(radius * angle.cos(), radius * angle.sin());
+                    let segments = (sweep / std::f32::consts::FRAC_PI_2).ceil().max(1.) as usize;
+                    let step = sweep / segments as f32;
+                    let mut path = PathBuilder::stroke(px(1.5));
+                    path.move_to(at(start));
+                    for idx in 0..segments {
+                        path.arc_to(
+                            point(radius, radius),
+                            px(0.),
+                            false,
+                            true,
+                            at(start + step * (idx + 1) as f32),
+                        );
+                    }
+                    if let Ok(built) = path.build() {
+                        window.paint_path(built, color);
+                    }
+                };
+                paint(window, -std::f32::consts::FRAC_PI_2, std::f32::consts::TAU, track_color);
+                let fraction = (clamped / 100.) as f32;
+                if fraction > 0. {
+                    paint(
+                        window,
+                        -std::f32::consts::FRAC_PI_2,
+                        std::f32::consts::TAU * fraction,
+                        ring_color,
+                    );
+                }
+            },
+        )
+        .size(px(11.))
+        .flex_none();
+
+        let open = self.context_popover_open;
+        let ring_bounds = self.context_ring_bounds.clone();
+
+        Some(
+            div()
+                .id("composer-context-ring")
+                .debug_selector(|| "composer-context-ring".into())
+                .relative()
+                .flex_none()
+                .h(px(26.))
+                .px(px(7.))
+                .rounded(px(999.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .text_color(text_color)
+                .when(open, |btn| btn.bg(rgba(style.selector_hover)))
+                .hover(move |s| s.bg(rgba(style.selector_hover)))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.context_popover_open = !v.context_popover_open;
+                    if v.context_popover_open {
+                        v.composer.close();
+                    }
+                    cx.notify();
+                }))
+                .tooltip(move |w, cx| {
+                    crate::conversation_input::wrapped_tooltip(tooltip.clone(), px(240.), w, cx)
+                })
+                .child(ring)
+                .child(label)
+                .child(
+                    canvas(
+                        move |bounds, _, _| ring_bounds.set(Some(bounds)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                ),
+        )
+    }
+
+    pub(crate) fn composer_context_popover(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.context_popover_open || !self.preferences.context {
+            return None;
+        }
+        let (percent, tokens) = self.resolved_context_hud()?;
+        let clamped = percent.clamp(0., 100.);
+        let label = format!("{}%", clamped.round() as u64);
+        let style = ConversationStyle::resolve(&self.skin);
+        let dark = self.skin.popover_is_dark();
+        let (ring_color, text_color, track_color) = if clamped >= 85. {
+            let danger = if self.skin.is_custom {
+                rgba(self.skin.popover.danger_text)
+            } else if dark {
+                rgb(0xf47067)
+            } else {
+                rgb(0xdc2626)
+            };
+            (danger, danger, rgba(style.border_l2))
+        } else if clamped >= 68. {
+            let warn = if dark { rgb(0xe0ad55) } else { rgb(0xc27803) };
+            (warn, warn, rgba(style.border_l2))
+        } else {
+            let accent = if self.skin.is_custom {
+                rgba(self.skin.palette.footer.usage_accent)
+            } else {
+                rgba(style.send_bg)
+            };
+            (accent, rgba(style.secondary), rgba(style.border_l2))
+        };
+        let format_tokens = |n: u64| -> String {
+            if n >= 1_000_000 {
+                format!("{:.1}M", n as f64 / 1_000_000.)
+            } else if n >= 1_000 {
+                format!("{}K", (n + 500) / 1_000)
+            } else {
+                n.to_string()
+            }
+        };
+        let token_line = tokens.map(|(used, size)| {
+            format!("{} / {} tokens", format_tokens(used), format_tokens(size))
+        });
+        let locale = self.strip_locale;
+        let outside_bounds = self.context_ring_bounds.clone();
+        let compact_key = self.composer.catalog.as_ref().and_then(|c| {
+            c.entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| {
+                    matches!(e.id.as_str(), "compact" | "compact-task")
+                        && e.disabled.is_none()
+                        && !e.exact_only
+                })
+                .map(|(i, _)| self.composer.key(i))
+        });
+        let can_handoff = self.agent_card_action.is_some() && !self.strip_read_only;
+        let pop_bg = if self.skin.is_custom {
+            rgba(self.skin.popover.background)
+        } else if dark {
+            rgb(0x1c2128)
+        } else {
+            rgb(0xffffff)
+        };
+        let pop_border = if self.skin.is_custom {
+            rgba(self.skin.popover.border)
+        } else if dark {
+            rgb(0x30363d)
+        } else {
+            rgb(0xd8dee4)
+        };
+        let pop_text = if self.skin.is_custom {
+            rgba(self.skin.popover.text)
+        } else if dark {
+            rgb(0xe6edf3)
+        } else {
+            rgb(0x1f2328)
+        };
+        let pop_muted = if self.skin.is_custom {
+            rgba(self.skin.popover.muted)
+        } else if dark {
+            rgb(0x8b949e)
+        } else {
+            rgb(0x656d76)
+        };
+        let btn_hover = if self.skin.is_custom {
+            rgba(self.skin.popover.hover_bg)
+        } else if dark {
+            rgba(0xffffff14)
+        } else {
+            rgba(0x0000000c)
+        };
+        let action_style = ButtonCustomVariant::new(cx)
+            .color(rgba(0).into())
+            .foreground(pop_text.into())
+            .border(pop_border.into())
+            .hover(btn_hover.into())
+            .active(btn_hover.into())
+            .shadow(false);
+        let bar_width = (clamped / 100.0) as f32;
+        Some(
+            div()
+                .id("composer-context-popover")
+                .debug_selector(|| "composer-context-popover".into())
+                .absolute()
+                .bottom(relative(1.))
+                .right(px(8.))
+                .mb(px(8.))
+                .w(px(244.))
+                .p(px(12.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pop_border)
+                .bg(pop_bg)
+                .text_color(pop_text)
+                .text_size(px(12.))
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_mouse_down_out(cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                    if outside_bounds
+                        .get()
+                        .is_some_and(|bounds| bounds.contains(&e.position))
+                    {
+                        return;
+                    }
+                    v.context_popover_open = false;
+                    cx.notify();
+                }))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(locale.text("上下文占用", "Context usage")),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_color)
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded(px(999.))
+                        .bg(track_color)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(bar_width))
+                                .rounded(px(999.))
+                                .bg(ring_color),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(pop_muted)
+                        .child(token_line.unwrap_or_else(|| {
+                            locale
+                                .text("按会话上报比例估算", "Estimated from session usage")
+                                .to_owned()
+                        })),
+                )
+                .when(clamped >= 75., |panel| {
+                    panel.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(ring_color)
+                            .child(locale.text(
+                                "占用较高，建议压缩或交接现场",
+                                "High usage — consider compacting or handing off",
+                            )),
+                    )
+                })
+                .when(compact_key.is_some() || can_handoff, |panel| {
+                    panel.child(
+                        div()
+                            .pt(px(6.))
+                            .border_t_1()
+                            .border_color(pop_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(compact_key, |row, key| {
+                                row.child(
+                                    Button::new("composer-context-compact")
+                                        .debug_selector(|| "composer-context-compact".into())
+                                        .custom(action_style)
+                                        .flex_1()
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .child(locale.text("压缩上下文", "Compact"))
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.context_popover_open = false;
+                                            let target = if key.id == "compact-task" {
+                                                Key {
+                                                    id: "compact".into(),
+                                                    ..key.clone()
+                                                }
+                                            } else {
+                                                key.clone()
+                                            };
+                                            if let Some(entry) = v.composer.lookup(&target).cloned() {
+                                                v.composer.close();
+                                                v.composer.feedback = None;
+                                                v.select_choice(
+                                                    Choice {
+                                                        native: entry.native,
+                                                        key: target,
+                                                        token: None,
+                                                        use_body: true,
+                                                    },
+                                                    cx,
+                                                );
+                                                w.focus(&v.input.focus);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(can_handoff, |row| {
+                                row.child(
+                                    Button::new("composer-context-handoff")
+                                        .debug_selector(|| "composer-context-handoff".into())
+                                        .custom(action_style)
+                                        .flex_1()
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .child(locale.text("交接现场 ↗", "Handoff ↗"))
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                            v.context_popover_open = false;
+                                            if let Some(open) = v.agent_card_action.clone() {
+                                                open(
+                                                    crate::conversation_view::AgentCardAction::Handoff,
+                                                    w,
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                }),
+        )
     }
     pub(crate) fn composer_tools(&self, cx: &mut Context<Self>) -> Option<Div> {
         let c = self.composer.catalog.as_ref()?;
@@ -1217,10 +1624,22 @@ impl ConversationView {
                 add(None, spacer(n));
             }
             let key = self.composer.row_key(i);
+            let dynamic_label;
             let mode_label = if matches!(menu, Menu::Browse) {
                 match e.id.as_str() {
                     "session-plan" => locale.text("计划模式","Plan mode"),
                     _ if key.is_goal() => locale.text("目标模式","Goal mode"),
+                    "card-action" if e.native == "instructions" => {
+                        if let Some(name) = self.hud_context.project_instructions_name.as_deref() {
+                            dynamic_label = format!(
+                                "{} ({name})",
+                                locale.text("项目指令", "Project instructions")
+                            );
+                            dynamic_label.as_str()
+                        } else {
+                            &e.label
+                        }
+                    }
                     _ => &e.label,
                 }
             } else { &e.label };

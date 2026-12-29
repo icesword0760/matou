@@ -1482,11 +1482,24 @@ mod egress_ui {
     }
 
     fn egress_chip_colors(tone: EgressTone, skin: &ResolvedSkin) -> (Rgba, Rgba, Rgba, bool) {
+        egress_chip_colors_for_surface(tone, skin, false)
+    }
+
+    fn egress_chip_colors_for_surface(
+        tone: EgressTone,
+        skin: &ResolvedSkin,
+        topbar: bool,
+    ) -> (Rgba, Rgba, Rgba, bool) {
         if skin.is_custom {
             let palette = EgressPalette::new(skin);
+            let neutral_text = if topbar {
+                rgba(skin.topbar_ext.icon)
+            } else {
+                rgba(skin.palette.footer.text)
+            };
             return match tone {
                 EgressTone::Neutral | EgressTone::Ok => (
-                    rgba(skin.palette.footer.text),
+                    neutral_text,
                     rgba(0),
                     rgba(0),
                     tone == EgressTone::Ok,
@@ -1496,7 +1509,11 @@ mod egress_ui {
                 EgressTone::DangerOutline => (palette.danger, rgba(0), palette.danger, false),
             };
         }
-        let dark = skin.popover_is_dark();
+        let dark = if topbar {
+            skin.topbar_is_dark()
+        } else {
+            skin.popover_is_dark()
+        };
         match tone {
             EgressTone::Neutral => (
                 if dark { rgb(0x8b949e) } else { rgb(0x606572) },
@@ -1559,12 +1576,43 @@ mod egress_ui {
         label: Option<impl IntoElement>,
         on_action: Rc<dyn Fn(EgressAction, &mut Window, &mut App)>,
     ) -> AnyElement {
+        render_egress_chip_inner(view, skin, label, false, on_action)
+    }
+
+    pub fn render_egress_chip_topbar(
+        view: Option<&EgressChipView>,
+        skin: &ResolvedSkin,
+        label: Option<impl IntoElement>,
+        on_action: Rc<dyn Fn(EgressAction, &mut Window, &mut App)>,
+    ) -> AnyElement {
+        render_egress_chip_inner(view, skin, label, true, on_action)
+    }
+
+    fn render_egress_chip_inner(
+        view: Option<&EgressChipView>,
+        skin: &ResolvedSkin,
+        label: Option<impl IntoElement>,
+        topbar: bool,
+        on_action: Rc<dyn Fn(EgressAction, &mut Window, &mut App)>,
+    ) -> AnyElement {
         let Some(view) = view else {
             return Empty.into_any_element();
         };
-        let (text, background, border, ok_dot) = egress_chip_colors(view.tone, skin);
+        let (text, background, border, ok_dot) =
+            egress_chip_colors_for_surface(view.tone, skin, topbar);
+        let hover_bg = if topbar {
+            if skin.is_custom {
+                rgba(skin.topbar_ext.tab_hover_bg)
+            } else if skin.topbar_is_dark() {
+                rgba(0xffffff14)
+            } else {
+                rgba(0x0000000f)
+            }
+        } else {
+            background
+        };
         let dot = || {
-            div().size(px(5.)).flex_none().rounded_full().bg(if ok_dot {
+            div().size(px(6.)).flex_none().rounded_full().bg(if ok_dot {
                 rgba(egress_ok_dot(skin))
             } else {
                 text
@@ -1578,21 +1626,26 @@ mod egress_ui {
             .flex()
             .items_center()
             .gap(px(5.))
-            .px(px(if ok_dot { 4. } else { 7. }))
+            .h(px(if topbar { 26. } else { 20. }))
+            .px(px(if topbar { 7. } else if ok_dot { 4. } else { 7. }))
             .py(px(2.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .border_1()
             .border_color(border)
             .bg(background)
             .text_color(text)
-            .text_size(px(10.))
+            .text_size(px(if topbar { 11.5 } else { 10. }))
             .line_height(px(14.))
             .whitespace_nowrap()
             .max_w(px(220.))
             .cursor_pointer()
-            .children((!ok_dot).then(dot))
+            .when(topbar, |chip| {
+                chip.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .hover(move |style| style.bg(hover_bg))
+            })
+            .children((topbar || !ok_dot).then(dot))
             .children(label.map(|label| div().flex_1().min_w_0().truncate().child(label)))
-            .children(ok_dot.then(dot))
+            .children((!topbar && ok_dot).then(dot))
             .on_click(move |_, window, cx| {
                 on_action(EgressAction::TogglePanel, window, cx);
             })
@@ -2637,7 +2690,8 @@ mod egress_ui {
 }
 
 pub use egress_ui::{
-    render_egress_banner, render_egress_chip, render_egress_chip_with_label, render_egress_panel,
+    render_egress_banner, render_egress_chip, render_egress_chip_topbar,
+    render_egress_chip_with_label, render_egress_panel,
 };
 
 #[cfg(test)]

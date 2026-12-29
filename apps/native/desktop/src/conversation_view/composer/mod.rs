@@ -243,6 +243,7 @@ pub(crate) struct Composer {
     blur: Option<Subscription>,
     pub(crate) request: Option<Arc<dyn Fn(ComposerRequest) -> bool>>,
     pub(crate) card: Option<String>,
+    pub(crate) project_instructions_name: Option<String>,
     vim: crate::rename_input::composer_vim::Mode,
     reply: Option<copy::Reply>,
     drawer: DrawerHost,

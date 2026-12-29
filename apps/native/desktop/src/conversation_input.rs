@@ -1124,6 +1124,7 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                                 .items_center()
                                 .ml_auto()
                                 .gap(px(view.composer_control_gap()))
+                                .children(view.composer_context_ring(window, cx))
                                 .children(view.composer_model(window, trailing_actions, cx))
                                 .when(engine_busy || view.input.stopping, |row| {
                                     row.child(stop_button)
@@ -1147,6 +1148,7 @@ pub(super) fn render(view: &ConversationView, window: &Window, cx: &mut Context<
                                 }),
                         ),
                 )
+                .children(view.composer_context_popover(cx))
                 .children(view.composer_menu(window, trailing_actions, cx)),
         )
         .child(
