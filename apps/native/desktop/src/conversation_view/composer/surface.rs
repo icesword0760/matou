@@ -803,8 +803,15 @@ impl ConversationView {
                     }
                     cx.notify();
                 }))
-                .tooltip(move |w, cx| {
-                    crate::conversation_input::wrapped_tooltip(tooltip.clone(), px(240.), w, cx)
+                .when(!open, |btn| {
+                    btn.tooltip(move |w, cx| {
+                        crate::conversation_input::wrapped_tooltip(
+                            tooltip.clone(),
+                            px(240.),
+                            w,
+                            cx,
+                        )
+                    })
                 })
                 .child(ring)
                 .child(label)

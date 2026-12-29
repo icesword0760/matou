@@ -20131,7 +20131,9 @@ impl Workspace {
             let session_id = id.to_owned();
             let badge_id = format!("card-git-{id}");
             let title = git.title;
-            let text = if skin.is_custom {
+            let text = if open && skin.is_custom {
+                skin.popover.selected_text
+            } else if skin.is_custom {
                 skin.card_states.env_pill_text
             } else if dark {
                 0xd2deefd8
@@ -20207,7 +20209,9 @@ impl Workspace {
                 )
                 .child(workspace_wiring::measure_trigger(bounds))
                 .children(workspace_wiring::wiring_probe_bounds(badge_id))
-                .tooltip(move |_, cx| cx.new(|_| CardTooltip(title.clone().into())).into())
+                .when(!open, |el| {
+                    el.tooltip(move |_, cx| cx.new(|_| CardTooltip(title.clone().into())).into())
+                })
         });
         let env_badge = if shared || env.is_some() {
             let open = active_popup == Some(FooterMenu::Environment);
@@ -20231,7 +20235,9 @@ impl Workspace {
                     format!("card-shared-{id}"),
                     short.to_owned(),
                     full.to_owned(),
-                    if skin.is_custom {
+                    if open && skin.is_custom {
+                        skin.popover.selected_text
+                    } else if skin.is_custom {
                         skin.card_states.env_pill_text
                     } else if dark {
                         0xe0ad55ff
@@ -20265,7 +20271,9 @@ impl Workspace {
                     self.locale.text("运行环境", "Environment"),
                     label
                 );
-                let text = if skin.is_custom {
+                let text = if open && skin.is_custom {
+                    skin.popover.selected_text
+                } else if skin.is_custom {
                     skin.card_states.env_pill_text
                 } else if environment.local_icon {
                     if dark { 0xd2deefd8 } else { 0x4a5568ff }
@@ -20330,7 +20338,9 @@ impl Workspace {
                     .child(ui_text(label))
                     .child(workspace_wiring::measure_trigger(bounds))
                     .children(workspace_wiring::wiring_probe_bounds(badge_id))
-                    .tooltip(move |_, cx| cx.new(|_| CardTooltip(tip.clone().into())).into()),
+                    .when(!open, |el| {
+                        el.tooltip(move |_, cx| cx.new(|_| CardTooltip(tip.clone().into())).into())
+                    }),
             )
         } else {
             None

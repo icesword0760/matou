@@ -2594,9 +2594,14 @@ impl Workspace {
             };
             footer_text("egress", region.unwrap_or_else(|| view.label.clone()))
         });
-        let tooltip = view
-            .as_ref()
-            .map(|view| SharedString::from(view.accessible_label.clone()));
+        let open = self.wiring.overlay == Some(Overlay::Egress)
+            && self.wiring.overlay_window == Some(window.window_handle());
+        let tooltip = (!open)
+            .then(|| {
+                view.as_ref()
+                    .map(|view| SharedString::from(view.accessible_label.clone()))
+            })
+            .flatten();
         div()
             .id("footer-egress")
             .flex_none()

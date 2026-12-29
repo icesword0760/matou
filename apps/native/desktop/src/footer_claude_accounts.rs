@@ -644,7 +644,7 @@ impl Workspace {
             if skin.is_custom {
                 (
                     skin.topbar_ext.icon,
-                    skin.popover.selected_text,
+                    skin.topbar_ext.icon,
                     skin.topbar_ext.tab_hover_bg,
                     skin.topbar_ext.icon,
                     skin.topbar_ext.tab_hover_bg,
@@ -697,18 +697,20 @@ impl Workspace {
                 })
                 .when(open, |trigger| trigger.bg(rgba(active_bg)))
                 .hover(move |style| style.bg(rgba(hover_bg)).text_color(rgba(hover_color)))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| {
-                        CardTooltip(
-                            locale
-                                .text(
-                                    "切换本机默认 Claude 账户",
-                                    "Switch the device-default Claude account",
-                                )
-                                .into(),
-                        )
+                .when(!open, |trigger| {
+                    trigger.tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            CardTooltip(
+                                locale
+                                    .text(
+                                        "切换本机默认 Claude 账户",
+                                        "Switch the device-default Claude account",
+                                    )
+                                    .into(),
+                            )
+                        })
+                        .into()
                     })
-                    .into()
                 })
                 .child(footer_user_icon(14., color))
                 .children((!compact).then(|| {
