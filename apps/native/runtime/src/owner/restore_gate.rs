@@ -234,7 +234,10 @@ impl ConversationCard {
         }
         let mut proposed = now.clone();
         match (old.facts.permission?, now.facts.permission?) {
-            (Antigravity(AgMode::Plan | AgMode::Auto), Antigravity(AgMode::Default)) => {
+            (
+                Antigravity(AgMode::Plan | AgMode::AcceptEdits | AgMode::Auto),
+                Antigravity(AgMode::Default),
+            ) => {
                 proposed.facts.permission = old.facts.permission;
             }
             (Antigravity(a), Antigravity(b)) if a == b => {}

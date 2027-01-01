@@ -280,7 +280,7 @@ impl ConversationView {
                 ProviderId::Claude => Some(matou_native_core::pty::LaunchProfile::ClaudeCode),
                 ProviderId::Codex => Some(matou_native_core::pty::LaunchProfile::Codex),
                 ProviderId::Dsh => Some(matou_native_core::pty::LaunchProfile::Dsh),
-                ProviderId::Antigravity => None,
+                ProviderId::Antigravity => Some(matou_native_core::pty::LaunchProfile::Antigravity),
             });
         let saved_default_perm = permissions
             .then(|| {

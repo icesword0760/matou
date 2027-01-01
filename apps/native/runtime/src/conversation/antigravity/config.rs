@@ -116,11 +116,38 @@ pub(super) fn confirmed_mode(response: &Value, require_switch: bool) -> Option<&
     if require_switch
         && !(values.contains("plan")
             && values.contains("default")
-            && matches!(current, "plan" | "default" | "auto"))
+            && matches!(current, "plan" | "default" | "accept-edits" | "auto"))
     {
         return None;
     }
     values.contains(current).then_some(current)
+}
+
+pub(super) fn available_modes(response: &Value) -> Vec<String> {
+    let Some(options) = response["configOptions"].as_array() else {
+        return Vec::new();
+    };
+    let Some(mode_opt) = options
+        .iter()
+        .find(|o| o["id"] == "mode" && o["type"] == "select")
+    else {
+        return Vec::new();
+    };
+    let Some(opt_values) = mode_opt["options"].as_array() else {
+        return Vec::new();
+    };
+    let Some(available) = response["modes"]["availableModes"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for id in ["default", "accept-edits", "plan", "auto"] {
+        let in_modes = available.iter().filter(|v| v["id"] == id).count() == 1;
+        let in_config = opt_values.iter().any(|v| v["value"] == id);
+        if in_modes && in_config {
+            out.push(id.to_owned());
+        }
+    }
+    out
 }
 
 pub(super) fn mode_selectable(response: &Value) -> bool {

@@ -2876,7 +2876,7 @@ fn isolated_native_acp_cold_settings() -> Result<()> {
             agent: agent_client_protocol::AcpAgentConfig::new(cli.clone()).args(["acp".to_owned()]),
             executable: cli.clone(), args: vec!["acp".into()], environment: Default::default(),
             limitations: vec![], resume_id: resume_id.clone(),
-            preferences: Value::Null, initial_model: None, initial_effort: None,
+            preferences: Value::Null, initial_model: None, initial_effort: None, initial_mode: None,
             hot_sync: None, transports: None,
         });
         owner.apply_conversation_action(root.path(), &id, ConversationAction::Inspect)?;
@@ -2964,6 +2964,7 @@ fn acp_permission_owner_roundtrip_and_interrupted_restore() -> Result<()> {
                 preferences: Value::Null,
                 initial_model: None,
                 initial_effort: None,
+                initial_mode: None,
                 hot_sync: None,
                 transports: None,
             };
@@ -3050,7 +3051,7 @@ fn acp_permission_owner_roundtrip_and_interrupted_restore() -> Result<()> {
                 )
             };
             let mut bad = op.clone();
-            bad.binding.key.version = "accept-edits".into();
+            bad.binding.key.version = "bypassPermissions".into();
             assert!(!bind(card, bad));
             let state = card.state;
             card.state = EngineState::Ready {

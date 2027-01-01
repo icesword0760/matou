@@ -1401,6 +1401,12 @@ impl ConversationView {
                 } else if op.binding.key.version == "read-only" {
                     locale.text("仅当前会话。切换到只读沙箱，仍按需请求审批。计划模式保持不变。",
                         "Use a read-only sandbox for this session. Approval stays on request. Plan mode is unchanged.")
+                } else if op.binding.key.version == "accept-edits" {
+                    locale.text("仅当前会话。自动通过工作区内的文件修改，运行命令前仍询问你。",
+                        "This session only. Auto-approves workspace file edits; commands still prompt.")
+                } else if op.binding.key.version == "auto" {
+                    locale.text("仅当前会话。自动通过文件修改和安全命令，不可逆操作前仍询问你。",
+                        "This session only. Auto-approves edits and safe commands; irreversible actions still prompt.")
                 } else if op.binding.key.version == "plan" {
                     locale.text("仅当前会话。计划模式不代表批准执行，写入范围尚未核实。",
                         "This session only. Planning does not approve execution. Write scope is unverified.")

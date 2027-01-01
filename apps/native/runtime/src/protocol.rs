@@ -805,6 +805,9 @@ impl PermissionFact {
             (ProviderId::Dsh, Self::Dsh { .. }) => {
                 &["read-only", "workspace-write", "danger-full-access"]
             }
+            (ProviderId::Antigravity, Self::Antigravity(_)) => {
+                &["default", "accept-edits", "plan", "auto"]
+            }
             _ => &[],
         }
     }

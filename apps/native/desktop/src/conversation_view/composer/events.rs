@@ -2113,7 +2113,12 @@ impl ConversationView {
                 let presets: Vec<_> = codex_profiles.into_iter()
                     .filter(|target| profile.is_some_and(|current| current != *target)).collect();
                 let multi_targets = raw_permission
-                    .filter(|_| matches!(provider, ProviderId::Claude | ProviderId::Dsh))
+                    .filter(|_| {
+                        matches!(
+                            provider,
+                            ProviderId::Claude | ProviderId::Dsh | ProviderId::Antigravity
+                        )
+                    })
                     .map(|fact| (fact.permission_mode_id(provider), fact.permission_targets(provider)))
                     .and_then(|(cur, all)| cur.filter(|_| !all.is_empty()).map(|c| (c, all)));
                 let codex_plan = permission.filter(|_| provider == ProviderId::Codex).and_then(|p| p.planning());
@@ -2988,8 +2993,9 @@ pub(super) fn is_unrestricted_permission_target(version: &str) -> bool {
 fn permission_target_label(target: &str, locale: InterfaceLocale) -> &'static str {
     match target {
         "default" => locale.text("默认审批", "Default"),
-        "acceptEdits" => locale.text("自动接受编辑", "Accept edits"),
+        "acceptEdits" | "accept-edits" => locale.text("自动接受编辑", "Accept edits"),
         "plan" => locale.text("计划模式", "Plan mode"),
+        "auto" => locale.text("自动审批", "Auto"),
         "bypassPermissions" => locale.text("跳过权限检查", "Bypass permissions"),
         "read-only" => locale.text("只读", "Read only"),
         "workspace-write" => locale.text("工作区可写", "Workspace write"),

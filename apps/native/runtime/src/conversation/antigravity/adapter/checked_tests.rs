@@ -833,6 +833,7 @@ fn test_session() -> Session {
             kind: OpenKind::Load,
             mode_selectable: false,
             auto_available: false,
+            available_modes: Vec::new(),
             revoked: Arc::default(),
             settings: None,
         },

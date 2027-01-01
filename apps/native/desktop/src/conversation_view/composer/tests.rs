@@ -7610,3 +7610,61 @@ fn hud_scheme_b_plus_menu_exposes_handoff_and_conditional_instructions() {
         ]
     );
 }
+
+#[::core::prelude::v1::test]
+fn antigravity_permission_menu_exposes_all_four_modes_and_star_default() {
+    use matou_native_runtime::protocol::{AgMode, ComposerUpdate, PermissionFact};
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::for_provider("unsent", ProviderId::Antigravity);
+    h.update(|v, _, cx| {
+        v.data_root = Some(dir.path().to_path_buf());
+        v.strip_locale = matou_native_core::sessions::InterfaceLocale::Chinese;
+        let mut menu = setting_menu(ProviderId::Antigravity, 2, false, "gemini-4-neon", "high");
+        let ComposerUpdate::Catalog { permission, .. } = &mut menu else {
+            unreachable!()
+        };
+        *permission = Some(PermissionFact::Antigravity(AgMode::Default));
+        v.receive_composer(menu, cx);
+    });
+    h.click("composer-current-permission");
+    h.update(|v, _, cx| {
+        let entries = &v.composer.catalog.as_ref().unwrap().entries;
+        let rows = v.composer.rows("", cx);
+        let versions: Vec<&str> = rows.iter().map(|&i| entries[i].version.as_str()).collect();
+        assert_eq!(versions, vec!["default", "accept-edits", "plan", "auto"]);
+        let labels: Vec<&str> = rows
+            .iter()
+            .map(|&i| {
+                if entries[i].id == "permission" {
+                    entries[i].detail.as_str()
+                } else {
+                    entries[i].label.as_str()
+                }
+            })
+            .collect();
+        assert_eq!(labels, vec!["默认审批", "自动接受编辑", "计划模式", "自动审批"]);
+    });
+    for star in [
+        "composer-perm-star-0",
+        "composer-perm-star-1",
+        "composer-perm-star-2",
+        "composer-perm-star-3",
+    ] {
+        assert!(
+            h.visual.debug_bounds(star).is_some(),
+            "Antigravity permission row must render star default toggle: {star}"
+        );
+    }
+    // Select "accept-edits" and verify it dispatches a permission-value bind without losing draft.
+    h.click("composer-row-1");
+    let requests = h.requests.lock().unwrap();
+    assert!(
+        requests.iter().any(|req| matches!(
+            req,
+            ComposerRequest::Submit(op)
+                if op.binding.key.id == "permission-value"
+                    && op.binding.key.version == "accept-edits"
+        )),
+        "clicking accept-edits must bind permission-value=accept-edits: {requests:?}"
+    );
+}

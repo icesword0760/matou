@@ -110,6 +110,7 @@ pub enum ConversationLaunchPlan {
         preferences: serde_json::Value,
         initial_model: Option<String>,
         initial_effort: Option<String>,
+        initial_mode: Option<String>,
         hot_sync: Option<Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>>,
         transports: Option<Arc<dyn Send + Sync>>,
     },
@@ -812,6 +813,15 @@ fn prepare_antigravity(
         (None, None) => (model.map(str::to_owned), None),
         _ => (None, None),
     };
+    let initial_mode = if resume_id.is_none() {
+        input
+            .initial_permission
+            .as_deref()
+            .filter(|m| matches!(*m, "accept-edits" | "plan" | "auto"))
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let mut args = plan.argv.clone();
     append_acp_binding_args(
         &mut args,
@@ -846,6 +856,7 @@ fn prepare_antigravity(
         preferences: plan.preferences,
         initial_model,
         initial_effort,
+        initial_mode,
         hot_sync,
         transports,
     })
@@ -1413,6 +1424,7 @@ pub fn adapter(
             environment,
             initial_model,
             initial_effort,
+            initial_mode,
             hot_sync,
             transports,
             ..
@@ -1425,7 +1437,8 @@ pub fn adapter(
                     .with_catalog(root)
                     .with_hot_sync(hot_sync)
                     .with_transports(transports)
-                    .with_initial_selection(initial_model, initial_effort),
+                    .with_initial_selection(initial_model, initial_effort)
+                    .with_initial_mode(initial_mode),
             )
         }
         ConversationLaunchPlan::Dsh { launch, .. } => Box::new(DshAdapter::new(launch, spec)),

@@ -1303,6 +1303,8 @@ pub fn write_conversation_permission(
                 (_, "default") => "Default",
                 ("claude-code", "acceptEdits") => "AcceptEdits",
                 ("claude-code", "bypassPermissions") => "BypassPermissions",
+                ("antigravity", "accept-edits") => "AcceptEdits",
+                ("antigravity", "auto") => "Auto",
                 _ => bail!("Unsupported conversation permission"),
             };
             metadata["restore_baseline"]["facts"]["permission"] = json!({(provider):fact});

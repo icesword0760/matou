@@ -1856,7 +1856,10 @@ impl ConversationCard {
                 conversation::CheckedOperation::session_plan(meta, id, source, op.binding.key.version == "plan-off")
             } else if let Some(target) = CodexProfile::from_id(&op.binding.key.version) {
                 conversation::CheckedOperation::codex_profile(meta, id, source, from, target)
-            } else if matches!(self.spec.provider, ProviderId::Claude | ProviderId::Dsh) {
+            } else if matches!(
+                self.spec.provider,
+                ProviderId::Claude | ProviderId::Dsh | ProviderId::Antigravity
+            ) {
                 conversation::CheckedOperation::permission_target(
                     meta,
                     id,
@@ -2246,7 +2249,10 @@ impl ConversationCard {
                     Some(if fact.planning()? { "plan-on" } else { "plan-off" })
                 } else if CodexProfile::from_id(&key.version).is_some() {
                     fact.codex_profile().map(CodexProfile::id)
-                } else if matches!(self.spec.provider, ProviderId::Claude | ProviderId::Dsh) {
+                } else if matches!(
+                    self.spec.provider,
+                    ProviderId::Claude | ProviderId::Dsh | ProviderId::Antigravity
+                ) {
                     fact.permission_mode_id(self.spec.provider)
                 } else {
                     fact.plan_change(self.spec.provider).map(|pair| pair.0)

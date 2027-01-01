@@ -36,6 +36,7 @@ pub(super) struct OpenedSession {
     pub revoked: Arc<AtomicBool>,
     pub mode_selectable: bool,
     pub auto_available: bool,
+    pub available_modes: Vec<String>,
     pub settings: Option<super::config::Settings>,
 }
 
@@ -58,6 +59,7 @@ pub(super) async fn open_session(
     cwd: PathBuf,
     session_id: Option<String>,
     initial_selection: Option<(Option<String>, Option<String>)>,
+    initial_mode: Option<String>,
     timeout: Duration,
     mark_opened: impl FnOnce(&OpenedSession) + Send + 'static,
 ) -> Result<OpenedSession, AdapterError> {
@@ -91,16 +93,27 @@ pub(super) async fn open_session(
     let request = request.map_err(|error| failure(error_code, error, false))?;
     let (send, receive) = oneshot::channel();
 
+    let mark_opened = Arc::new(std::sync::Mutex::new(Some(mark_opened)));
+    let mark_on_reply = Arc::clone(&mark_opened);
+
     // Take the reply boundary inside SDK dispatch so later updates cannot be
     // mistaken for replay, even if the peer sends them in the same pipe write.
+    // For fresh sessions with initial options, defer marking opened until
+    // initial model/effort/mode setup finishes so those config_option_update
+    // notifications do not revoke the newly opened session.
+    let defer_mark = kind == OpenKind::New
+        && (initial_selection.is_some() || initial_mode.is_some());
     connection
         .prepare_request(request)
         .on_receiving_result(async move |result| {
             let opened = result
                 .map_err(|error| failure(error_code, error, false))
                 .and_then(|response| check_session_response(kind, session_id, response));
-            if let Ok(session) = &opened {
-                mark_opened(session);
+            if !defer_mark
+                && let Ok(session) = &opened
+                && let Some(callback) = mark_on_reply.lock().unwrap().take()
+            {
+                callback(session);
             }
             let _ = send.send(opened);
             Ok(())
@@ -121,23 +134,48 @@ pub(super) async fn open_session(
             )
         })?
         .map_err(|_| failure(error_code, "ACP session response was lost", true))??;
-    if opened.kind == OpenKind::New
-        && let Some((want_model, want_effort)) = initial_selection
-    {
-        if let Some(target_model) = want_model.as_deref()
-            && opened
-                .settings
-                .as_ref()
-                .is_some_and(|s| s.model.current != target_model && s.model.values.iter().any(|v| v == target_model))
-        {
-            apply_initial_option(connection, &mut opened, "model", target_model, timeout).await;
+    if opened.kind == OpenKind::New {
+        if let Some((want_model, want_effort)) = initial_selection {
+            if let Some(target_model) = want_model.as_deref()
+                && opened.settings.as_ref().is_some_and(|s| {
+                    s.model.current != target_model
+                        && s.model.values.iter().any(|v| v == target_model)
+                })
+            {
+                apply_initial_option(connection, &mut opened, "model", target_model, timeout).await;
+            }
+            if let Some(target_effort) = want_effort.as_deref()
+                && opened
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.effort.as_ref())
+                    .is_some_and(|e| {
+                        e.current != target_effort && e.values.iter().any(|v| v == target_effort)
+                    })
+            {
+                apply_initial_option(
+                    connection,
+                    &mut opened,
+                    "thought_level",
+                    target_effort,
+                    timeout,
+                )
+                .await;
+            }
         }
-        if let Some(target_effort) = want_effort.as_deref()
-            && opened.settings.as_ref().and_then(|s| s.effort.as_ref()).is_some_and(|e| {
-                e.current != target_effort && e.values.iter().any(|v| v == target_effort)
-            })
+        if let Some(target_mode) = initial_mode.as_deref()
+            && opened.mode_selectable
+            && opened.available_modes.iter().any(|m| m == target_mode)
+            && opened
+                .facts
+                .permission
+                .and_then(|p| p.permission_mode_id(crate::conversation::ProviderId::Antigravity))
+                != Some(target_mode)
         {
-            apply_initial_option(connection, &mut opened, "thought_level", target_effort, timeout).await;
+            apply_initial_option(connection, &mut opened, "mode", target_mode, timeout).await;
+        }
+        if let Some(callback) = mark_opened.lock().unwrap().take() {
+            callback(&opened);
         }
     }
     Ok(opened)
@@ -167,12 +205,24 @@ async fn apply_initial_option(
     {
         return;
     }
-    if let Ok(Ok(Some(reply))) = tokio::time::timeout(timeout, rx).await
-        && let Some(parsed) = super::config::Settings::parse(&reply)
-    {
-        opened.facts.model = Some(parsed.model.current.clone());
-        opened.facts.effort = parsed.effort.as_ref().map(|e| e.current.clone());
-        opened.settings = Some(parsed);
+    if let Ok(Ok(Some(reply))) = tokio::time::timeout(timeout, rx).await {
+        if let Some(parsed) = super::config::Settings::parse(&reply) {
+            opened.facts.model = Some(parsed.model.current.clone());
+            opened.facts.effort = parsed.effort.as_ref().map(|e| e.current.clone());
+            opened.settings = Some(parsed);
+        }
+        if option_id == "mode"
+            && let Some(mode) = super::config::confirmed_mode(&reply, false)
+        {
+            use crate::protocol::{AgMode, PermissionFact};
+            opened.facts.permission = match mode {
+                "auto" => Some(PermissionFact::Antigravity(AgMode::Auto)),
+                "accept-edits" => Some(PermissionFact::Antigravity(AgMode::AcceptEdits)),
+                "plan" => Some(PermissionFact::Antigravity(AgMode::Plan)),
+                "default" => Some(PermissionFact::Antigravity(AgMode::Default)),
+                _ => opened.facts.permission,
+            };
+        }
     }
 }
 
@@ -183,18 +233,12 @@ fn check_session_response(
 ) -> Result<OpenedSession, AdapterError> {
     let facts = crate::conversation::restore::RestoreFacts::ag(&response);
     let mode_selectable = super::config::mode_selectable(&response);
-    let auto_available = mode_selectable
-        && response["modes"]["availableModes"]
-            .as_array()
-            .is_some_and(|entries| entries.iter().filter(|item| item["id"] == "auto").count() == 1)
-        && response["configOptions"].as_array().is_some_and(|options| {
-            options.iter().any(|entry| {
-                entry["id"] == "mode"
-                    && entry["options"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(|item| item["value"] == "auto"))
-            })
-        });
+    let available_modes = if mode_selectable {
+        super::config::available_modes(&response)
+    } else {
+        Vec::new()
+    };
+    let auto_available = available_modes.iter().any(|m| m == "auto");
     let settings = super::config::Settings::parse(&response);
     if let Some(id) = requested_id {
         // Standard ACP replies omit sessionId. Check it if a vendor includes it.
@@ -221,6 +265,7 @@ fn check_session_response(
             kind,
             mode_selectable,
             auto_available,
+            available_modes,
             settings,
             revoked: Default::default(),
         });
@@ -240,6 +285,7 @@ fn check_session_response(
         kind,
         mode_selectable,
         auto_available,
+        available_modes,
         revoked: Default::default(),
         settings,
     })

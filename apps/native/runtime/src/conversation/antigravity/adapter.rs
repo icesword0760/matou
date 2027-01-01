@@ -109,7 +109,7 @@ impl Selection {
 // request. Never count frames queued before that claim or on a later run.
 struct ModeChange {
     source: String,
-    from: crate::protocol::PermissionFact,
+    action: CheckedAction,
     target: &'static str,
     original_model: Option<String>,
     restore_settings: Option<ModeSettings>,
@@ -194,6 +194,7 @@ pub struct AntigravityAdapter {
     cancel: Option<CancelPhase>,
     buffered: Vec<EventEnvelope>,
     initial_selection: Option<(Option<String>, Option<String>)>,
+    initial_mode: Option<String>,
     hot_sync: Option<Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>>,
     _transports: Option<Arc<dyn Send + Sync>>,
 }
@@ -238,6 +239,7 @@ impl AntigravityAdapter {
             cancel: None,
             buffered: Vec::new(),
             initial_selection: None,
+            initial_mode: None,
             hot_sync: None,
             _transports: None,
         }
@@ -269,6 +271,11 @@ impl AntigravityAdapter {
         if model.is_some() || effort.is_some() {
             self.initial_selection = Some((model, effort));
         }
+        self
+    }
+
+    pub(crate) fn with_initial_mode(mut self, mode: Option<String>) -> Self {
+        self.initial_mode = mode;
         self
     }
 
@@ -434,6 +441,7 @@ impl AntigravityAdapter {
                 cwd: self.spec.cwd.clone(),
                 id,
                 initial_selection: self.initial_selection.clone(),
+                initial_mode: self.initial_mode.clone(),
                 reply,
             })
             .and_then(|()| {
@@ -770,6 +778,7 @@ enum BridgeCommand {
         cwd: PathBuf,
         id: Option<String>,
         initial_selection: Option<(Option<String>, Option<String>)>,
+        initial_mode: Option<String>,
         reply: SyncSender<Result<OpenedSession, AdapterError>>,
     },
     Configure {
@@ -1010,6 +1019,7 @@ async fn run_connection(
                             cwd,
                             id,
                             initial_selection,
+                            initial_mode,
                             reply,
                         } => {
                             let output = events.clone();
@@ -1021,6 +1031,7 @@ async fn run_connection(
                                 cwd,
                                 id,
                                 initial_selection,
+                                initial_mode,
                                 timeout,
                                 move |session| {
                                     let _ =
@@ -1606,13 +1617,8 @@ impl Adapter for AntigravityAdapter {
             return session.skills.result(op.op_id());
         }
         if let Some(mode) = session.config.as_ref().and_then(|a| a.ticket.mode.as_ref()) {
-            let action = if mode.target == "auto" {
-                CheckedAction::RestoreAgAuto
-            } else {
-                CheckedAction::Permission { from: mode.from }
-            };
             let verified = op
-                .check_target(&session.meta, &mode.source, &action)
+                .check_target(&session.meta, &mode.source, &mode.action)
                 .is_ok()
                 && matches!(self.config_status(), Some((id, Some(_), ConfigOutcome::Effective(actual)))
                     if id == op.op_id() && actual == mode.target)
@@ -1847,37 +1853,74 @@ impl Adapter for AntigravityAdapter {
             return Err(unavailable());
         }
         let (option_id, value, mode) = match op.action() {
-            CheckedAction::Permission { .. } | CheckedAction::RestoreAgAuto => {
+            CheckedAction::Permission { .. }
+            | CheckedAction::PermissionTarget { .. }
+            | CheckedAction::RestoreAgAuto => {
                 let from = permission.ok_or_else(unavailable)?;
-                let target = if op.action() == &CheckedAction::RestoreAgAuto {
-                    if from
-                        != crate::protocol::PermissionFact::Antigravity(
-                            crate::protocol::AgMode::Default,
-                        )
-                        || self.restore_settings.is_none()
-                        || !session.auto_available
-                    {
-                        return Err(unavailable());
+                let (target, checked_action) = match op.action() {
+                    CheckedAction::RestoreAgAuto => {
+                        if from
+                            != crate::protocol::PermissionFact::Antigravity(
+                                crate::protocol::AgMode::Default,
+                            )
+                            || self.restore_settings.is_none()
+                            || !session.auto_available
+                        {
+                            return Err(unavailable());
+                        }
+                        op.check_target(
+                            &session.meta,
+                            &session.source,
+                            &CheckedAction::RestoreAgAuto,
+                        )?;
+                        ("auto", CheckedAction::RestoreAgAuto)
                     }
-                    op.check_target(
-                        &session.meta,
-                        &session.source,
-                        &CheckedAction::RestoreAgAuto,
-                    )?;
-                    "auto"
-                } else {
-                    op.check_target(
-                        &session.meta,
-                        &session.source,
-                        &CheckedAction::Permission { from },
-                    )?;
-                    from.plan_change(ProviderId::Antigravity)
-                        .ok_or_else(unavailable)?
-                        .1
+                    CheckedAction::PermissionTarget {
+                        from: req_from,
+                        target: req_target,
+                    } => {
+                        if *req_from != from || !session.mode_selectable {
+                            return Err(unavailable());
+                        }
+                        let static_target = match req_target.as_str() {
+                            "default" => "default",
+                            "accept-edits" => "accept-edits",
+                            "plan" => "plan",
+                            "auto" => "auto",
+                            _ => return Err(unavailable()),
+                        };
+                        let source_id = from
+                            .permission_mode_id(ProviderId::Antigravity)
+                            .ok_or_else(unavailable)?;
+                        if !from.allows_permission_transition(
+                            ProviderId::Antigravity,
+                            source_id,
+                            static_target,
+                        ) || !session.available_modes.iter().any(|m| m == static_target)
+                        {
+                            return Err(unavailable());
+                        }
+                        let action = CheckedAction::PermissionTarget {
+                            from,
+                            target: static_target.to_owned(),
+                        };
+                        op.check_target(&session.meta, &session.source, &action)?;
+                        (static_target, action)
+                    }
+                    CheckedAction::Permission { .. } => {
+                        let action = CheckedAction::Permission { from };
+                        op.check_target(&session.meta, &session.source, &action)?;
+                        let target = from
+                            .plan_change(ProviderId::Antigravity)
+                            .ok_or_else(unavailable)?
+                            .1;
+                        (target, action)
+                    }
+                    _ => unreachable!(),
                 };
                 let mode = ModeChange {
                     source: session.source.clone(),
-                    from,
+                    action: checked_action,
                     target,
                     original_model: session.settings.as_ref().map(|m| m.model.current.clone()),
                     restore_settings: self.restore_settings.clone(),
@@ -1950,6 +1993,7 @@ impl Adapter for AntigravityAdapter {
                         let Some(facts) = &mut self.facts else { break };
                         facts.permission = Some(PermissionFact::Antigravity(match mode.target {
                             "auto" => AgMode::Auto,
+                            "accept-edits" => AgMode::AcceptEdits,
                             "plan" => AgMode::Plan,
                             "default" => AgMode::Default,
                             _ => break,

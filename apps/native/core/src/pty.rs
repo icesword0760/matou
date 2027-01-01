@@ -142,7 +142,8 @@ impl LaunchProfile {
                 ":read-only" | ":workspace" | ":danger-full-access" | ":full-access"
             ),
             Self::Dsh => matches!(mode, "read-only" | "workspace-write" | "danger-full-access"),
-            Self::Antigravity | Self::Shell => false,
+            Self::Antigravity => matches!(mode, "default" | "accept-edits" | "plan" | "auto"),
+            Self::Shell => false,
         }
     }
 
@@ -1155,6 +1156,7 @@ mod windows_termination_tests {
             .save_default_permission(dir.path(), Some("bypassPermissions"))?;
         LaunchProfile::Codex.save_default_permission(dir.path(), Some(":full-access"))?;
         LaunchProfile::Dsh.save_default_permission(dir.path(), Some("danger-full-access"))?;
+        LaunchProfile::Antigravity.save_default_permission(dir.path(), Some("auto"))?;
         assert_eq!(
             LaunchProfile::ClaudeCode.default_permission(dir.path()).as_deref(),
             Some("bypassPermissions")
@@ -1166,6 +1168,10 @@ mod windows_termination_tests {
         assert_eq!(
             LaunchProfile::Dsh.default_permission(dir.path()).as_deref(),
             Some("danger-full-access")
+        );
+        assert_eq!(
+            LaunchProfile::Antigravity.default_permission(dir.path()).as_deref(),
+            Some("auto")
         );
         LaunchProfile::ClaudeCode.save_default_permission(dir.path(), None)?;
         assert_eq!(LaunchProfile::ClaudeCode.default_permission(dir.path()), None);

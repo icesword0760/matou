@@ -551,6 +551,13 @@ impl ConversationWorker {
                 Antigravity(AgMode::Plan) => {
                     super::CheckedOperation::permission(meta.clone(), id, source, from)
                 }
+                Antigravity(AgMode::AcceptEdits) => super::CheckedOperation::permission_target(
+                    meta.clone(),
+                    id,
+                    source,
+                    from,
+                    "accept-edits".into(),
+                ),
                 Antigravity(AgMode::Auto) => {
                     super::CheckedOperation::restore_ag_auto(meta.clone(), id, source)
                 }
