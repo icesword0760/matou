@@ -3051,7 +3051,7 @@ fn acp_permission_owner_roundtrip_and_interrupted_restore() -> Result<()> {
                 )
             };
             let mut bad = op.clone();
-            bad.binding.key.version = "bypassPermissions".into();
+            bad.binding.key.version = "unknown-mode".into();
             assert!(!bind(card, bad));
             let state = card.state;
             card.state = EngineState::Ready {

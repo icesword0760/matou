@@ -2940,8 +2940,17 @@ pub(crate) fn permission_labels(
                 AgMode::Plan => text("计划模式", "Plan mode"),
                 AgMode::Default => text("默认审批", "Default"),
                 AgMode::AcceptEdits => text("自动接受编辑", "Accept edits"),
+                AgMode::BypassPermissions => text("跳过权限检查", "Bypass permissions"),
             };
-            (label, text("当前会话的权限模式。", "Current session permission mode."))
+            let desc = if mode == AgMode::BypassPermissions {
+                text(
+                    "当前会话跳过全部权限检查与审批提示。",
+                    "All permission checks and approval prompts are bypassed in this session.",
+                )
+            } else {
+                text("当前会话的权限模式。", "Current session permission mode.")
+            };
+            (label, desc)
         }
         (ProviderId::Claude, PermissionFact::Claude(mode)) => {
             let label = match mode {

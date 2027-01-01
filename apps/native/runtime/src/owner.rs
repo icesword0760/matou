@@ -3086,6 +3086,7 @@ pub struct ShellOwner {
     launching_codex: Option<CodexTransfer>,
     launching_dsh: Option<restore::Baseline>,
     launching_ag: Option<AgTransfer>,
+    antigravity_reconnect_permission: Option<String>,
     launching_claude: Option<agent_view::ClaudeTransfer>,
     prepared_dsh_relaunch: Option<DshLaunch>,
     switch_approvals: HashMap<String, SwitchApproval>,
@@ -3586,6 +3587,7 @@ impl ShellOwner {
             launching_codex: None,
             launching_dsh: None,
             launching_ag: None,
+            antigravity_reconnect_permission: None,
             launching_claude: None,
             prepared_dsh_relaunch: None,
             switch_approvals: HashMap::new(),
@@ -4132,13 +4134,18 @@ impl ShellOwner {
                     }
                 }
                 // A failed terminal handoff can leave a DSH transcript that is still resumable.
-                let initial_permission = (!needs_restore
-                    && binding.is_none()
-                    && record.identity.is_none()
-                    && (self.pending_conversation_starts.contains(card_id)
-                        || record_override.is_some()))
-                .then(|| record.initial_permission.clone())
-                .flatten();
+                let reconnect_ag_permission = (provider == ProviderId::Antigravity)
+                    .then(|| self.antigravity_reconnect_permission.take())
+                    .flatten();
+                let initial_permission = reconnect_ag_permission.or_else(|| {
+                    (!needs_restore
+                        && binding.is_none()
+                        && record.identity.is_none()
+                        && (self.pending_conversation_starts.contains(card_id)
+                            || record_override.is_some()))
+                    .then(|| record.initial_permission.clone())
+                    .flatten()
+                });
                 let binding_identity = binding
                     .as_ref()
                     .filter(|binding| {
@@ -4854,6 +4861,19 @@ impl ShellOwner {
                 operation,
             } => {
                 if let Some(op)=operation {
+                    if self
+                        .conversation_cards
+                        .get(card_id)
+                        .is_some_and(|card| card.needs_antigravity_bypass_reconnect(&op))
+                    {
+                        return Ok(self.switch_antigravity_bypass_permission(
+                            root,
+                            card_id,
+                            op,
+                            &generation,
+                            version,
+                        ));
+                    }
                     let card = self.conversation_cards.get_mut(card_id).unwrap();
                     return Ok(card.submit_with_store(op, &generation, version, Some((&self.connection, &self.generation)), Some(root)));
                 }

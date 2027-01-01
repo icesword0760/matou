@@ -7612,7 +7612,7 @@ fn hud_scheme_b_plus_menu_exposes_handoff_and_conditional_instructions() {
 }
 
 #[::core::prelude::v1::test]
-fn antigravity_permission_menu_exposes_all_four_modes_and_star_default() {
+fn antigravity_permission_menu_exposes_all_five_modes_and_star_default() {
     use matou_native_runtime::protocol::{AgMode, ComposerUpdate, PermissionFact};
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::for_provider("unsent", ProviderId::Antigravity);
@@ -7631,7 +7631,10 @@ fn antigravity_permission_menu_exposes_all_four_modes_and_star_default() {
         let entries = &v.composer.catalog.as_ref().unwrap().entries;
         let rows = v.composer.rows("", cx);
         let versions: Vec<&str> = rows.iter().map(|&i| entries[i].version.as_str()).collect();
-        assert_eq!(versions, vec!["default", "accept-edits", "plan", "auto"]);
+        assert_eq!(
+            versions,
+            vec!["default", "accept-edits", "plan", "auto", "bypassPermissions"]
+        );
         let labels: Vec<&str> = rows
             .iter()
             .map(|&i| {
@@ -7642,29 +7645,48 @@ fn antigravity_permission_menu_exposes_all_four_modes_and_star_default() {
                 }
             })
             .collect();
-        assert_eq!(labels, vec!["默认审批", "自动接受编辑", "计划模式", "自动审批"]);
+        assert_eq!(
+            labels,
+            vec![
+                "默认审批",
+                "自动接受编辑",
+                "计划模式",
+                "自动审批",
+                "跳过权限检查"
+            ]
+        );
     });
     for star in [
         "composer-perm-star-0",
         "composer-perm-star-1",
         "composer-perm-star-2",
         "composer-perm-star-3",
+        "composer-perm-star-4",
     ] {
         assert!(
             h.visual.debug_bounds(star).is_some(),
             "Antigravity permission row must render star default toggle: {star}"
         );
     }
-    // Select "accept-edits" and verify it dispatches a permission-value bind without losing draft.
-    h.click("composer-row-1");
+    // Clicking bypassPermissions must open a safety confirmation dialog before binding.
+    h.click("composer-row-4");
+    h.update(|v, _, cx| {
+        assert!(
+            matches!(v.composer.menu, Some(Menu::Confirm(_))),
+            "bypassPermissions must require safety confirmation"
+        );
+        assert_eq!(v.input.draft.read(cx).text, "unsent");
+    });
+    h.visual.simulate_keystrokes("down enter");
     let requests = h.requests.lock().unwrap();
     assert!(
         requests.iter().any(|req| matches!(
             req,
             ComposerRequest::Submit(op)
                 if op.binding.key.id == "permission-value"
-                    && op.binding.key.version == "accept-edits"
+                    && op.binding.key.version == "bypassPermissions"
+                    && op.binding.follow_up
         )),
-        "clicking accept-edits must bind permission-value=accept-edits: {requests:?}"
+        "confirming bypassPermissions must bind permission-value=bypassPermissions with follow_up: {requests:?}"
     );
 }

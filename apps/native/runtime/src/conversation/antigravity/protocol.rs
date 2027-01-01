@@ -60,6 +60,8 @@ pub(super) async fn open_session(
     session_id: Option<String>,
     initial_selection: Option<(Option<String>, Option<String>)>,
     initial_mode: Option<String>,
+    bypass_permissions: bool,
+    initial_mode_expected: &std::sync::Mutex<super::adapter::InitialModeExpectation>,
     timeout: Duration,
     mark_opened: impl FnOnce(&OpenedSession) + Send + 'static,
 ) -> Result<OpenedSession, AdapterError> {
@@ -98,17 +100,19 @@ pub(super) async fn open_session(
 
     // Take the reply boundary inside SDK dispatch so later updates cannot be
     // mistaken for replay, even if the peer sends them in the same pipe write.
-    // For fresh sessions with initial options, defer marking opened until
-    // initial model/effort/mode setup finishes so those config_option_update
+    // For sessions with initial options, defer marking opened until initial
+    // model/effort/mode setup finishes so those config_option_update
     // notifications do not revoke the newly opened session.
-    let defer_mark = kind == OpenKind::New
-        && (initial_selection.is_some() || initial_mode.is_some());
+    let should_apply_mode = !bypass_permissions && initial_mode.is_some();
+    let defer_mark = (kind == OpenKind::New && initial_selection.is_some()) || should_apply_mode;
     connection
         .prepare_request(request)
         .on_receiving_result(async move |result| {
             let opened = result
                 .map_err(|error| failure(error_code, error, false))
-                .and_then(|response| check_session_response(kind, session_id, response));
+                .and_then(|response| {
+                    check_session_response(kind, session_id, response, bypass_permissions)
+                });
             if !defer_mark
                 && let Ok(session) = &opened
                 && let Some(callback) = mark_on_reply.lock().unwrap().take()
@@ -163,20 +167,24 @@ pub(super) async fn open_session(
                 .await;
             }
         }
-        if let Some(target_mode) = initial_mode.as_deref()
-            && opened.mode_selectable
-            && opened.available_modes.iter().any(|m| m == target_mode)
-            && opened
-                .facts
-                .permission
-                .and_then(|p| p.permission_mode_id(crate::conversation::ProviderId::Antigravity))
-                != Some(target_mode)
-        {
-            apply_initial_option(connection, &mut opened, "mode", target_mode, timeout).await;
+    }
+    if !bypass_permissions
+        && let Some(target_mode) = initial_mode.as_deref()
+        && opened.mode_selectable
+        && opened.available_modes.iter().any(|m| m == target_mode)
+        && opened
+            .facts
+            .permission
+            .and_then(|p| p.permission_mode_id(crate::conversation::ProviderId::Antigravity))
+            != Some(target_mode)
+    {
+        if let Ok(mut guard) = initial_mode_expected.lock() {
+            guard.arm(target_mode);
         }
-        if let Some(callback) = mark_opened.lock().unwrap().take() {
-            callback(&opened);
-        }
+        apply_initial_option(connection, &mut opened, "mode", target_mode, timeout).await;
+    }
+    if let Some(callback) = mark_opened.lock().unwrap().take() {
+        callback(&opened);
     }
     Ok(opened)
 }
@@ -230,8 +238,14 @@ fn check_session_response(
     kind: OpenKind,
     requested_id: Option<String>,
     response: Value,
+    bypass_permissions: bool,
 ) -> Result<OpenedSession, AdapterError> {
-    let facts = crate::conversation::restore::RestoreFacts::ag(&response);
+    let mut facts = crate::conversation::restore::RestoreFacts::ag(&response);
+    if bypass_permissions {
+        facts.permission = Some(crate::protocol::PermissionFact::Antigravity(
+            crate::protocol::AgMode::BypassPermissions,
+        ));
+    }
     let mode_selectable = super::config::mode_selectable(&response);
     let available_modes = if mode_selectable {
         super::config::available_modes(&response)

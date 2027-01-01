@@ -1722,6 +1722,83 @@ impl ConversationCard {
         }, verified)
     }
 
+    pub(super) fn needs_antigravity_bypass_reconnect(&self, op: &Submit) -> bool {
+        self.spec.provider == ProviderId::Antigravity
+            && op.changes_policy()
+            && op.binding.key.id == "permission-value"
+            && (op.binding.key.version == "bypassPermissions"
+                || self.composer.permission
+                    == Some(crate::protocol::PermissionFact::Antigravity(
+                        crate::protocol::AgMode::BypassPermissions,
+                    )))
+    }
+
+    pub(super) fn begin_antigravity_bypass_switch(
+        &mut self,
+        op: &Submit,
+        generation: &str,
+        version: u64,
+        store: Option<(&Connection, &str)>,
+        root: &Path,
+    ) -> std::result::Result<String, Vec<ConversationUpdate>> {
+        let op_id = op.op_id;
+        let receipt = op.receipt(&self.spec.card_id);
+        let rejected = || {
+            vec![Composer(ComposerUpdate::Result {
+                receipt: receipt.clone(),
+                op_id,
+                outcome: OperationOutcome::Rejected,
+            })]
+        };
+        if let Some((old, outcome)) = &self.composer.last_result
+            && old == op
+            && generation == op.generation
+            && version == op.version
+        {
+            return Err(vec![Composer(ComposerUpdate::Result {
+                receipt: receipt.clone(),
+                op_id,
+                outcome: *outcome,
+            })]);
+        }
+        if self.composer.uncertain.contains(op) {
+            return Err(vec![Composer(ComposerUpdate::Result {
+                receipt: receipt.clone(),
+                op_id,
+                outcome: OperationOutcome::Unknown,
+            })]);
+        }
+        if (!op.is_session_switch() && (op.generation != generation || op.version != version))
+            || self.composer.pending.is_some()
+            || op_id != self.composer.last_id
+            || self.composer.bound.as_ref() != Some(op)
+            || !self.validates(op)
+        {
+            if self.composer.bound.as_ref() == Some(op) {
+                self.composer.cancel_binding();
+            }
+            return Err(rejected());
+        }
+        if self.checkpoint_permission_draft(root).is_err() {
+            self.composer.cancel_binding();
+            return Err(rejected());
+        }
+        self.composer.cancel_binding();
+        let target = op.binding.key.version.clone();
+        if self.binding_recorded {
+            self.composer.permission_ticket = Some(Uuid::new_v4().to_string());
+            if self.persist_permission(store, op, None).is_err()
+                || self.persist_permission(store, op, Some(&target)).is_err()
+            {
+                return Err(self.permission_unconfirmed(op));
+            }
+            self.composer.permission_ticket = None;
+        }
+        self.controls.invalidate();
+        self.composer.last_result = Some((op.clone(), OperationOutcome::Applied));
+        Ok(target)
+    }
+
     #[cfg(test)]
     pub(super) fn submit_operation(&mut self, op: Submit, generation: &str, version: u64) -> Vec<ConversationUpdate> {
         self.submit_with_store(op, generation, version, None, None)

@@ -376,6 +376,7 @@ fn permission(old: &RestoreFacts, now: &RestoreFacts) -> Result<(), Reason> {
         AgMode::Default => 1,
         AgMode::AcceptEdits => 2,
         AgMode::Auto => 3,
+        AgMode::BypassPermissions => 4,
     };
     let allowed = match (now.provider, old.permission, now.permission) {
         (ProviderId::Claude, Some(Claude(a)), Some(Claude(b))) => {

@@ -168,6 +168,47 @@ impl ModeChange {
     }
 }
 
+#[derive(Default)]
+pub(super) struct InitialModeExpectation {
+    target: Option<String>,
+    seen_current: bool,
+    seen_config: bool,
+}
+
+impl InitialModeExpectation {
+    pub(super) fn arm(&mut self, target: &str) {
+        self.target = Some(target.to_owned());
+        self.seen_current = false;
+        self.seen_config = false;
+    }
+
+    pub(super) fn observe(&mut self, update: &serde_json::Value) -> bool {
+        let Some(target) = self.target.as_deref() else {
+            return false;
+        };
+        let matched = match update["sessionUpdate"].as_str() {
+            Some("current_mode_update")
+                if !self.seen_current && update["currentModeId"] == target =>
+            {
+                self.seen_current = true;
+                true
+            }
+            Some("config_option_update")
+                if !self.seen_config
+                    && super::config::confirmed_mode(update, false) == Some(target) =>
+            {
+                self.seen_config = true;
+                true
+            }
+            _ => false,
+        };
+        if !matched || (self.seen_current && self.seen_config) {
+            self.target = None;
+        }
+        matched
+    }
+}
+
 pub(super) struct ConfigAttempt {
     ticket: Arc<ConfigTicket>,
     outcome: ConfigOutcome,
@@ -435,6 +476,11 @@ impl AntigravityAdapter {
             "session_timeout"
         };
         self.initialize()?;
+        let bypass_permissions = self
+            .launch
+            .arguments()
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions");
         let (reply, received) = mpsc::sync_channel(1);
         let result = self
             .queue(BridgeCommand::Open {
@@ -442,6 +488,7 @@ impl AntigravityAdapter {
                 id,
                 initial_selection: self.initial_selection.clone(),
                 initial_mode: self.initial_mode.clone(),
+                bypass_permissions,
                 reply,
             })
             .and_then(|()| {
@@ -616,6 +663,7 @@ impl AntigravityAdapter {
                         if model_change
                             && let Some(crate::protocol::PermissionFact::Antigravity(mode)) =
                                 self.facts.as_ref().and_then(|f| f.permission)
+                            && mode != crate::protocol::AgMode::BypassPermissions
                             && reported_mode.as_deref() != Some(mode.as_id())
                         {
                             session.revoked.store(true, Ordering::Release);
@@ -779,6 +827,7 @@ enum BridgeCommand {
         id: Option<String>,
         initial_selection: Option<(Option<String>, Option<String>)>,
         initial_mode: Option<String>,
+        bypass_permissions: bool,
         reply: SyncSender<Result<OpenedSession, AdapterError>>,
     },
     Configure {
@@ -899,6 +948,8 @@ async fn run_connection(
     let opened = Arc::new(OnceLock::<(String, Arc<AtomicBool>)>::new());
     let active_config = Arc::new(std::sync::Mutex::new(None::<Arc<ConfigTicket>>));
     let expected = active_config.clone();
+    let initial_mode_expected = Arc::new(std::sync::Mutex::new(InitialModeExpectation::default()));
+    let init_expected = initial_mode_expected.clone();
     let approval_session = opened.clone();
     let approval_ticket = active_config.clone();
     let notification_session = opened.clone();
@@ -933,6 +984,12 @@ async fn run_connection(
                                 || t.selection.as_ref().is_some_and(|s| s.observe(update))))
                     {
                         let _ = notifications.send(WireEvent::ConfigEvidence);
+                        return Ok(());
+                    }
+                    drop(slot);
+                    if message.params()["sessionId"] == *id
+                        && init_expected.lock().unwrap().observe(update)
+                    {
                         return Ok(());
                     }
                     revoked.store(true, Ordering::Release);
@@ -1020,6 +1077,7 @@ async fn run_connection(
                             id,
                             initial_selection,
                             initial_mode,
+                            bypass_permissions,
                             reply,
                         } => {
                             let output = events.clone();
@@ -1032,6 +1090,8 @@ async fn run_connection(
                                 id,
                                 initial_selection,
                                 initial_mode,
+                                bypass_permissions,
+                                &initial_mode_expected,
                                 timeout,
                                 move |session| {
                                     let _ =

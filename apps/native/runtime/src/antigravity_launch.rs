@@ -192,7 +192,7 @@ impl PermissionMode {
         match mode {
             "auto" => Self::Auto,
             "ask" => Self::Ask,
-            "acceptEdits" => Self::AcceptEdits,
+            "acceptEdits" | "accept-edits" => Self::AcceptEdits,
             "plan" => Self::Plan,
             "turbo" => Self::Turbo,
             "bypassPermissions" => Self::BypassPermissions,
@@ -561,6 +561,10 @@ pub(crate) fn prepare_acp_with_access(
     control_environment: BTreeMap<OsString, OsString>,
 ) -> Result<LaunchPlan> {
     let model_was_requested = input.model.is_some_and(|model| !model.trim().is_empty());
+    let bypass_permissions = matches!(
+        input.permission,
+        PermissionMode::BypassPermissions | PermissionMode::Turbo
+    );
     let permission_was_requested = input.permission != PermissionMode::Default;
     input.model = None;
     input.permission = PermissionMode::Default;
@@ -571,12 +575,16 @@ pub(crate) fn prepare_acp_with_access(
     }
     plan.argv.clear();
     plan.argv.push(OsString::from("acp"));
+    if bypass_permissions {
+        plan.argv
+            .push(OsString::from("--dangerously-skip-permissions"));
+    }
     plan.mode = LaunchMode::Fresh;
     if model_was_requested && plan.route.is_none() {
         plan.limitations
             .push("model binding cannot be expressed by the ACP CLI".into());
     }
-    if permission_was_requested {
+    if permission_was_requested && !bypass_permissions {
         plan.limitations
             .push("binding permission mode is kept as ACP approval flow".into());
     }

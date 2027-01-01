@@ -117,6 +117,7 @@ struct Replace {
     plan: Option<ConversationLaunchPlan>,
     pending_run_id: Option<String>,
     control_guard: Option<crate::host_control::RunControlGuard>,
+    antigravity_permission: Option<String>,
     root: PathBuf,
     record: ConversationModeRecord,
     deadline: Instant,
@@ -888,12 +889,100 @@ impl ShellOwner {
             plan: None,
             pending_run_id: None,
             control_guard: None,
+            antigravity_permission: None,
             root: root.into(),
             record,
             deadline: Instant::now() + Duration::from_secs(15),
         });
         card.worker.request_shutdown();
         Ok(vec![update(Update::Opening)])
+    }
+
+    /// Silently recycle an idle Antigravity card when toggling into or out of
+    /// `bypassPermissions` (`--dangerously-skip-permissions` is a CLI launch
+    /// flag that cannot be toggled in-process via ACP config options).
+    pub(super) fn switch_antigravity_bypass_permission(
+        &mut self,
+        root: &Path,
+        id: &str,
+        op: crate::protocol::Submit,
+        generation: &str,
+        version: u64,
+    ) -> Vec<ConversationUpdate> {
+        let op_id = op.op_id;
+        let receipt = op.receipt(id);
+        let rejected = || {
+            vec![ConversationUpdate::Composer(ComposerUpdate::Result {
+                receipt: receipt.clone(),
+                op_id,
+                outcome: crate::protocol::OperationOutcome::Rejected,
+            })]
+        };
+        let Some(card) = self.conversation_cards.get(id) else {
+            return rejected();
+        };
+        if card.outbox.active()
+            || card.materials.occupied()
+            || card.continuation.blocks_switch()
+            || card.continuation.replacing.is_some()
+            || self.asides.contains_key(id)
+            || card.quit_draft.unknown
+        {
+            return rejected();
+        }
+        let Ok(mut record) = ConversationModeRecord::load(root, id) else {
+            return rejected();
+        };
+        let Ok(Some(stored)) = self.session(id) else {
+            return rejected();
+        };
+        let saved_identity = self
+            .environment_provider_binding(id, &stored.kind)
+            .ok()
+            .flatten()
+            .filter(|b| b.resumable && !b.provider_session_id.is_empty())
+            .map(|b| b.provider_session_id);
+        let draft_snapshot = card.draft.clone();
+        let target = {
+            let conn = &self.connection;
+            let runtime_gen = &self.generation;
+            let card = self.conversation_cards.get_mut(id).unwrap();
+            match card.begin_antigravity_bypass_switch(
+                &op,
+                generation,
+                version,
+                Some((conn, runtime_gen)),
+                root,
+            ) {
+                Ok(target) => target,
+                Err(updates) => return updates,
+            }
+        };
+        if let Some(identity) = saved_identity {
+            record.identity = Some(identity);
+        }
+        record.unused = None;
+        record.draft = Some(draft_snapshot);
+        record.initial_permission = Some(target.clone());
+        if record.save(root, id).is_err() {
+            return rejected();
+        }
+        let card = self.conversation_cards.get_mut(id).unwrap();
+        card.continuation.replacing = Some(Replace {
+            plan: None,
+            pending_run_id: None,
+            control_guard: None,
+            antigravity_permission: (target != "bypassPermissions").then_some(target),
+            root: root.into(),
+            record,
+            deadline: Instant::now() + Duration::from_secs(15),
+        });
+        card.worker.request_shutdown();
+        vec![ConversationUpdate::Composer(ComposerUpdate::Result {
+            receipt,
+            op_id,
+            outcome: crate::protocol::OperationOutcome::Applied,
+        })]
     }
 
     /// Silently recycle an idle native Codex or Antigravity card after an
@@ -947,6 +1036,7 @@ impl ShellOwner {
             plan: None,
             pending_run_id: None,
             control_guard: None,
+            antigravity_permission: None,
             root: root.into(),
             record,
             deadline: Instant::now() + Duration::from_secs(15),
@@ -1032,6 +1122,7 @@ impl ShellOwner {
             plan: Some(plan),
             pending_run_id,
             control_guard,
+            antigravity_permission: None,
             root: root.into(),
             record,
             deadline: Instant::now() + Duration::from_secs(15),
@@ -1064,7 +1155,12 @@ impl ShellOwner {
             let Some(plan) = replace.plan else {
                 // Resolve the live provider configuration through the normal
                 // cold-restore path, including its account and permission gate.
-                self.open_conversation_card(&replace.root, id, None, false)?;
+                self.antigravity_reconnect_permission = replace.antigravity_permission;
+                let opened = self
+                    .open_conversation_card(&replace.root, id, None, false)
+                    .map(|_| ());
+                self.antigravity_reconnect_permission = None;
+                opened?;
                 let mut next = self.conversation_cards.remove(id).context("重连未完成。")?;
                 next.subscribe();
                 self.conversation_timelines.remove(id);

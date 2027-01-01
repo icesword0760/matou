@@ -22,6 +22,7 @@ pub(crate) type Environment = BTreeMap<OsString, OsString>;
 
 pub(crate) fn permission(facts: &RestoreFacts) -> Option<PermissionMode> {
     match facts.permission? {
+        Antigravity(AgMode::BypassPermissions) => Some(PermissionMode::BypassPermissions),
         Antigravity(AgMode::Auto) => Some(PermissionMode::Auto),
         Antigravity(AgMode::AcceptEdits) => Some(PermissionMode::AcceptEdits),
         Antigravity(AgMode::Plan) => Some(PermissionMode::Plan),

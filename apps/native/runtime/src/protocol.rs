@@ -708,7 +708,7 @@ impl PermissionFact {
             if source == "plan" {
                 let restored = prior_permission.and_then(|prior| prior.permission_mode_id(provider))
                     .is_some_and(|prior| prior != "plan" && (target == prior
-                        || target == "default" && (matches!(prior, "acceptEdits" | "bypassPermissions")
+                        || target == "default" && (matches!(prior, "acceptEdits" | "accept-edits" | "bypassPermissions")
                             || provider == ProviderId::Antigravity && prior == "auto")));
                 return Some(if restored { PolicyChange::RestorePlanPermission }
                     else { PolicyChange::RequiresConfirmation });
@@ -760,6 +760,7 @@ impl PermissionFact {
         matches!(
             self,
             Self::Claude(ClaudeMode::BypassPermissions)
+                | Self::Antigravity(AgMode::BypassPermissions)
                 | Self::Dsh {
                     full_access: true,
                     ..
@@ -806,7 +807,7 @@ impl PermissionFact {
                 &["read-only", "workspace-write", "danger-full-access"]
             }
             (ProviderId::Antigravity, Self::Antigravity(_)) => {
-                &["default", "accept-edits", "plan", "auto"]
+                &["default", "accept-edits", "plan", "auto", "bypassPermissions"]
             }
             _ => &[],
         }
@@ -858,6 +859,7 @@ pub enum AgMode {
     Plan,
     Default,
     AcceptEdits,
+    BypassPermissions,
 }
 
 impl AgMode {
@@ -867,6 +869,7 @@ impl AgMode {
             Self::Plan => "plan",
             Self::Default => "default",
             Self::AcceptEdits => "accept-edits",
+            Self::BypassPermissions => "bypassPermissions",
         }
     }
 }

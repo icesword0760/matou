@@ -723,11 +723,17 @@ fn prepare_antigravity(
         .as_ref()
         .map(|binding| binding.metadata.clone())
         .unwrap_or(serde_json::Value::Null);
-    let permission = metadata["permissionMode"]
-        .as_str()
-        .or(input.initial_permission.as_deref())
-        .map(PermissionMode::from_saved)
-        .unwrap_or_default();
+    let saved_fact_perm = metadata["restore_baseline"]["facts"]["permission"]["Antigravity"]
+        .as_str();
+    let permission = match saved_fact_perm {
+        Some("BypassPermissions") => PermissionMode::BypassPermissions,
+        Some(_) => PermissionMode::Default,
+        None => metadata["permissionMode"]
+            .as_str()
+            .or(input.initial_permission.as_deref())
+            .map(PermissionMode::from_saved)
+            .unwrap_or_default(),
+    };
     let mode = match &resume_id {
         Some(id) => LaunchMode::Resume(id.clone()),
         None => LaunchMode::Fresh,
@@ -813,14 +819,20 @@ fn prepare_antigravity(
         (None, None) => (model.map(str::to_owned), None),
         _ => (None, None),
     };
-    let initial_mode = if resume_id.is_none() {
+    let initial_mode = if permission == PermissionMode::BypassPermissions {
+        None
+    } else {
         input
             .initial_permission
             .as_deref()
-            .filter(|m| matches!(*m, "accept-edits" | "plan" | "auto"))
+            .filter(|m| {
+                if resume_id.is_none() {
+                    matches!(*m, "accept-edits" | "plan" | "auto")
+                } else {
+                    matches!(*m, "default" | "accept-edits" | "plan" | "auto")
+                }
+            })
             .map(str::to_owned)
-    } else {
-        None
     };
     let mut args = plan.argv.clone();
     append_acp_binding_args(
