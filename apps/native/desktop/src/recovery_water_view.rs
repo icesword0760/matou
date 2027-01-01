@@ -286,7 +286,12 @@ impl RecoveryWater {
         );
     }
     fn native_visible(&mut self, window: &Window) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(test)]
+        {
+            let _ = window;
+            return false;
+        }
+        #[cfg(all(not(test), target_os = "macos"))]
         {
             match crate::macos::is_window_visible(window) {
                 Ok(value) => value,
@@ -296,7 +301,7 @@ impl RecoveryWater {
                 }
             }
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(not(test), target_os = "windows"))]
         {
             crate::windows_theme::is_window_visible(window)
         }

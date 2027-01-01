@@ -865,7 +865,7 @@ pub(super) struct ReplayTimeline {
     retry: Option<ReplayPosition>,
     gap: bool,
     unlocated_gap: bool,
-    disconnected: bool,
+    pub(super) disconnected: bool,
     confirmed_empty: bool,
 }
 

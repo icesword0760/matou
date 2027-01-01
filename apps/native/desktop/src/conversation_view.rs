@@ -228,6 +228,7 @@ pub struct ConversationView {
     pub(super) reconnect_started_at: Option<std::time::Instant>,
     pub(super) reconnect_timed_out: bool,
     reconnect_ticker: Option<Task<()>>,
+    empty_water: Option<Entity<crate::recovery_water_view::RecoveryWater>>,
 }
 
 impl ConversationView {
@@ -284,6 +285,7 @@ impl ConversationView {
             reconnect_started_at: None,
             reconnect_timed_out: false,
             reconnect_ticker: None,
+            empty_water: None,
             timeline: Timeline::default(),
             copied_message: None,
             live_rows: LiveRows::default(),
@@ -721,7 +723,7 @@ impl ConversationView {
         if self.quiet_reconnecting_elapsed().is_some()
             && (self.restore_status
                 == Some(matou_native_runtime::protocol::RestoreStatus::Checking)
-                || (self.engine == EngineState::Starting
+                || (matches!(self.engine, EngineState::Starting | EngineState::Recovering)
                     && self.restore_status.is_none()
                     && self.state_surface.is_none()))
         {
@@ -2063,14 +2065,59 @@ impl Render for ConversationView {
         self.sync_composer_focus(window,cx);
         self.strip.sync(current, attempt, window);
         let launchpad_visible = self.is_empty_launchpad_visible();
-        let use_center_recovery =
-            current.is_some() && !launchpad_visible && self.row_count() == 0 && !self.history_open;
+        let show_empty_water = self.row_count() == 0
+            && !self.history_open
+            && !launchpad_visible
+            && !self.is_choose_agent_stage_visible()
+            && !self.strip_blocked
+            && self.pinned_request.is_none()
+            && (self.quiet_reconnecting_elapsed().is_some()
+                || matches!(current, Some(ConversationStateView::ProviderRestoring)));
+        let empty_water_overlay = if show_empty_water {
+            let water = self
+                .empty_water
+                .get_or_insert_with(|| {
+                    #[cfg(target_os = "macos")]
+                    let reduced = crate::macos::reduced_motion();
+                    #[cfg(not(target_os = "macos"))]
+                    let reduced = false;
+                    cx.new(|cx| {
+                        crate::recovery_water_view::RecoveryWater::new(
+                            0,
+                            self.skin.palette.terminal,
+                            reduced,
+                            cx,
+                        )
+                        .with_skin(&self.skin, px(0.))
+                    })
+                })
+                .clone();
+            water.update(cx, |w, cx| w.set_skin(&self.skin, px(0.), cx));
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .debug_selector(|| "conversation-empty-water".into())
+                    .child(water),
+            )
+        } else {
+            if let Some(water) = self.empty_water.take() {
+                water.update(cx, |w, cx| w.unmount(window, cx));
+            }
+            None
+        };
+        let use_center_recovery = !show_empty_water
+            && current.is_some()
+            && !launchpad_visible
+            && self.row_count() == 0
+            && !self.history_open;
         let centered_recovery = if use_center_recovery {
             current.map(|winner| conversation_states::render_centered(winner, colors, self, window, cx))
         } else {
             None
         };
-        let state = if launchpad_visible || use_center_recovery {
+        let state = if launchpad_visible || use_center_recovery || show_empty_water {
             None
         } else {
             current.map(|winner| conversation_states::render_inline(winner, colors, self, window, cx))
@@ -2237,7 +2284,10 @@ impl Render for ConversationView {
                     )
                     .when(
                         !launchpad_visible && request.is_none(),
-                        |well| well.children(centered_recovery),
+                        |well| {
+                            well.children(empty_water_overlay)
+                                .children(centered_recovery)
+                        },
                     )
                     .child(
                         div()
@@ -3796,6 +3846,100 @@ mod tests {
         .unwrap();
         redraw(&mut visual);
         assert!(visual.debug_bounds("restore-panel").is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_card_shows_water_while_populated_card_reconnects_silently() {
+        use matou_native_runtime::{
+            conversation::{MessageRole, continuation::Update},
+            protocol::ComposerUpdate,
+        };
+
+        let redraw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            });
+        };
+
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            view.send_action = Some(Arc::new(|_| true));
+            view.preseed_starting_if_uninitialized(cx);
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(480.), px(420.)));
+        redraw(&mut visual);
+
+        // Empty card while Starting mounts native water ripple instead of blank preparing card.
+        assert!(
+            visual.debug_bounds("conversation-empty-water").is_some(),
+            "empty card in Starting must mount recovery water"
+        );
+        host.update(&mut visual, |view, _, _| {
+            assert_eq!(view.displayed_state(), None);
+            assert!(view.empty_water.is_some());
+        })
+        .unwrap();
+
+        // Reach Ready and append a real message turn -> water unmounts cleanly.
+        host.update(&mut visual, |view, _, cx| {
+            view.set_engine(READY, cx);
+            view.handle_runtime_update(
+                ConversationUpdate::Envelope(EventEnvelope {
+                    meta: EventMeta {
+                        card_id: "card-1".into(),
+                        provider: ProviderId::Antigravity,
+                        session_id: "sess-1".into(),
+                        generation: 1,
+                        sequence: 1,
+                    },
+                    event: ConversationEvent::MessageDone {
+                        turn_id: "t1".into(),
+                        item_id: "m1".into(),
+                        role: MessageRole::Assistant,
+                        text: "已有历史消息".into(),
+                    },
+                }),
+                cx,
+            );
+            assert_eq!(view.row_count(), 1);
+        })
+        .unwrap();
+        redraw(&mut visual);
+        host.update(&mut visual, |view, _, _| {
+            assert!(view.empty_water.is_none());
+        })
+        .unwrap();
+
+        // Reconnecting (e.g. Antigravity bypassPermissions switch) keeps visible rows,
+        // does NOT mount water, does NOT show "正在准备会话", and activates quiet reconnect pill.
+        host.update(&mut visual, |view, _, cx| {
+            view.handle_runtime_update(
+                ConversationUpdate::Composer(ComposerUpdate::Continuation(Update::Reconnected)),
+                cx,
+            );
+            assert_eq!(view.row_count(), 1, "existing messages must stay visible during reconnect");
+            assert!(view.replay.disconnected);
+            assert!(view.quiet_reconnecting_elapsed().is_some());
+            assert_eq!(
+                view.displayed_state(),
+                None,
+                "Recovering with quiet reconnect must not show Preparing Session card"
+            );
+        })
+        .unwrap();
+        redraw(&mut visual);
+        host.update(&mut visual, |view, _, _| {
+            assert!(
+                view.empty_water.is_none(),
+                "populated card reconnecting must stay seamless without water overlay"
+            );
+        })
+        .unwrap();
     }
 }
 

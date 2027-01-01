@@ -853,7 +853,13 @@ impl ConversationView {
                 self.input.abort_history_edit(cx);
                 s.opening = false;
                 self.composer.invalidate_drawer();
-                self.reset_history();
+                if self.row_count() > 0 {
+                    // Keep rendered conversation rows in place during silent reconnect;
+                    // the replacement worker's HistoryBinding swaps them atomically.
+                    self.replay.disconnected = true;
+                } else {
+                    self.reset_history();
+                }
                 self.composer.catalog = None;
                 self.composer.commands = Default::default();
                 self.composer.discovery = None;
