@@ -7,7 +7,7 @@
 <p align="center">
   <strong>A native multi-agent desktop workbench for AI coding</strong><br>
   Built in Rust + GPUI + <code>libghostty-vt</code> for macOS and Windows. Run Claude Code, Codex, Antigravity and DSH side by side —<br>
-  with a unified HUD across every agent, multi-provider &amp; account hot-swap, built-in agent dispatch, zero-MCP cache optimization, custom skins &amp; sounds, fork DAG, kanban and Git worktrees.
+  with a native conversation UI, unified right drawer &amp; multi-tab aside chat, multi-provider &amp; account hot-swap, cross-agent project memory, built-in custom-role dispatch, custom skins &amp; sounds, fork DAG, kanban and Git worktrees.
 </p>
 
 <p align="center">
@@ -19,10 +19,11 @@
 </p>
 
 <p align="center">
+  <a href="#native-conversation-ui-right-drawer--aside-chat">Conversation &amp; Drawer</a> ·
   <a href="#custom-skins--voice-alerts">Custom Skins</a> ·
   <a href="#multi-provider-routing-account-switching--live-model-hot-swap">Providers &amp; Accounts</a> ·
   <a href="#built-in-zero-config-multi-agent-dispatch">Agent Dispatch</a> ·
-  <a href="#zero-mcp-context--kv-cache-optimizer">Context &amp; Cache</a> ·
+  <a href="#cross-agent-project-memory--context-handoff">Memory &amp; Handoff</a> ·
   <a href="#multi-session-workbench--cross-card-collaboration">Workbench &amp; DAG</a> ·
   <a href="#download">Download</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -32,11 +33,11 @@
 
 <br>
 
-Matou is a native desktop workbench for AI coding on macOS and Windows with zero Node.js runtime dependency. It brings **Claude Code, Codex, Antigravity, DSH**, and regular shell sessions into a single recoverable workspace hierarchy — **Workspace → Task → Canvas → Session Card** — so you can run many agents in parallel, switch accounts and providers in place, dispatch subtasks to the right specialist agent, and always see what every session is doing, how much context it has used, and where it branched from.
+Matou is a native desktop workbench for AI coding on macOS and Windows with zero Node.js runtime dependency. It brings **Claude Code, Codex, Antigravity, DSH**, and regular shell sessions into a single recoverable workspace hierarchy — **Workspace → Task → Canvas → Session Card** — so you can run many agents in parallel in a native conversation interface, switch accounts and providers in place, share project memory across agents, dispatch subtasks to custom specialist roles, and always see what every session is doing, how much context it has used, and where it branched from.
 
 > **Status**: Native release in active development. Published downloads are on [Releases](https://github.com/icesword0760/matou/releases/latest).
 >
-> **What's new in v0.3.3**: [Custom Skins & Voice Alerts](#custom-skins--voice-alerts) (pre-seeds a ready-to-try **Van Gogh Starry Night** custom skin on first launch, full-surface + terminal theming, local agent `.matouskin` creation prompt, redacted showcase poster export, and custom notification audio), per-card width dragging & fixed ordering, focused-card KV-cache capsule & manual warming, unified provider pool & persistent `/model` switches, always-on OS notifications, Windows Acrylic sidebar & recovery water animation, and self-healing for hung Antigravity / `model-router` sessions.
+> **What's new in v0.3.11**: [Native Conversation UI across all 4 agents](#native-conversation-ui-right-drawer--aside-chat) (Claude Code, Codex, Antigravity, and DSH with inline diff approvals, compact horizontal confirmation cards, clipboard image/file attachment tiles, voice dictation, and 4-state draft queue), [Unified Right Drawer & Multi-Tab Aside Chat](#native-conversation-ui-right-drawer--aside-chat) (Aside, Git Diff, Files with Reveal, Session Details, Skill Preview, and History Rewind), full 4-agent permission alignment with `☆` star defaults (including Antigravity 5-tier `bypassPermissions` with silent reconnect), empty-card recovery water & seamless history-preserving reconnect, topbar + per-card HUD migration with refined sidebar filters, [Unified Multi-Provider & Native Account Trays](#multi-provider-routing-account-switching--live-model-hot-swap) (auto-detected Claude Code, Codex, Antigravity, and DSH accounts), [Cross-Agent Project Memory & Frozen-Brief Handoff](#cross-agent-project-memory--context-handoff), custom dispatch roles decoupled from CLI agents, opt-in activity card ordering, and automatic quit during Windows installer updates.
 >
 > **Video walkthrough**: [YouTube (Chinese, 5 min)](https://youtu.be/B95aYXkY6iU) · [Bilibili (Chinese, 5 min)](https://www.bilibili.com/video/BV1ZC1WzFEZC)
 >
@@ -62,7 +63,22 @@ Matou has fully moved off Electron to a single native stack:
 
 - **GPU-accelerated UI & terminal**: Rust + GPUI for crisp native rendering paired with `libghostty-vt` for fast terminal emulation under heavy multi-card output.
 - **Zero Node.js runtime**: The session host, platform PTYs, `mt` control plane, agent hooks, and built-in `mt-foreman` dispatch engine all ship inside `matou-native-runtime`.
-- **macOS & Windows native**: Supports Apple Silicon / Intel macOS and x64 / ARM64 Windows, including native titlebars, Windows Acrylic sidebar & recovery water animation, ferrofluid startup loader, CJK IME composition, OS notifications, and external file drag-and-drop.
+- **macOS & Windows native**: Supports Apple Silicon / Intel macOS and x64 / ARM64 Windows, including native titlebars, Windows Acrylic sidebar & recovery water animation, automatic graceful quit during Windows updates, ferrofluid startup loader, CJK IME composition, OS notifications, and external file drag-and-drop.
+
+---
+
+## Native Conversation UI, Right Drawer & Aside Chat
+
+All four supported agents (**Claude Code, Codex, Antigravity, and DSH**) now run through protocol-native adapters inside a shared **GPUI conversation interface** (while plain shells remain zero-overhead `libghostty-vt` terminals, and any agent session can still hand off to its native CLI terminal whenever needed):
+
+- **Zero-process Choose-Agent Launchpad**: New session cards open without spawning an idle subprocess — press `1–4` or click to start Codex, Claude Code, Antigravity, or DSH on demand, and star (`☆`) your default primary agent.
+- **Rich timeline, inline diff approvals & compact confirmations**: Settled turns fold cleanly with hybrid summaries and a single turn-tail action bar; `Edit / MultiEdit / Write / Patch` approvals render **before/after diffs and content previews** directly in the card; all composer confirmations (unrestricted permissions, plan tasks, goal pause, MCP prompts, plugin reloads) use a **compact horizontal confirmation card** with `← / →` keyboard navigation.
+- **Streamlined composer, clipboard paste & 4-state queue**: Paste screenshots or files straight from the OS clipboard (`Cmd/Ctrl + V`) into visual attachment tiles, toggle **Plan / Goal** inline mode pills, trigger voice dictation, and queue or steer follow-up drafts cleanly without blocking active turns.
+- **Full 4-agent Shield permissions & `☆` defaults**: Switch permissions directly from each card's Shield button across Claude Code, Codex, DSH, and **all 5 Antigravity tiers** (Default, Accept Edits, Plan, Auto live in-process, plus red-badged `Bypass permissions` via `--dangerously-skip-permissions` with silent reconnect) — and star any tier as that agent's default for new cards.
+- **Unified flush-right overlay drawer & Multi-Tab Aside Chat**: Open a side drawer right alongside any conversation card without spawning extra cards, switching seamlessly across 6 unified views:
+  - **Multi-Tab Aside Chat (旁聊)**: Ask side questions in parallel tabs without polluting the main session context, with a live status badge on the card header.
+  - **Git Diff**, **Project Files & Preview** (with one-click Reveal in Finder / Explorer), **Session Details** (MCP, hooks, tools, todos), **Skill Preview**, and **History Archive / Inline Rewind**.
+- **Empty-card recovery water & seamless reconnect**: Empty cards show skin-aware animated **recovery water** while starting up; populated cards keep existing messages visible in place with zero blank flash during permission or account reconnects.
 
 ---
 
@@ -89,29 +105,29 @@ Beyond official Light / Dark / System themes, Matou ships a **full-surface nativ
 
 Real daily coding rarely stays on one subscription or one model. Matou manages both account quotas and model supply in one place so you do not have to juggle shell environment variables or restart active terminals.
 
-### 1. Multi-provider supply, per-role model assignment & live hot-swap
+### 1. Unified provider sharing, per-role assignment & zero-restart hot-swap
 
 ![Configure multiple model providers, assign models per role, and hot-swap live](assets/shots/en/provider-routing-demo.gif)
 
-Open **Settings → Providers** to wire up all your model sources:
+Open **Settings → Agent** to wire up all your model sources once and share them across **Claude Code, Antigravity, Codex, and DSH**:
 
-- **Unified provider pool & per-role assignment**: Bring **Official Anthropic OAuth**, routed **subscription accounts**, **DeepSeek**, **Zhipu GLM**, **Kimi**, **MiniMax**, and custom compatible endpoints into one provider pool, assigning target models and reasoning effort independently for `Opus`, `Sonnet`, `Haiku`, and `Fable` with live model discovery and folded Antigravity effort series.
-- **Live hot-swap & `/model` persistence**: Update a role's mapping and save — **the very next message uses the new model without restarting running sessions**. Mid-session `/model` switches are also persisted across cold resume, allocation edits, permission restarts, and forks.
-- **Safe global switching**: Switching providers reports exact per-session status; rejected keys or timeouts keep your form intact for immediate retry, and editing a provider without changing its endpoint preserves the stored key.
+- **Unified provider pool & cross-agent sharing**: Configure **Official subscriptions**, **DeepSeek**, **Zhipu GLM**, **Kimi**, **MiniMax**, and custom compatible API endpoints once and share them across all four agents, assigning target models and concrete reasoning effort independently per agent or role (`Opus`, `Sonnet`, `Haiku`, `Fable`) with live model discovery.
+- **Zero-restart hot-swap & persistence**: Switch models or reasoning effort on official subscriptions or third-party endpoints — **the next message applies immediately without restarting running sessions**, with draft protection and persistence across cold resume, permission restarts, and forks.
+- **Safe switching**: Rejected keys or timeouts keep your form intact for immediate retry, and editing a provider without changing its endpoint preserves the stored key.
 
 API keys stay strictly on your machine and are sent only to the configured endpoint. Built-in presets are derived from [cc-switch](https://github.com/farion1231/cc-switch) (MIT).
 
-### 2. Switch Claude subscription accounts from the footer
+### 2. Native multi-account auto-detection & inline switching across all 4 agents
 
 ![Switch between Claude subscription accounts from the footer bar](assets/shots/en/account-switch-demo.gif)
 
-Keep work and personal subscriptions — or multiple quota pools — side by side in the bottom-right **Claude Accounts** button:
+Manage multiple work and personal subscriptions side by side directly inside **Settings → Agent** (with quick account access from the top bar):
 
-- **Clean isolated sign-in**: Adding an account uses official `claude auth login` in an isolated browser window so existing browser logins never collide.
-- **Live quota visibility**: Each account shows 5-hour and weekly usage with refresh timestamps, keeping the last valid reading during transient network blips. The footer always displays the active account name.
-- **Smooth switching & optional immediate restart**: Switch the default account in one click. Running sessions pick it up safely, or click **Restart now** to restart active Claude sessions and resume each conversation in place without touching plain shells.
+- **Auto-detected inline account trays**: Automatically discovers and manages native accounts for **Claude Code**, **Codex (ChatGPT Official)**, **Antigravity (Google Official, with 4-tier quota bars)**, and **DSH**, plus inline multi-account dropdowns for shared subscription providers.
+- **Clean isolated sign-in & live quotas**: Adding accounts isolates browser logins so existing sessions never collide; each account displays remaining 5-hour / weekly quotas with refresh timestamps and keeps the last valid reading during transient network blips.
+- **Seamless switching**: Switch the active account in one click — idle native sessions silently reconnect in place without closing cards or losing history or drafts.
 
-Account storage, switching, and usage lookups are powered by [claude-swap](https://github.com/realiti4/claude-swap) (MIT) and stay compatible with the `cswap` CLI.
+Claude account storage and usage lookups are powered by [claude-swap](https://github.com/realiti4/claude-swap) (MIT) and stay compatible with the `cswap` CLI.
 
 ---
 
@@ -123,7 +139,8 @@ Different coding agents shine at different jobs — let Claude Code plan and ver
 
 Matou builds native dispatch (`mt-foreman`) directly into the runtime with zero external Node scripts required:
 
-- **Settings → Dispatch → Agents & models** lets you configure **Codex**, **DSH**, and **Antigravity** on a single screen — activation mode (default worker / auto by specialty / on-demand), default model, reasoning effort, specialty notes, and cross-agent delegation rules.
+- **Settings → Dispatch → Roles & responsibilities** lets you define **custom dispatch roles decoupled from specific CLI agents** — bind any role to **Codex**, **DSH**, **Antigravity**, or **Claude Code** with its own default model, reasoning effort, activation mode (default worker / auto by specialty / on-demand), specialty notes, and cross-role delegation rules.
+- **Project-local dispatch artifacts & trade-off visibility**: Dispatch briefs and delivery materials are stored per task inside the project (preserving resume for prior tasks), surface explicit trade-offs on delivery, and support verifying user quotes and disagreements during dispatch.
 - **Switch DSH providers for dispatch.** After configuring a provider in DSH, click **Refresh local models**. Search for the provider or model in the DSH default model picker, choose the entry under the intended provider, and save. New assignments use that provider. Existing official selections keep using the official API. Chat model choices are independent.
 - **Settings → Dispatch → Handbook** lets you edit and reset shared principles, kickoff and communication rules, and review rules separately for all projects. Each round keeps its own copy for both parties. Changes apply to active tasks from the next round.
 - **Settings → Dispatch → Templates** lets you edit, preview and restore the brief and delivery report independently. Expand the brief’s attachment note to see when Matou includes the conversation path and review feedback. Fill every field, using “None” where inapplicable. A saved brief template applies to future briefs. The collaborator and reviewer use the report template saved at the start of their round. Personal settings stay separate from the standalone skill. The runner flags missing or empty sections it recognizes in the initial brief and each report. The lead checks free-form text and evidence.
@@ -137,16 +154,15 @@ Matou builds native dispatch (`mt-foreman`) directly into the runtime with zero 
 
 ---
 
-## Zero-MCP Context & KV-Cache Optimizer
+## Cross-Agent Project Memory & Context Handoff
 
-![Zero-MCP context and KV-cache optimizer settings with footer alert and summary handoff](assets/shots/en/context-optimizer-demo.gif)
+![Context handoff and memory workflow across parallel agents](assets/shots/en/context-optimizer-demo.gif)
 
-Long coding sessions lose speed and budget when huge command outputs flood the context window or KV-cache expires. Matou includes a **zero-MCP native context & cache optimizer** (no MCP servers to install; supported for **Claude Code** and **Antigravity**):
+Long projects span many sessions and multiple coding agents. Matou keeps project knowledge and context continuity first-class without requiring external MCP servers:
 
-- **Oversized log compression & dedup guards**: Compresses bulky test/build output while keeping raw logs locally searchable, warns on repeated reads of unchanged files, and blocks direct `.env` secret reads (while allowing `.env.example`).
-- **Focused-card KV-cache capsule & manual warming**: A priority-fitted compact footer HUD hosts the active card's cache capsule; open its popover to inspect Prompt Cache reuse, tokens saved, and remaining TTL, trigger **manual cache warming**, and track estimated TTL on restored gateway sessions — without noisy card-top banners.
-- **One-click handoff summary & fresh session**: When context crosses the threshold, jump straight from the footer into a new session with a **complete, untruncated handoff summary** or copy it in one click.
-- **Live session details popover**: Inspect tool calls, hooks, MCP servers, and todos directly from the footer without scrolling back through terminal history.
+- **Shared cross-agent project memory (`Settings → Memory`)**: Maintain project-scoped memory shared across **Claude Code, Codex, Antigravity, and DSH** — automatically injected on session start and available for on-demand lookup so every agent shares the same architectural conventions and decisions.
+- **Frozen-brief context handoff**: When a session's context ring nears capacity or you want to switch agents mid-task, open the card's **Handoff** dialog to generate a frozen, untruncated handoff brief with selectable content modes — resume seamlessly in a peer fork of the same agent or hand off directly into a different agent card.
+- **Per-card context ring & details drawer**: Track live context usage right inside each card's composer bar, and open the unified right drawer to inspect MCP servers, hooks, tools, and todos without cluttering the bottom bar.
 
 ---
 
@@ -160,7 +176,8 @@ Organize work by **Workspace → Task → Canvas → Session Card**, mixing **Cl
 
 ![Drag any session card edge to resize its width while keeping card order fixed](assets/shots/en/card-width-drag-demo.gif)
 
-- **Instant agent recognition & per-card width dragging**: Every card header displays its official agent brand logo; the focused card expands automatically, and you can **drag individual card edges to custom widths** (with a live pixel readout and stable fixed ordering) while sibling cards stay visible on either side.
+- **Instant agent recognition, width dragging & opt-in activity ordering**: Every card header displays its official agent brand logo; drag individual card edges to custom widths, and optionally enable **activity-based ordering** (keeping the clicked card anchored under your pointer, with a subtle flying-card and breathing left-stack cue when active cards park off-screen).
+- **Refined sidebar with live status & filters**: Track running and attention-needing tasks with live sidebar status dots and a collapsible search bar with **All / Active / Pending** filters.
 - **Flexible splits & detached windows**: Use tabs plus horizontal/vertical splits, or detach any card into its own window and re-dock it anytime — both windows share the same live runtime session.
 
 ### 2. Natural-language cross-card control (`mt`)
@@ -192,11 +209,11 @@ Press `Option + Tab` to open the DAG view and see how every session relates:
 - **Parallel Git Worktrees**: Fork alternative implementations into isolated Git worktrees, compare them safely, and merge or discard when done.
 - **Search, zoom & jump**: Filter by title, path, branch, or recent output, then click any node to jump straight back to that card.
 
-### 4. Unified HUD across every agent, four-tier notifications & OS-level alerts
+### 4. Clean top-bar & per-card controls, four-tier notifications & OS-level alerts
 
-![Unified footer HUD across all agents, tiered notification center, and card badges](assets/shots/en/agent-hud-notifications-demo.png)
+![Unified controls across all agents, tiered notification center, and card badges](assets/shots/en/agent-hud-notifications-demo.png)
 
-- **One consistent HUD for every agent**: Whether the focused card is **Claude Code, Codex, Antigravity, or DSH**, the footer uses the same unified layout and shows each agent's live metrics — active model (including mapped target model) and reasoning effort, one-click permission mode switching, context usage & alerts, 5h / weekly quotas (for Claude Code, Codex, and Antigravity), MCP / hooks / tools / todos / agents details, directory & Git branch actions, and quick `CLAUDE.md` / instructions editing. Switching agents never forces you to re-learn where status lives.
+- **Top bar + per-card controls (no crowded footer)**: Global controls (network egress status, notification center, right-drawer/terminal toggles, skin switcher, keyboard shortcuts) live cleanly in the **top bar**, while each card's own composer hosts its **Shield permission menu, context usage ring, model & effort picker, and handoff entry** — consistent across **Claude Code, Codex, Antigravity, and DSH**.
 - **Four-tier in-app notifications**: When a background agent finishes, waits for confirmation, needs input, or hits an error, unread and status indicators bubble up across all four levels — **Session Card → Canvas Tab → Task → Workspace** — so you can trace attention from anywhere in the app while the card you are already watching stays quiet. The notification center lists summaries, source paths, and sound controls, jumping straight to the source card on click.
 ![Enable always-on OS notifications, pick a custom audio file, and test notifications in Settings](assets/shots/en/notification-settings-demo.gif)
 
@@ -286,7 +303,7 @@ docs/                      Product specs, architecture and release guides
 Source builds target macOS (Apple Silicon & Intel) and Windows (x64 & ARM64). Check [Releases](https://github.com/icesword0760/matou/releases/latest) for currently published prebuilt installers.
 
 **How is Matou different from other AI terminal managers?**
-Instead of just wrapping tabs or worktrees in a sidebar, Matou combines **multi-agent side-by-side sessions, multi-provider & multi-account live hot-swap, built-in zero-config dispatch, a zero-MCP context & KV-cache optimizer, three synchronized views (cards / DAG / kanban), and `mt` cross-card control** in a single native app.
+Instead of just wrapping tabs or worktrees in a sidebar, Matou combines **a native 4-agent conversation UI with unified right drawer & aside chat, multi-provider & multi-account live hot-swap, built-in custom-role dispatch, cross-agent project memory & context handoff, three synchronized views (cards / DAG / kanban), and `mt` cross-card control** in a single native app.
 
 **Does it support both English and Chinese?**
 Yes. The UI follows your OS language automatically and supports manual switching in settings / menu. See [#4](https://github.com/icesword0760/matou/issues/4).
