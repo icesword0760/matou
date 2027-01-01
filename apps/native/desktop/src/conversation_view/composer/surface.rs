@@ -1414,35 +1414,243 @@ impl ConversationView {
                     locale.text("仅当前会话。退出计划模式后可能允许执行和写入，具体范围尚未核实。",
                         "This session only. Leaving plan mode may allow execution and writes. Scope is unverified.")
                 };
-                (format!("{current} → {next}"), detail, vec![locale.text("取消", "Cancel"), locale.text("确认更改", "Confirm change")])
+                let confirm_label = if super::events::is_unrestricted_permission_target(&op.binding.key.version) {
+                    locale.text("确认开启", "Enable anyway")
+                } else {
+                    locale.text("确认更改", "Confirm change")
+                };
+                (
+                    format!("{current} → {next}"),
+                    detail,
+                    vec![locale.text("取消", "Cancel"), confirm_label],
+                )
             } else {
                 (prompt.to_owned(), text.get(op.binding.args.clone())?, choices.to_vec())
             };
+            let expired = self.composer.lookup(&op.binding.key).is_none();
+            let dangerous = !expired
+                && permission
+                && super::events::is_unrestricted_permission_target(&op.binding.key.version);
+            let danger_badge = (dangerous
+                && matches!(
+                    op.binding.key.version.as_str(),
+                    "bypassPermissions" | "danger-full-access" | ":full-access"
+                ))
+            .then(|| locale.text("无限制", "Unrestricted"));
+            let dark = self.skin.settings_is_dark();
+            let (danger_solid, danger_hover, danger_soft, danger_fg) = if dark {
+                (0xDC3E32FF, 0xE84B3FFF, 0xEF444424, 0xF87171FF)
+            } else {
+                (0xC93426FF, 0xB42B1EFF, 0xFEE2E2FF, 0xB42B1EFF)
+            };
+            let icon_bg = if dangerous { danger_soft } else { st.selector_bg };
+            let icon_fg = if dangerous {
+                danger_fg
+            } else if expired {
+                st.secondary
+            } else {
+                st.text
+            };
+            let icon_el: AnyElement = if expired {
+                svg()
+                    .path("icons/history.svg")
+                    .size(px(13.))
+                    .text_color(rgba(icon_fg))
+                    .into_any_element()
+            } else if self
+                .composer
+                .confirm_plan_after_pause
+                .as_ref()
+                .is_some_and(|(id, _)| *id == op.op_id)
+                || op.binding.key.is_goal()
+            {
+                svg()
+                    .path("icons/target.svg")
+                    .size(px(13.))
+                    .text_color(rgba(icon_fg))
+                    .into_any_element()
+            } else if op.binding.sends_plan_task() || op.binding.key.id == "acp-plan" {
+                svg()
+                    .path("icons/plan.svg")
+                    .size(px(13.))
+                    .text_color(rgba(icon_fg))
+                    .into_any_element()
+            } else if op.binding.key.source == "mcp" || op.binding.key.id == "claude-plugins" {
+                svg()
+                    .path("icons/layers.svg")
+                    .size(px(13.))
+                    .text_color(rgba(icon_fg))
+                    .into_any_element()
+            } else if permission {
+                div()
+                    .flex_none()
+                    .size(px(13.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(permission_icon(icon_fg))
+                    .into_any_element()
+            } else {
+                svg()
+                    .path("icons/send.svg")
+                    .size(px(13.))
+                    .text_color(rgba(icon_fg))
+                    .into_any_element()
+            };
+            let primary_bg = if dangerous { danger_solid } else { st.send_bg };
+            let primary_hover = if dangerous { danger_hover } else { st.send_hover };
+            let primary_fg = if dangerous { 0xFFFFFFFF } else { st.send_fg };
+            let choice_count = choices.len();
+            let op_id = op.op_id;
+            let show_footer_hint = choice_count <= 2 && width >= 340.;
+            let footer_hint = if choice_count <= 1 {
+                locale.text("Esc 关闭", "Esc to close")
+            } else {
+                locale.text("Esc 取消 · Enter 确认", "Esc cancel · Enter confirm")
+            };
+            let mut action_buttons = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.));
+            for (i, label) in choices.into_iter().enumerate() {
+                let is_primary = choice_count > 1 && i + 1 == choice_count;
+                let focused = i == self.composer.active;
+                let btn = div()
+                    .id(("composer-confirm", i))
+                    .debug_selector(move || format!("composer-confirm-{i}"))
+                    .cursor_pointer()
+                    .h(px(28.))
+                    .px(px(if is_primary { 13. } else { 12. }))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(is_primary, |b| {
+                        b.bg(rgba(if focused { primary_hover } else { primary_bg }))
+                            .text_color(rgba(primary_fg))
+                            .border_1()
+                            .border_color(rgba(if focused {
+                                if dark { 0xFFFFFF88 } else { 0x0F111566 }
+                            } else {
+                                0x00000000
+                            }))
+                            .hover(|h| h.bg(rgba(primary_hover)))
+                    })
+                    .when(!is_primary, |b| {
+                        b.border_1()
+                            .border_color(rgba(if focused {
+                                st.border_l3
+                            } else {
+                                st.border_l2
+                            }))
+                            .bg(rgba(if focused { st.hover } else { 0x00000000 }))
+                            .text_color(rgba(st.text))
+                            .hover(|h| h.bg(rgba(st.hover)))
+                    })
+                    .on_mouse_move(cx.listener(move |v, _, _, cx| v.point_at_option(i, cx)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if matches!(&v.composer.menu, Some(Menu::Confirm(current)) if current.op_id == op_id) {
+                            v.confirm_tail(i, cx);
+                        }
+                    }))
+                    .child(label);
+                action_buttons = action_buttons.child(btn);
+            }
             add(
                 None,
                 div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .child(prompt)
-                    .child(div().child(tail.to_owned()))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .pt(px(12.))
+                            .pb(px(10.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(22.))
+                                            .rounded(px(6.))
+                                            .bg(rgba(icon_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon_el),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgba(st.text))
+                                            .child(prompt),
+                                    )
+                                    .when_some(danger_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(6.))
+                                                .h(px(18.))
+                                                .rounded(px(5.))
+                                                .bg(rgba(danger_soft))
+                                                .text_color(rgba(danger_fg))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .flex()
+                                                .items_center()
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .when(!tail.trim().is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .pl(px(30.))
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .text_color(rgba(st.secondary))
+                                        .child(tail.to_owned()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(9.))
+                            .border_t_1()
+                            .border_color(rgba(st.border_l1))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .when(show_footer_hint, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(st.caption))
+                                        .child(footer_hint),
+                                )
+                            })
+                            .child(div().flex_1().flex().justify_end().child(action_buttons)),
+                    )
                     .into_any_element(),
             );
-            let op_id = op.op_id;
-            for (i, label) in choices.into_iter().enumerate() {
-                add(
-                    Some(i),
-                    Button::new(("composer-confirm", i))
-                        .ghost()
-                        .when(i == self.composer.active, |b| b.bg(rgba(st.hover)))
-                        .child(label)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if matches!(&v.composer.menu, Some(Menu::Confirm(current)) if current.op_id == op_id) {
-                                v.confirm_tail(i, cx);
-                            }
-                        }))
-                        .into_any_element(),
-                );
-            }
             return finish(panel, target, child);
         }
         if let Menu::Skills(input) = menu {

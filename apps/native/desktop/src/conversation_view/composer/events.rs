@@ -1856,17 +1856,19 @@ impl ConversationView {
                 return true;
             }
         }
-        if !matches!(key, "up" | "down" | "enter" | "tab" | "escape") {
+        let confirm = matches!(self.composer.menu, Some(Menu::Confirm(_)));
+        if !matches!(key, "up" | "down" | "enter" | "tab" | "escape")
+            && !(confirm && matches!(key, "left" | "right"))
+        {
             return false;
         }
         w.prevent_default();
         cx.stop_propagation();
-        if e.is_held && !matches!(key, "up" | "down") {
+        if e.is_held && !matches!(key, "up" | "down" | "left" | "right") {
             return true;
         }
         let text = &self.input.draft.read(cx).text;
         let rows = self.composer.rows(text, cx);
-        let confirm = matches!(self.composer.menu, Some(Menu::Confirm(_)));
         let len = if let Some(Menu::Confirm(op)) = &self.composer.menu && self.composer.lookup(&op.binding.key).is_none() {
             1
         } else if let Some(Menu::Confirm(op)) = &self.composer.menu && op.binding.key.is_goal() {
@@ -1899,12 +1901,13 @@ impl ConversationView {
             "enter" | "tab" if i == rows.len() && self.composer.all_skills() => {
                 self.open_skills(w, cx)
             }
-            "up" | "down" if len > 0 => {
-                let next = match (i, key) {
-                    (Composer::RESELECT, "down") => 0,
-                    (Composer::RESELECT, _) => len - 1,
-                    (_, "down") => (i + 1) % len,
-                    _ => (i + len - 1) % len,
+            "up" | "down" | "left" | "right" if len > 0 => {
+                let forward = matches!(key, "down" | "right");
+                let next = match (i, forward) {
+                    (Composer::RESELECT, true) => 0,
+                    (Composer::RESELECT, false) => len - 1,
+                    (_, true) => (i + 1) % len,
+                    (_, false) => (i + len - 1) % len,
                 };
                 self.composer.activate(next);
                 self.composer.navigated = true;

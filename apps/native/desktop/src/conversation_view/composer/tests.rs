@@ -7677,7 +7677,13 @@ fn antigravity_permission_menu_exposes_all_five_modes_and_star_default() {
         );
         assert_eq!(v.input.draft.read(cx).text, "unsent");
     });
-    h.visual.simulate_keystrokes("down enter");
+    // Scheme A renders horizontal confirm buttons with debug selectors and supports Left/Right keys.
+    assert!(
+        h.visual.debug_bounds("composer-confirm-0").is_some()
+            && h.visual.debug_bounds("composer-confirm-1").is_some(),
+        "Scheme A confirmation card must render horizontal cancel/confirm buttons"
+    );
+    h.visual.simulate_keystrokes("right enter");
     let requests = h.requests.lock().unwrap();
     assert!(
         requests.iter().any(|req| matches!(
